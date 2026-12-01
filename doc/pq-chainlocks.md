@@ -1140,6 +1140,35 @@ and to explicitly participating collectors. Any node may assemble the canonical
 final object after collecting sufficient valid shares; there is no elected or
 trusted aggregator.
 
+An ordinary full node can download the same final certificate in a compact
+form. Once the node accepts a ChainLock, it advertises the four verified rosters
+and a 400-bit cache bitmap for each roster with `CLCACHE`. A sentry supplies a
+public descriptor for its own scheduled key. Peers can then forward that
+descriptor in `CLDESC`. The receiver checks the outer membership proof against
+the member's registered commitment and recomputes the scheduled public root
+from 128 subtree roots before storing the descriptor. Each descriptor costs
+2,592 bytes before its roster ID and member index. Rotation retains the entries
+for rosters still active. Restart rebuilds the in-memory descriptor cache.
+
+For an exact certificate request, the downloader retains the verified entries
+it advertises until the request ends. When the advertised entries cover all
+801 signers and the serving node can reconstruct its stored witness exactly,
+it sends `CMPCLSIG`. Each signer
+contributes the original 16-byte randomizer, 560-byte WOTS+ signature and one
+16-byte sibling. The payload is **476,116 bytes** including the 1,924-byte
+header. The receiver restores the cached outer proof, reconstructs the seven
+omitted inner siblings and runs ordinary verification on the full certificate.
+The witness ID is derived from those full bytes.
+
+A missing signer at either end makes the sender serve the complete
+1,001,572-byte certificate on the same request. A roster change during
+download leaves the advertised entries available to reconstruct that reply
+using the original upload credit. At most two downloads can pin entries.
+A peer's bitmap describes its own cache. Locally accepted roster changes
+retire the node's verified entries. A node sends up to 16 descriptors per
+peer and 256 across all peers per second. A fresh report of the same miss
+can earn one retry after a two-minute cooldown.
+
 The live message does not repeat the 1,721-byte statement in every share. Its
 fixed 1,282-byte envelope contains the 32-byte logical statement ID, one
 `uint16` packing `quorumSlot * 400 + memberIndex`, and the 1,248-byte

@@ -3,6 +3,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <llmq/pq_chainlock_collector.h>
+#include <llmq/pq_chainlock_relay.h>
 #include <llmq/pq_payment_audit_collector.h>
 #include <llmq/pq_payment_audit_verify.h>
 #include <llmq/pq_quorum_builder.h>
@@ -699,6 +700,107 @@ std::unique_ptr<FullDimensionFixture> MakeFullDimensionFixture()
     return fixture;
 }
 
+void CheckCompactRelay(const FullDimensionFixture& fixture, const VerifiedRosterSetPtr& rosters,
+                       const FinalChainLock& full, ChainLockRelayCache& receiver,
+                       FinalChainLock& altered)
+{
+    const auto& schedule{fixture.config.schedule};
+    ChainLockRelayCache sender;
+    receiver.SetRosters(rosters);
+    const auto cold_snapshot{receiver.Snapshot()};
+    BOOST_REQUIRE(cold_snapshot);
+    const auto cold{cold_snapshot->Availability()};
+    auto compact{CompactFinalChainLock::FromFull(full)};
+    BOOST_REQUIRE(compact);
+    BOOST_CHECK(!cold_snapshot->Expand(schedule, *compact, altered));
+    std::shared_ptr<const ChainLockRelaySnapshot> missing_snapshot;
+
+    for (std::size_t index{0}; index < fixture.shares.size(); ++index) {
+        const auto& share{fixture.shares[index]};
+        const auto& transcript{share.transcript};
+        const auto slot{transcript.quorum_epoch - rosters->Rosters().front().descriptor.epoch};
+        BOOST_REQUIRE_LT(slot, ACTIVE_QUORUMS);
+        const auto member{transcript.member_index};
+        const auto& roster{rosters->Rosters()[slot].descriptor};
+        const auto& id{cold.roster_ids[slot]};
+        const auto& secret{fixture.secret_keys[ChildKeyIndex(
+            transcript.quorum_epoch, fixture.member_indices.at(transcript.member_pro_tx_hash))]};
+        BOOST_REQUIRE(secret);
+        sender.RememberLocal(fixture.genesis_hash, roster, member,
+                             share.authenticated_signature.key_proof, *secret);
+        if (index == 0) {
+            // The first signer can produce its descriptor before the new roster is installed.
+            BOOST_CHECK(!sender.Get(id, member));
+            sender.SetRosters(rosters);
+        }
+        const auto descriptor{sender.Get(id, member)};
+        BOOST_REQUIRE(descriptor);
+        if (index == 0) {
+            BOOST_CHECK(receiver.Accept(NonNullHash(987'001), member, *descriptor) ==
+                        RelayDescriptorAdmission::INACTIVE);
+            BOOST_CHECK(receiver.Accept(id, QUORUM_SIZE, *descriptor) == RelayDescriptorAdmission::INVALID);
+            BOOST_CHECK(receiver.Accept(cold.roster_ids[1], member, *descriptor) ==
+                        RelayDescriptorAdmission::INVALID);
+            auto bad{*descriptor};
+            bad.key_proof.siblings.front().begin()[0] ^= 1;
+            BOOST_CHECK(receiver.Accept(id, member, bad) == RelayDescriptorAdmission::INVALID);
+            bad = *descriptor;
+            bad.subtree_roots.back().back() ^= 1;
+            BOOST_CHECK(receiver.Accept(id, member, bad) == RelayDescriptorAdmission::INVALID);
+            BOOST_CHECK(receiver.Availability() == cold);
+        }
+        if (index + 1 == fixture.shares.size()) {
+            missing_snapshot = receiver.Snapshot();
+            BOOST_REQUIRE(missing_snapshot);
+            BOOST_CHECK(!sender.CanRelay(schedule, full, missing_snapshot->Availability()));
+            BOOST_CHECK(!missing_snapshot->Expand(schedule, *compact, altered));
+            // A receiver's claimed coverage cannot manufacture the sender's witness paths.
+            BOOST_CHECK(!receiver.CanRelay(schedule, full, sender.Availability()));
+        }
+        BOOST_REQUIRE(receiver.Accept(id, member, *descriptor) == RelayDescriptorAdmission::ACCEPTED);
+        if (index == 0) {
+            auto duplicate{*descriptor};
+            duplicate.subtree_roots.front().front() ^= 1;
+            BOOST_CHECK(receiver.Accept(id, member, duplicate) == RelayDescriptorAdmission::ALREADY_KNOWN);
+            BOOST_CHECK(receiver.Get(id, member) == descriptor);
+        }
+    }
+    const auto warm_snapshot{receiver.Snapshot()};
+    BOOST_REQUIRE(warm_snapshot);
+    const auto warm{warm_snapshot->Availability()};
+    BOOST_REQUIRE(warm.members == full.signer_bitmaps);
+    // An in-flight request retains exactly the entries it advertised, even as fresh ones arrive.
+    BOOST_REQUIRE(missing_snapshot);
+    const auto& last_signer{fixture.shares.back().transcript};
+    const auto last_slot{last_signer.quorum_epoch - rosters->Rosters().front().descriptor.epoch};
+    BOOST_CHECK(!IsQuorumMemberSet(missing_snapshot->Availability().members[last_slot], last_signer.member_index));
+    BOOST_CHECK(!missing_snapshot->Expand(schedule, *compact, altered));
+    BOOST_CHECK(cold_snapshot->Availability() == cold);
+    BOOST_CHECK(sender.CanRelay(schedule, full, warm));
+    auto wrong_context{*compact};
+    wrong_context.statement.block_hash.begin()[0] ^= 1;
+    BOOST_CHECK(!warm_snapshot->Expand(schedule, wrong_context, altered));
+    auto wrong_manifest{warm};
+    wrong_manifest.roster_ids.front().begin()[0] ^= 1;
+    BOOST_CHECK(!sender.CanRelay(schedule, full, wrong_manifest));
+    auto wrong_path{full};
+    wrong_path.signatures.back().signature.back() ^= 1;
+    BOOST_CHECK(!sender.CanRelay(schedule, wrong_path, warm));
+
+    DataStream stream;
+    stream << *compact;
+    auto wire{ReadCompactFinalChainLock(stream, stream.size())};
+    BOOST_REQUIRE(warm_snapshot->Expand(schedule, wire, altered));
+    BOOST_CHECK(altered == full);
+    BOOST_CHECK(altered.GetWitnessId(fixture.genesis_hash) == full.GetWitnessId(fixture.genesis_hash));
+
+    // The public cache provides paths. A modified sibling must still face the normal verifier.
+    wire.signatures.front().back() ^= 1;
+    BOOST_REQUIRE(warm_snapshot->Expand(schedule, wire, altered));
+    BOOST_CHECK(altered.GetLogicalId(fixture.genesis_hash) == full.GetLogicalId(fixture.genesis_hash));
+    BOOST_CHECK(altered.GetWitnessId(fixture.genesis_hash) != full.GetWitnessId(fixture.genesis_hash));
+}
+
 } // namespace
 
 BOOST_FIXTURE_TEST_SUITE(pq_chainlock_integration_tests, BasicTestingSetup)
@@ -899,8 +1001,18 @@ BOOST_AUTO_TEST_CASE(full_dimension_builder_collector_wire_and_verifier)
     BOOST_TEST_MESSAGE("PQ integration ChainLock verification: valid then corrupted certificate");
     BOOST_CHECK(verifier.VerifyChecks(std::move(prepared_final->checks)));
     BOOST_CHECK(verification_error == ChainLockVerificationError::NONE);
-    auto corrupted{decoded};
-    corrupted.signatures.front().signature.front() ^= uint8_t{1};
+    ChainLockRelayCache receiver_cache;
+    FinalChainLock corrupted;
+    CheckCompactRelay(*fixture, roster_set, decoded, receiver_cache, corrupted);
+    const auto requested_snapshot{receiver_cache.Snapshot()};
+    BOOST_REQUIRE(requested_snapshot);
+    const auto warm_availability{requested_snapshot->Availability()};
+    const auto first_member{fixture->shares.front().transcript.member_index};
+    const auto old_id{warm_availability.roster_ids.front()};
+    const auto stale_descriptor{receiver_cache.Get(old_id, first_member)};
+    BOOST_REQUIRE(stale_descriptor);
+    receiver_cache.SetRosters(detached_roster_set);
+    BOOST_CHECK(receiver_cache.Availability() == warm_availability);
     BOOST_CHECK(full_path(
         &corrupted, fixture->genesis_hash, fixture->config.schedule,
         collector_context->RosterSetPtr(), AUTHORIZATION_MASK,
@@ -1140,6 +1252,36 @@ BOOST_AUTO_TEST_CASE(full_dimension_builder_collector_wire_and_verifier)
     auto later_roster_set{VerifiedRosterSet::Create(
         fixture->genesis_hash, fixture->rosters, &context_error)};
     BOOST_REQUIRE(later_roster_set);
+    // Shift the original four-epoch window by one. Three identical rosters move slots.
+    auto shifted{std::make_shared<FrozenQuorumRosters>()};
+    std::copy(roster_set->Rosters().begin() + 1, roster_set->Rosters().end(), shifted->begin());
+    shifted->back() = later_roster_set->Rosters()[1];
+    const auto shifted_roster_set{VerifiedRosterSet::Create(fixture->genesis_hash, shifted, &context_error)};
+    BOOST_REQUIRE(shifted_roster_set);
+    receiver_cache.SetRosters(shifted_roster_set);
+    const auto shifted_availability{receiver_cache.Availability()};
+    for (std::size_t slot{0}; slot + 1 < ACTIVE_QUORUMS; ++slot) {
+        BOOST_CHECK(shifted_availability.roster_ids[slot] == warm_availability.roster_ids[slot + 1]);
+        BOOST_CHECK(shifted_availability.members[slot] == warm_availability.members[slot + 1]);
+    }
+    BOOST_CHECK_EQUAL(CountSet(shifted_availability.members.back()), 0U);
+    receiver_cache.SetRosters(later_roster_set);
+    const auto later_snapshot{receiver_cache.Snapshot()};
+    BOOST_REQUIRE(later_snapshot);
+    const auto delayed_response{CompactFinalChainLock::FromFull(decoded)};
+    BOOST_REQUIRE(delayed_response);
+    FinalChainLock restored;
+    BOOST_CHECK(!later_snapshot->Expand(fixture->config.schedule, *delayed_response, restored));
+    BOOST_CHECK(!receiver_cache.Get(old_id, first_member));
+    BOOST_CHECK(receiver_cache.Accept(old_id, first_member, *stale_descriptor) == RelayDescriptorAdmission::INACTIVE);
+    BOOST_CHECK(!receiver_cache.CanRelay(fixture->config.schedule, decoded, warm_availability));
+    receiver_cache.SetRosters(nullptr);
+    BOOST_CHECK(!receiver_cache.Snapshot());
+    BOOST_CHECK(receiver_cache.Availability() == ChainLockRelayAvailability{});
+    BOOST_CHECK(requested_snapshot->Availability() == warm_availability);
+    BOOST_REQUIRE(requested_snapshot->Expand(fixture->config.schedule, *delayed_response, restored));
+    BOOST_CHECK(restored == decoded);
+    BOOST_CHECK(restored.GetWitnessId(fixture->genesis_hash) == decoded.GetWitnessId(fixture->genesis_hash));
     auto later_context{PreparedChainLockContext::Create(
         fixture->config.schedule, fixture->statement, later_roster_set,
         fixture->authorization, &context_error)};

@@ -40,13 +40,37 @@ using PublicKey = std::array<std::uint8_t, PUBLIC_KEY_SIZE>;
 using Message = std::array<std::uint8_t, MESSAGE_SIZE>;
 /** Wire layout: R[16] || WOTS[35][16] || authentication_path[8][16]. */
 using Signature = std::array<std::uint8_t, SIGNATURE_SIZE>;
+using TreeNode = std::array<std::uint8_t, N>;
+/** Public roots of the 128 consecutive two-leaf subtrees, in tree order. */
+using SubtreeRoots = std::array<TreeNode, TREE_LEAF_COUNT / 2>;
+/** Same bytes as a full signature up to and including its first sibling. */
+using CompactSignature = std::array<std::uint8_t, N + WOTS_SIGNATURE_SIZE + N>;
+
+/** Authenticated upper levels of a single scheduled public tree. */
+class PreparedSubtreeRoots final
+{
+public:
+    [[nodiscard]] static std::optional<PreparedSubtreeRoots> Build(
+        const PublicKey& key, const SubtreeRoots& roots) noexcept;
+
+    /** Recover the wire descriptor's public subtree roots. */
+    void GetSubtreeRoots(SubtreeRoots& out) const noexcept;
+
+    /** Restore the exact path; the normal signature verifier still checks it. */
+    [[nodiscard]] bool Expand(std::uint32_t leaf, const CompactSignature& compact,
+                              Signature& full) const noexcept;
+
+private:
+    PreparedSubtreeRoots() = default;
+    std::array<TreeNode, TREE_NODE_COUNT - TREE_LEAF_COUNT> m_nodes{};
+};
 
 /**
  * Move-only owner of one scheduled WOTS+ key and its immutable public tree.
  *
  * The encoded secret-key layout is
- * SK.seed[16] || SK.prf[16] || PK.seed[16] || PK.root[16]. The cached tree is
- * public data, is never serialized by this API, and is rebuilt on import.
+ * SK.seed[16] || SK.prf[16] || PK.seed[16] || PK.root[16]. Its public tree
+ * is rebuilt on import. GetSubtreeRoots exports its first internal level.
  */
 class SecretKey final
 {
@@ -60,6 +84,7 @@ public:
     [[nodiscard]] bool IsValid() const noexcept { return m_valid; }
     [[nodiscard]] bool Export(std::span<std::uint8_t> out) const noexcept;
     [[nodiscard]] bool GetPublicKey(std::span<std::uint8_t> out) const noexcept;
+    [[nodiscard]] bool GetSubtreeRoots(SubtreeRoots& out) const noexcept;
     [[nodiscard]] std::size_t CacheBytes() const noexcept;
 
 private:

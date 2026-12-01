@@ -57,6 +57,9 @@ const char *GETGOVPAGE="getgovpage";
 const char *GOVPAGE="govpage";
 const char *CLSIG="clsig";
 const char *GETCLSIG="getclsig";
+const char *CLCACHE="clcache";
+const char *CLDESC="cldesc";
+const char *CMPCLSIG="cmpclsig";
 const char *PQCLSHARE="pqclshare";
 const char *PQPOSEHAVE="pqposehave";
 const char *PQPOSERESP="pqposeresp";
@@ -107,6 +110,9 @@ const static std::vector<std::string> g_all_net_message_types{
     NetMsgType::GOVPAGE,
     NetMsgType::CLSIG,
     NetMsgType::GETCLSIG,
+    NetMsgType::CLCACHE,
+    NetMsgType::CLDESC,
+    NetMsgType::CMPCLSIG,
     NetMsgType::PQCLSHARE,
     NetMsgType::PQPOSEHAVE,
     NetMsgType::PQPOSERESP,

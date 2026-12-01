@@ -516,6 +516,8 @@ libsyscoin_node_a_SOURCES = \
   llmq/legacy_quorum_commitment.h \
   llmq/btc_header_policy.cpp \
   llmq/btc_header_policy.h \
+  llmq/pq_chainlock_relay.cpp \
+  llmq/pq_chainlock_relay.h \
   llmq/pq_chainlock_types.cpp \
   llmq/pq_chainlock_types.h \
   llmq/pq_chainlock_collector.cpp \

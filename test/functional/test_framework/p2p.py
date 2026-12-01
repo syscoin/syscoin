@@ -77,7 +77,10 @@ from test_framework.messages import (
     PQ_MNAUTH_PROTO_VERSION,  # SYSCOIN: transcript-bound MNAUTH version.
     sha256,
     # Syscoin Specific
+    msg_clcache,
+    msg_cldesc,
     msg_clsig,
+    msg_cmpclsig,
     msg_pqclshare,
     msg_pqposecert,
     msg_getclsig,
@@ -151,7 +154,10 @@ MESSAGEMAP = {
     b"version": msg_version,
     b"wtxidrelay": msg_wtxidrelay,
     # Syscoin Specific
+    b"clcache": msg_clcache,
+    b"cldesc": msg_cldesc,
     b"clsig": msg_clsig,
+    b"cmpclsig": msg_cmpclsig,
     # SYSCOIN: Generic test peers intentionally ignore bounded governance pages.
     b"getgovpage": None,
     b"getclsig": msg_getclsig,
@@ -470,7 +476,10 @@ class P2PInterface(P2PConnection):
     def on_wtxidrelay(self, message): pass
 
     # SYSCOIN
+    def on_clcache(self, message): pass
+    def on_cldesc(self, message): pass
     def on_clsig(self, message): pass
+    def on_cmpclsig(self, message): pass
     def on_pqclshare(self, message): pass
     def on_pqposecert(self, message): pass
     def on_getclsig(self, message): pass

@@ -11,6 +11,7 @@
 #include <version.h> // SYSCOIN: PQ MNAUTH protocol gate.
 // SYSCOIN
 #include <headerssync.h>
+#include <llmq/pq_chainlock_types.h>
 
 // SYSCOIN: begin bounded fork peer-state support.
 #include <array>
@@ -23,6 +24,8 @@
 #include <tuple>
 #include <vector>
 // SYSCOIN: end bounded fork peer-state support.
+
+namespace llmq::pq { class ChainLockRelaySnapshot; }
 
 class AddrMan;
 class CChainParams;
@@ -231,6 +234,8 @@ public:
         SourceIdentity source_identity;
         bool required{false};
         std::size_t advertiser_count{0};
+        // Only the two admitted downloads may retain retired roster entries.
+        std::shared_ptr<const llmq::pq::ChainLockRelaySnapshot> relay_snapshot{};
 
         friend bool operator==(const InFlight&, const InFlight&) = default;
     };
@@ -252,6 +257,10 @@ public:
                                                  std::vector<InFlight>* expired = nullptr);
     [[nodiscard]] bool IsRequested(NodeId peer, const uint256& logical_id) const;
     [[nodiscard]] std::optional<uint256> RequestedBy(NodeId peer) const;
+    [[nodiscard]] bool PinRelaySnapshot(NodeId peer, const uint256& logical_id,
+        std::shared_ptr<const llmq::pq::ChainLockRelaySnapshot> snapshot);
+    [[nodiscard]] std::shared_ptr<const llmq::pq::ChainLockRelaySnapshot> RelaySnapshot(
+        NodeId peer, const uint256& logical_id) const;
     [[nodiscard]] std::optional<uint256> RequiredLogicalId() const;
     [[nodiscard]] bool TakeCancelled(
         NodeId peer, const uint256& logical_id,
@@ -649,6 +658,21 @@ struct Peer {
         GUARDED_BY(m_pq_certificate_mutex);
     ChainLockUploadTracker m_payment_audit_uploads
         GUARDED_BY(m_pq_certificate_mutex);
+
+    // A peer's advertised cache is a transport hint. Only local roster changes
+    // retire sent bits, so a peer cannot repeatedly request a roster download.
+    struct ChainLockRelayState {
+        llmq::pq::ChainLockRelayAvailability remote;
+        llmq::pq::ChainLockRelayAvailability advertised;
+        llmq::pq::ChainLockRelayAvailability sent;
+        std::array<llmq::pq::QuorumBitmap, llmq::pq::ACTIVE_QUORUMS> retried{};
+        std::array<std::chrono::microseconds, llmq::pq::ACTIVE_QUORUMS> retry_after{};
+        std::chrono::microseconds remote_report_time{0};
+        std::optional<std::pair<uint256, llmq::pq::ChainLockRelayAvailability>> compact_offer;
+        std::chrono::microseconds next_send{0};
+        std::chrono::microseconds next_advertisement{0};
+        std::chrono::microseconds renew_subscription{0};
+    } m_chainlock_relay GUARDED_BY(NetEventsInterface::g_msgproc_mutex);
 
     // SYSCOIN: Bind bounded governance page and upload leases to each peer
     // independently of transaction and consensus-certificate relay state.

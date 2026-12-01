@@ -32,7 +32,10 @@ from test_framework.messages import (
     MSG_CLSIG,
     MSG_PQPOSECERT,
     hash256,
+    msg_clcache,
+    msg_cldesc,
     msg_clsig,
+    msg_cmpclsig,
     msg_generic,
     msg_getclsig,
     msg_getpqpose,
@@ -129,7 +132,7 @@ RECOVERY_FUTURE_BTC_HASH = "%064x" % 0xb8000000
 RECOVERY_READY_TIP_BTC_HASH = "%064x" % 0xb9000000
 LOGICAL_ID_DOMAIN = b"SYS_PQ_CHAINLOCK_LOGICAL_ID_V1"
 SHARE_BUNDLE_MAGIC = 0x315246534C435150
-SHARE_BUNDLE_VERSION = 1
+SHARE_BUNDLE_VERSION = 2
 SHARE_BUNDLE_MAX_SIZE = 8 << 20
 SHARE_BUNDLE_CHECKSUM_DOMAIN = b"SYS_PQ_CHAINLOCK_SHARE_FIXTURE_V1"
 PAYMENT_PROBATION_STATE_HASH_DOMAIN = b"SYS_PQ_PAYMENT_PROBATION_STATE_V1"
@@ -380,6 +383,48 @@ def serialize_final_chainlock(statement, signature_byte=0):
     )
     assert_equal(len(payload), FINAL_CHAINLOCK_WIRE_SIZE)
     return payload
+
+
+def compact_chainlock_payload(certificate):
+    compact = bytearray(certificate[:FINAL_CHAINLOCK_FIXED_WIRE_SIZE])
+    for start in range(FINAL_CHAINLOCK_FIXED_WIRE_SIZE, len(certificate), AUTHENTICATED_CHILD_SIGNATURE_SIZE):
+        offset = start + CHILD_KEY_PROOF_SIZE
+        compact.extend(certificate[offset:offset + 592])
+    assert_equal(len(compact), 476_116)
+    return bytes(compact)
+
+
+def send_chainlock_descriptors(peer, bundle, rosters):
+    descriptors = []
+    for share, proof in zip(bundle["shares"], bundle["relay_descriptors"]):
+        packed = struct.unpack_from("<H", share, 32)[0]
+        slot, member = divmod(packed, QUORUM_SIZE)
+        roster_id = rosters[slot * 32:(slot + 1) * 32]
+        descriptor = roster_id + struct.pack("<H", member) + proof
+        peer.send_message(msg_cldesc(descriptor))
+        descriptors.append(descriptor)
+    peer.sync_with_ping(timeout=90)
+    return descriptors
+
+
+class ChainLockRelayPeer(P2PInterface):
+    def __init__(self, logical_id=None, members=None):
+        super().__init__()
+        self.logical_id = logical_id
+        self.members = members
+        self.rosters = None
+        self.cache_request = None
+
+    def on_clcache(self, message):
+        if message.payload[:32] == bytes(32):
+            self.rosters = message.payload[32:32 + ACTIVE_QUORUMS * 32]
+        else:
+            self.cache_request = message.payload
+
+    def on_inv(self, message):
+        if self.rosters and any(i.type == MSG_CLSIG and i.hash == self.logical_id for i in message.inv):
+            self.send_message(msg_clcache(ser_uint256(self.logical_id) + self.rosters + self.members))
+        super().on_inv(message)
 
 
 class PaymentAuditDependencyPeer(P2PInterface):
@@ -864,6 +909,12 @@ class PQChainLocksTest(SyscoinTestFramework):
             offset += share_size
         certificate = body[offset:offset + certificate_size]
         offset += certificate_size
+        relay_descriptors = []
+        for share in shares:
+            proof = share[34:34 + CHILD_KEY_PROOF_SIZE]
+            roots = body[offset:offset + 128 * 16]
+            offset += 128 * 16
+            relay_descriptors.append(proof + roots)
         assert_equal(offset, len(body))
         assert_equal(len(certificate), FINAL_CHAINLOCK_WIRE_SIZE)
         return {
@@ -872,6 +923,7 @@ class PQChainLocksTest(SyscoinTestFramework):
             "logical_hash": logical_hash,
             "witness_hash": witness_hash,
             "shares": shares,
+            "relay_descriptors": relay_descriptors,
             "certificate": certificate,
         }
 
@@ -1465,6 +1517,50 @@ class PQChainLocksTest(SyscoinTestFramework):
         )
         assert_equal(side_tip["status"], "conflicting")
 
+    def test_compact_chainlock_relay(self, bundle):
+        certificate = bundle["certificate"]
+        first_bitmap = CHAINLOCK_STATEMENT_WIRE_SIZE + 1
+        bitmaps = certificate[first_bitmap:first_bitmap + ACTIVE_QUORUMS * BITMAP_SIZE]
+        packed = struct.unpack_from("<H", bundle["shares"][0], 32)[0]
+        slot, member = divmod(packed, QUORUM_SIZE)
+        missing = bytearray(bitmaps)
+        bit = 1 << (member % 8)
+        byte_index = slot * BITMAP_SIZE + member // 8
+        assert missing[byte_index] & bit
+        missing[byte_index] ^= bit
+
+        def connect(marker, mask):
+            peer = self.connect_peer(marker, peer=ChainLockRelayPeer(bundle["logical_hash"], mask))
+            peer.wait_until(lambda: peer.rosters is not None, timeout=60)
+            return peer
+
+        cold = connect("pq-relay-missing", bytes(missing))
+        cold.send_and_ping(msg_clcache(bytes(32) + cold.rosters + bytes(missing)))
+
+        warm = connect("pq-relay-warm", bitmaps)
+        descriptors = send_chainlock_descriptors(warm, bundle, warm.rosters)
+        # The cold peer is missing this signer. Only a descriptor authenticated
+        # by the receiver's active roster can be forwarded to it.
+        descriptor = descriptors[0]
+        cold.wait_until(lambda: cold.message_count["cldesc"] >= 1, timeout=60)
+        assert_equal(cold.last_message["cldesc"].payload, descriptor)
+        cold.send_message(msg_getclsig())
+        cold.wait_until(lambda: cold.message_count["clsig"] >= 1, timeout=60)
+        assert_equal(cold.last_message["clsig"].payload, certificate)
+        assert_equal(cold.message_count["cmpclsig"], 0)
+        # Both peers share the same two-upload source bucket. The hot response
+        # must also work on the remaining credit.
+        warm.send_message(msg_getclsig())
+        warm.wait_until(lambda: warm.message_count["cmpclsig"] >= 1, timeout=60)
+        assert_equal(warm.last_message["cmpclsig"].payload, compact_chainlock_payload(certificate))
+        assert_equal(warm.message_count["clsig"], 0)
+
+        # Retracting this bit immediately cannot renew the per-member upload.
+        warm.send_and_ping(msg_cldesc(descriptor))
+        cold.send_and_ping(msg_clcache(bytes(32) + cold.rosters + bytes(missing)))
+        cold.wait_until(lambda: cold.message_count["clcache"] >= 2, timeout=60)
+        assert_equal(cold.message_count["cldesc"], 1)
+
     def test_full_dimension_collection(self, activation_predecessor):
         node = self.nodes[0]
         (target_hash, fixture_args, bundle,
@@ -1537,6 +1633,7 @@ class PQChainLocksTest(SyscoinTestFramework):
         assert_equal(
             node.protx_migration_info()["dmnStateHash"], dmn_state_before)
 
+        self.test_compact_chainlock_relay(bundle)
         compatible = node.getchainlocks()
         assert_equal(compatible["recent_chainlock"]["logicalid"],
                      expected_logical)
@@ -2483,12 +2580,15 @@ class PQChainLocksTest(SyscoinTestFramework):
                      FIRST_ELIGIBLE_TARGET_HEIGHT)
         marker = "pq-current-catchup-side"
         provider = self.authenticate_peer(
-            self.connect_peer(marker), marker, 0xc500)
+            self.connect_peer(marker, peer=ChainLockRelayPeer()), marker, 0xc500)
+        provider.wait_until(lambda: provider.rosters is not None, timeout=60)
+        send_chainlock_descriptors(provider, catchup, provider.rosters)
         self.request_chainlock(provider, catchup["logical_hash"])
+        assert_equal(provider.cache_request[:32], ser_uint256(catchup["logical_hash"]))
         with node.assert_debug_log(["accepted PQ ChainLock"], timeout=1200):
-            # Enforcing the side winner can disconnect the synthetic MNAUTH
-            # identity before a ping response, so submit without a round trip.
-            provider.send_message(msg_clsig(catchup["certificate"]))
+            # This side-branch switch exercises the actual compact receive path,
+            # including canonical verification and finality enforcement.
+            provider.send_message(msg_cmpclsig(compact_chainlock_payload(catchup["certificate"])))
 
         expected_logical = "%064x" % catchup["logical_hash"]
         self.wait_until(
@@ -2497,6 +2597,7 @@ class PQChainLocksTest(SyscoinTestFramework):
             timeout=1200,
         )
         best = node.getbestchainlock()
+        assert_equal(best["witnessid"], "%064x" % catchup["witness_hash"])
         assert_equal(best["height"], CURRENT_CATCHUP_TARGET_HEIGHT)
         assert_equal(best["blockhash"], side_target)
         assert_equal(node.getblockcount(), CURRENT_CATCHUP_TIP_HEIGHT)

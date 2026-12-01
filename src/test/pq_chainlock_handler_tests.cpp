@@ -4613,6 +4613,8 @@ struct LatePaymentAuditPresealSetup : TestingSetup {
         BOOST_REQUIRE(Access::HasHistoricalSyncAuthorization(*handler));
         BOOST_REQUIRE(Access::Persistence(*handler).LoadHistoricalSyncBootstrap());
         BOOST_CHECK(Access::HasNoFinalityWinner(*handler));
+        // Receipt-only historical authority must not publish relay rosters.
+        BOOST_CHECK(handler->GetRelayRosterAvailability() == llmq::pq::ChainLockRelayAvailability{});
         CheckNoOrdinaryAuditArchives();
         BlockValidationState redelivered;
         BOOST_REQUIRE_MESSAGE(handler->ProcessNewChainLock(-1, historical_base, redelivered), redelivered.ToString());

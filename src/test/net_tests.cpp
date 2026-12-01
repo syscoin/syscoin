@@ -18,6 +18,7 @@
 #include <governance/governancepages.h> // SYSCOIN: fork relay tests.
 #include <init.h>
 #include <interfaces/chain.h>
+#include <llmq/pq_chainlock_relay.h>
 #include <llmq/pq_quorum_overlay.h>
 #include <llmq/quorums_init.h>
 #include <masternode/activemasternode.h>
@@ -32,6 +33,7 @@
 #include <serialize.h>
 #include <span.h>
 #include <streams.h>
+#include <test/pq_test_util.h>
 #include <test/util/logging.h>
 #include <test/util/net.h> // SYSCOIN: fork connection-role test hooks.
 #include <test/util/pq_registry_read_error.h>
@@ -710,6 +712,56 @@ BOOST_AUTO_TEST_CASE(pq_chainlock_request_timeout_and_disconnect_cleanup)
     tracker.DisconnectedPeer(fallback_peer, expiry);
     tracker.DisconnectedPeer(stale_peer, expiry);
     BOOST_CHECK_EQUAL(tracker.Size(), 0U);
+}
+
+BOOST_AUTO_TEST_CASE(pq_chainlock_snapshot_released_on_timeout_and_promotion)
+{
+    using namespace llmq::pq;
+    const auto context{ChainLockStoreTestContextFactory::CreateDurable(uint256{1}, {}, {})};
+    BOOST_REQUIRE(context);
+    ChainLockRelayCache cache;
+    cache.SetRosters(context->RosterSetPtr());
+    ChainLockRequestTracker tracker;
+    const NodeId peer{20}, replacement{21};
+    const uint256 logical_id{9};
+    const auto now{100us}, expiry{200us};
+
+    auto snapshot{cache.Snapshot()};
+    BOOST_REQUIRE(snapshot);
+    BOOST_CHECK(!tracker.PinRelaySnapshot(peer, logical_id, snapshot));
+    BOOST_REQUIRE(tracker.Announce(peer, logical_id));
+    BOOST_REQUIRE(tracker.Request(peer, now, expiry));
+    BOOST_REQUIRE(tracker.PinRelaySnapshot(peer, logical_id, snapshot));
+    BOOST_CHECK(!tracker.PinRelaySnapshot(peer, logical_id, snapshot));
+    BOOST_CHECK(tracker.RelaySnapshot(peer, logical_id) == snapshot);
+    BOOST_CHECK(!tracker.RelaySnapshot(replacement, logical_id));
+    std::weak_ptr<const ChainLockRelaySnapshot> retained{snapshot};
+    snapshot.reset();
+    cache.SetRosters(nullptr);
+    BOOST_CHECK(!retained.expired());
+
+    std::vector<ChainLockRequestTracker::InFlight> expired;
+    BOOST_CHECK(!tracker.Request(replacement, expiry, 300us, &expired));
+    BOOST_REQUIRE_EQUAL(expired.size(), 1U);
+    BOOST_CHECK(!expired.front().relay_snapshot);
+    BOOST_CHECK(retained.expired());
+
+    // A required fetch can replace a speculative fetch on the same peer
+    // and for the same logical ID. Only the late-response token survives.
+    cache.SetRosters(context->RosterSetPtr());
+    snapshot = cache.Snapshot();
+    BOOST_REQUIRE(snapshot);
+    retained = snapshot;
+    BOOST_REQUIRE(tracker.Announce(replacement, logical_id));
+    BOOST_REQUIRE(tracker.Request(replacement, expiry, 400us));
+    BOOST_REQUIRE(tracker.PinRelaySnapshot(replacement, logical_id, std::move(snapshot)));
+    cache.SetRosters(nullptr);
+    BOOST_REQUIRE(tracker.Announce(replacement, logical_id,
+        ChainLockRequestTracker::SourcePriority::OUTBOUND, /*required=*/true));
+    BOOST_REQUIRE(tracker.Request(replacement, expiry, 400us));
+    BOOST_CHECK(retained.expired());
+    BOOST_CHECK(!tracker.RelaySnapshot(replacement, logical_id));
+    BOOST_CHECK(tracker.TakeCancelled(replacement, logical_id, expiry));
 }
 
 BOOST_AUTO_TEST_CASE(pq_chainlock_higher_trust_source_gets_reserved_lane)

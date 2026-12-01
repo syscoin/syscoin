@@ -20,7 +20,7 @@
 namespace scheduled_wots {
 namespace {
 
-using Node = std::array<std::uint8_t, N>;
+using Node = TreeNode;
 using TreeNodes = std::array<Node, TREE_NODE_COUNT>;
 
 constexpr std::size_t SK_SEED_OFFSET{0};
@@ -87,6 +87,28 @@ constexpr std::size_t TreeOffset(std::size_t height) noexcept
 {
     return 2 * TREE_LEAF_COUNT -
            (std::size_t{1} << (TREE_HEIGHT + 1 - height));
+}
+
+// Each level is stored left-to-right, starting with first_height. WOTS+
+// hashes always use the absolute height and position in the original tree.
+bool BuildUpperLevels(std::span<Node> nodes, std::uint32_t first_height,
+                      const std::uint8_t* pk_seed) noexcept
+{
+    const auto base{TreeOffset(first_height)};
+    for (std::uint32_t height{first_height + 1}; height <= TREE_HEIGHT; ++height) {
+        const std::size_t count{TREE_LEAF_COUNT >> height};
+        const std::size_t children{TreeOffset(height - 1) - base};
+        const std::size_t parents{TreeOffset(height) - base};
+        for (std::uint32_t index{0}; index < count; ++index) {
+            if (syscoin_slhdsa_vendor_wots_128s_tree_hash(
+                    nodes[parents + index].data(), pk_seed, height, index,
+                    nodes[children + 2 * index].data(),
+                    nodes[children + 2 * index + 1].data()) != 1) {
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 bool ConstantTimeEqual(std::span<const std::uint8_t> lhs,
@@ -161,21 +183,7 @@ public:
                 }
             }
 
-            for (std::uint32_t height{1}; height <= TREE_HEIGHT; ++height) {
-                const std::size_t node_count{TREE_LEAF_COUNT >> height};
-                const std::size_t child_offset{TreeOffset(height - 1)};
-                const std::size_t parent_offset{TreeOffset(height)};
-                for (std::uint32_t index{0}; index < node_count; ++index) {
-                    Node& parent{cache->m_nodes[parent_offset + index]};
-                    const Node& left{cache->m_nodes[child_offset + 2 * index]};
-                    const Node& right{cache->m_nodes[child_offset + 2 * index + 1]};
-                    if (syscoin_slhdsa_vendor_wots_128s_tree_hash(
-                            parent.data(), pk_seed, height, index,
-                            left.data(), right.data()) != 1) {
-                        return nullptr;
-                    }
-                }
-            }
+            if (!BuildUpperLevels(cache->m_nodes, 0, pk_seed)) return nullptr;
 
             std::copy_n(pk_seed, N, cache->m_public_key.begin());
             std::copy(cache->m_nodes[TreeOffset(TREE_HEIGHT)].begin(),
@@ -190,6 +198,11 @@ public:
     [[nodiscard]] const PublicKey& GetPublicKey() const noexcept
     {
         return m_public_key;
+    }
+
+    void GetSubtreeRoots(SubtreeRoots& out) const noexcept
+    {
+        std::copy_n(m_nodes.begin() + TreeOffset(1), out.size(), out.begin());
     }
 
     [[nodiscard]] const Node& AuthenticationNode(
@@ -254,6 +267,42 @@ bool SecretKey::GetPublicKey(std::span<std::uint8_t> out) const noexcept
     if (!m_valid || !m_cache || out.size() != PUBLIC_KEY_SIZE) return false;
     std::copy(m_cache->GetPublicKey().begin(), m_cache->GetPublicKey().end(),
               out.begin());
+    return true;
+}
+
+bool SecretKey::GetSubtreeRoots(SubtreeRoots& out) const noexcept
+{
+    if (!m_valid || !m_cache) return false;
+    m_cache->GetSubtreeRoots(out);
+    return true;
+}
+
+std::optional<PreparedSubtreeRoots> PreparedSubtreeRoots::Build(
+    const PublicKey& key, const SubtreeRoots& roots) noexcept
+{
+    PreparedSubtreeRoots result;
+    std::copy(roots.begin(), roots.end(), result.m_nodes.begin());
+    if (!BuildUpperLevels(result.m_nodes, 1, key.data()) ||
+        !ConstantTimeEqual(result.m_nodes.back(), std::span{key}.last(N))) {
+        return std::nullopt;
+    }
+    return result;
+}
+
+void PreparedSubtreeRoots::GetSubtreeRoots(SubtreeRoots& out) const noexcept
+{
+    std::copy_n(m_nodes.begin(), out.size(), out.begin());
+}
+
+bool PreparedSubtreeRoots::Expand(std::uint32_t leaf, const CompactSignature& compact,
+                                  Signature& full) const noexcept
+{
+    if (leaf >= AUTHORIZED_LEAF_COUNT) return false;
+    auto out{std::copy(compact.begin(), compact.end(), full.begin())};
+    for (std::uint32_t height{1}; height < TREE_HEIGHT; ++height) {
+        const auto& sibling{m_nodes[TreeOffset(height) - TreeOffset(1) + ((leaf >> height) ^ 1U)]};
+        out = std::copy(sibling.begin(), sibling.end(), out);
+    }
     return true;
 }
 

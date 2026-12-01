@@ -663,6 +663,9 @@ void ChainLockRequestTracker::Expire(
             ++it;
             continue;
         }
+        // Timeout diagnostics retain metadata only, even if the caller keeps
+        // the expired records across subsequent request rounds.
+        it->relay_snapshot.reset();
         const InFlight stale{*it};
         EraseAnnouncement(stale.peer, stale.logical_id);
         RequeueAnnouncement(stale.logical_id);
@@ -860,6 +863,27 @@ std::optional<uint256> ChainLockRequestTracker::RequestedBy(NodeId peer) const
         : std::optional<uint256>{it->logical_id};
 }
 
+bool ChainLockRequestTracker::PinRelaySnapshot(
+    NodeId peer, const uint256& logical_id, std::shared_ptr<const llmq::pq::ChainLockRelaySnapshot> snapshot)
+{
+    for (auto& request : m_in_flight) {
+        if (request.peer != peer || request.logical_id != logical_id) continue;
+        if (request.required || request.relay_snapshot || !snapshot) return false;
+        request.relay_snapshot = std::move(snapshot);
+        return true;
+    }
+    return false;
+}
+
+std::shared_ptr<const llmq::pq::ChainLockRelaySnapshot> ChainLockRequestTracker::RelaySnapshot(
+    NodeId peer, const uint256& logical_id) const
+{
+    for (const auto& request : m_in_flight) {
+        if (request.peer == peer && request.logical_id == logical_id) return request.relay_snapshot;
+    }
+    return {};
+}
+
 std::optional<uint256> ChainLockRequestTracker::RequiredLogicalId() const
 {
     return m_required_logical_id;
@@ -1004,11 +1028,11 @@ void ChainLockRequestTracker::UpdateSourceIdentity(
     const std::size_t cancel_index{static_cast<std::size_t>(
         std::distance(m_in_flight.begin(),
                       keep_updated ? duplicate : updated))};
-    const InFlight cancelled{m_in_flight[cancel_index]};
-    RememberCancelled(cancelled.peer, cancelled.logical_id,
-                        cancelled.expiry);
+    const auto& cancelled{m_in_flight[cancel_index]};
+    const uint256 displaced{cancelled.logical_id};
+    RememberCancelled(cancelled.peer, displaced, cancelled.expiry);
     m_in_flight.erase(m_in_flight.begin() + cancel_index);
-    RequeueAnnouncement(cancelled.logical_id);
+    RequeueAnnouncement(displaced);
 }
 
 void ChainLockRequestTracker::Forget(const uint256& logical_id)
@@ -1049,10 +1073,10 @@ void ChainLockRequestTracker::Forget(const uint256& logical_id)
 void ChainLockRequestTracker::DisconnectedPeer(
     NodeId peer, std::chrono::microseconds now)
 {
-    std::vector<InFlight> interrupted;
+    std::vector<uint256> interrupted;
     for (const auto& request : m_in_flight) {
         if (request.peer != peer) continue;
-        interrupted.push_back(request);
+        interrupted.push_back(request.logical_id);
         m_cooldowns[request.source_identity] =
             now + SOURCE_FAILURE_COOLDOWN;
     }
@@ -1063,9 +1087,7 @@ void ChainLockRequestTracker::DisconnectedPeer(
             m_in_flight.begin(), m_in_flight.end(),
             [&](const InFlight& request) { return request.peer == peer; }),
         m_in_flight.end());
-    for (const auto& request : interrupted) {
-        RequeueAnnouncement(request.logical_id);
-    }
+    for (const auto& id : interrupted) RequeueAnnouncement(id);
 }
 
 std::size_t ChainLockRequestTracker::Count(NodeId peer) const
@@ -2799,6 +2821,12 @@ private:
     // admission. Keep its reconnect-resistant budget independent.
     ChainLockUploadRateLimiter m_payment_audit_inv_probe_rate
         GUARDED_BY(NetEventsInterface::g_msgproc_mutex);
+    // Per-second process limits survive reconnects. Valid descriptors can only
+    // fill a missing member of an already authenticated, locally active roster.
+    std::chrono::microseconds m_cldesc_upload_window GUARDED_BY(g_msgproc_mutex){0};
+    unsigned m_cldesc_upload_count GUARDED_BY(g_msgproc_mutex){0};
+    std::chrono::microseconds m_cldesc_invalid_window GUARDED_BY(g_msgproc_mutex){0};
+    unsigned m_cldesc_invalid_count GUARDED_BY(g_msgproc_mutex){0};
     std::unique_ptr<TxReconciliationTracker> m_txreconciliation;
 
     /** The height of the best chain */
@@ -3047,6 +3075,14 @@ private:
     void ProcessGetData(CNode& pfrom, Peer& peer, const std::atomic<bool>& interruptMsgProc)
         EXCLUSIVE_LOCKS_REQUIRED(!m_most_recent_block_mutex, peer.m_getdata_requests_mutex, NetEventsInterface::g_msgproc_mutex)
         LOCKS_EXCLUDED(::cs_main);
+
+    bool CanExchangeChainLockDescriptors(const CNode& node) const;
+    void MaybeSendChainLockDescriptors(CNode& node, Peer& peer, std::chrono::microseconds now)
+        EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex);
+    void ProcessChainLockDescriptor(Peer& peer, CDataStream& payload)
+        EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex);
+    void ProcessCompactChainLock(CNode& node, Peer& peer, CDataStream& payload)
+        EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex, !::cs_main, !m_peer_mutex);
 
     /** Process a new block. Perform any post-processing housekeeping */
     void ProcessBlock(CNode& node, const std::shared_ptr<const CBlock>& block, bool force_processing, bool min_pow_checked);
@@ -5653,10 +5689,19 @@ void PeerManagerImpl::ProcessGetData(CNode& pfrom, Peer& peer, const std::atomic
                     llmq::CChainLockSig o;
                     if (llmq::chainLocksHandler &&
                         llmq::chainLocksHandler->GetChainLockByHash(inv.hash, o)) {
-                        auto response{msgMaker.Make(NetMsgType::CLSIG, o)};
-                        constexpr std::size_t MAX_CLSIG_UPLOAD_BYTES{
-                            llmq::pq::FinalChainLockSerializedSize()};
-                        if (response.data.size() != MAX_CLSIG_UPLOAD_BYTES ||
+                        auto& offer{peer.m_chainlock_relay.compact_offer};
+                        std::optional<llmq::pq::CompactFinalChainLock> compact;
+                        if (offer && offer->first == inv.hash) {
+                            if (llmq::chainLocksHandler->CanRelayCompactChainLock(o, offer->second)) {
+                                compact = llmq::pq::CompactFinalChainLock::FromFull(o);
+                            }
+                            offer.reset();
+                        }
+                        auto response{compact ? msgMaker.Make(NetMsgType::CMPCLSIG, *compact)
+                                              : msgMaker.Make(NetMsgType::CLSIG, o)};
+                        const auto expected_size{compact ? llmq::pq::CompactFinalChainLock::WIRE_SIZE
+                                                         : llmq::pq::FinalChainLockSerializedSize()};
+                        if (response.data.size() != expected_size ||
                             clsig_upload_bytes != 0) {
                             LogPrintf("PeerManagerImpl::%s -- refusing PQ "
                                       "ChainLock upload outside the fixed "
@@ -8479,6 +8524,31 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
         return;
     }
     // SYSCOIN: begin targeted PQ certificate handlers.
+    if (msg_type == NetMsgType::CLCACHE || msg_type == NetMsgType::CLDESC ||
+        msg_type == NetMsgType::CMPCLSIG) {
+        if (!SupportsPQChainLocks(pfrom.GetCommonVersion()) ||
+            !m_chainman.IsPQParticipationAllowed() || !llmq::chainLocksHandler) return;
+        if (msg_type == NetMsgType::CMPCLSIG) {
+            ProcessCompactChainLock(pfrom, *peer, vRecv);
+        } else if (CanExchangeChainLockDescriptors(pfrom)) {
+            if (msg_type == NetMsgType::CLDESC) {
+                ProcessChainLockDescriptor(*peer, vRecv);
+            } else {
+                constexpr std::size_t size{uint256::size() +
+                    llmq::pq::ACTIVE_QUORUMS * (uint256::size() + llmq::pq::BITMAP_SIZE)};
+                if (vRecv.size() != size) {
+                    Misbehaving(*peer, 100, "bad-clcache-size");
+                    return;
+                }
+                uint256 logical_id;
+                auto& relay{peer->m_chainlock_relay};
+                vRecv >> logical_id >> relay.remote;
+                relay.remote_report_time = GetTime<std::chrono::microseconds>();
+                if (!logical_id.IsNull()) relay.compact_offer.emplace(logical_id, relay.remote);
+            }
+        }
+        return;
+    }
     if (msg_type == NetMsgType::GETCLSIG) {
         // SYSCOIN BEGIN: Quarantined public nodes do not advertise or serve
         // live finality authority.
@@ -9486,6 +9556,201 @@ public:
 };
 } // namespace
 
+bool PeerManagerImpl::CanExchangeChainLockDescriptors(const CNode& node) const
+{
+    return SupportsPQChainLocks(node.GetCommonVersion()) &&
+           !node.IsBlockOnlyConn() && !node.IsAddrFetchConn() &&
+           !node.IsFeelerConn() && !node.m_masternode_probe_connection &&
+           !m_opts.ignore_incoming_txs && m_chainman.IsPQParticipationAllowed() &&
+           !m_chainman.IsInitialBlockDownload();
+}
+
+void PeerManagerImpl::MaybeSendChainLockDescriptors(
+    CNode& node, Peer& peer, std::chrono::microseconds now)
+{
+    auto& relay{peer.m_chainlock_relay};
+    if (now < relay.next_send || node.fPauseSend || !llmq::chainLocksHandler) return;
+    relay.next_send = now + 1s;
+    if (!CanExchangeChainLockDescriptors(node)) return;
+
+    const auto local{llmq::chainLocksHandler->GetRelayRosterAvailability()};
+    if (local.roster_ids[0].IsNull()) return;
+    const CNetMsgMaker maker{node.GetCommonVersion()};
+    if (now >= relay.renew_subscription || local.roster_ids != relay.advertised.roster_ids ||
+        (now >= relay.next_advertisement && local.members != relay.advertised.members)) {
+        // A zero ID subscribes to this locally verified roster. It conveys no
+        // permission to upload a certificate or create a new cache entry.
+        m_connman.PushMessage(&node, maker.Make(NetMsgType::CLCACHE, uint256{}, local));
+        relay.advertised = local;
+        relay.next_advertisement = now + 10s;
+        relay.renew_subscription = now + 1min;
+    }
+    if (relay.remote.roster_ids[0].IsNull() ||
+        (m_connman.OutboundTargetReached(false) && !node.HasPermission(NetPermissionFlags::Download))) return;
+
+    if (relay.sent.roster_ids != local.roster_ids) {
+        // Slots can move when the oldest roster retires. Carry sent bits with
+        // the roster, even when the peer later claims a smaller cache.
+        llmq::pq::ChainLockRelayAvailability next;
+        decltype(relay.retried) retried{};
+        decltype(relay.retry_after) retry_after{};
+        next.roster_ids = local.roster_ids;
+        for (std::size_t slot{0}; slot < local.roster_ids.size(); ++slot) {
+            const auto it{std::find(relay.sent.roster_ids.begin(), relay.sent.roster_ids.end(), local.roster_ids[slot])};
+            if (it == relay.sent.roster_ids.end()) continue;
+            const auto old_slot{it - relay.sent.roster_ids.begin()};
+            next.members[slot] = relay.sent.members[old_slot];
+            retried[slot] = relay.retried[old_slot];
+            retry_after[slot] = relay.retry_after[old_slot];
+        }
+        relay.sent = next;
+        relay.retried = retried;
+        relay.retry_after = retry_after;
+    }
+    if (now >= m_cldesc_upload_window) {
+        m_cldesc_upload_window = now + 1s;
+        m_cldesc_upload_count = 0;
+    }
+    // A complete cold roster is several MB. Spread bootstrapping over time,
+    // and share the process budget across all connections, including reconnects.
+    unsigned sent{0};
+    for (std::size_t slot{0}; slot < local.roster_ids.size(); ++slot) {
+        const auto& roster_id{local.roster_ids[slot]};
+        const auto it{std::find(relay.remote.roster_ids.begin(), relay.remote.roster_ids.end(), roster_id)};
+        if (it == relay.remote.roster_ids.end()) continue;
+        const auto& remote{relay.remote.members[it - relay.remote.roster_ids.begin()]};
+        for (uint16_t member{0}; member < llmq::pq::QUORUM_SIZE; ++member) {
+            if (sent >= 16 || m_cldesc_upload_count >= 256 || node.fPauseSend) return;
+            if (!llmq::pq::IsQuorumMemberSet(local.members[slot], member) ||
+                llmq::pq::IsQuorumMemberSet(remote, member)) continue;
+            const bool retry{llmq::pq::IsQuorumMemberSet(relay.sent.members[slot], member)};
+            // Repair one lost cache entry after a fresh report still shows it
+            // missing. A peer that repeatedly advertises zero can obtain at
+            // most two copies per member during this local roster's lifetime.
+            if (retry && (relay.remote_report_time < relay.retry_after[slot] ||
+                          llmq::pq::IsQuorumMemberSet(relay.retried[slot], member))) continue;
+            const auto descriptor{llmq::chainLocksHandler->GetRelayDescriptor(roster_id, member)};
+            if (!descriptor) continue;
+            m_connman.PushMessage(&node, maker.Make(NetMsgType::CLDESC, roster_id, member, *descriptor));
+            if (retry) {
+                llmq::pq::SetQuorumMember(relay.retried[slot], member);
+            } else {
+                llmq::pq::SetQuorumMember(relay.sent.members[slot], member);
+                relay.retry_after[slot] = now + 2min;
+            }
+            ++m_cldesc_upload_count;
+            ++sent;
+        }
+    }
+}
+
+void PeerManagerImpl::ProcessChainLockDescriptor(Peer& peer, CDataStream& payload)
+{
+    constexpr std::size_t size{uint256::size() + sizeof(uint16_t) + llmq::pq::ChildRelayDescriptor::WIRE_SIZE};
+    if (payload.size() != size) {
+        Misbehaving(peer, 100, "bad-cldesc-size");
+        return;
+    }
+    uint256 roster_id;
+    uint16_t member;
+    payload >> roster_id >> member;
+    if (member >= llmq::pq::QUORUM_SIZE || roster_id.IsNull()) {
+        Misbehaving(peer, 100, "bad-cldesc-slot");
+        return;
+    }
+    const auto& subscribed{peer.m_chainlock_relay.advertised.roster_ids};
+    if (std::find(subscribed.begin(), subscribed.end(), roster_id) == subscribed.end()) return;
+    if (const auto now{GetTime<std::chrono::microseconds>()}; now >= m_cldesc_invalid_window) {
+        m_cldesc_invalid_window = now + 1s;
+        m_cldesc_invalid_count = 0;
+    }
+    if (m_cldesc_invalid_count >= 32) return;
+
+    llmq::pq::ChildRelayDescriptor descriptor;
+    payload >> descriptor;
+    if (llmq::chainLocksHandler->AcceptRelayDescriptor(roster_id, member, descriptor) ==
+        llmq::pq::RelayDescriptorAdmission::INVALID) {
+        ++m_cldesc_invalid_count;
+        Misbehaving(peer, 100, "invalid-chainlock-relay-descriptor");
+    }
+}
+
+void PeerManagerImpl::ProcessCompactChainLock(CNode& node, Peer& peer, CDataStream& payload)
+{
+    std::optional<uint256> requested;
+    std::shared_ptr<const llmq::pq::ChainLockRelaySnapshot> snapshot;
+    {
+        LOCK(cs_main);
+        requested = GetRequestedChainLock(node.GetId());
+        if (requested) snapshot = m_clsig_requests.RelaySnapshot(node.GetId(), *requested);
+    }
+    if (!llmq::chainLocksHandler->IsChainLockVerificationAvailable()) {
+        // Same completion rule as an ordinary CLSIG during a local
+        // persistence or verification handoff.
+        if (requested) {
+            LOCK(cs_main);
+            ReceivedResponse(node.GetId(), *requested);
+        }
+        return;
+    }
+    const auto reject = [&](const char* reason) {
+        Misbehaving(peer, 100, reason);
+        if (requested) {
+            LOCK(cs_main);
+            ReceivedChainLockFailure(node.GetId(), *requested);
+        }
+    };
+    if (payload.size() != llmq::pq::CompactFinalChainLock::WIRE_SIZE) {
+        reject("bad-cmpclsig-size");
+        return;
+    }
+    // Attribute a late, canceled reply before allocating 801 signatures.
+    llmq::pq::ChainLockStatement statement;
+    SpanReader reader{payload.GetType(), payload.GetVersion(), MakeUCharSpan(payload)};
+    try {
+        reader >> statement;
+    } catch (const std::ios_base::failure&) {
+        reject("bad-cmpclsig-statement");
+        return;
+    }
+    if (!statement.IsStructurallyValid()) {
+        reject("bad-cmpclsig-statement");
+        return;
+    }
+    const auto id{llmq::pq::GetLogicalChainLockId(m_chainparams.GetConsensus().hashGenesisBlock, statement)};
+    if (requested != id || !snapshot) {
+        // A required full request may have replaced a compact request for
+        // the same ID. Its canceled compact reply cannot consume the new lane.
+        bool cancelled;
+        {
+            LOCK(cs_main);
+            cancelled = TakeCancelledChainLockResponse(node.GetId(), id);
+        }
+        if (!cancelled) reject("unexpected-cmpclsig");
+        return;
+    }
+    llmq::pq::CompactFinalChainLock compact;
+    try {
+        compact = llmq::pq::ReadCompactFinalChainLock(payload, payload.size());
+    } catch (const std::ios_base::failure&) {
+        reject("bad-cmpclsig-encoding");
+        return;
+    }
+    llmq::pq::FinalChainLock full;
+    if (!llmq::chainLocksHandler->ExpandRelayChainLock(*snapshot, compact, full)) {
+        // This is the exact immutable set advertised in this request. Local
+        // roster rotation cannot cause a miss; the reply exceeded coverage.
+        reject("cmpclsig-outside-requested-cache");
+        return;
+    }
+    // Reuse canonical decoding, signature checks, request accounting, BTCC
+    // handling and persistence. A compact encoding confers no authority.
+    CDataStream canonical{payload.GetType(), payload.GetVersion()};
+    canonical.reserve(llmq::pq::FinalChainLock::WIRE_SIZE);
+    canonical << full;
+    llmq::chainLocksHandler->ProcessMessage(&node, NetMsgType::CLSIG, canonical);
+}
+
 bool PeerManagerImpl::RejectIncomingTxs(const CNode& peer) const
 {
     // block-relay-only peers may never send txs to us
@@ -9575,6 +9840,7 @@ bool PeerManagerImpl::SendMessages(CNode* pto)
     // MaybeSendPing may have marked peer for disconnection
     if (pto->fDisconnect) return true;
 
+    MaybeSendChainLockDescriptors(*pto, *peer, current_time);
     MaybeSendAddr(*pto, *peer, current_time);
 
     MaybeSendSendHeaders(*pto, *peer);
@@ -10198,6 +10464,23 @@ bool PeerManagerImpl::SendMessages(CNode* pto)
                     LogPrint(BCLog::NET,
                              "Requesting PQ ChainLock %s peer=%d\n",
                              clsig_request->ToString(), pto->GetId());
+                    if (llmq::chainLocksHandler &&
+                        m_clsig_requests.RequiredLogicalId() != clsig_request &&
+                        CanExchangeChainLockDescriptors(*pto)) {
+                        const auto snapshot{llmq::chainLocksHandler->GetRelaySnapshot()};
+                        if (snapshot) {
+                            const auto& local{snapshot->Availability()};
+                            const bool has_descriptors{std::any_of(local.members.begin(), local.members.end(),
+                                [](const auto& bits) { return bits != llmq::pq::QuorumBitmap{}; })};
+                            if (has_descriptors && m_clsig_requests.PinRelaySnapshot(pto->GetId(), *clsig_request, snapshot)) {
+                                auto& relay{peer->m_chainlock_relay};
+                                relay.advertised = local;
+                                relay.next_advertisement = current_time + 10s;
+                                relay.renew_subscription = current_time + 1min;
+                                m_connman.PushMessage(pto, msgMaker.Make(NetMsgType::CLCACHE, *clsig_request, local));
+                            }
+                        }
+                    }
                     vGetData.emplace_back(MSG_CLSIG, *clsig_request);
                 } else {
                     m_clsig_requests.Forget(*clsig_request);

@@ -3451,6 +3451,7 @@ void CChainLocksHandler::Stop()
         // this Stop resets the old generation's state.
         if (scheduler) scheduler->stop();
         if (thread && thread->joinable()) thread->join();
+        m_chainlock_relay_cache.SetRosters(nullptr);
         {
             LOCK(m_context_build_mutex);
             m_live_signing_validation_frontier = {};
@@ -3548,6 +3549,7 @@ void CChainLocksHandler::SetQuorumRosterCache(
         m_quorum_roster_cache = std::move(cache);
         ++m_quorum_roster_source_generation;
     }
+    m_chainlock_relay_cache.SetRosters(nullptr);
     m_payment_audit_receipt_cache.Clear();
     m_verified_payment_audit_transition_cache->Clear();
 }
@@ -4182,6 +4184,40 @@ CChainLockSigCPtr CChainLocksHandler::GetBestChainLock() const
     return m_chainman.IsPQParticipationAllowed() && m_store
         ? m_store->GetBest()
         : nullptr;
+}
+
+pq::ChainLockRelayAvailability CChainLocksHandler::GetRelayRosterAvailability() const
+{
+    return m_chainlock_relay_cache.Availability();
+}
+
+std::optional<pq::ChildRelayDescriptor> CChainLocksHandler::GetRelayDescriptor(
+    const uint256& roster_id, uint16_t member) const
+{
+    return m_chainlock_relay_cache.Get(roster_id, member);
+}
+
+pq::RelayDescriptorAdmission CChainLocksHandler::AcceptRelayDescriptor(
+    const uint256& roster_id, uint16_t member, const pq::ChildRelayDescriptor& descriptor)
+{
+    return m_chainlock_relay_cache.Accept(roster_id, member, descriptor);
+}
+
+std::shared_ptr<const pq::ChainLockRelaySnapshot> CChainLocksHandler::GetRelaySnapshot() const
+{
+    return m_chainlock_relay_cache.Snapshot();
+}
+
+bool CChainLocksHandler::ExpandRelayChainLock(
+    const pq::ChainLockRelaySnapshot& snapshot, const pq::CompactFinalChainLock& compact, pq::FinalChainLock& full) const
+{
+    return m_config && snapshot.Expand(m_config->chainlock_schedule, compact, full);
+}
+
+bool CChainLocksHandler::CanRelayCompactChainLock(
+    const pq::FinalChainLock& full, const pq::ChainLockRelayAvailability& receiver) const
+{
+    return m_config && m_chainlock_relay_cache.CanRelay(m_config->chainlock_schedule, full, receiver);
 }
 
 pq::VerifiedRosterSetPtr
@@ -20563,6 +20599,9 @@ bool CChainLocksHandler::ProcessNewChainLockInternal(
         const auto accepted_best{m_store->GetBestRecord()};
         if (accepted_best &&
             accepted_best->metadata.witness_id == witness_id) {
+            if (accepted_best->verification_context) {
+                m_chainlock_relay_cache.SetRosters(accepted_best->verification_context->RosterSetPtr());
+            }
             m_threshold_attested_enforcement_witness =
                 historical_admission ? witness_id : uint256{};
         }
@@ -20928,6 +20967,9 @@ CChainLocksHandler::TryImportPersistedChainLock()
         if (accepted_best &&
             accepted_best->metadata.witness_id ==
                 persisted_witness) {
+            if (accepted_best->verification_context) {
+                m_chainlock_relay_cache.SetRosters(accepted_best->verification_context->RosterSetPtr());
+            }
             m_threshold_attested_enforcement_witness =
                 persisted_requires_historical_enforcement
                     ? persisted_witness
@@ -21729,6 +21771,9 @@ void CChainLocksHandler::MaybeCreateAndSignChainLock()
             // Material derivation can span a capability transition. Recheck
             // before consulting or consuming durable signer-journal state.
             if (!exact_signing_capability_is_current()) return;
+            m_chainlock_relay_cache.RememberLocal(
+                m_genesis_hash, roster.descriptor, static_cast<uint16_t>(member_index),
+                signing_material->key_proof, *signing_material->secret_key);
             const auto expected_branch_lock{m_signer_journal->GetBranchLock(
                 m_genesis_hash, local_pro_tx_hash,
                 candidate_branch_lock.height)};

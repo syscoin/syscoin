@@ -440,24 +440,44 @@ bool IsSigningRosterAuthorizationMask(uint8_t mask)
     return (mask & static_cast<uint8_t>(mask + 1)) == 0;
 }
 
-bool FinalChainLock::IsStructurallyValid() const
+bool AreChainLockSignerBitmapsValid(
+    uint8_t selected_quorum_mask,
+    const std::array<QuorumBitmap, ACTIVE_QUORUMS>& bitmaps)
 {
-    if (!statement.IsStructurallyValid() || !IsSelectedQuorumMask(selected_quorum_mask)) {
-        return false;
-    }
-    if (signatures.size() != FINAL_SIGNATURE_COUNT ||
-        !std::all_of(signatures.begin(), signatures.end(),
-                     [](const auto& signature) {
-                         return signature.IsStructurallyValid();
-                     })) {
-        return false;
-    }
     for (std::size_t slot{0}; slot < ACTIVE_QUORUMS; ++slot) {
-        const bool selected = (selected_quorum_mask & (uint8_t{1} << slot)) != 0;
-        const std::size_t count = CountSet(signer_bitmaps[slot]);
-        if ((selected && count != QUORUM_THRESHOLD) || (!selected && count != 0)) return false;
+        const bool selected{(selected_quorum_mask & (uint8_t{1} << slot)) != 0};
+        if (CountSet(bitmaps[slot]) != (selected ? QUORUM_THRESHOLD : 0)) return false;
     }
     return true;
+}
+
+bool FinalChainLock::IsStructurallyValid() const
+{
+    return statement.IsStructurallyValid() && IsSelectedQuorumMask(selected_quorum_mask) &&
+           AreChainLockSignerBitmapsValid(selected_quorum_mask, signer_bitmaps) &&
+           signatures.size() == FINAL_SIGNATURE_COUNT &&
+           std::all_of(signatures.begin(), signatures.end(), [](const auto& signature) {
+               return signature.IsStructurallyValid();
+           });
+}
+
+bool CompactFinalChainLock::IsStructurallyValid() const
+{
+    return signatures.size() == FINAL_SIGNATURE_COUNT && statement.IsStructurallyValid() &&
+           IsSelectedQuorumMask(selected_quorum_mask) &&
+           AreChainLockSignerBitmapsValid(selected_quorum_mask, signer_bitmaps);
+}
+
+std::optional<CompactFinalChainLock> CompactFinalChainLock::FromFull(const FinalChainLock& full)
+{
+    if (!full.IsStructurallyValid()) return std::nullopt;
+    CompactFinalChainLock compact{full.statement, full.selected_quorum_mask, full.signer_bitmaps, {}};
+    compact.signatures.reserve(FINAL_SIGNATURE_COUNT);
+    for (const auto& authenticated : full.signatures) {
+        auto& signature{compact.signatures.emplace_back()};
+        std::copy_n(authenticated.signature.begin(), signature.size(), signature.begin());
+    }
+    return compact;
 }
 
 uint256 FinalChainLock::GetLogicalId(const uint256& genesis_hash) const

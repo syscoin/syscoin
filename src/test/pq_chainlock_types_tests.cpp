@@ -416,6 +416,57 @@ BOOST_AUTO_TEST_CASE(final_chainlock_rejects_declared_payload_size)
                       std::ios_base::failure);
 }
 
+BOOST_AUTO_TEST_CASE(compact_final_chainlock_has_canonical_header_and_exact_witness_prefixes)
+{
+    auto full{ValidChainLock()};
+    for (std::size_t i{0}; i < full.signatures.size(); ++i) {
+        full.signatures[i].signature.front() = static_cast<uint8_t>(i);
+        full.signatures[i].signature[sizeof(scheduled_wots::CompactSignature) - 1] =
+            static_cast<uint8_t>(i >> 8);
+    }
+    auto compact{CompactFinalChainLock::FromFull(full)};
+    BOOST_REQUIRE(compact);
+    BOOST_CHECK(compact->IsStructurallyValid());
+    BOOST_CHECK(compact->statement == full.statement);
+    BOOST_CHECK(compact->signer_bitmaps == full.signer_bitmaps);
+    BOOST_CHECK_EQUAL(compact->selected_quorum_mask, full.selected_quorum_mask);
+    BOOST_REQUIRE_EQUAL(compact->signatures.size(), FINAL_SIGNATURE_COUNT);
+    for (std::size_t i{0}; i < compact->signatures.size(); ++i) {
+        const auto& prefix{compact->signatures[i]};
+        BOOST_CHECK(std::equal(prefix.begin(), prefix.end(), full.signatures[i].signature.begin()));
+    }
+
+    DataStream encoded;
+    encoded << *compact;
+    BOOST_REQUIRE_EQUAL(encoded.size(), CompactFinalChainLock::WIRE_SIZE);
+    BOOST_CHECK_THROW(ReadCompactFinalChainLock(encoded, encoded.size() + 1), std::ios_base::failure);
+    BOOST_CHECK_THROW(ReadCompactFinalChainLock(encoded, encoded.size() - 1), std::ios_base::failure);
+    BOOST_CHECK(ReadCompactFinalChainLock(encoded, encoded.size()) == *compact);
+    BOOST_CHECK(encoded.empty());
+
+    compact->signer_bitmaps[2][0] = 1;
+    encoded << *compact;
+    BOOST_CHECK_THROW(ReadCompactFinalChainLock(encoded, encoded.size()), std::ios_base::failure);
+    full.signatures.back().key_proof.public_key.fill(0);
+    BOOST_CHECK(!CompactFinalChainLock::FromFull(full));
+}
+
+BOOST_AUTO_TEST_CASE(child_relay_descriptor_wire_roundtrip)
+{
+    ChildRelayDescriptor descriptor;
+    descriptor.key_proof.public_key.front() = 0x42;
+    descriptor.key_proof.siblings.back() = uint256{3};
+    descriptor.subtree_roots.front().front() = 0x11;
+    descriptor.subtree_roots.back().back() = 0x99;
+    DataStream wire;
+    wire << descriptor;
+    BOOST_REQUIRE_EQUAL(wire.size(), ChildRelayDescriptor::WIRE_SIZE);
+    ChildRelayDescriptor decoded;
+    wire >> decoded;
+    BOOST_CHECK(decoded == descriptor);
+    BOOST_CHECK(wire.empty());
+}
+
 BOOST_AUTO_TEST_CASE(final_chainlock_rejects_noncanonical_bitmaps)
 {
     for (const std::size_t count : {QUORUM_THRESHOLD - 1,

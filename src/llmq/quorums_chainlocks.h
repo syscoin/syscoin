@@ -10,6 +10,7 @@
 #include <util/ranges.h>
 #include <llmq/pq_chainlock_collector.h>
 #include <llmq/pq_chainlock_persistence.h>
+#include <llmq/pq_chainlock_relay.h>
 #include <llmq/pq_chainlock_signer.h>
 #include <llmq/pq_chainlock_store.h>
 #include <llmq/pq_chainlock_verify.h>
@@ -1074,6 +1075,18 @@ public:
                                           CChainLockSig& result) const;
     [[nodiscard]] CChainLockSigCPtr GetMostRecentChainLock() const;
     [[nodiscard]] CChainLockSigCPtr GetBestChainLock() const;
+    [[nodiscard]] bool IsChainLockVerificationAvailable() const
+        EXCLUSIVE_LOCKS_REQUIRED(!m_persisted_mutex,
+                                 !m_lookup_mutex);
+    [[nodiscard]] pq::ChainLockRelayAvailability GetRelayRosterAvailability() const;
+    [[nodiscard]] std::optional<pq::ChildRelayDescriptor> GetRelayDescriptor(const uint256& roster_id, uint16_t member) const;
+    [[nodiscard]] pq::RelayDescriptorAdmission AcceptRelayDescriptor(const uint256& roster_id, uint16_t member,
+                                                                     const pq::ChildRelayDescriptor& descriptor);
+    [[nodiscard]] std::shared_ptr<const pq::ChainLockRelaySnapshot> GetRelaySnapshot() const;
+    [[nodiscard]] bool ExpandRelayChainLock(const pq::ChainLockRelaySnapshot& snapshot,
+                                            const pq::CompactFinalChainLock& compact, pq::FinalChainLock& full) const;
+    [[nodiscard]] bool CanRelayCompactChainLock(const pq::FinalChainLock& full,
+                                                const pq::ChainLockRelayAvailability& receiver) const;
     /** Revalidate only an already-published local-share fallback source. */
     [[nodiscard]] bool IsCurrentChainLockRelaySource(const PQShareRelayFallbackKey& key) const
         EXCLUSIVE_LOCKS_REQUIRED(!m_collector_mutex, !m_lookup_mutex, !m_btcc_preseal_mutex);
@@ -1949,9 +1962,6 @@ private:
     [[nodiscard]] uint64_t GetShareAdmissionGeneration() const noexcept;
     [[nodiscard]] bool IsShareAdmissionGenerationCurrent(
         uint64_t generation) const noexcept;
-    [[nodiscard]] bool IsChainLockVerificationAvailable() const
-        EXCLUSIVE_LOCKS_REQUIRED(!m_persisted_mutex,
-                                 !m_lookup_mutex);
     void FailSignerJournal(const fs::path& path, const std::string& reason);
     [[nodiscard]] bool ReconcileSignerJournal(const uint256& pro_tx_hash)
         EXCLUSIVE_LOCKS_REQUIRED(!m_signer_reconcile_mutex);
@@ -2980,6 +2990,7 @@ private:
     const std::optional<pq::QuorumBuildConfig> m_quorum_build_config;
     std::unique_ptr<pq::PQChainLockPersistence> m_persistence;
     std::unique_ptr<pq::ChainLockFinalityStore> m_store;
+    pq::ChainLockRelayCache m_chainlock_relay_cache;
     std::unique_ptr<pq::PaymentAuditStore> m_payment_audit_store;
     std::unique_ptr<pq::PaymentAuditRecoveryStore> m_payment_audit_recovery_store;
     std::unique_ptr<pq::PaymentAuditStagingStore>

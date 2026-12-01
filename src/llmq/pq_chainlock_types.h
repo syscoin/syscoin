@@ -5,6 +5,7 @@
 #ifndef SYSCOIN_LLMQ_PQ_CHAINLOCK_TYPES_H
 #define SYSCOIN_LLMQ_PQ_CHAINLOCK_TYPES_H
 
+#include <crypto/scheduled_wots/scheduled_wots.h>
 #include <hash.h>
 #include <serialize.h>
 #include <span.h>
@@ -251,6 +252,36 @@ struct ChildKeyProof {
 
     [[nodiscard]] bool IsStructurallyValid() const noexcept;
     friend bool operator==(const ChildKeyProof&, const ChildKeyProof&) = default;
+};
+
+/** Public relay material. Both the outer key proof and the inner roots must
+ * be authenticated before their paths may be used to expand a certificate. */
+struct ChildRelayDescriptor {
+    static constexpr std::size_t WIRE_SIZE{
+        ChildKeyProof::WIRE_SIZE + scheduled_wots::TREE_LEAF_COUNT / 2 * scheduled_wots::N};
+    static_assert(WIRE_SIZE == 2'592);
+
+    ChildKeyProof key_proof;
+    scheduled_wots::SubtreeRoots subtree_roots{};
+
+    SERIALIZE_METHODS(ChildRelayDescriptor, obj)
+    {
+        READWRITE(obj.key_proof);
+        for (auto& root : obj.subtree_roots) READWRITE(root);
+    }
+    friend bool operator==(const ChildRelayDescriptor&, const ChildRelayDescriptor&) = default;
+};
+
+struct ChainLockRelayAvailability {
+    std::array<uint256, ACTIVE_QUORUMS> roster_ids{};
+    std::array<QuorumBitmap, ACTIVE_QUORUMS> members{};
+
+    SERIALIZE_METHODS(ChainLockRelayAvailability, obj)
+    {
+        for (auto& id : obj.roster_ids) READWRITE(id);
+        for (auto& bitmap : obj.members) READWRITE(bitmap);
+    }
+    friend bool operator==(const ChainLockRelayAvailability&, const ChainLockRelayAvailability&) = default;
 };
 
 /** A scheduled WOTS+ signature plus its exact public-key authorization witness. */
@@ -757,6 +788,37 @@ struct CompactChainLockShare {
 [[nodiscard]] bool IsSelectedQuorumMask(uint8_t mask);
 [[nodiscard]] bool IsSigningRosterAuthorizationMask(uint8_t mask);
 
+[[nodiscard]] bool AreChainLockSignerBitmapsValid(
+    uint8_t selected_quorum_mask, const std::array<QuorumBitmap, ACTIVE_QUORUMS>& bitmaps);
+
+/** Full and compact relay certificates have the same validated fixed header. */
+template <typename Type, typename Stream, typename Operation>
+void SerializeFinalChainLock(Type& obj, Stream& s, Operation ser_action)
+{
+    READWRITE(obj.statement, obj.selected_quorum_mask);
+    SER_READ(obj, if (!obj.statement.IsStructurallyValid() ||
+                      !IsSelectedQuorumMask(obj.selected_quorum_mask)) {
+        throw std::ios_base::failure("invalid PQ ChainLock header");
+    });
+    for (auto& bitmap : obj.signer_bitmaps) READWRITE(bitmap);
+    SER_READ(obj, if (!AreChainLockSignerBitmapsValid(obj.selected_quorum_mask, obj.signer_bitmaps)) {
+        throw std::ios_base::failure("invalid PQ ChainLock signer bitmap");
+    });
+    uint16_t signature_count{static_cast<uint16_t>(obj.signatures.size())};
+    SER_WRITE(obj, if (obj.signatures.size() != FINAL_SIGNATURE_COUNT) {
+        throw std::ios_base::failure("invalid PQ ChainLock signature count");
+    });
+    READWRITE(signature_count);
+    SER_READ(obj, if (signature_count != FINAL_SIGNATURE_COUNT) {
+        throw std::ios_base::failure("invalid PQ ChainLock signature count");
+    });
+    SER_READ(obj, obj.signatures.resize(FINAL_SIGNATURE_COUNT));
+    for (auto& signature : obj.signatures) READWRITE(signature);
+    SER_READ(obj, if (!obj.IsStructurallyValid()) {
+        throw std::ios_base::failure("non-canonical PQ ChainLock");
+    });
+}
+
 struct FinalChainLock {
     static constexpr std::size_t WIRE_SIZE{
         ChainLockStatement::WIRE_SIZE + sizeof(uint8_t) +
@@ -772,35 +834,7 @@ struct FinalChainLock {
 
     SERIALIZE_METHODS(FinalChainLock, obj)
     {
-        READWRITE(obj.statement, obj.selected_quorum_mask);
-        SER_READ(obj, if (!obj.statement.IsStructurallyValid() ||
-                          !IsSelectedQuorumMask(obj.selected_quorum_mask)) {
-            throw std::ios_base::failure("invalid PQ ChainLock header");
-        });
-        for (auto& bitmap : obj.signer_bitmaps) READWRITE(bitmap);
-        SER_READ(obj, for (std::size_t slot{0}; slot < ACTIVE_QUORUMS; ++slot) {
-            const bool selected = (obj.selected_quorum_mask & (uint8_t{1} << slot)) != 0;
-            const std::size_t count = CountSet(obj.signer_bitmaps[slot]);
-            if ((selected && count != QUORUM_THRESHOLD) || (!selected && count != 0)) {
-                throw std::ios_base::failure("invalid PQ ChainLock signer bitmap");
-            }
-        });
-        SER_READ(obj, if (FinalChainLock::WIRE_SIZE > MAX_CHAINLOCK_SIZE) {
-            throw std::ios_base::failure("oversize PQ ChainLock");
-        });
-        uint16_t signature_count{static_cast<uint16_t>(obj.signatures.size())};
-        SER_WRITE(obj, if (obj.signatures.size() != FINAL_SIGNATURE_COUNT) {
-            throw std::ios_base::failure("invalid PQ ChainLock signature count");
-        });
-        READWRITE(signature_count);
-        SER_READ(obj, if (signature_count != FINAL_SIGNATURE_COUNT) {
-            throw std::ios_base::failure("invalid PQ ChainLock signature count");
-        });
-        SER_READ(obj, obj.signatures.resize(FINAL_SIGNATURE_COUNT));
-        for (auto& signature : obj.signatures) READWRITE(signature);
-        SER_READ(obj, if (!obj.IsStructurallyValid()) {
-            throw std::ios_base::failure("non-canonical PQ ChainLock");
-        });
+        SerializeFinalChainLock(obj, s, ser_action);
     }
 
     [[nodiscard]] bool IsStructurallyValid() const;
@@ -809,6 +843,30 @@ struct FinalChainLock {
     [[nodiscard]] std::optional<std::size_t> SignatureOffset(uint8_t quorum_slot,
                                                             uint16_t member_index) const;
     friend bool operator==(const FinalChainLock&, const FinalChainLock&) = default;
+};
+
+/** Transport encoding of the same votes. Receivers supply the authenticated
+ * paths from their roster descriptors and validate the resulting FinalChainLock. */
+struct CompactFinalChainLock {
+    static constexpr std::size_t WIRE_SIZE{
+        ChainLockStatement::WIRE_SIZE + sizeof(uint8_t) +
+        ACTIVE_QUORUMS * BITMAP_SIZE + sizeof(uint16_t) +
+        FINAL_SIGNATURE_COUNT * sizeof(scheduled_wots::CompactSignature)};
+    static_assert(WIRE_SIZE == 476'116);
+
+    ChainLockStatement statement;
+    uint8_t selected_quorum_mask{0};
+    std::array<QuorumBitmap, ACTIVE_QUORUMS> signer_bitmaps{};
+    std::vector<scheduled_wots::CompactSignature> signatures;
+
+    SERIALIZE_METHODS(CompactFinalChainLock, obj)
+    {
+        SerializeFinalChainLock(obj, s, ser_action);
+    }
+
+    [[nodiscard]] static std::optional<CompactFinalChainLock> FromFull(const FinalChainLock& full);
+    [[nodiscard]] bool IsStructurallyValid() const;
+    friend bool operator==(const CompactFinalChainLock&, const CompactFinalChainLock&) = default;
 };
 
 [[nodiscard]] uint256 GetGlobalRegistrationHash(const uint256& genesis_hash,
@@ -844,6 +902,17 @@ FinalChainLock ReadFinalChainLock(Stream& stream, std::size_t payload_size)
         throw std::ios_base::failure("invalid PQ ChainLock payload size");
     }
     FinalChainLock chainlock;
+    stream >> chainlock;
+    return chainlock;
+}
+
+template <typename Stream>
+CompactFinalChainLock ReadCompactFinalChainLock(Stream& stream, std::size_t payload_size)
+{
+    if (payload_size != CompactFinalChainLock::WIRE_SIZE) {
+        throw std::ios_base::failure("invalid compact PQ ChainLock payload size");
+    }
+    CompactFinalChainLock chainlock;
     stream >> chainlock;
     return chainlock;
 }

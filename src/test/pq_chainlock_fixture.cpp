@@ -59,7 +59,7 @@ constexpr std::size_t MAX_FIXTURE_KEY_EPOCHS{MAX_CATCHUP_FIXTURE_EPOCHS};
 constexpr std::size_t CHILD_KEY_COUNT{
     MAX_FIXTURE_KEY_EPOCHS * QUORUM_MIN_VALID};
 constexpr uint64_t SHARE_BUNDLE_MAGIC{0x315246534c435150ULL};
-constexpr uint16_t SHARE_BUNDLE_VERSION{1};
+constexpr uint16_t SHARE_BUNDLE_VERSION{2};
 constexpr std::size_t MAX_SHARE_BUNDLE_BYTES{8U << 20};
 constexpr std::string_view SHARE_BUNDLE_CHECKSUM_DOMAIN{
     "SYS_PQ_CHAINLOCK_SHARE_FIXTURE_V1"};
@@ -1623,6 +1623,7 @@ uint256 BundleChecksum(Span<const uint8_t> body)
 bool WriteShareBundle(const fs::path& path,
                       const FullDimensionFixture& fixture,
                       const FinalChainLock& chainlock,
+                      const std::vector<std::shared_ptr<const scheduled_wots::SecretKey>>& keys,
                       std::string& error)
 {
     if (fixture.member_indices.size() < 2 ||
@@ -1667,6 +1668,17 @@ bool WriteShareBundle(const fs::path& path,
         }
     }
     body.write(MakeByteSpan(certificate));
+    for (const auto& share : fixture.shares) {
+        const auto& transcript{share.transcript};
+        const auto key_index{ChildKeyIndex(transcript.quorum_epoch, fixture.member_indices.at(transcript.member_pro_tx_hash))};
+        const auto& key{keys.at(key_index)};
+        scheduled_wots::SubtreeRoots roots;
+        if (!key || !key->GetSubtreeRoots(roots)) {
+            error = "unable to export signer's public relay descriptor";
+            return false;
+        }
+        for (const auto& root : roots) body << root;
+    }
     if (body.size() + uint256::size() > MAX_SHARE_BUNDLE_BYTES) {
         error = "share fixture exceeds size cap";
         return false;
@@ -3214,7 +3226,7 @@ int Generate(const GeneratorArguments& args, bool retain_epoch_snapshots = false
         throw std::runtime_error(
             "unable to write snapshot fixture: " + error);
     }
-    if (!WriteShareBundle(args.shares_output, *fixture, final, error)) {
+    if (!WriteShareBundle(args.shares_output, *fixture, final, fixture->secret_keys, error)) {
         throw std::runtime_error(
             "unable to write share fixture: " + error);
     }
@@ -4030,7 +4042,7 @@ int CompleteCatchupChainLock(int argc, char* argv[])
     ChainLockVerifier verifier{WorkerCount()};
     if (!prepared || verification_error != ChainLockVerificationError::NONE ||
         !verifier.VerifyChecks(std::move(prepared->checks)) ||
-        !WriteShareBundle(output, *fixture, certificate, error)) {
+        !WriteShareBundle(output, *fixture, certificate, cached.secret_keys, error)) {
         throw std::runtime_error("catch-up final certificate verification or write failed: " + error);
     }
     return 0;

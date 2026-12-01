@@ -2251,7 +2251,22 @@ class msg_clsig:
         return self.payload
 
     def __repr__(self):
-        return "msg_clsig(bytes=%d)" % len(self.payload)
+        return "%s(bytes=%d)" % (type(self).__name__, len(self.payload))
+
+
+class msg_cmpclsig(msg_clsig):
+    """One-sibling ChainLock certificate."""
+    msgtype = b"cmpclsig"
+
+
+class msg_cldesc(msg_clsig):
+    """Public reconstruction data for one authenticated roster member."""
+    msgtype = b"cldesc"
+
+
+class msg_clcache(msg_clsig):
+    """Per-roster descriptor availability for a peer or an exact request."""
+    msgtype = b"clcache"
 
 
 class msg_getpqpose:

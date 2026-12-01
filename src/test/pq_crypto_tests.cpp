@@ -87,6 +87,26 @@ BOOST_AUTO_TEST_CASE(scheduled_wots_shake_kat_and_all_leaves)
         "202122232425262728292a2b2c2d2e2f"
         "80820b5fc375938cec8f6e0243346404");
 
+    scheduled_wots::SubtreeRoots roots{};
+    BOOST_REQUIRE(secret_key->GetSubtreeRoots(roots));
+    const auto prepared{scheduled_wots::PreparedSubtreeRoots::Build(public_key, roots)};
+    BOOST_REQUIRE(prepared);
+    scheduled_wots::SubtreeRoots exported{};
+    prepared->GetSubtreeRoots(exported);
+    BOOST_CHECK(exported == roots);
+    auto corrupt_roots{roots};
+    std::swap(corrupt_roots.front(), corrupt_roots.back());
+    BOOST_CHECK(!scheduled_wots::PreparedSubtreeRoots::Build(public_key, corrupt_roots));
+    corrupt_roots = roots;
+    corrupt_roots.back().back() ^= 1;
+    BOOST_CHECK(!scheduled_wots::PreparedSubtreeRoots::Build(public_key, corrupt_roots));
+    auto other_key{public_key};
+    other_key.front() ^= 1;
+    BOOST_CHECK(!scheduled_wots::PreparedSubtreeRoots::Build(other_key, roots));
+    other_key = public_key;
+    other_key.back() ^= 1;
+    BOOST_CHECK(!scheduled_wots::PreparedSubtreeRoots::Build(other_key, roots));
+
     const auto message{ScheduledWotsMessage()};
     constexpr std::array<std::uint32_t, 4> KAT_LEAVES{0, 230, 231, 234};
     constexpr std::array<std::string_view, KAT_LEAVES.size()> KAT_DIGESTS{
@@ -115,13 +135,22 @@ BOOST_AUTO_TEST_CASE(scheduled_wots_shake_kat_and_all_leaves)
             public_key, wrong_leaf, message, signature));
     }
 
+    scheduled_wots::CompactSignature compact{};
+    scheduled_wots::Signature expanded{};
     for (std::uint32_t leaf{0};
          leaf < scheduled_wots::AUTHORIZED_LEAF_COUNT; ++leaf) {
         BOOST_REQUIRE(scheduled_wots::SignDeterministic(
             *secret_key, leaf, message, signature));
         BOOST_REQUIRE(scheduled_wots::Verify(
             public_key, leaf, message, signature));
+        std::copy_n(signature.begin(), compact.size(), compact.begin());
+        BOOST_REQUIRE(prepared->Expand(leaf, compact, expanded));
+        BOOST_CHECK(expanded == signature);
     }
+    BOOST_CHECK(!prepared->Expand(scheduled_wots::AUTHORIZED_LEAF_COUNT, compact, expanded));
+    compact.back() ^= 1;
+    BOOST_REQUIRE(prepared->Expand(234, compact, expanded));
+    BOOST_CHECK(!scheduled_wots::Verify(public_key, 234, message, expanded));
 
     auto changed_message{message};
     changed_message.front() ^= 1;
@@ -199,6 +228,7 @@ BOOST_AUTO_TEST_CASE(scheduled_wots_shake_kat_and_all_leaves)
 
     scheduled_wots::SecretKey moved{std::move(*imported)};
     BOOST_CHECK(!imported->IsValid());
+    BOOST_CHECK(!imported->GetSubtreeRoots(roots));
     std::fill(signature.begin(), signature.end(), 0xa5);
     BOOST_CHECK(!scheduled_wots::SignDeterministic(
         *imported, 0, message, signature));
