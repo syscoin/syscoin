@@ -2730,7 +2730,14 @@ class PQChainLocksTest(SyscoinTestFramework):
         node.reconsiderblock(canonical_tip)
         assert_equal(node.getbestblockhash(), canonical_tip)
         node.reconsiderblock(side_tip)
+        # Reconnect the side branch after masternode sync so its superblock
+        # passes the full governance check before it becomes the side target.
+        node.preciousblock(side_tip)
+        assert_equal(node.getbestblockhash(), side_tip)
+        assert_equal(node.getblockhash(CURRENT_CATCHUP_TARGET_HEIGHT), side_target)
         node.preciousblock(canonical_tip)
+        side_status = next(tip["status"] for tip in node.getchaintips() if tip["hash"] == side_tip)
+        assert_equal(side_status, "valid-fork")
 
         # The certificate names a fully validated side block in the current
         # signing round. Its shared H-sign_lag boundary makes it admissible,

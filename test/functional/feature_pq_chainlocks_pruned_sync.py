@@ -205,9 +205,12 @@ class PQPrunedSyncTest(PQChainLocksTest):
         # A certificate may arrive before its target block during replay.
         # Retry on a fresh connection so peer inventory suppression cannot
         # mask the authorization-retention case this test isolates.
-        # The failed early fetch also has a two-minute source cooldown.
+        # Disconnecting an in-flight fetch starts the source cooldown.
+        # Advance the receiver's clock after that deadline has been recorded.
+        peer_id = self.peer_id(receiver, "testnode0")
+        with receiver.assert_debug_log([f"Cleared nodestate for peer={peer_id}"], timeout=30):
+            self.disconnect_nodes(index, 0)
         receiver.setmocktime(int(time.time()) + 180)
-        self.disconnect_nodes(index, 0)
         self.connect_nodes(index, 0)
 
     def assert_partition_recovery(self, initial):
