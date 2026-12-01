@@ -47,7 +47,7 @@
 
 #include <algorithm>
 #include <atomic>
-#include <bit>
+#include <bit> // SYSCOIN: Count requested ChainLock descriptor members.
 #include <chrono>
 #include <future>
 #include <memory>
@@ -3034,7 +3034,7 @@ private:
     // request tracker or mint unbounded uploads across reconnects.
     ChainLockRequestTracker m_clsig_requests GUARDED_BY(::cs_main);
     ChainLockRequestTracker m_payment_audit_requests GUARDED_BY(::cs_main);
-    ChainLockDescriptorDownloads m_cldesc_downloads;
+    ChainLockDescriptorDownloads m_cldesc_downloads; // SYSCOIN: Assign missing descriptors across peers.
     GovernanceRequestTracker m_governance_requests GUARDED_BY(::cs_main);
     ChainLockUploadRateLimiter m_clsig_upload_rate
         GUARDED_BY(NetEventsInterface::g_msgproc_mutex);
@@ -4640,7 +4640,7 @@ void PeerManagerImpl::ReattemptInitialBroadcast(CScheduler& scheduler)
 void PeerManagerImpl::FinalizeNode(const CNode& node)
 {
     NodeId nodeid = node.GetId();
-    // SYSCOIN: Cancel queued PQ MNAUTH work before peer state is erased.
+    // SYSCOIN: Cancel queued PQ MNAUTH work and release this peer's descriptor downloads.
     m_mnauth_async.CancelPeer(nodeid);
     m_cldesc_downloads.Release(nodeid);
     int misbehavior{0};
@@ -9719,6 +9719,7 @@ bool PeerManagerImpl::CanExchangeChainLockDescriptors(const CNode& node) const
            !m_chainman.IsInitialBlockDownload();
 }
 
+// SYSCOIN BEGIN: Request and serve ChainLock relay descriptors.
 void PeerManagerImpl::MaybeSendChainLockDescriptors(
     CNode& node, Peer& peer, std::chrono::microseconds now)
 {
@@ -9843,6 +9844,7 @@ void PeerManagerImpl::ProcessChainLockDescriptor(Peer& peer, CDataStream& payloa
         peer.m_chainlock_relay.next_download = now;
     }
 }
+// SYSCOIN END: Request and serve ChainLock relay descriptors.
 
 void PeerManagerImpl::ProcessPQCertificateAnnouncement(CNode& node, Peer& peer, const CInv& inv,
                                                        const llmq::pq::ChainLockAnnouncement* offer)

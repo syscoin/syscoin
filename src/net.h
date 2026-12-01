@@ -46,6 +46,7 @@
 #include <unordered_set>
 #include <vector>
 
+// SYSCOIN: Peer ChainLock share relay uses these PQ message types.
 namespace llmq::pq { struct ChainLockRelayAvailability; struct ChainLockShareRef; }
 
 class AddrMan;
@@ -967,7 +968,7 @@ public:
           ConnectionType conn_type_in,
           bool inbound_onion,
           CNodeOptions&& node_opts = {});
-    ~CNode();
+    ~CNode(); // SYSCOIN: Destroy the private ChainLock share relay state out of line.
     CNode(const CNode&) = delete;
     CNode& operator=(const CNode&) = delete;
 
@@ -1111,6 +1112,7 @@ public:
         return true;
     }
 
+    // SYSCOIN BEGIN: Per-peer ChainLock share offers and repair requests.
 private:
     struct ChainLockShareRelayState;
     mutable Mutex m_chainlock_share_relay_mutex;
@@ -1127,6 +1129,7 @@ public:
     bool HasShareRepair(const llmq::pq::ChainLockShareRef& ref) const EXCLUSIVE_LOCKS_REQUIRED(!m_chainlock_share_relay_mutex);
     bool TakeShareRepair(const llmq::pq::ChainLockShareRef& ref, bool allow_fallback)
         EXCLUSIVE_LOCKS_REQUIRED(!m_chainlock_share_relay_mutex);
+    // SYSCOIN END: Per-peer ChainLock share offers and repair requests.
 
     uint256 GetVerifiedProRegTxHash() const  EXCLUSIVE_LOCKS_REQUIRED(!cs_mnauth) {
         LOCK(cs_mnauth);

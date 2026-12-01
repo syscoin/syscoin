@@ -27,6 +27,7 @@
 
 namespace llmq::pq { class ChainLockRelaySnapshot; }
 
+// SYSCOIN: begin ChainLock descriptor request and download tracking.
 struct ChainLockDescriptorRequest {
     static constexpr std::size_t WIRE_SIZE{uint256::size() + llmq::pq::BITMAP_SIZE};
     static constexpr unsigned MAX_MEMBERS{16};
@@ -60,6 +61,7 @@ private:
     Mutex m_mutex;
     std::map<NodeId, Batch> m_batches GUARDED_BY(m_mutex);
 };
+// SYSCOIN: end ChainLock descriptor request and download tracking.
 
 class AddrMan;
 class CChainParams;
@@ -737,6 +739,7 @@ struct Peer {
     ChainLockUploadTracker m_payment_audit_uploads
         GUARDED_BY(m_pq_certificate_mutex);
 
+    // SYSCOIN: begin per-peer ChainLock descriptor relay state.
     // An advertised cache is a transport hint. Each peer can queue one bounded
     // upload; its upload credits follow the roster across slot rotations.
     struct ChainLockRelayState {
@@ -754,6 +757,7 @@ struct Peer {
         std::chrono::microseconds next_advertisement{0};
         std::chrono::microseconds renew_subscription{0};
     } m_chainlock_relay GUARDED_BY(NetEventsInterface::g_msgproc_mutex);
+    // SYSCOIN: end per-peer ChainLock descriptor relay state.
 
     // SYSCOIN: Bind bounded governance page and upload leases to each peer
     // independently of transaction and consensus-certificate relay state.

@@ -178,6 +178,7 @@ static void wots_pk_from_sig(slh_var_t *var, uint8_t *pk, const uint8_t *sig,
     tmp_sz += n;
   }
 
+  /* SYSCOIN: Use the same endpoint compression as the scheduled-WOTS verifier. */
   wots_compress_endpoints(var, pk, tmp, tmp_sz);
   syscoin_slhdsa_secure_zero(tmp, sizeof(tmp));
   syscoin_slhdsa_secure_zero(vm, sizeof(vm));

@@ -76,7 +76,7 @@ from test_framework.messages import (
     NODE_WITNESS,
     PQ_MNAUTH_PROTO_VERSION,  # SYSCOIN: transcript-bound MNAUTH version.
     sha256,
-    # Syscoin Specific
+    # SYSCOIN BEGIN: ChainLock and payment-audit imports.
     msg_clann,
     msg_clcache,
     msg_clnotfound,
@@ -88,6 +88,7 @@ from test_framework.messages import (
     msg_pqclshare,
     msg_pqposecert,
     msg_getclsig,
+    # SYSCOIN END: ChainLock and payment-audit imports.
 )
 from test_framework.util import (
     MAX_NODES,
@@ -157,7 +158,7 @@ MESSAGEMAP = {
     b"verack": msg_verack,
     b"version": msg_version,
     b"wtxidrelay": msg_wtxidrelay,
-    # Syscoin Specific
+    # SYSCOIN BEGIN: Fork-specific P2P commands.
     b"clann": msg_clann,
     b"clcache": msg_clcache,
     b"clnotfound": msg_clnotfound,
@@ -174,6 +175,7 @@ MESSAGEMAP = {
     b"pqclshare": msg_pqclshare,
     b"pqposecert": msg_pqposecert,
     b"spork": None,
+    # SYSCOIN END: Fork-specific P2P commands.
 }
 
 MAGIC_BYTES = {
@@ -483,7 +485,7 @@ class P2PInterface(P2PConnection):
     def on_tx(self, message): pass
     def on_wtxidrelay(self, message): pass
 
-    # SYSCOIN
+    # SYSCOIN BEGIN: ChainLock and payment-audit callbacks.
     def on_clann(self, message):
         self.send_message(msg_getcldata(message.logical_id, message.witness_id, attempt_id=self.message_count["clann"]))
 
@@ -497,6 +499,8 @@ class P2PInterface(P2PConnection):
     def on_pqclshare(self, message): pass
     def on_pqposecert(self, message): pass
     def on_getclsig(self, message): pass
+    # SYSCOIN END: ChainLock and payment-audit callbacks.
+
     def on_inv(self, message):
         want = msg_getdata()
         for i in message.inv:

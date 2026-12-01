@@ -9,7 +9,7 @@
 
 #include <net.h>
 
-#include <llmq/pq_chainlock_types.h>
+#include <llmq/pq_chainlock_types.h> // SYSCOIN: ChainLock share relay state.
 
 #include <addrdb.h>
 #include <addrman.h>
@@ -4361,6 +4361,7 @@ static std::unique_ptr<Transport> MakeTransport(NodeId id, bool use_v2transport,
     }
 }
 
+// SYSCOIN BEGIN: Per-peer ChainLock share offers and repair requests.
 // The scheduler sends shares while the message thread receives availability
 // and repair requests. Each active statement variant has a fixed-size ledger of
 // offers and repairs; a peer cannot allocate entries by inventing references.
@@ -4473,6 +4474,7 @@ bool CNode::TakeShareRepair(const llmq::pq::ChainLockShareRef& ref, bool allow_f
     llmq::pq::SetQuorumMember(offers->repaired[signer->quorum_slot], signer->member_index);
     return true;
 }
+// SYSCOIN END: Per-peer ChainLock share offers and repair requests.
 
 CNode::CNode(NodeId idIn,
              std::shared_ptr<Sock> sock,

@@ -48,7 +48,7 @@ const char* GETCFCHECKPT = "getcfcheckpt";
 const char* CFCHECKPT = "cfcheckpt";
 const char* WTXIDRELAY = "wtxidrelay";
 const char* SENDTXRCNCL = "sendtxrcncl";
-// SYSCOIN message types
+// SYSCOIN BEGIN: Fork-specific P2P commands.
 const char *SPORK="spork";
 const char *GETSPORKS="getsporks";
 const char *MNGOVERNANCEOBJECT="govobj";
@@ -71,6 +71,7 @@ const char *PQPOSESHARE="pqposeshare";
 const char *PQPOSECERT="pqposecert";
 const char *GETPQPOSE="getpqpose";
 const char *MNAUTH="mnauth";
+// SYSCOIN END: Fork-specific P2P commands.
 } // namespace NetMsgType
 
 /** All known message types. Keep this in the same order as the list of
@@ -104,7 +105,7 @@ const static std::vector<std::string> g_all_net_message_types{
     NetMsgType::CMPCTBLOCK,
     NetMsgType::GETBLOCKTXN,
     NetMsgType::BLOCKTXN,
-    // Syscoin message types
+    // SYSCOIN BEGIN: Fork-specific P2P commands.
     // NOTE: include non-implmented here, we must keep this list in sync with enum in protocol.h
     NetMsgType::SPORK,
     NetMsgType::GETSPORKS,
@@ -128,6 +129,7 @@ const static std::vector<std::string> g_all_net_message_types{
     NetMsgType::PQPOSECERT,
     NetMsgType::GETPQPOSE,
     NetMsgType::MNAUTH,  
+    // SYSCOIN END: Fork-specific P2P commands.
     NetMsgType::GETCFILTERS,
     NetMsgType::CFILTER,
     NetMsgType::GETCFHEADERS,

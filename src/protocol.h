@@ -263,7 +263,7 @@ extern const char* CFCHECKPT;
  * @since protocol version 70016 as described by BIP 339.
  */
 extern const char *WTXIDRELAY;
-// SYSCOIN message types
+// SYSCOIN BEGIN: Fork-specific P2P commands.
 extern const char *SPORK;
 extern const char *GETSPORKS;
 extern const char *MNGOVERNANCEOBJECT;
@@ -286,6 +286,7 @@ extern const char *PQPOSESHARE;
 extern const char *PQPOSECERT;
 extern const char *GETPQPOSE;
 extern const char *MNAUTH;
+// SYSCOIN END: Fork-specific P2P commands.
 /**
  * Contains a 4-byte version number and an 8-byte salt.
  * The salt is used to compute short txids needed for efficient

@@ -550,6 +550,7 @@ AX_CHECK_COMPILE_FLAG([-msse4.1], [SSE41_CXXFLAGS="-msse4.1"], [], [$CXXFLAG_WER
 AX_CHECK_COMPILE_FLAG([-mavx -mavx2], [AVX2_CXXFLAGS="-mavx -mavx2"], [], [$CXXFLAG_WERROR])
 AX_CHECK_COMPILE_FLAG([-msse4 -msha], [X86_SHANI_CXXFLAGS="-msse4 -msha"], [], [$CXXFLAG_WERROR])
 
+dnl SYSCOIN BEGIN: probe for runtime-dispatched WOTS verification.
 dnl The verifier uses target attributes so only its gated entry points may
 dnl contain AVX instructions. Require the CPU/OS feature query to link too.
 AC_MSG_CHECKING([for x86-64 runtime-dispatched WOTS verification])
@@ -566,6 +567,7 @@ AC_LINK_IFELSE([AC_LANG_PROGRAM([[
   ]])],
   [AC_MSG_RESULT([yes]); AC_DEFINE([HAVE_WOTS_X86_SIMD], [1], [Enable x86-64 runtime-dispatched WOTS verification])],
   [AC_MSG_RESULT([no])])
+dnl SYSCOIN END: probe for runtime-dispatched WOTS verification.
 
 enable_clmul=
 AX_CHECK_COMPILE_FLAG([-mpclmul], [enable_clmul=yes], [], [$CXXFLAG_WERROR], [AC_LANG_PROGRAM([
