@@ -10296,8 +10296,8 @@ BOOST_FIXTURE_TEST_CASE(
     const auto offer{handler->GetRelayAnnouncement(logical_id)};
     BOOST_REQUIRE(offer);
     BOOST_CHECK(offer->witness_id == certificate->GetWitnessId(genesis));
-    const ChainLockDataRequest full_request{logical_id, offer->witness_id, ChainLockDataRequest::FULL};
-    const ChainLockDataRequest compact_request{logical_id, offer->witness_id, ChainLockDataRequest::COMPACT};
+    const ChainLockDataRequest full_request{logical_id, offer->witness_id, ChainLockDataRequest::FULL, 1};
+    const ChainLockDataRequest compact_request{logical_id, offer->witness_id, ChainLockDataRequest::COMPACT, 2};
 
     in_addr ipv4_addr;
     ipv4_addr.s_addr = 0xa0b0c009;

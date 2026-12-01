@@ -483,7 +483,7 @@ class P2PInterface(P2PConnection):
 
     # SYSCOIN
     def on_clann(self, message):
-        self.send_message(msg_getcldata(message.logical_id, message.witness_id))
+        self.send_message(msg_getcldata(message.logical_id, message.witness_id, attempt_id=self.message_count["clann"]))
 
     def on_clcache(self, message): pass
     def on_clnotfound(self, message): pass

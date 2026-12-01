@@ -2255,28 +2255,29 @@ class msg_clann:
 
 
 class msg_getcldata:
-    """Request an exact ChainLock witness in exactly one encoding."""
+    """Request an exact ChainLock witness. CLNOTFOUND echoes the attempt ID."""
     msgtype = b"getcldata"
-    wire = struct.Struct("<32s32sB")
+    wire = struct.Struct("<32s32sBQ")
     FULL = 0
     COMPACT = 1
 
-    def __init__(self, logical_id=0, witness_id=0, encoding=FULL):
+    def __init__(self, logical_id=0, witness_id=0, encoding=FULL, attempt_id=1):
         self.logical_id = logical_id
         self.witness_id = witness_id
         self.encoding = encoding
+        self.attempt_id = attempt_id
 
     def deserialize(self, f):
-        logical, witness, self.encoding = self.wire.unpack(f.read())
+        logical, witness, self.encoding, self.attempt_id = self.wire.unpack(f.read())
         self.logical_id = uint256_from_str(logical)
         self.witness_id = uint256_from_str(witness)
 
     def serialize(self):
-        return self.wire.pack(ser_uint256(self.logical_id), ser_uint256(self.witness_id), self.encoding)
+        return self.wire.pack(ser_uint256(self.logical_id), ser_uint256(self.witness_id), self.encoding, self.attempt_id)
 
     def __repr__(self):
-        return "%s(logical_id=%064x, witness_id=%064x, encoding=%d)" % (
-            type(self).__name__, self.logical_id, self.witness_id, self.encoding)
+        return "%s(logical_id=%064x, witness_id=%064x, encoding=%d, attempt_id=%d)" % (
+            type(self).__name__, self.logical_id, self.witness_id, self.encoding, self.attempt_id)
 
 
 class msg_clnotfound(msg_getcldata):

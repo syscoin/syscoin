@@ -1158,12 +1158,15 @@ the receiver chooses the format using **that peer's** announcement.
 
 When the receiver has authenticated descriptors for all 801 listed signers in
 the announced context, it pins those entries and requests compact. Otherwise
-it requests full. `GETCLDATA` names the logical ID, witness ID and format.
+it requests full. `GETCLDATA` names the logical ID, witness ID, format and a
+fresh nonzero 64-bit attempt ID.
 The sender strips the omitted paths directly from its verified full certificate.
 It can serve compact immediately after restart, even with an empty descriptor
 cache. A full request returns `CLSIG` (1,001,572 bytes). A compact request
 returns `CMPCLSIG` (476,116 bytes). A peer that has lost the exact witness
-returns a 65-byte `CLNOTFOUND` identifying the request. When it holds a
+returns a 73-byte `CLNOTFOUND` echoing the request. A delayed miss resolves
+only the attempt it names, including when a newer request is for the same
+witness in the same format. When the peer holds a
 replacement witness for that logical ID, it can offer the replacement before
 reporting the old witness unavailable.
 

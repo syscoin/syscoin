@@ -89,12 +89,13 @@ static const unsigned int MAX_CMPCTBLOCKS_INFLIGHT_PER_BLOCK = 3;
 /** Exact witness request, also echoed by CLNOTFOUND when the offer expires. */
 struct ChainLockDataRequest {
     static constexpr uint8_t FULL{0}, COMPACT{1};
-    static constexpr size_t WIRE_SIZE{2 * uint256::size() + sizeof(uint8_t)};
+    static constexpr size_t WIRE_SIZE{2 * uint256::size() + sizeof(uint8_t) + sizeof(uint64_t)};
     uint256 logical_id, witness_id;
     uint8_t encoding{FULL};
+    uint64_t attempt_id{0};
 
-    SERIALIZE_METHODS(ChainLockDataRequest, obj) { READWRITE(obj.logical_id, obj.witness_id, obj.encoding); }
-    [[nodiscard]] bool IsValid() const { return !logical_id.IsNull() && !witness_id.IsNull() && encoding <= COMPACT; }
+    SERIALIZE_METHODS(ChainLockDataRequest, obj) { READWRITE(obj.logical_id, obj.witness_id, obj.encoding, obj.attempt_id); }
+    [[nodiscard]] bool IsValid() const { return !logical_id.IsNull() && !witness_id.IsNull() && encoding <= COMPACT && attempt_id != 0; }
 };
 
 /**
@@ -268,6 +269,8 @@ public:
         // Only the two admitted downloads may retain retired roster entries.
         std::shared_ptr<const llmq::pq::ChainLockRelaySnapshot> relay_snapshot{};
         std::optional<llmq::pq::ChainLockAnnouncement> offer{};
+        uint64_t attempt_id{0};
+        std::chrono::microseconds requested_at{0};
 
         friend bool operator==(const InFlight&, const InFlight&) = default;
     };
@@ -277,6 +280,7 @@ public:
         uint256 witness_id;
         bool compact;
         std::chrono::microseconds expiry{0};
+        uint64_t attempt_id;
     };
 
     [[nodiscard]] bool Announce(
@@ -292,7 +296,7 @@ public:
     [[nodiscard]] bool IsRequested(NodeId peer, const uint256& logical_id) const;
     [[nodiscard]] std::optional<uint256> RequestedBy(NodeId peer) const;
     [[nodiscard]] std::optional<InFlight> GetRequest(NodeId peer) const;
-    [[nodiscard]] bool PinRelaySnapshot(NodeId peer, const uint256& logical_id,
+    [[nodiscard]] std::optional<ChainLockDataRequest> PrepareDataRequest(NodeId peer, const uint256& logical_id,
         std::shared_ptr<const llmq::pq::ChainLockRelaySnapshot> snapshot);
     [[nodiscard]] std::shared_ptr<const llmq::pq::ChainLockRelaySnapshot> RelaySnapshot(
         NodeId peer, const uint256& logical_id) const;
@@ -300,7 +304,7 @@ public:
     [[nodiscard]] bool TakeCancelled(
         NodeId peer, const uint256& logical_id,
         std::chrono::microseconds now, std::optional<bool> compact = std::nullopt,
-        const uint256* witness_id = nullptr);
+        const uint256* witness_id = nullptr, std::optional<uint64_t> attempt_id = std::nullopt);
     [[nodiscard]] bool HasCancelled(
         NodeId peer, std::chrono::microseconds now) const;
     void ClearRequired(const uint256& logical_id);
@@ -308,7 +312,7 @@ public:
     [[nodiscard]] bool ReceivedFailure(
         NodeId peer, const uint256& logical_id,
         std::chrono::microseconds now);
-    [[nodiscard]] bool ReceivedUnavailable(NodeId peer, const uint256& logical_id,
+    [[nodiscard]] bool ReceivedUnavailable(NodeId peer, const ChainLockDataRequest& reply,
                                            std::chrono::microseconds now);
     void UpdateSourceIdentity(NodeId peer,
                               const uint256& authenticated_pro_tx,
@@ -328,6 +332,7 @@ private:
     void RequeueAnnouncement(const uint256& logical_id);
     bool KeepReplacement(const InFlight& request);
     void RememberCancelled(const InFlight& request);
+    bool CanIssueWithCancelled(NodeId peer, bool required, std::chrono::microseconds now) const;
     void Expire(std::chrono::microseconds now,
                 std::vector<InFlight>* expired);
 
@@ -338,6 +343,7 @@ private:
     std::set<uint256> m_attempted;
     std::optional<uint256> m_required_logical_id;
     uint64_t m_sequence{0};
+    uint64_t m_last_attempt_id{0};
 };
 
 /**

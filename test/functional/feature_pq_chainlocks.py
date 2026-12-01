@@ -447,7 +447,7 @@ class ChainLockRelayPeer(P2PInterface):
             (available_byte & signers_byte) == signers_byte
             for available_byte, signers_byte in zip(self.members, message.signer_bitmaps))
         encoding = msg_getcldata.COMPACT if available else msg_getcldata.FULL
-        self.send_message(msg_getcldata(message.logical_id, message.witness_id, encoding))
+        self.send_message(msg_getcldata(message.logical_id, message.witness_id, encoding, self.message_count["clann"]))
 
 
 class PaymentAuditDependencyPeer(P2PInterface):
@@ -829,6 +829,7 @@ class PQChainLocksTest(SyscoinTestFramework):
         peer.send_message(announcement)
         peer.wait_until(lambda: "getcldata" in peer.last_message, timeout=15)
         request = peer.last_message["getcldata"]
+        assert request.attempt_id != 0
         assert_equal((request.logical_id, request.witness_id, request.encoding),
                      (announcement.logical_id, announcement.witness_id, encoding))
         return request
@@ -1761,7 +1762,8 @@ class PQChainLocksTest(SyscoinTestFramework):
         unavailable = self.connect_peer("pq-unavailable-witness", peer=ChainLockRelayPeer())
         unavailable.send_message(msg_getclsig(bundle["logical_hash"]))
         unavailable.wait_until(lambda: "clann" in unavailable.last_message, timeout=60)
-        witness_request = msg_getcldata(bundle["logical_hash"], bundle["witness_hash"] ^ 1, msg_getcldata.COMPACT)
+        witness_request = msg_getcldata(bundle["logical_hash"], bundle["witness_hash"] ^ 1,
+                                        msg_getcldata.COMPACT, attempt_id=0x100000002)
         unavailable.send_and_ping(witness_request)
         unavailable.wait_until(lambda: "clnotfound" in unavailable.last_message, timeout=60)
         assert_equal(unavailable.last_message["clnotfound"].serialize(), witness_request.serialize())
@@ -2709,13 +2711,13 @@ class PQChainLocksTest(SyscoinTestFramework):
         send_chainlock_descriptors(partial, descriptors[:-1])
         certificate = catchup["certificate"]
         request = self.request_chainlock(partial, certificate)
-        partial.send_and_ping(msg_clnotfound(request.logical_id, request.witness_id, request.encoding))
+        partial.send_and_ping(msg_clnotfound(request.logical_id, request.witness_id, request.encoding, request.attempt_id))
         assert partial.is_connected
         assert_equal(node.getbestchainlock()["height"], FIRST_ELIGIBLE_TARGET_HEIGHT)
 
         wrong_format = provider_for("pq-side-compact-request-full-response", 0xc502)
         send_chainlock_descriptors(wrong_format, descriptors[-1:])
-        self.request_chainlock(wrong_format, certificate, encoding=msg_getcldata.COMPACT)
+        prior_request = self.request_chainlock(wrong_format, certificate, encoding=msg_getcldata.COMPACT)
         with node.assert_debug_log(["wrong-chainlock-response-format"]):
             wrong_format.send_message(msg_clsig(certificate))
             wrong_format.wait_for_disconnect(timeout=30)
@@ -2731,7 +2733,12 @@ class PQChainLocksTest(SyscoinTestFramework):
         assert_equal(node.getbestchainlock()["height"], FIRST_ELIGIBLE_TARGET_HEIGHT)
 
         provider = provider_for("pq-current-catchup-side", 0xc500)
-        self.request_chainlock(provider, certificate, encoding=msg_getcldata.COMPACT)
+        current_request = self.request_chainlock(provider, certificate, encoding=msg_getcldata.COMPACT)
+        assert prior_request.attempt_id != current_request.attempt_id
+        # The same certificate and format were requested earlier. A miss for
+        # that attempt must leave the current certificate download open.
+        provider.send_and_ping(msg_clnotfound(prior_request.logical_id, prior_request.witness_id,
+                                              prior_request.encoding, prior_request.attempt_id))
         with node.assert_debug_log(["accepted PQ ChainLock"], timeout=1200):
             # This side-branch switch exercises the actual compact receive path,
             # including canonical verification and finality enforcement.

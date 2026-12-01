@@ -713,7 +713,8 @@ void CheckPinnedRequestLifetime(const ChainLockRelayCache& cache, const ChainLoc
     BOOST_REQUIRE(tracker.Request(first, 100us, 200us));
     auto snapshot{cache.Snapshot()};
     std::weak_ptr<const ChainLockRelaySnapshot> pinned{snapshot};
-    BOOST_REQUIRE(tracker.PinRelaySnapshot(first, offer.logical_id, std::move(snapshot)));
+    const auto first_data{tracker.PrepareDataRequest(first, offer.logical_id, std::move(snapshot))};
+    BOOST_REQUIRE(first_data && first_data->encoding == ChainLockDataRequest::COMPACT);
     BOOST_CHECK(!pinned.expired());
 
     std::vector<ChainLockRequestTracker::InFlight> expired;
@@ -728,13 +729,36 @@ void CheckPinnedRequestLifetime(const ChainLockRelayCache& cache, const ChainLoc
     pinned = snapshot;
     BOOST_REQUIRE(tracker.Announce(next, offer.logical_id, Priority::OUTBOUND, false, {}, 0, &offer));
     BOOST_REQUIRE(tracker.Request(next, 200us, 400us));
-    BOOST_REQUIRE(tracker.PinRelaySnapshot(next, offer.logical_id, std::move(snapshot)));
+    const auto next_data{tracker.PrepareDataRequest(next, offer.logical_id, std::move(snapshot))};
+    BOOST_REQUIRE(next_data && next_data->encoding == ChainLockDataRequest::COMPACT);
     BOOST_REQUIRE(tracker.Announce(next, offer.logical_id, Priority::OUTBOUND, true, {}, 0, &offer));
     BOOST_REQUIRE(tracker.Request(next, 200us, 400us));
     BOOST_CHECK(pinned.expired());
     BOOST_CHECK(!tracker.RelaySnapshot(next, offer.logical_id));
     BOOST_CHECK(tracker.TakeCancelled(next, offer.logical_id, 200us, true, &offer.witness_id));
     BOOST_CHECK(!tracker.TakeCancelled(next, offer.logical_id, 200us, true, &offer.witness_id));
+
+    // At capacity, three expired full requests must not displace the only
+    // compact request for these exact same signer and witness bytes.
+    ChainLockRequestTracker retries;
+    std::vector<ChainLockDataRequest> attempts;
+    for (size_t i{0}; i < ChainLockRequestTracker::MAX_CANCELLED_PER_PEER; ++i) {
+        BOOST_REQUIRE(retries.Announce(first, offer.logical_id, Priority::OUTBOUND, true, {}, 0, &offer));
+        BOOST_REQUIRE(retries.Request(first, 100us + i * 1us, 200us + i * 1us));
+        const auto data{retries.PrepareDataRequest(first, offer.logical_id, i == 0 ? cache.Snapshot() : nullptr)};
+        BOOST_REQUIRE(data);
+        BOOST_CHECK_EQUAL(data->encoding, i == 0 ? ChainLockDataRequest::COMPACT : ChainLockDataRequest::FULL);
+        attempts.push_back(*data);
+        retries.Forget(offer.logical_id);
+    }
+    BOOST_REQUIRE(retries.Announce(first, offer.logical_id, Priority::OUTBOUND, true, {}, 0, &offer));
+    BOOST_REQUIRE(retries.Request(first, 250us, 350us));
+    const auto live{retries.PrepareDataRequest(first, offer.logical_id, cache.Snapshot())};
+    BOOST_REQUIRE(live && live->encoding == ChainLockDataRequest::COMPACT);
+    BOOST_CHECK(retries.ReceivedUnavailable(first, attempts.front(), 260us));
+    BOOST_CHECK(!retries.ReceivedUnavailable(first, attempts.at(1), 261us));
+    BOOST_REQUIRE(retries.GetRequest(first));
+    BOOST_CHECK_EQUAL(retries.GetRequest(first)->attempt_id, live->attempt_id);
 }
 
 void CheckCompactRelay(const FullDimensionFixture& fixture, const VerifiedRosterSetPtr& rosters,
