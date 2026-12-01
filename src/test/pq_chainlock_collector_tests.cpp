@@ -1262,6 +1262,40 @@ BOOST_AUTO_TEST_CASE(partial_download_attempt_fallback_and_cancellation)
     BOOST_REQUIRE(merged.Request(peer, 3min, 4min));
     const auto merged_repair{merged.PrepareDataRequest(peer, id, {}, plan)};
     BOOST_REQUIRE(merged_repair && merged_repair->encoding == ChainLockDataRequest::FULL);
+    BOOST_CHECK(merged.GetRequest(peer)->full_only_repair);
+
+    // The supplier may have sent its last credited body before a different
+    // dependency displaces the repair. An expired repair still expects that
+    // whole FULL response even when we hold enough votes for another partial.
+    for (const bool old_full_arrives_first : {false, true}) {
+        ChainLockRequestTracker displaced;
+        BOOST_REQUIRE(displaced.Announce(peer, id, priority, false, {}, 1, &offer));
+        BOOST_REQUIRE(displaced.Request(peer, 100us, 200us));
+        const auto original{displaced.PrepareDataRequest(peer, id, {}, plan)};
+        BOOST_REQUIRE(original && original->IsPartial());
+        const auto old_repair{displaced.RetryFullAfterPartial(peer, id, original->attempt_id, 110us)};
+        BOOST_REQUIRE(old_repair && old_repair->encoding == ChainLockDataRequest::FULL);
+        BOOST_REQUIRE(displaced.Announce(peer, uint256{220}, priority, true, {}, 1));
+        BOOST_REQUIRE(displaced.Announce(peer, id, priority, true, {}, 1, &offer));
+        BOOST_REQUIRE(displaced.Request(peer, 250us, 350us));
+        const auto reissue{displaced.PrepareDataRequest(peer, id, {}, plan)};
+        BOOST_REQUIRE(reissue && reissue->encoding == ChainLockDataRequest::FULL);
+        BOOST_CHECK_NE(reissue->attempt_id, old_repair->attempt_id);
+        BOOST_CHECK(displaced.GetRequest(peer)->full_only_repair);
+        if (old_full_arrives_first) {
+            // Either whole body satisfies the live request. Its successor's
+            // exact miss is accounted for as the one remaining response.
+            displaced.ReceivedResponse(peer, id);
+            BOOST_CHECK(!displaced.IsRequested(peer, id));
+            BOOST_CHECK(displaced.ReceivedUnavailable(peer, *reissue, 251us));
+        } else {
+            BOOST_CHECK(displaced.ReceivedUnavailable(peer, *old_repair, 251us));
+            BOOST_CHECK_EQUAL(displaced.GetRequest(peer)->attempt_id, reissue->attempt_id);
+            displaced.ReceivedResponse(peer, id);
+        }
+        BOOST_CHECK(!displaced.IsRequested(peer, id));
+        BOOST_CHECK(!displaced.HasCancelled(peer, 252us));
+    }
 
     // Promotion keeps the consumed attempt both for a whole repair and for an
     // original whole download that could now have been encoded as a partial.
@@ -1280,6 +1314,11 @@ BOOST_AUTO_TEST_CASE(partial_download_attempt_fallback_and_cancellation)
         BOOST_CHECK_EQUAL(after->attempt_id, whole->attempt_id);
         BOOST_CHECK(!live.PrepareDataRequest(peer, id, {}, plan));
         BOOST_CHECK(!live.HasCancelled(peer, 111us));
+        BOOST_REQUIRE(live.Announce(peer, uint256{223}, priority, true, {}, 1));
+        BOOST_REQUIRE(live.Announce(peer, id, priority, true, {}, 1, &offer));
+        BOOST_REQUIRE(live.Request(peer, 250us, 350us));
+        const auto again{live.PrepareDataRequest(peer, id, {}, plan)};
+        BOOST_CHECK(again && again->encoding == ChainLockDataRequest::FULL);
     }
 }
 

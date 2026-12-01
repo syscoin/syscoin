@@ -321,6 +321,8 @@ public:
         std::chrono::microseconds requested_at{0};
         // SYSCOIN: Only active partial requests retain a collector's verified shares.
         std::shared_ptr<const llmq::pq::PartialChainLockPlan> partial_plan{};
+        /** A prior partial leaves the supplier one whole FULL repair grant. */
+        bool full_only_repair{false};
         [[nodiscard]] uint8_t Encoding() const;
 
         friend bool operator==(const InFlight&, const InFlight&) = default;
@@ -332,6 +334,7 @@ public:
         uint8_t encoding;
         std::chrono::microseconds expiry{0};
         uint64_t attempt_id;
+        bool full_only_repair{false};
     };
 
     [[nodiscard]] bool Announce(

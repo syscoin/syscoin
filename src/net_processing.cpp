@@ -773,7 +773,8 @@ void ChainLockRequestTracker::RememberCancelled(const InFlight& request)
         Assume(oldest->expiry <= request.requested_at);
         cancelled.erase(oldest);
     }
-    cancelled.push_back({request.logical_id, witness_id, request.Encoding(), request.expiry, request.attempt_id});
+    cancelled.push_back({request.logical_id, witness_id, request.Encoding(), request.expiry,
+                         request.attempt_id, request.partial_plan != nullptr || request.full_only_repair});
 }
 
 bool ChainLockRequestTracker::CanIssueWithCancelled(NodeId peer, bool required, std::chrono::microseconds now) const
@@ -1039,14 +1040,24 @@ std::optional<ChainLockDataRequest> ChainLockRequestTracker::PrepareDataRequest(
         if (++m_last_attempt_id == 0) ++m_last_attempt_id;
         request.attempt_id = m_last_attempt_id;
         const auto cancelled_it{m_cancelled.find(peer)};
+        std::array<size_t, 2> retired_whole{};
+        const auto exact_whole = [&](const Cancelled& entry) {
+            return entry.attempt_id != 0 && entry.logical_id == logical_id && entry.witness_id == request.offer->witness_id &&
+                   entry.encoding <= ChainLockDataRequest::COMPACT;
+        };
         if (cancelled_it != m_cancelled.end()) {
             for (const auto& old : cancelled_it->second) {
                 if (old.logical_id != logical_id || old.witness_id != request.offer->witness_id) continue;
-                // A retired whole response may satisfy this request. After a
-                // retired partial the sender's only repair grant is whole FULL.
-                partial_plan.reset();
-                if (old.encoding != ChainLockDataRequest::COMPACT) snapshot.reset();
+                if (old.full_only_repair) request.full_only_repair = true;
+                if (old.attempt_id != 0 && old.encoding <= ChainLockDataRequest::COMPACT) ++retired_whole[old.encoding];
             }
+        }
+        // A recorded whole response may still arrive in FIFO order after its
+        // deadline. Prefer a decodable compact retry when both formats were
+        // requested. The supplier of a partial authorizes only a full repair.
+        if (request.full_only_repair || retired_whole[ChainLockDataRequest::FULL] || retired_whole[ChainLockDataRequest::COMPACT]) {
+            partial_plan.reset();
+            if (request.full_only_repair || !retired_whole[ChainLockDataRequest::COMPACT]) snapshot.reset();
         }
         // A required dependency can also be requested on an independent lane.
         // One whole witness remains independent of the first lane's local votes.
@@ -1061,19 +1072,18 @@ std::optional<ChainLockDataRequest> ChainLockRequestTracker::PrepareDataRequest(
             request.relay_snapshot = std::move(snapshot);
         }
         const uint8_t encoding{request.Encoding()};
-        // One of two identical positive replies can satisfy the live request.
-        // Keep its duplicate allowance through the later request's deadline.
+        // Whole replies have no attempt ID. Keep the outstanding allowance for
+        // each retained exact encoding through the new request's deadline.
         if (cancelled_it != m_cancelled.end()) {
             auto& cancelled{cancelled_it->second};
-            const auto matches = [&](const Cancelled& entry) {
-                return !request.partial_plan && entry.logical_id == logical_id &&
-                       entry.witness_id == request.offer->witness_id && entry.encoding == encoding;
-            };
             if (cancelled.size() == MAX_CANCELLED_PER_PEER) {
-                // Admission reserved one slot. Prefer retiring dormant metadata
-                // for a different witness or format to keep exact retries matchable.
+                // Reserve one slot before extending deadlines. Preserve live
+                // records and a token for each exact encoding whenever possible.
                 const auto priority = [&](const Cancelled& entry) {
-                    return std::tuple{entry.expiry > request.requested_at, matches(entry), entry.expiry};
+                    const bool whole{exact_whole(entry)};
+                    return std::tuple{entry.expiry > request.requested_at, whole,
+                                      whole && retired_whole[entry.encoding] == 1,
+                                      whole && entry.encoding == encoding, entry.expiry};
                 };
                 const auto victim{std::min_element(cancelled.begin(), cancelled.end(),
                     [&](const Cancelled& a, const Cancelled& b) { return priority(a) < priority(b); })};
@@ -1081,7 +1091,7 @@ std::optional<ChainLockDataRequest> ChainLockRequestTracker::PrepareDataRequest(
                 cancelled.erase(victim);
             }
             for (auto& entry : cancelled) {
-                if (matches(entry)) entry.expiry = std::max(entry.expiry, request.expiry);
+                if (exact_whole(entry)) entry.expiry = std::max(entry.expiry, request.expiry);
             }
         }
         ChainLockDataRequest data{logical_id, request.offer->witness_id, encoding, request.attempt_id};
@@ -1102,6 +1112,7 @@ std::optional<ChainLockDataRequest> ChainLockRequestTracker::RetryFullAfterParti
         const auto transfer_time{request.expiry - request.requested_at};
         request.requested_at = now;
         request.expiry = now + transfer_time;
+        request.full_only_repair = true;
         request.attempt_id = 0;
         request.partial_plan.reset();
         request.relay_snapshot.reset();
@@ -1161,14 +1172,14 @@ bool ChainLockRequestTracker::ConsumeCancelled(
             // Attempt-addressed partial replies and negative replies can consume
             // their own metadata after expiry. Untagged payloads need a live allowance.
             return (entry.expiry > now || attempt_id.has_value()) &&
-                   (!partial || entry.attempt_id != 0) &&
+                   (entry.witness_id.IsNull() || entry.attempt_id != 0) &&
                    entry.logical_id == logical_id && (entry.encoding >= ChainLockDataRequest::PARTIAL_FULL) == partial &&
                    (!encoding || entry.encoding == *encoding) &&
                    (!witness_id || entry.witness_id == *witness_id) &&
                    (!attempt_id || entry.attempt_id == *attempt_id);
         })};
     const bool found{match != cancelled.end()};
-    if (found && partial) {
+    if (found && match->full_only_repair) {
         // No late reply is outstanding. Retain only the full-repair hint, so
         // draining a retired reply before reissue never reuses a partial grant.
         match->attempt_id = 0;
@@ -1208,7 +1219,7 @@ void ChainLockRequestTracker::ReceivedResponse(
     if (const auto it{m_cancelled.find(peer)}; it != m_cancelled.end() && request->offer && !request->partial_plan) {
         auto& cancelled{it->second};
         const auto first{std::find_if(cancelled.begin(), cancelled.end(), [&](const Cancelled& entry) {
-            return entry.logical_id == logical_id && entry.witness_id == request->offer->witness_id &&
+            return entry.attempt_id != 0 && entry.logical_id == logical_id && entry.witness_id == request->offer->witness_id &&
                    entry.encoding == request->Encoding();
         })};
         if (first != cancelled.end()) {

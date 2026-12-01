@@ -723,8 +723,7 @@ void CheckPinnedRequestLifetime(const ChainLockRelayCache& cache, const ChainLoc
     BOOST_CHECK(!expired.front().relay_snapshot);
     BOOST_CHECK(pinned.expired());
 
-    // Required-receipt promotion replaces a speculative download and retains
-    // only the late-reply token for the exact retired witness and format.
+    // Promotion keeps the exact download, its request ID and its pinned decoder.
     snapshot = cache.Snapshot();
     pinned = snapshot;
     BOOST_REQUIRE(tracker.Announce(next, offer.logical_id, Priority::OUTBOUND, false, {}, 0, &offer));
@@ -732,11 +731,47 @@ void CheckPinnedRequestLifetime(const ChainLockRelayCache& cache, const ChainLoc
     const auto next_data{tracker.PrepareDataRequest(next, offer.logical_id, std::move(snapshot))};
     BOOST_REQUIRE(next_data && next_data->encoding == ChainLockDataRequest::COMPACT);
     BOOST_REQUIRE(tracker.Announce(next, offer.logical_id, Priority::OUTBOUND, true, {}, 0, &offer));
-    BOOST_REQUIRE(tracker.Request(next, 200us, 400us));
+    BOOST_CHECK(!tracker.Request(next, 201us, 401us));
+    {
+        const auto active{tracker.GetRequest(next)};
+        BOOST_REQUIRE(active && active->required);
+        BOOST_CHECK_EQUAL(active->attempt_id, next_data->attempt_id);
+        BOOST_CHECK(active->expiry == 400us);
+        BOOST_REQUIRE(!pinned.expired());
+        BOOST_CHECK(active->relay_snapshot == pinned.lock());
+    }
+    BOOST_CHECK(!tracker.HasCancelled(next, 201us));
+
+    // A different dependency releases the decoder but permits exactly one late compact reply.
+    const uint256 displaced_by{23};
+    BOOST_REQUIRE(tracker.Announce(next, displaced_by, Priority::OUTBOUND, true));
+    BOOST_REQUIRE(tracker.Request(next, 202us, 402us));
     BOOST_CHECK(pinned.expired());
     BOOST_CHECK(!tracker.RelaySnapshot(next, offer.logical_id));
-    BOOST_CHECK(tracker.TakeCancelled(next, offer.logical_id, 200us, true, &offer.witness_id));
-    BOOST_CHECK(!tracker.TakeCancelled(next, offer.logical_id, 200us, true, &offer.witness_id));
+    BOOST_CHECK(tracker.TakeCancelled(next, offer.logical_id, 203us, true, &offer.witness_id));
+    BOOST_CHECK(!tracker.TakeCancelled(next, offer.logical_id, 203us, true, &offer.witness_id));
+
+    // Preserve a sole expired FULL response even though a warm decoder is now available.
+    // Conversely, a cold retry of a compact download must tolerate the old compact body.
+    for (const bool initially_compact : {false, true}) {
+        ChainLockRequestTracker single;
+        BOOST_REQUIRE(single.Announce(first, offer.logical_id, Priority::OUTBOUND, true, {}, 0, &offer));
+        BOOST_REQUIRE(single.Request(first, 100us, 200us));
+        const auto old{single.PrepareDataRequest(first, offer.logical_id, initially_compact ? cache.Snapshot() : nullptr)};
+        BOOST_REQUIRE(old && old->IsCompact() == initially_compact);
+        single.Forget(offer.logical_id);
+        BOOST_REQUIRE(single.Announce(first, offer.logical_id, Priority::OUTBOUND, true, {}, 0, &offer));
+        BOOST_REQUIRE(single.Request(first, 250us, 350us));
+        const auto reissue{single.PrepareDataRequest(first, offer.logical_id, initially_compact ? nullptr : cache.Snapshot())};
+        BOOST_REQUIRE(reissue && reissue->encoding == ChainLockDataRequest::FULL);
+        if (initially_compact) {
+            BOOST_CHECK(single.TakeCancelled(first, offer.logical_id, 260us, true, &offer.witness_id));
+            BOOST_CHECK(!single.TakeCancelled(first, offer.logical_id, 261us, true, &offer.witness_id));
+            BOOST_CHECK_EQUAL(single.GetRequest(first)->attempt_id, reissue->attempt_id);
+        }
+        single.ReceivedResponse(first, offer.logical_id);
+        BOOST_CHECK(!single.GetRequest(first));
+    }
 
     // At capacity, three expired full requests must not displace the only
     // compact request for these exact same signer and witness bytes.
@@ -755,6 +790,9 @@ void CheckPinnedRequestLifetime(const ChainLockRelayCache& cache, const ChainLoc
     BOOST_REQUIRE(retries.Request(first, 250us, 350us));
     const auto live{retries.PrepareDataRequest(first, offer.logical_id, cache.Snapshot())};
     BOOST_REQUIRE(live && live->encoding == ChainLockDataRequest::COMPACT);
+    // A retained full reply may beat the new compact reply on the same stream.
+    BOOST_CHECK(retries.TakeCancelled(first, offer.logical_id, 259us, false, &offer.witness_id));
+    BOOST_CHECK_EQUAL(retries.GetRequest(first)->attempt_id, live->attempt_id);
     BOOST_CHECK(retries.ReceivedUnavailable(first, attempts.front(), 260us));
     BOOST_CHECK(!retries.ReceivedUnavailable(first, attempts.at(1), 261us));
     BOOST_REQUIRE(retries.GetRequest(first));
