@@ -550,6 +550,23 @@ AX_CHECK_COMPILE_FLAG([-msse4.1], [SSE41_CXXFLAGS="-msse4.1"], [], [$CXXFLAG_WER
 AX_CHECK_COMPILE_FLAG([-mavx -mavx2], [AVX2_CXXFLAGS="-mavx -mavx2"], [], [$CXXFLAG_WERROR])
 AX_CHECK_COMPILE_FLAG([-msse4 -msha], [X86_SHANI_CXXFLAGS="-msse4 -msha"], [], [$CXXFLAG_WERROR])
 
+dnl The verifier uses target attributes so only its gated entry points may
+dnl contain AVX instructions. Require the CPU/OS feature query to link too.
+AC_MSG_CHECKING([for x86-64 runtime-dispatched WOTS verification])
+AC_LINK_IFELSE([AC_LANG_PROGRAM([[
+    #if !defined(__x86_64__)
+    #error "WOTS vector backend needs little-endian x86-64"
+    #endif
+    using v4 = unsigned long long __attribute__((vector_size(32)));
+    using v8 = unsigned long long __attribute__((vector_size(64)));
+    __attribute__((target("avx2"))) void advance(v4* x) { *x ^= *x >> 3; }
+    __attribute__((target("avx512f"))) void advance(v8* x) { *x ^= *x >> 3; }
+  ]], [[
+    return __builtin_cpu_supports("avx2") || __builtin_cpu_supports("avx512f");
+  ]])],
+  [AC_MSG_RESULT([yes]); AC_DEFINE([HAVE_WOTS_X86_SIMD], [1], [Enable x86-64 runtime-dispatched WOTS verification])],
+  [AC_MSG_RESULT([no])])
+
 enable_clmul=
 AX_CHECK_COMPILE_FLAG([-mpclmul], [enable_clmul=yes], [], [$CXXFLAG_WERROR], [AC_LANG_PROGRAM([
   #include <stdint.h>

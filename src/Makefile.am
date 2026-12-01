@@ -821,7 +821,10 @@ crypto_libsyscoin_crypto_base_la_SOURCES = \
   crypto/slhdsa/vendor/slh_var.h \
   crypto/slhdsa/vendor/slh_wots_internal.h \
   crypto/scheduled_wots/scheduled_wots.cpp \
-  crypto/scheduled_wots/scheduled_wots.h
+  crypto/scheduled_wots/scheduled_wots.h \
+  crypto/scheduled_wots/wots_simd.cpp \
+  crypto/scheduled_wots/wots_simd.h \
+  crypto/scheduled_wots/wots_simd_impl.inc
 
 if USE_ASM
 crypto_libsyscoin_crypto_base_la_SOURCES += crypto/sha256_sse4.cpp

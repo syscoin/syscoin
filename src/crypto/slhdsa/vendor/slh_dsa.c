@@ -4,7 +4,8 @@
  *
  * Modified by the Syscoin project: cleanse transient key-derived buffers,
  * perform byte-size arithmetic in size_t, and expose narrow private adapters
- * for the separately specified scheduled-WOTS child profile.
+ * for the separately specified scheduled-WOTS child profile. Its verification
+ * adapter can supply parallel chain endpoints to the common compression step.
  */
 
 /* === FIPS 205 Stateless Hash-Based Digital Signature Standard */
@@ -147,6 +148,14 @@ static size_t wots_sign(slh_var_t *var, uint8_t *sig, const uint8_t *m)
 /* === Compute a WOTS+ public key from a message and its signature. */
 /* Algorithm 8: wots_PKFromSig(sig, M, PK.seed, ADRS) */
 
+/* SYSCOIN: Shared endpoint compression for scalar and parallel recovery. */
+static void wots_compress_endpoints(slh_var_t *var, uint8_t *pk,
+                                    const uint8_t *endpoints, size_t size)
+{
+  adrs_set_type_and_clear_not_kp(var, ADRS_WOTS_PK);
+  var->prm->h_t(var, pk, endpoints, size);
+}
+
 static void wots_pk_from_sig(slh_var_t *var, uint8_t *pk, const uint8_t *sig,
                              const uint8_t *m)
 {
@@ -169,8 +178,7 @@ static void wots_pk_from_sig(slh_var_t *var, uint8_t *pk, const uint8_t *sig,
     tmp_sz += n;
   }
 
-  adrs_set_type_and_clear_not_kp(var, ADRS_WOTS_PK);
-  prm->h_t(var, pk, tmp, tmp_sz);
+  wots_compress_endpoints(var, pk, tmp, tmp_sz);
   syscoin_slhdsa_secure_zero(tmp, sizeof(tmp));
   syscoin_slhdsa_secure_zero(vm, sizeof(vm));
 }
@@ -777,7 +785,8 @@ int syscoin_slhdsa_vendor_wots_128s_pk_from_sig(
   uint8_t out[SYSCOIN_SLH_WOTS_N],
   const uint8_t signature[SYSCOIN_SLH_WOTS_SIGNATURE_SIZE],
   const uint8_t digest[SYSCOIN_SLH_WOTS_N],
-  const uint8_t pk_seed[SYSCOIN_SLH_WOTS_N], uint32_t keypair)
+  const uint8_t pk_seed[SYSCOIN_SLH_WOTS_N], uint32_t keypair,
+  syscoin_wots_complete_chains complete_chains)
 {
   slh_var_t var;
 
@@ -798,7 +807,19 @@ int syscoin_slhdsa_vendor_wots_128s_pk_from_sig(
   adrs_set_tree_address(&var, 0);
   adrs_set_type_and_clear_not_kp(&var, ADRS_WOTS_HASH);
   adrs_set_key_pair_address(&var, keypair);
-  wots_pk_from_sig(&var, out, signature, digest);
+  if (complete_chains != NULL)
+  {
+    uint32_t digits[SYSCOIN_SLH_WOTS_LEN];
+    uint8_t endpoints[SYSCOIN_SLH_WOTS_SIGNATURE_SIZE];
+
+    wots_csum(digits, digest, var.prm);
+    complete_chains(endpoints, signature, digits, pk_seed, keypair);
+    wots_compress_endpoints(&var, out, endpoints, sizeof(endpoints));
+  }
+  else
+  {
+    wots_pk_from_sig(&var, out, signature, digest);
+  }
   syscoin_slhdsa_secure_zero(&var, sizeof(var));
   return 1;
 }

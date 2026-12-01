@@ -36,11 +36,20 @@ int syscoin_slhdsa_vendor_wots_128s_sign(
   const uint8_t sk_seed[SYSCOIN_SLH_WOTS_N],
   const uint8_t pk_seed[SYSCOIN_SLH_WOTS_N], uint32_t keypair);
 
+/* Recover endpoints for the fixed scheduled profile's public WOTS_HASH address.
+ * All 35 base-16 digits, including the checksum, come from the scalar adapter. */
+typedef void (*syscoin_wots_complete_chains)(
+  uint8_t endpoints[SYSCOIN_SLH_WOTS_SIGNATURE_SIZE],
+  const uint8_t signature[SYSCOIN_SLH_WOTS_SIGNATURE_SIZE],
+  const uint32_t digits[SYSCOIN_SLH_WOTS_LEN],
+  const uint8_t pk_seed[SYSCOIN_SLH_WOTS_N], uint32_t keypair);
+
 int syscoin_slhdsa_vendor_wots_128s_pk_from_sig(
   uint8_t out[SYSCOIN_SLH_WOTS_N],
   const uint8_t signature[SYSCOIN_SLH_WOTS_SIGNATURE_SIZE],
   const uint8_t digest[SYSCOIN_SLH_WOTS_N],
-  const uint8_t pk_seed[SYSCOIN_SLH_WOTS_N], uint32_t keypair);
+  const uint8_t pk_seed[SYSCOIN_SLH_WOTS_N], uint32_t keypair,
+  syscoin_wots_complete_chains complete_chains);
 
 int syscoin_slhdsa_vendor_wots_128s_tree_hash(
   uint8_t out[SYSCOIN_SLH_WOTS_N],

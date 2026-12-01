@@ -3,6 +3,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <crypto/scheduled_wots/scheduled_wots.h>
+#include <crypto/scheduled_wots/wots_simd.h>
 
 #include <crypto/slhdsa/secure.h>
 #include <crypto/slhdsa/vendor/sha3_api.h>
@@ -420,7 +421,7 @@ bool Verify(std::span<const std::uint8_t> public_key,
                          leaf_byte, message, digest);
     if (syscoin_slhdsa_vendor_wots_128s_pk_from_sig(
             node.data(), signature.data() + WOTS_OFFSET, digest.data(),
-            public_key.data(), leaf) != 1) {
+            public_key.data(), leaf, GetChainFunction(ChainBackend::Auto)) != 1) {
         return false;
     }
 

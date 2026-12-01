@@ -3,6 +3,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <crypto/scheduled_wots/scheduled_wots.h>
+#include <crypto/scheduled_wots/wots_simd.h>
 #include <crypto/sha256.h>
 #include <crypto/slhdsa/selftest.h>
 #include <support/cleanse.h>
@@ -18,6 +19,7 @@
 #include <cstdint>
 #include <fstream>
 #include <limits>
+#include <random>
 #include <span>
 #include <stdexcept>
 #include <string_view>
@@ -64,6 +66,38 @@ BOOST_AUTO_TEST_SUITE(pq_crypto_tests)
 BOOST_AUTO_TEST_CASE(slhdsa_shake_128s_kat)
 {
     BOOST_CHECK(slhdsa::RunSelfTest());
+}
+
+BOOST_AUTO_TEST_CASE(scheduled_wots_recovery_backends)
+{
+    using namespace scheduled_wots;
+    const auto avx2{GetChainFunction(ChainBackend::AVX2)};
+    const auto avx512{GetChainFunction(ChainBackend::AVX512)};
+    BOOST_CHECK(GetChainFunction(ChainBackend::Auto) == (avx512 ? avx512 : avx2));
+
+    // Compare recovered public keys on arbitrary signature bytes. This covers
+    // outputs even when high-level verification would reject both signatures.
+    std::mt19937 rng{0xbe4fc031};
+    for (unsigned int sample = 0; sample < 64; ++sample) {
+        std::array<uint8_t, WOTS_SIGNATURE_SIZE + 1> sig;
+        TreeNode digest, seed, reference;
+        const auto next_byte = [&] { return static_cast<uint8_t>(rng()); };
+        std::generate(sig.begin(), sig.end(), next_byte);
+        std::generate(seed.begin(), seed.end(), next_byte);
+        std::generate(digest.begin(), digest.end(), next_byte);
+        if (sample < 16) digest.fill(static_cast<uint8_t>(sample * 0x11));
+        uint32_t leaf = static_cast<uint32_t>(rng() % TREE_LEAF_COUNT);
+        if (sample < 2) leaf = sample * (TREE_LEAF_COUNT - 1);
+        BOOST_REQUIRE(syscoin_slhdsa_vendor_wots_128s_pk_from_sig(
+            reference.data(), sig.data() + 1, digest.data(), seed.data(), leaf, nullptr));
+        for (auto backend : {avx2, avx512}) {
+            if (!backend) continue;
+            TreeNode recovered;
+            BOOST_REQUIRE(syscoin_slhdsa_vendor_wots_128s_pk_from_sig(
+                recovered.data(), sig.data() + 1, digest.data(), seed.data(), leaf, backend));
+            BOOST_CHECK(recovered == reference);
+        }
+    }
 }
 
 BOOST_AUTO_TEST_CASE(scheduled_wots_shake_kat_and_all_leaves)
