@@ -47,6 +47,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <future>
 #include <memory>
@@ -78,6 +79,73 @@ bool IsActualTransactionInv(const CInv& inv) noexcept
 bool SupportsPQChainLocks(int common_version) noexcept
 {
     return common_version >= PQ_MNAUTH_PROTO_VERSION;
+}
+
+bool ChainLockDescriptorRequest::IsValid() const
+{
+    unsigned count{0};
+    for (const uint8_t byte : members) count += std::popcount(byte);
+    return !roster_id.IsNull() && count > 0 && count <= MAX_MEMBERS;
+}
+
+std::optional<ChainLockDescriptorRequest> ChainLockDescriptorDownloads::Assign(
+    NodeId peer, const llmq::pq::ChainLockRelayAvailability& local,
+    const llmq::pq::ChainLockRelayAvailability& remote, std::chrono::microseconds now, size_t& cursor)
+{
+    LOCK(m_mutex);
+    std::erase_if(m_batches, [&](const auto& entry) { return now >= entry.second.deadline; });
+    if (m_batches.size() >= MAX_SOURCES || m_batches.contains(peer)) return std::nullopt;
+    // A timed-out batch or exhausted upload credit must not starve this
+    // supplier's remaining members and rosters. Visit each position once.
+    constexpr size_t positions{llmq::pq::ACTIVE_QUORUMS * llmq::pq::QUORUM_SIZE};
+    for (size_t scanned{0}; scanned < positions;) {
+        const size_t position{(cursor + scanned) % positions};
+        const size_t slot{position / llmq::pq::QUORUM_SIZE};
+        const size_t first{position % llmq::pq::QUORUM_SIZE};
+        const size_t length{std::min(llmq::pq::QUORUM_SIZE - first, positions - scanned)};
+        scanned += length;
+        const auto& roster{local.roster_ids[slot]};
+        if (roster.IsNull()) continue;
+        const auto remote_slot{std::find(remote.roster_ids.begin(), remote.roster_ids.end(), roster)};
+        if (remote_slot == remote.roster_ids.end()) continue;
+        auto available{remote.members[remote_slot - remote.roster_ids.begin()]};
+        for (std::size_t i{0}; i < available.size(); ++i) available[i] &= ~local.members[slot][i];
+        for (const auto& entry : m_batches) {
+            const auto& requested{entry.second.request};
+            if (requested.roster_id != roster) continue;
+            for (std::size_t i{0}; i < available.size(); ++i) available[i] &= ~requested.members[i];
+        }
+        if (available == llmq::pq::QuorumBitmap{}) continue;
+        ChainLockDescriptorRequest request{roster, {}};
+        unsigned count{0};
+        size_t next{first};
+        for (; next < first + length && count < request.MAX_MEMBERS; ++next) {
+            if (!llmq::pq::IsQuorumMemberSet(available, next)) continue;
+            llmq::pq::SetQuorumMember(request.members, next);
+            ++count;
+        }
+        if (count == 0) continue;
+        cursor = (slot * llmq::pq::QUORUM_SIZE + next) % positions;
+        m_batches.emplace(peer, Batch{request, now + TIMEOUT});
+        return request;
+    }
+    return std::nullopt;
+}
+
+ChainLockDescriptorDownloads::Response ChainLockDescriptorDownloads::Received(
+    NodeId peer, const uint256& roster, uint16_t member, std::chrono::microseconds now)
+{
+    LOCK(m_mutex);
+    const auto it{m_batches.find(peer)};
+    if (it == m_batches.end() || now >= it->second.deadline ||
+        it->second.request.roster_id != roster || !llmq::pq::IsQuorumMemberSet(it->second.request.members, member)) {
+        return Response::UNREQUESTED;
+    }
+    auto& remaining{it->second.request.members};
+    llmq::pq::ClearQuorumMember(remaining, member);
+    if (remaining != llmq::pq::QuorumBitmap{}) return Response::PARTIAL;
+    m_batches.erase(it);
+    return Response::COMPLETE;
 }
 
 bool ShouldClassifyRemoteMasternodeIdentity(
@@ -2966,6 +3034,7 @@ private:
     // request tracker or mint unbounded uploads across reconnects.
     ChainLockRequestTracker m_clsig_requests GUARDED_BY(::cs_main);
     ChainLockRequestTracker m_payment_audit_requests GUARDED_BY(::cs_main);
+    ChainLockDescriptorDownloads m_cldesc_downloads;
     GovernanceRequestTracker m_governance_requests GUARDED_BY(::cs_main);
     ChainLockUploadRateLimiter m_clsig_upload_rate
         GUARDED_BY(NetEventsInterface::g_msgproc_mutex);
@@ -4573,6 +4642,7 @@ void PeerManagerImpl::FinalizeNode(const CNode& node)
     NodeId nodeid = node.GetId();
     // SYSCOIN: Cancel queued PQ MNAUTH work before peer state is erased.
     m_mnauth_async.CancelPeer(nodeid);
+    m_cldesc_downloads.Release(nodeid);
     int misbehavior{0};
     {
     LOCK(cs_main);
@@ -8567,7 +8637,8 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
     // SYSCOIN: begin targeted PQ certificate handlers.
     if (msg_type == NetMsgType::CLANN || msg_type == NetMsgType::GETCLDATA ||
         msg_type == NetMsgType::CLNOTFOUND || msg_type == NetMsgType::CLCACHE ||
-        msg_type == NetMsgType::CLDESC || msg_type == NetMsgType::CMPCLSIG || msg_type == NetMsgType::CLSIG) {
+        msg_type == NetMsgType::GETCLDESC || msg_type == NetMsgType::CLDESC ||
+        msg_type == NetMsgType::CMPCLSIG || msg_type == NetMsgType::CLSIG) {
         if (!SupportsPQChainLocks(pfrom.GetCommonVersion()) ||
             !m_chainman.IsPQParticipationAllowed() || !llmq::chainLocksHandler) return;
         if (msg_type == NetMsgType::CLANN) {
@@ -8605,6 +8676,25 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
         } else if (CanExchangeChainLockDescriptors(pfrom)) {
             if (msg_type == NetMsgType::CLDESC) {
                 ProcessChainLockDescriptor(*peer, vRecv);
+            } else if (msg_type == NetMsgType::GETCLDESC) {
+                ChainLockDescriptorRequest request;
+                if (vRecv.size() != request.WIRE_SIZE) {
+                    Misbehaving(*peer, 100, "bad-getcldesc-size");
+                    return;
+                }
+                vRecv >> request;
+                if (!request.IsValid()) {
+                    Misbehaving(*peer, 100, "bad-getcldesc-members");
+                    return;
+                }
+                auto& relay{peer->m_chainlock_relay};
+                const auto now{GetTime<std::chrono::microseconds>()};
+                if ((!relay.upload || now >= relay.upload_deadline) &&
+                    std::find(relay.advertised.roster_ids.begin(), relay.advertised.roster_ids.end(),
+                              request.roster_id) != relay.advertised.roster_ids.end()) {
+                    relay.upload = request;
+                    relay.upload_deadline = now + ChainLockDescriptorDownloads::TIMEOUT;
+                }
             } else {
                 constexpr std::size_t size{llmq::pq::ACTIVE_QUORUMS * (uint256::size() + llmq::pq::BITMAP_SIZE)};
                 if (vRecv.size() != size) {
@@ -8613,7 +8703,7 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
                 }
                 auto& relay{peer->m_chainlock_relay};
                 vRecv >> relay.remote;
-                relay.remote_report_time = GetTime<std::chrono::microseconds>();
+                pfrom.SetChainLockRelayAvailability(relay.remote);
             }
         }
         return;
@@ -9637,20 +9727,38 @@ void PeerManagerImpl::MaybeSendChainLockDescriptors(
     relay.next_send = now + 1s;
     if (!CanExchangeChainLockDescriptors(node)) return;
 
-    const auto local{llmq::chainLocksHandler->GetRelayRosterAvailability()};
+    const auto local{llmq::chainLocksHandler->GetRelayRosterAvailability(!node.GetVerifiedProRegTxHash().IsNull())};
     if (local.roster_ids[0].IsNull()) return;
     const CNetMsgMaker maker{node.GetCommonVersion()};
     if (now >= relay.renew_subscription || local.roster_ids != relay.advertised.roster_ids ||
         (now >= relay.next_advertisement && local.members != relay.advertised.members)) {
-        // This subscribes to a locally verified roster. It conveys no
-        // permission to upload a certificate or create a new cache entry.
+        // Advertise authenticated holdings. Only GETCLDESC requests bodies.
         m_connman.PushMessage(&node, maker.Make(NetMsgType::CLCACHE, local));
         relay.advertised = local;
         relay.next_advertisement = now + 10s;
         relay.renew_subscription = now + 1min;
     }
-    if (relay.remote.roster_ids[0].IsNull() ||
-        (m_connman.OutboundTargetReached(false) && !node.HasPermission(NetPermissionFlags::Download))) return;
+    if (now >= relay.next_download && !relay.remote.roster_ids[0].IsNull()) {
+        const auto request{m_cldesc_downloads.Assign(peer.m_id, local, relay.remote, now, relay.download_cursor)};
+        if (request) {
+            // Finishing the batch clears this delay. A silent supplier loses
+            // its lease after TIMEOUT; alternate suppliers can take over then.
+            relay.next_download = now + ChainLockDescriptorDownloads::TIMEOUT + ChainLockDescriptorDownloads::RETRY_DELAY;
+            m_connman.PushMessage(&node, maker.Make(NetMsgType::GETCLDESC, *request));
+        }
+    }
+    if (!relay.upload) return;
+    if (now >= relay.upload_deadline ||
+        (m_connman.OutboundTargetReached(false) && !node.HasPermission(NetPermissionFlags::Download))) {
+        relay.upload.reset();
+        return;
+    }
+    const auto it{std::find(local.roster_ids.begin(), local.roster_ids.end(), relay.upload->roster_id)};
+    if (it == local.roster_ids.end()) {
+        relay.upload.reset();
+        return;
+    }
+    const auto slot{it - local.roster_ids.begin()};
 
     if (relay.sent.roster_ids != local.roster_ids) {
         // Slots can move when the oldest roster retires. Carry sent bits with
@@ -9675,39 +9783,28 @@ void PeerManagerImpl::MaybeSendChainLockDescriptors(
         m_cldesc_upload_window = now + 1s;
         m_cldesc_upload_count = 0;
     }
-    // A complete cold roster is several MB. Spread bootstrapping over time,
-    // and share the process budget across all connections, including reconnects.
-    unsigned sent{0};
-    for (std::size_t slot{0}; slot < local.roster_ids.size(); ++slot) {
-        const auto& roster_id{local.roster_ids[slot]};
-        const auto it{std::find(relay.remote.roster_ids.begin(), relay.remote.roster_ids.end(), roster_id)};
-        if (it == relay.remote.roster_ids.end()) continue;
-        const auto& remote{relay.remote.members[it - relay.remote.roster_ids.begin()]};
-        auto& deadlines{relay.retry_after[slot]};
-        for (uint16_t member{0}; member < llmq::pq::QUORUM_SIZE; ++member) {
-            if (sent >= 16 || m_cldesc_upload_count >= 256 || node.fPauseSend) return;
-            if (!llmq::pq::IsQuorumMemberSet(local.members[slot], member) ||
-                llmq::pq::IsQuorumMemberSet(remote, member)) continue;
-            const bool retry{llmq::pq::IsQuorumMemberSet(relay.sent.members[slot], member)};
-            // Repair one lost cache entry after a fresh report still shows it
-            // missing. A peer that repeatedly advertises zero can obtain at
-            // most two copies per member during this local roster's lifetime.
-            if (retry && (relay.remote_report_time < (*deadlines)[member] ||
-                          llmq::pq::IsQuorumMemberSet(relay.retried[slot], member))) continue;
-            const auto descriptor{llmq::chainLocksHandler->GetRelayDescriptor(roster_id, member)};
-            if (!descriptor) continue;
+    auto& requested{*relay.upload};
+    auto& deadlines{relay.retry_after[slot]};
+    for (uint16_t member{0}; member < llmq::pq::QUORUM_SIZE; ++member) {
+        if (!llmq::pq::IsQuorumMemberSet(requested.members, member)) continue;
+        if (m_cldesc_upload_count >= 256 || node.fPauseSend) return;
+        llmq::pq::ClearQuorumMember(requested.members, member);
+        if (!llmq::pq::IsQuorumMemberSet(local.members[slot], member)) continue;
+        const bool retry{llmq::pq::IsQuorumMemberSet(relay.sent.members[slot], member)};
+        if (retry && (now < (*deadlines)[member] || llmq::pq::IsQuorumMemberSet(relay.retried[slot], member))) continue;
+        const auto descriptor{llmq::chainLocksHandler->GetRelayDescriptor(requested.roster_id, member)};
+        if (!descriptor) continue;
+        m_connman.PushMessage(&node, maker.Make(NetMsgType::CLDESC, requested.roster_id, member, *descriptor));
+        if (retry) {
+            llmq::pq::SetQuorumMember(relay.retried[slot], member);
+        } else {
             if (!deadlines) deadlines = std::make_unique<Peer::ChainLockRelayState::MemberRetryDeadlines>();
-            m_connman.PushMessage(&node, maker.Make(NetMsgType::CLDESC, roster_id, member, *descriptor));
-            if (retry) {
-                llmq::pq::SetQuorumMember(relay.retried[slot], member);
-            } else {
-                llmq::pq::SetQuorumMember(relay.sent.members[slot], member);
-                (*deadlines)[member] = now + 2min;
-            }
-            ++m_cldesc_upload_count;
-            ++sent;
+            llmq::pq::SetQuorumMember(relay.sent.members[slot], member);
+            (*deadlines)[member] = now + ChainLockDescriptorDownloads::RETRY_DELAY;
         }
+        ++m_cldesc_upload_count;
     }
+    relay.upload.reset();
 }
 
 void PeerManagerImpl::ProcessChainLockDescriptor(Peer& peer, CDataStream& payload)
@@ -9724,20 +9821,26 @@ void PeerManagerImpl::ProcessChainLockDescriptor(Peer& peer, CDataStream& payloa
         Misbehaving(peer, 100, "bad-cldesc-slot");
         return;
     }
-    const auto& subscribed{peer.m_chainlock_relay.advertised.roster_ids};
-    if (std::find(subscribed.begin(), subscribed.end(), roster_id) == subscribed.end()) return;
-    if (const auto now{GetTime<std::chrono::microseconds>()}; now >= m_cldesc_invalid_window) {
+    const auto now{GetTime<std::chrono::microseconds>()};
+    if (now >= m_cldesc_invalid_window) {
         m_cldesc_invalid_window = now + 1s;
         m_cldesc_invalid_count = 0;
     }
     if (m_cldesc_invalid_count >= 32) return;
+
+    const auto response{m_cldesc_downloads.Received(peer.m_id, roster_id, member, now)};
+    if (response == ChainLockDescriptorDownloads::Response::UNREQUESTED) return;
 
     llmq::pq::ChildRelayDescriptor descriptor;
     payload >> descriptor;
     if (llmq::chainLocksHandler->AcceptRelayDescriptor(roster_id, member, descriptor) ==
         llmq::pq::RelayDescriptorAdmission::INVALID) {
         ++m_cldesc_invalid_count;
+        m_cldesc_downloads.Release(peer.m_id);
+        peer.m_chainlock_relay.next_download = now + ChainLockDescriptorDownloads::RETRY_DELAY;
         Misbehaving(peer, 100, "invalid-chainlock-relay-descriptor");
+    } else if (response == ChainLockDescriptorDownloads::Response::COMPLETE) {
+        peer.m_chainlock_relay.next_download = now;
     }
 }
 

@@ -4195,9 +4195,9 @@ CChainLockSigCPtr CChainLocksHandler::GetBestChainLock() const
         : nullptr;
 }
 
-pq::ChainLockRelayAvailability CChainLocksHandler::GetRelayRosterAvailability() const
+pq::ChainLockRelayAvailability CChainLocksHandler::GetRelayRosterAvailability(bool for_signing_peer) const
 {
-    return m_chainlock_relay_cache.Availability();
+    return m_chainlock_relay_cache.Availability(for_signing_peer);
 }
 
 std::optional<pq::ChildRelayDescriptor> CChainLocksHandler::GetRelayDescriptor(
@@ -15910,6 +15910,7 @@ bool CChainLocksHandler::RefreshCurrentSigningContexts(
         }
         m_collectors = std::move(collectors);
         m_current_signing_contexts = published;
+        m_chainlock_relay_cache.SetPreparedRosters(published->roster_set);
         published_generation = ++m_collector_generation;
         for (auto& shares : m_local_journaled_shares) shares.clear();
         (void)m_share_relay_fallback.Start(
@@ -17709,6 +17710,32 @@ CChainLocksHandler::CollectChainLockShare(
     return outcome;
 }
 
+void CChainLocksHandler::SendRequestedChainLockShare(
+    CNode& peer, const pq::ChainLockShareRef& ref, const CurrentSigningContextsPtr& contexts,
+    std::size_t variant, uint64_t admission_generation)
+{
+    // Check the cheap connection-bound credit before consulting the live chain.
+    if (!peer.HasShareRepair(ref)) return;
+    if (!IsCurrentSigningSource(contexts->source) || !IsPQRelayPlanForActiveIdentity(contexts->relay_plan)) return;
+    LOCK(m_share_lifecycle_mutex);
+    if (!IsShareAdmissionGenerationCurrent(admission_generation)) return;
+    bool allow_fallback;
+    {
+        LOCK(cs_main);
+        if (IsPaymentAuditPresealActive()) return;
+        allow_fallback = !IsBTCCPresealActive();
+    }
+    std::optional<pq::CompactChainLockShare> reply;
+    {
+        LOCK(m_collector_mutex);
+        if (m_current_signing_contexts != contexts || !m_collectors[variant]) return;
+        reply = m_collectors[variant]->GetVerifiedShare(ref);
+    }
+    if (reply && peer.TakeShareRepair(ref, allow_fallback)) {
+        m_connman.PushMessage(&peer, CNetMsgMaker(peer.GetCommonVersion()).Make(NetMsgType::PQCLSHARE, *reply));
+    }
+}
+
 void CChainLocksHandler::ProcessChainLockShare(CNode* from,
                                                CDataStream& payload)
 {
@@ -17729,38 +17756,61 @@ void CChainLocksHandler::ProcessChainLockShare(CNode* from,
         punish(100, "unauthenticated-pq-clshare");
         return;
     }
-    if (payload.size() != pq::CompactChainLockShare::WIRE_SIZE) {
+    const auto size{payload.size()};
+    const bool repair{size == pq::ChainLockShareRef::WIRE_SIZE};
+    const bool descriptor_share{size == pq::DescriptorChainLockShare::WIRE_SIZE};
+    if (!repair && !descriptor_share && size != pq::CompactChainLockShare::WIRE_SIZE) {
         punish(100, "bad-pq-clshare-size");
         return;
     }
 
-    pq::CompactChainLockShare compact;
+    pq::ChainLockShareRef ref;
+    pq::DescriptorChainLockShare warm;
+    pq::CompactChainLockShare full;
     try {
-        payload >> compact;
-        if (!payload.empty()) {
-            throw std::ios_base::failure("trailing PQ ChainLock share bytes");
+        if (repair) {
+            payload >> ref;
+        } else if (descriptor_share) {
+            payload >> warm;
+            ref = warm;
+        } else {
+            payload >> full;
+            ref = full;
         }
+        if (!payload.empty()) throw std::ios_base::failure("trailing PQ ChainLock share bytes");
     } catch (const std::exception&) {
         punish(100, "bad-pq-clshare-encoding");
         return;
     }
-    // Network ingress may consume scheduler-minted immutable state but never
-    // build chain, receipt, roster, or collector context on a peer's behalf.
-    auto contexts{GetPublishedCurrentSigningContexts(
-        admission_generation)};
-    const auto current{contexts ? contexts->Find(
-                                      compact.statement_logical_id)
-                                : std::nullopt};
-    if (!current || !current->rosters || !contexts->relay_plan) {
-        // An envelope can race publication of its exact immutable context.
-        // Local deterministic journal replay will announce it again.
+    // A peer can use an already-published scheduler context. It cannot trigger
+    // construction of chain, receipt, roster or collector state.
+    const auto contexts{GetPublishedCurrentSigningContexts(admission_generation)};
+    const auto current{contexts ? contexts->Find(ref.statement_logical_id) : std::nullopt};
+    if (!current || !current->rosters || !contexts->relay_plan ||
+        !contexts->relay_plan->authorized_recipients.contains(peer_identity)) return;
+    const auto& prepared_context{contexts->prepared_contexts[current->variant_index]};
+    if (!prepared_context) return;
+    const auto signer{ref.GetSignerPosition()};
+    if (!signer || !(prepared_context->AuthorizationMask() & (1U << signer->quorum_slot)) ||
+        !pq::IsQuorumMemberSet(prepared_context->Rosters()[signer->quorum_slot].descriptor.valid_members,
+                              signer->member_index)) return;
+    if (repair) {
+        SendRequestedChainLockShare(*from, ref, contexts, current->variant_index, admission_generation);
         return;
     }
-    const auto& prepared_context{
-        contexts->prepared_contexts[current->variant_index]};
-    const auto expanded{prepared_context
-        ? pq::ExpandCompactChainLockShare(compact, *prepared_context)
-        : std::nullopt};
+    if (descriptor_share) {
+        auto restored{m_chainlock_relay_cache.ExpandShare(warm, *prepared_context)};
+        if (!restored) {
+            // A report can race a roster change or cache reset. Request one
+            // descriptor-independent copy over the same authenticated link.
+            if (from->RequestShareRepair(contexts->OtherStatementId(current->variant_index), ref, SteadyClock::now())) {
+                m_connman.PushMessage(from, CNetMsgMaker(from->GetCommonVersion()).Make(NetMsgType::PQCLSHARE, ref));
+            }
+            return;
+        }
+        full = std::move(*restored);
+    }
+    const auto expanded{pq::ExpandCompactChainLockShare(full, *prepared_context)};
     if (!expanded) return;
     const pq::ChainLockShare& share{*expanded};
     if (!IsAuthorizedChainLockShareRelay(
@@ -21317,6 +21367,7 @@ void CChainLocksHandler::ResetCollectors()
 {
     for (auto& collector : m_collectors) collector.reset();
     m_current_signing_contexts.reset();
+    m_chainlock_relay_cache.SetPreparedRosters(nullptr);
     m_share_relay_fallback.Reset();
     for (auto& shares : m_local_journaled_shares) shares.clear();
     ++m_collector_generation;
@@ -21520,6 +21571,11 @@ void CChainLocksHandler::RelayChainLockShare(
         ? pq::BuildCompactChainLockShare(share, *prepared_context)
         : std::nullopt};
     if (!compact) return;
+    const auto position{compact->GetSignerPosition()};
+    assert(position);
+    const auto roster_id{pq::GetRelayRosterId(prepared_context->GenesisHash(),
+                                              prepared_context->Rosters()[position->quorum_slot].descriptor)};
+    const auto warm{pq::DescriptorChainLockShare::FromFull(*compact)};
 
     PQRelayIdentityGate relay_gate{excluded_identity};
     m_connman.ForEachNode([&](CNode* node) {
@@ -21541,9 +21597,12 @@ void CChainLocksHandler::RelayChainLockShare(
                               : relay_plan->relay_members.contains(identity))) {
             return;
         }
-        m_connman.PushMessage(
-            node, CNetMsgMaker(node->GetCommonVersion())
-                      .Make(NetMsgType::PQCLSHARE, *compact));
+        const CNetMsgMaker maker{node->GetCommonVersion()};
+        if (node->OfferDescriptorShare(signing_contexts->OtherStatementId(variant_index), roster_id, *compact, fallback_only)) {
+            m_connman.PushMessage(node, maker.Make(NetMsgType::PQCLSHARE, warm));
+        } else {
+            m_connman.PushMessage(node, maker.Make(NetMsgType::PQCLSHARE, *compact));
+        }
     });
 }
 

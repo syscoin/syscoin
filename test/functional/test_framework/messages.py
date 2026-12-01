@@ -2328,6 +2328,11 @@ class msg_cldesc(msg_clsig):
     msgtype = b"cldesc"
 
 
+class msg_getcldesc(msg_clsig):
+    """One roster ID and a bitmap of requested descriptors."""
+    msgtype = b"getcldesc"
+
+
 class msg_clcache(msg_clsig):
     """Per-roster descriptor availability for a peer."""
     msgtype = b"clcache"

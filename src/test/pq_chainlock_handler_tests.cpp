@@ -12384,6 +12384,10 @@ BOOST_FIXTURE_TEST_CASE(chainlock_fallback_relays_only_local_cached_shares_after
     }
     BOOST_CHECK(!Access::RelaySourceWithStaleRevisionIsCurrent(*handler, *active_source_key));
     BOOST_REQUIRE(handler->IsCurrentChainLockRelaySource(*active_source_key));
+    ChainLockRelayAvailability advertised;
+    advertised.roster_ids[2] = GetRelayRosterId(genesis, roster.descriptor);
+    SetQuorumMember(advertised.members[2], 0);
+    ready->SetChainLockRelayAvailability(advertised);
     const auto stable{Access::RelayContextState(*handler)};
     Access::RelayLocalShares(*handler);
     BOOST_CHECK(Access::RelayContextState(*handler) == stable);
@@ -12395,7 +12399,35 @@ BOOST_FIXTURE_TEST_CASE(chainlock_fallback_relays_only_local_cached_shares_after
         const auto expanded{ExpandCompactChainLockShare(compact, *context)};
         BOOST_REQUIRE(expanded); BOOST_CHECK(*expanded == own);
     };
-    check_share(ready); check_share(ready_last);
+    const auto warm_bytes{drain(ready)};
+    BOOST_REQUIRE_EQUAL(warm_bytes.size(), CMessageHeader::HEADER_SIZE + DescriptorChainLockShare::WIRE_SIZE);
+    CDataStream warm_stream{std::vector<unsigned char>{warm_bytes.begin() + CMessageHeader::HEADER_SIZE, warm_bytes.end()},
+                            SER_NETWORK, PROTOCOL_VERSION};
+    DescriptorChainLockShare warm;
+    warm_stream >> warm;
+    BOOST_CHECK(warm.statement_logical_id == context->StatementLogicalId());
+    BOOST_CHECK_EQUAL(warm.signer_position, 0U);
+    BOOST_CHECK(std::equal(warm.signature.begin(), warm.signature.end(), own.authenticated_signature.signature.begin()));
+    // Credits are per connection and exact statement, independent of the order of live variants.
+    BOOST_CHECK(!ready_last->HasShareRepair(warm));
+    ChainLockShareRef other{warm};
+    other.statement_logical_id.begin()[0] ^= 1;
+    BOOST_REQUIRE(ready->OfferDescriptorShare(warm.statement_logical_id, advertised.roster_ids[2], other, false));
+    BOOST_CHECK(ready->TakeShareRepair(other, false));
+    const auto miss_time{std::chrono::steady_clock::now()};
+    BOOST_CHECK(ready->RequestShareRepair(other.statement_logical_id, warm, miss_time));
+    BOOST_CHECK(!ready->RequestShareRepair(other.statement_logical_id, warm, miss_time));
+    BOOST_CHECK(ready->RequestShareRepair(other.statement_logical_id, warm, miss_time + 15s));
+    ChainLockShareRef stale{warm};
+    stale.statement_logical_id.begin()[1] ^= 1;
+    BOOST_CHECK(ready->RequestShareRepair({}, stale, miss_time));
+    // A BTCC preseal suppresses fallback-only fanout without spending its repair credit.
+    BOOST_CHECK(ready->HasShareRepair(warm));
+    BOOST_CHECK(!ready->TakeShareRepair(warm, false));
+    BOOST_CHECK(ready->HasShareRepair(warm));
+    BOOST_CHECK(ready->TakeShareRepair(warm, true));
+    BOOST_CHECK(!ready->TakeShareRepair(warm, true));
+    check_share(ready_last);
     BOOST_CHECK(drain(delayed).empty()); BOOST_CHECK(drain(unauth).empty());
     BOOST_CHECK(drain(inbound).empty()); BOOST_CHECK(drain(normal_peer).empty());
     delayed->SetMNAuthPending(CMNAuthPendingPhase::COMPLETE, std::numeric_limits<int64_t>::max());

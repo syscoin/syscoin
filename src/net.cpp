@@ -9,6 +9,8 @@
 
 #include <net.h>
 
+#include <llmq/pq_chainlock_types.h>
+
 #include <addrdb.h>
 #include <addrman.h>
 #include <banman.h>
@@ -4357,6 +4359,119 @@ static std::unique_ptr<Transport> MakeTransport(NodeId id, bool use_v2transport,
     } else {
         return std::make_unique<V1Transport>(id, SER_NETWORK, INIT_PROTO_VERSION);
     }
+}
+
+// The scheduler sends shares while the message thread receives availability
+// and repair requests. Each active statement variant has a fixed-size ledger of
+// offers and repairs; a peer cannot allocate entries by inventing references.
+struct CNode::ChainLockShareRelayState {
+    using MemberBits = std::array<llmq::pq::QuorumBitmap, llmq::pq::ACTIVE_QUORUMS>;
+    struct Offers {
+        uint256 statement;
+        MemberBits offered{};
+        MemberBits ordinary{};
+        MemberBits repaired{};
+    };
+    struct Requests {
+        uint256 statement;
+        MemberBits requested{};
+        std::chrono::steady_clock::time_point next_window{};
+    };
+    llmq::pq::ChainLockRelayAvailability availability;
+    // A miss arriving on the message thread with an older context must not
+    // evict an outstanding outgoing offer published by the scheduler.
+    std::array<Offers, 2> sent{};
+    std::array<Requests, 2> received{};
+
+    template<typename Entry>
+    static Entry* Find(std::array<Entry, 2>& entries, const uint256& id)
+    {
+        for (auto& entry : entries) if (entry.statement == id) return &entry;
+        return nullptr;
+    }
+
+    Offers* Repairable(const llmq::pq::ChainLockShareRef& ref, bool allow_fallback)
+    {
+        const auto signer{ref.GetSignerPosition()};
+        auto* offers{Find(sent, ref.statement_logical_id)};
+        if (!signer || !offers) return nullptr;
+        const auto& available{allow_fallback ? offers->offered : offers->ordinary};
+        return llmq::pq::IsQuorumMemberSet(available[signer->quorum_slot], signer->member_index) &&
+               !llmq::pq::IsQuorumMemberSet(offers->repaired[signer->quorum_slot], signer->member_index) ? offers : nullptr;
+    }
+
+    template<typename Entry>
+    static Entry& ForStatement(std::array<Entry, 2>& entries, const uint256& id, const uint256& other_statement)
+    {
+        if (auto* found{Find(entries, id)}) return *found;
+        // A replacement can move a surviving statement between variant slots.
+        // Evict only a retired statement, irrespective of the collector's order.
+        auto& entry{entries[0].statement.IsNull() || entries[0].statement != other_statement
+                        ? entries[0] : entries[1]};
+        entry = {};
+        entry.statement = id;
+        return entry;
+    }
+};
+
+CNode::~CNode() = default;
+
+void CNode::SetChainLockRelayAvailability(const llmq::pq::ChainLockRelayAvailability& availability)
+{
+    LOCK(m_chainlock_share_relay_mutex);
+    if (!m_chainlock_share_relay) m_chainlock_share_relay = std::make_unique<ChainLockShareRelayState>();
+    m_chainlock_share_relay->availability = availability;
+}
+
+bool CNode::OfferDescriptorShare(const uint256& other_statement, const uint256& roster_id,
+                                 const llmq::pq::ChainLockShareRef& ref, bool fallback_only)
+{
+    const auto signer{ref.GetSignerPosition()};
+    LOCK(m_chainlock_share_relay_mutex);
+    if (!signer || !m_chainlock_share_relay) return false;
+    const auto& availability{m_chainlock_share_relay->availability};
+    const auto it{std::find(availability.roster_ids.begin(), availability.roster_ids.end(), roster_id)};
+    if (it == availability.roster_ids.end() ||
+        !llmq::pq::IsQuorumMemberSet(availability.members[it - availability.roster_ids.begin()], signer->member_index)) return false;
+    auto& offers{ChainLockShareRelayState::ForStatement(m_chainlock_share_relay->sent, ref.statement_logical_id, other_statement)};
+    if (llmq::pq::IsQuorumMemberSet(offers.repaired[signer->quorum_slot], signer->member_index)) return false;
+    llmq::pq::SetQuorumMember(offers.offered[signer->quorum_slot], signer->member_index);
+    if (!fallback_only) llmq::pq::SetQuorumMember(offers.ordinary[signer->quorum_slot], signer->member_index);
+    return true;
+}
+
+bool CNode::RequestShareRepair(const uint256& other_statement, const llmq::pq::ChainLockShareRef& ref,
+                               std::chrono::steady_clock::time_point now)
+{
+    const auto signer{ref.GetSignerPosition()};
+    if (!signer) return false;
+    LOCK(m_chainlock_share_relay_mutex);
+    if (!m_chainlock_share_relay) m_chainlock_share_relay = std::make_unique<ChainLockShareRelayState>();
+    auto& requests{ChainLockShareRelayState::ForStatement(m_chainlock_share_relay->received, ref.statement_logical_id, other_statement)};
+    if (now >= requests.next_window) {
+        requests.requested = {};
+        requests.next_window = now + 15s;
+    }
+    auto& requested{requests.requested[signer->quorum_slot]};
+    if (llmq::pq::IsQuorumMemberSet(requested, signer->member_index)) return false;
+    llmq::pq::SetQuorumMember(requested, signer->member_index);
+    return true;
+}
+
+bool CNode::HasShareRepair(const llmq::pq::ChainLockShareRef& ref) const
+{
+    LOCK(m_chainlock_share_relay_mutex);
+    return m_chainlock_share_relay && m_chainlock_share_relay->Repairable(ref, true);
+}
+
+bool CNode::TakeShareRepair(const llmq::pq::ChainLockShareRef& ref, bool allow_fallback)
+{
+    LOCK(m_chainlock_share_relay_mutex);
+    auto* offers{m_chainlock_share_relay ? m_chainlock_share_relay->Repairable(ref, allow_fallback) : nullptr};
+    if (!offers) return false;
+    const auto signer{ref.GetSignerPosition()};
+    llmq::pq::SetQuorumMember(offers->repaired[signer->quorum_slot], signer->member_index);
+    return true;
 }
 
 CNode::CNode(NodeId idIn,

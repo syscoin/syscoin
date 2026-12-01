@@ -1080,7 +1080,7 @@ public:
     [[nodiscard]] bool IsChainLockVerificationAvailable() const
         EXCLUSIVE_LOCKS_REQUIRED(!m_persisted_mutex,
                                  !m_lookup_mutex);
-    [[nodiscard]] pq::ChainLockRelayAvailability GetRelayRosterAvailability() const;
+    [[nodiscard]] pq::ChainLockRelayAvailability GetRelayRosterAvailability(bool for_signing_peer = false) const;
     [[nodiscard]] std::optional<pq::ChildRelayDescriptor> GetRelayDescriptor(const uint256& roster_id, uint16_t member) const;
     [[nodiscard]] pq::RelayDescriptorAdmission AcceptRelayDescriptor(const uint256& roster_id, uint16_t member,
                                                                      const pq::ChildRelayDescriptor& descriptor);
@@ -1705,6 +1705,11 @@ private:
             const pq::ChainLockStatement& statement) const;
         [[nodiscard]] std::optional<CurrentSigningContext> Find(
             const uint256& statement_logical_id) const;
+        [[nodiscard]] uint256 OtherStatementId(std::size_t variant) const
+        {
+            static_assert(MAX_VARIANTS == 2);
+            return count == 2 ? prepared_contexts[1 - variant]->StatementLogicalId() : uint256{};
+        }
     };
 
     using CurrentSigningContextsPtr =
@@ -2910,6 +2915,11 @@ private:
         const pq::FinalChainLock& chainlock) const LOCKS_EXCLUDED(cs_main);
     [[nodiscard]] bool FlushBTCCIndexStateForDurableAcceptanceLocked(
         const pq::FinalChainLock& chainlock) const EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    void SendRequestedChainLockShare(CNode& peer, const pq::ChainLockShareRef& ref,
+                                     const CurrentSigningContextsPtr& contexts, std::size_t variant,
+                                     uint64_t admission_generation)
+        EXCLUSIVE_LOCKS_REQUIRED(!cs_main, !m_share_lifecycle_mutex, !m_collector_mutex,
+                                 !m_lookup_mutex, !m_btcc_preseal_mutex);
     void RelayChainLockShare(const pq::ChainLockShare& share,
                              CurrentSigningContextsPtr signing_contexts,
                              std::size_t variant_index,

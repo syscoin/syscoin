@@ -38,6 +38,7 @@ from test_framework.messages import (
     msg_getcldata,
     msg_getdata,
     msg_cldesc,
+    msg_getcldesc,
     msg_clsig,
     msg_cmpclsig,
     msg_generic,
@@ -86,6 +87,7 @@ FINAL_CHAINLOCK_FIXED_WIRE_SIZE = (
     CHAINLOCK_STATEMENT_WIRE_SIZE + 1 + ACTIVE_QUORUMS * BITMAP_SIZE + 2
 )
 PQCLSHARE_WIRE_SIZE = 1_282
+WARM_PQCLSHARE_WIRE_SIZE = 626
 SELF_CONTAINED_CHAINLOCK_SHARE_WIRE_SIZE = 3_039
 FINAL_CHAINLOCK_WIRE_SIZE = 1_001_572
 FINAL_PAYMENT_AUDIT_WIRE_SIZE = 1_041_971
@@ -390,6 +392,13 @@ def serialize_final_chainlock(statement, signature_byte=0):
     return payload
 
 
+def warm_share_payload(share):
+    offset = 34 + CHILD_KEY_PROOF_SIZE
+    payload = share[:34] + share[offset:offset + 592]
+    assert_equal(len(payload), WARM_PQCLSHARE_WIRE_SIZE)
+    return payload
+
+
 def compact_chainlock_payload(certificate):
     compact = bytearray(certificate[:FINAL_CHAINLOCK_FIXED_WIRE_SIZE])
     for start in range(FINAL_CHAINLOCK_FIXED_WIRE_SIZE, len(certificate), AUTHENTICATED_CHILD_SIGNATURE_SIZE):
@@ -423,10 +432,27 @@ def chainlock_descriptors(bundle, rosters):
     return descriptors
 
 
+def descriptor_request(descriptor):
+    mask = bytearray(BITMAP_SIZE)
+    member = struct.unpack_from("<H", descriptor, 32)[0]
+    mask[member // 8] |= 1 << (member % 8)
+    return msg_getcldesc(descriptor[:32] + mask)
+
+
 def send_chainlock_descriptors(peer, descriptors):
-    for descriptor in descriptors:
-        peer.send_message(msg_cldesc(descriptor))
-    peer.sync_with_ping(timeout=90)
+    """Advertise the available entries and wait for the daemon to fetch and verify them."""
+    with p2p_lock:
+        rosters = peer.rosters
+        roster_ids = [rosters[i:i + 32] for i in range(0, len(rosters), 32)]
+        advertised = bytearray(ACTIVE_QUORUMS * BITMAP_SIZE)
+        for descriptor in descriptors:
+            roster = descriptor[:32]
+            member = struct.unpack_from("<H", descriptor, 32)[0]
+            advertised[roster_ids.index(roster) * BITMAP_SIZE + member // 8] |= 1 << (member % 8)
+            peer.descriptors[(roster, member)] = descriptor
+        peer.send_message(msg_clcache(rosters + advertised))
+    peer.wait_until(lambda: peer.rosters == rosters and all(
+        have & want == want for have, want in zip(peer.remote_members, advertised)), timeout=180)
 
 
 class ChainLockRelayPeer(P2PInterface):
@@ -435,10 +461,23 @@ class ChainLockRelayPeer(P2PInterface):
         self.members = members
         self.rosters = None
         self.remote_members = None
+        self.descriptors = {}
+        self.descriptor_requests = []
 
     def on_clcache(self, message):
         self.rosters = message.payload[:ACTIVE_QUORUMS * 32]
         self.remote_members = message.payload[ACTIVE_QUORUMS * 32:]
+
+    def on_getcldesc(self, message):
+        roster, mask = message.payload[:32], message.payload[32:]
+        assert_equal(len(mask), BITMAP_SIZE)
+        requested = [i for i in range(QUORUM_SIZE) if mask[i // 8] & (1 << (i % 8))]
+        assert 1 <= len(requested) <= 16
+        for member in requested:
+            self.descriptor_requests.append((roster, member))
+            descriptor = self.descriptors.get((roster, member))
+            if descriptor is not None:
+                self.send_message(msg_cldesc(descriptor))
 
     def on_clann(self, message):
         if self.members is None:
@@ -1571,12 +1610,10 @@ class PQChainLocksTest(SyscoinTestFramework):
             return peer
 
         cold = connect("pq-relay-missing", bytes(missing))
-        cold.send_and_ping(msg_clcache(cold.rosters + bytes(missing)))
-
         warm = connect("pq-relay-warm", bitmaps)
-        # The serving daemon was given signed shares, not the voters' public
-        # descriptors. Both encodings must work while its relay cache is empty.
-        assert_equal(warm.remote_members, bytes(ACTIVE_QUORUMS * BITMAP_SIZE))
+        # The serving daemon can strip proofs even while it lacks descriptors
+        # for most of the 801 signers in its own certificate.
+        assert warm.remote_members != bitmaps
         cold.send_message(msg_getclsig())
         cold.wait_until(lambda: cold.message_count["clsig"] >= 1, timeout=60)
         assert_equal(cold.last_message["clsig"].payload, certificate)
@@ -1591,49 +1628,40 @@ class PQChainLocksTest(SyscoinTestFramework):
                      (bundle["logical_hash"], bundle["witness_hash"]))
 
         descriptors = chainlock_descriptors(bundle, warm.rosters)
-        send_chainlock_descriptors(warm, descriptors)
         descriptor = descriptors[0]
-        cold.wait_until(lambda: cold.message_count["cldesc"] >= 1, timeout=60)
-        assert_equal(cold.last_message["cldesc"].payload, descriptor)
-        # Retracting this bit immediately cannot renew the per-member upload.
+        request = descriptor_request(descriptor)
+        # An unsolicited public descriptor does not warm the daemon. It sends
+        # exactly one request after a supplier advertises this missing slot.
         warm.send_and_ping(msg_cldesc(descriptor))
+        send_chainlock_descriptors(warm, descriptors[:2])
+        assert_equal(warm.descriptor_requests.count((descriptor[:32], member)), 1)
         cold.send_and_ping(msg_clcache(cold.rosters + bytes(missing)))
-        cold.wait_until(lambda: cold.message_count["clcache"] >= 2, timeout=60)
-        assert_equal(cold.message_count["cldesc"], 1)
+        assert_equal(cold.message_count["cldesc"], 0)
 
-        # A subscriber loses another signer from the same roster later.
-        # Its first send must not extend the earlier signer's retry deadline.
+        # Upload credits belong to each descriptor on this connection. Its
+        # second request is eligible two minutes after its own first delivery.
         subscriber = connect("pq-relay-staggered", bytes(missing))
-        first_missing = bytes(missing)
-        second_packed = struct.unpack_from("<H", bundle["shares"][1], 32)[0]
-        second_slot, second_member = divmod(second_packed, QUORUM_SIZE)
-        assert_equal(second_slot, slot)
-        missing[slot * BITMAP_SIZE + second_member // 8] &= ~(1 << (second_member % 8))
         node = self.nodes[0]
         now = int(time.time())
 
-        def report_at(seconds, mask):
+        def request_at(seconds, body, expected_count):
             node.setmocktime(now + seconds)
-            subscriber.send_and_ping(msg_clcache(subscriber.rosters + mask))
-            # SendMessages runs once per mock second and can run before CLCACHE.
+            subscriber.send_and_ping(body)
             node.setmocktime(now + seconds + 1)
             subscriber.sync_with_ping()
+            subscriber.wait_until(lambda: subscriber.message_count["cldesc"] == expected_count, timeout=10)
 
         try:
-            report_at(10, first_missing)
-            subscriber.wait_until(lambda: subscriber.message_count["cldesc"] == 1, timeout=10)
-            assert_equal(subscriber.last_message["cldesc"].payload, descriptors[0])
-            report_at(80, missing)
-            subscriber.wait_until(lambda: subscriber.message_count["cldesc"] == 2, timeout=10)
+            request_at(10, request, 1)
+            assert_equal(subscriber.last_message["cldesc"].payload, descriptor)
+            request_at(40, request, 1)
+            request_at(80, descriptor_request(descriptors[1]), 2)
             assert_equal(subscriber.last_message["cldesc"].payload, descriptors[1])
-            report_at(135, missing)
-            subscriber.wait_until(lambda: subscriber.message_count["cldesc"] == 3, timeout=10)
-            assert_equal(subscriber.last_message["cldesc"].payload, descriptors[0])
-            report_at(215, missing)
-            subscriber.wait_until(lambda: subscriber.message_count["cldesc"] == 4, timeout=10)
+            request_at(135, request, 3)
+            assert_equal(subscriber.last_message["cldesc"].payload, descriptor)
+            request_at(215, descriptor_request(descriptors[1]), 4)
             assert_equal(subscriber.last_message["cldesc"].payload, descriptors[1])
-            report_at(355, missing)
-            assert_equal(subscriber.message_count["cldesc"], 4)
+            request_at(355, request, 4)
         finally:
             node.setmocktime(0)
 
@@ -1646,13 +1674,26 @@ class PQChainLocksTest(SyscoinTestFramework):
 
         sender_marker = "pq-full-sender"
         sender = self.authenticate_peer(
-            self.connect_peer(sender_marker), sender_marker,
+            self.connect_peer(sender_marker, peer=ChainLockRelayPeer()), sender_marker,
             bundle["sender_identity"])
         observer_marker = "pq-full-observer"
         observer = self.authenticate_peer(
             self.connect_peer(observer_marker), observer_marker,
             bundle["observer_identity"])
 
+        # This is the first certificate. Authenticate the last signer's
+        # descriptor against the already prepared roster, then send only its
+        # 626-byte share as the decisive 801st vote.
+        sender.wait_until(lambda: sender.rosters is not None, timeout=60)
+        descriptors = chainlock_descriptors(bundle, sender.rosters)
+        send_chainlock_descriptors(sender, descriptors[-1:])
+
+        # A stale hint on another signer triggers a request for the same cold
+        # share. Deliver that real share; it still counts exactly once.
+        cold_share = bundle["shares"][0]
+        sender.send_message(msg_pqclshare(warm_share_payload(cold_share)))
+        sender.wait_until(lambda: sender.message_count["pqclshare"] > 0, timeout=15)
+        assert_equal(sender.last_message["pqclshare"].payload, cold_share[:34])
         observer_share_count = observer.message_count["pqclshare"]
         sender.send_and_ping(
             msg_pqclshare(bundle["shares"][0]), timeout=180)
@@ -1691,7 +1732,7 @@ class PQChainLocksTest(SyscoinTestFramework):
 
         with node.assert_debug_log(
                 ["accepted PQ ChainLock"], timeout=1200):
-            sender.send_message(msg_pqclshare(bundle["shares"][-1]))
+            sender.send_message(msg_pqclshare(warm_share_payload(bundle["shares"][-1])))
         # Finality changes the active identity view and deliberately retires
         # stale authenticated test peers. Exact post-restart retrieval below
         # proves certificate serving without depending on that connection.

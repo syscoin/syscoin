@@ -401,7 +401,7 @@ std::optional<uint16_t> PackChainLockShareSignerPosition(
 }
 
 std::optional<ChainLockShareSignerPosition>
-CompactChainLockShare::GetSignerPosition() const noexcept
+ChainLockShareRef::GetSignerPosition() const noexcept
 {
     if (signer_position >= ACTIVE_QUORUMS * QUORUM_SIZE) {
         return std::nullopt;
@@ -411,10 +411,21 @@ CompactChainLockShare::GetSignerPosition() const noexcept
         static_cast<uint16_t>(signer_position % QUORUM_SIZE)};
 }
 
+bool ChainLockShareRef::IsStructurallyValid() const noexcept
+{
+    return !statement_logical_id.IsNull() && GetSignerPosition().has_value();
+}
+
 bool CompactChainLockShare::IsStructurallyValid() const noexcept
 {
-    return !statement_logical_id.IsNull() && GetSignerPosition() &&
-           authenticated_signature.IsStructurallyValid();
+    return ChainLockShareRef::IsStructurallyValid() && authenticated_signature.IsStructurallyValid();
+}
+
+DescriptorChainLockShare DescriptorChainLockShare::FromFull(const CompactChainLockShare& full)
+{
+    DescriptorChainLockShare result{static_cast<const ChainLockShareRef&>(full), {}};
+    std::copy_n(full.authenticated_signature.signature.begin(), result.signature.size(), result.signature.begin());
+    return result;
 }
 
 uint256 ChainLockShare::GetId(const uint256& genesis_hash) const

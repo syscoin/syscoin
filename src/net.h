@@ -46,6 +46,8 @@
 #include <unordered_set>
 #include <vector>
 
+namespace llmq::pq { struct ChainLockRelayAvailability; struct ChainLockShareRef; }
+
 class AddrMan;
 class BanMan;
 class CChainParams;
@@ -965,6 +967,7 @@ public:
           ConnectionType conn_type_in,
           bool inbound_onion,
           CNodeOptions&& node_opts = {});
+    ~CNode();
     CNode(const CNode&) = delete;
     CNode& operator=(const CNode&) = delete;
 
@@ -1107,6 +1110,23 @@ public:
         m_mnauth_pending = replacement;
         return true;
     }
+
+private:
+    struct ChainLockShareRelayState;
+    mutable Mutex m_chainlock_share_relay_mutex;
+    std::unique_ptr<ChainLockShareRelayState> m_chainlock_share_relay GUARDED_BY(m_chainlock_share_relay_mutex);
+
+public:
+    void SetChainLockRelayAvailability(const llmq::pq::ChainLockRelayAvailability& availability)
+        EXCLUSIVE_LOCKS_REQUIRED(!m_chainlock_share_relay_mutex);
+    bool OfferDescriptorShare(const uint256& other_statement, const uint256& roster_id,
+                              const llmq::pq::ChainLockShareRef& ref, bool fallback_only)
+        EXCLUSIVE_LOCKS_REQUIRED(!m_chainlock_share_relay_mutex);
+    bool RequestShareRepair(const uint256& other_statement, const llmq::pq::ChainLockShareRef& ref,
+                            std::chrono::steady_clock::time_point now) EXCLUSIVE_LOCKS_REQUIRED(!m_chainlock_share_relay_mutex);
+    bool HasShareRepair(const llmq::pq::ChainLockShareRef& ref) const EXCLUSIVE_LOCKS_REQUIRED(!m_chainlock_share_relay_mutex);
+    bool TakeShareRepair(const llmq::pq::ChainLockShareRef& ref, bool allow_fallback)
+        EXCLUSIVE_LOCKS_REQUIRED(!m_chainlock_share_relay_mutex);
 
     uint256 GetVerifiedProRegTxHash() const  EXCLUSIVE_LOCKS_REQUIRED(!cs_mnauth) {
         LOCK(cs_mnauth);

@@ -82,6 +82,7 @@ from test_framework.messages import (
     msg_clnotfound,
     msg_getcldata,
     msg_cldesc,
+    msg_getcldesc,
     msg_clsig,
     msg_cmpclsig,
     msg_pqclshare,
@@ -162,6 +163,7 @@ MESSAGEMAP = {
     b"clnotfound": msg_clnotfound,
     b"getcldata": msg_getcldata,
     b"cldesc": msg_cldesc,
+    b"getcldesc": msg_getcldesc,
     b"clsig": msg_clsig,
     b"cmpclsig": msg_cmpclsig,
     # SYSCOIN: Generic test peers intentionally ignore bounded governance pages.
@@ -489,6 +491,7 @@ class P2PInterface(P2PConnection):
     def on_clnotfound(self, message): pass
     def on_getcldata(self, message): pass
     def on_cldesc(self, message): pass
+    def on_getcldesc(self, message): pass
     def on_clsig(self, message): pass
     def on_cmpclsig(self, message): pass
     def on_pqclshare(self, message): pass

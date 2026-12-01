@@ -3,6 +3,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <llmq/pq_chainlock_collector.h>
+#include <llmq/pq_chainlock_relay.h>
 
 #include <streams.h>
 #include <test/pq_test_util.h>
@@ -585,6 +586,73 @@ BOOST_AUTO_TEST_CASE(compact_share_round_trip_binds_exact_context_and_position)
     CompactChainLockShare null_decoded;
     BOOST_CHECK_THROW(null_encoded >> null_decoded,
                       std::ios_base::failure);
+}
+
+BOOST_AUTO_TEST_CASE(descriptor_share_bootstraps_before_finality_and_repairs_from_verified_collector)
+{
+    auto fixture{MakeFixture()};
+    const auto context{PrepareContext(*fixture)};
+    BOOST_REQUIRE(context);
+    const auto share{SignFirstShare(*fixture)};
+    const auto full{BuildCompactChainLockShare(share, *context)};
+    BOOST_REQUIRE(full);
+    const auto warm{DescriptorChainLockShare::FromFull(*full)};
+    DataStream stream;
+    stream << warm;
+    BOOST_CHECK_EQUAL(stream.size(), 626U);
+    DescriptorChainLockShare wire;
+    stream >> wire;
+    BOOST_CHECK(stream.empty());
+
+    ChainLockRelayCache cache;
+    cache.SetPreparedRosters(context->RosterSetPtr());
+    BOOST_CHECK(!cache.Snapshot());
+    BOOST_CHECK(!cache.ExpandShare(wire, *context));
+    const auto id{GetRelayRosterId(context->GenesisHash(), context->Rosters()[0].descriptor)};
+    ChildRelayDescriptor descriptor{fixture->member_key_proof, {}};
+    BOOST_REQUIRE(fixture->member_secret_key->GetSubtreeRoots(descriptor.subtree_roots));
+    auto damaged{descriptor};
+    damaged.subtree_roots[0][0] ^= 1;
+    BOOST_CHECK(cache.Accept(id, 0, damaged) == RelayDescriptorAdmission::INVALID);
+    BOOST_CHECK(!cache.ExpandShare(wire, *context));
+    BOOST_REQUIRE(cache.Accept(id, 0, descriptor) == RelayDescriptorAdmission::ACCEPTED);
+    BOOST_CHECK(cache.ExpandShare(wire, *context) == full);
+    BOOST_CHECK(cache.Availability().roster_ids[0].IsNull());
+    BOOST_CHECK(IsQuorumMemberSet(cache.Availability(true).members[0], 0));
+    auto misplaced{wire};
+    misplaced.signer_position = 1;
+    BOOST_CHECK(!cache.ExpandShare(misplaced, *context));
+    misplaced = wire;
+    misplaced.statement_logical_id.begin()[0] ^= 1;
+    BOOST_CHECK(!cache.ExpandShare(misplaced, *context));
+
+    auto collector{ChainLockCollector::Create(context)};
+    BOOST_REQUIRE(collector);
+    BOOST_CHECK(!collector->GetVerifiedShare(wire));
+    auto damaged_wire{wire};
+    damaged_wire.signature[12] ^= 1;
+    const auto invalid_full{cache.ExpandShare(damaged_wire, *context)};
+    BOOST_REQUIRE(invalid_full);
+    const auto invalid_share{ExpandCompactChainLockShare(*invalid_full, *context)};
+    BOOST_REQUIRE(invalid_share);
+    BOOST_CHECK(collector->AddVerifiedShare(*invalid_share) == ShareCollectionResult::REJECTED);
+    BOOST_CHECK(!collector->GetVerifiedShare(wire));
+    BOOST_REQUIRE(collector->AddVerifiedShare(share) == ShareCollectionResult::ACCEPTED);
+    BOOST_CHECK(collector->GetVerifiedShare(wire) == full);
+
+    // An accepted roster takes over the already authenticated entries. Retiring
+    // the signing context leaves the public certificate decoder intact.
+    cache.SetRosters(context->RosterSetPtr());
+    cache.SetPreparedRosters(nullptr);
+    BOOST_REQUIRE(cache.Snapshot());
+    BOOST_CHECK(IsQuorumMemberSet(cache.Availability().members[0], 0));
+    BOOST_CHECK(cache.ExpandShare(wire, *context) == full);
+
+    DataStream bad_position;
+    misplaced = wire;
+    misplaced.signer_position = ACTIVE_QUORUMS * QUORUM_SIZE;
+    bad_position << misplaced;
+    BOOST_CHECK_THROW(bad_position >> wire, std::ios_base::failure);
 }
 
 BOOST_AUTO_TEST_CASE(pending_reservation_deduplicates_before_crypto)

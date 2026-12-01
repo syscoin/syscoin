@@ -155,6 +155,8 @@ public:
 
     [[nodiscard]] std::array<std::size_t, ACTIVE_QUORUMS> ShareCounts() const;
     [[nodiscard]] bool IsComplete() const;
+    /** Only completed, verified shares can answer a live peer's repair request. */
+    [[nodiscard]] std::optional<CompactChainLockShare> GetVerifiedShare(const ChainLockShareRef& ref) const;
 
     /**
      * Return the first complete process-local proof. Later accepted shares

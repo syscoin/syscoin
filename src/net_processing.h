@@ -27,6 +27,40 @@
 
 namespace llmq::pq { class ChainLockRelaySnapshot; }
 
+struct ChainLockDescriptorRequest {
+    static constexpr std::size_t WIRE_SIZE{uint256::size() + llmq::pq::BITMAP_SIZE};
+    static constexpr unsigned MAX_MEMBERS{16};
+
+    uint256 roster_id;
+    llmq::pq::QuorumBitmap members{};
+    SERIALIZE_METHODS(ChainLockDescriptorRequest, obj) { READWRITE(obj.roster_id, obj.members); }
+    [[nodiscard]] bool IsValid() const;
+};
+
+/** Each missing authenticated descriptor has one supplier until received or timed out. */
+class ChainLockDescriptorDownloads {
+public:
+    static constexpr size_t MAX_SOURCES{16};
+    static constexpr auto TIMEOUT{std::chrono::seconds{15}};
+    static constexpr auto RETRY_DELAY{std::chrono::minutes{2}};
+    enum class Response { UNREQUESTED, PARTIAL, COMPLETE };
+
+    std::optional<ChainLockDescriptorRequest> Assign(NodeId peer, const llmq::pq::ChainLockRelayAvailability& local,
+                                                     const llmq::pq::ChainLockRelayAvailability& remote,
+                                                     std::chrono::microseconds now, size_t& cursor) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
+    Response Received(NodeId peer, const uint256& roster, uint16_t member, std::chrono::microseconds now)
+        EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
+    void Release(NodeId peer) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex) { LOCK(m_mutex); m_batches.erase(peer); }
+
+private:
+    struct Batch {
+        ChainLockDescriptorRequest request;
+        std::chrono::microseconds deadline;
+    };
+    Mutex m_mutex;
+    std::map<NodeId, Batch> m_batches GUARDED_BY(m_mutex);
+};
+
 class AddrMan;
 class CChainParams;
 class CTxMemPool;
@@ -703,8 +737,8 @@ struct Peer {
     ChainLockUploadTracker m_payment_audit_uploads
         GUARDED_BY(m_pq_certificate_mutex);
 
-    // A peer's advertised cache is a transport hint. Only local roster changes
-    // retire sent bits, so a peer cannot repeatedly request a roster download.
+    // An advertised cache is a transport hint. Each peer can queue one bounded
+    // upload; its upload credits follow the roster across slot rotations.
     struct ChainLockRelayState {
         llmq::pq::ChainLockRelayAvailability remote;
         llmq::pq::ChainLockRelayAvailability advertised;
@@ -712,7 +746,10 @@ struct Peer {
         std::array<llmq::pq::QuorumBitmap, llmq::pq::ACTIVE_QUORUMS> retried{};
         using MemberRetryDeadlines = std::array<std::chrono::microseconds, llmq::pq::QUORUM_SIZE>;
         std::array<std::unique_ptr<MemberRetryDeadlines>, llmq::pq::ACTIVE_QUORUMS> retry_after{};
-        std::chrono::microseconds remote_report_time{0};
+        std::optional<ChainLockDescriptorRequest> upload;
+        std::chrono::microseconds upload_deadline{0};
+        std::chrono::microseconds next_download{0};
+        size_t download_cursor{0};
         std::chrono::microseconds next_send{0};
         std::chrono::microseconds next_advertisement{0};
         std::chrono::microseconds renew_subscription{0};

@@ -58,6 +58,7 @@ const char *GOVPAGE="govpage";
 const char *CLSIG="clsig";
 const char *GETCLSIG="getclsig";
 const char *CLCACHE="clcache";
+const char *GETCLDESC="getcldesc";
 const char *CLDESC="cldesc";
 const char *CMPCLSIG="cmpclsig";
 const char *CLANN="clann";
@@ -114,6 +115,7 @@ const static std::vector<std::string> g_all_net_message_types{
     NetMsgType::CLSIG,
     NetMsgType::GETCLSIG,
     NetMsgType::CLCACHE,
+    NetMsgType::GETCLDESC,
     NetMsgType::CLDESC,
     NetMsgType::CMPCLSIG,
     NetMsgType::CLANN,

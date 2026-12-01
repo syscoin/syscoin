@@ -239,6 +239,16 @@ std::array<std::size_t, ACTIVE_QUORUMS> ChainLockCollector::ShareCounts() const
     return counts;
 }
 
+std::optional<CompactChainLockShare> ChainLockCollector::GetVerifiedShare(const ChainLockShareRef& ref) const
+{
+    const auto signer{ref.GetSignerPosition()};
+    if (ref.statement_logical_id != m_context->StatementLogicalId() || !signer) return std::nullopt;
+    const auto& shares{m_shares[signer->quorum_slot]};
+    const auto it{shares.find(signer->member_index)};
+    if (it == shares.end()) return std::nullopt;
+    return CompactChainLockShare{ref, it->second};
+}
+
 bool ChainLockCollector::IsComplete() const
 {
     std::size_t ready{0};

@@ -273,6 +273,7 @@ extern const char *GOVPAGE;
 extern const char *CLSIG;
 extern const char *GETCLSIG;
 extern const char *CLCACHE;
+extern const char *GETCLDESC;
 extern const char *CLDESC;
 extern const char *CMPCLSIG;
 extern const char *CLANN;

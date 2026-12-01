@@ -1142,9 +1142,13 @@ trusted aggregator.
 
 An ordinary full node can download the same final certificate in a compact
 form. Once the node accepts a ChainLock, it advertises the four verified rosters
-and a 400-bit cache bitmap for each roster with `CLCACHE`. A sentry supplies a
-public descriptor for its own scheduled key. Peers can then forward that
-descriptor in `CLDESC`. The receiver checks the outer membership proof against
+and a 400-bit cache bitmap for each roster with `CLCACHE`. Authenticated
+sentry links can advertise the locally prepared signing rosters before the
+first certificate. A sentry supplies a public descriptor for its own scheduled
+key. To fetch missing entries, the receiver sends `GETCLDESC` with one
+32-byte roster ID and a 50-byte bitmap requesting up to 16 members. The
+supplier replies with one `CLDESC` per available requested member. The
+receiver checks the outer membership proof against
 the member's registered commitment and recomputes the scheduled public root
 from 128 subtree roots before storing the descriptor. Each descriptor costs
 2,592 bytes before its roster ID and member index. Rotation retains the entries
@@ -1178,19 +1182,30 @@ verification. A reply in the wrong format fails request admission. A roster
 rotation while a download is in flight preserves its pinned entries. At most
 two downloads can pin entries.
 
-A peer's bitmap describes its own cache. Locally accepted roster changes
-retire the node's verified entries. A node sends up to 16 descriptors per
-peer and 256 across all peers per second. A fresh report of the same miss
-can earn one retry after a two-minute cooldown.
+The receiver assigns each missing roster member to one supplier at a time.
+Up to 16 suppliers can each have one batch in flight. A disconnect releases
+the assignment immediately. After 15 seconds another supplier can take over.
+Nodes upload up to 16 descriptors per peer and 256 across all peers per
+second. Each peer can request a given member again after two minutes, with a
+limit of two deliveries for that roster member on the connection.
 
-The live message does not repeat the 1,721-byte statement in every share. Its
-fixed 1,282-byte envelope contains the 32-byte logical statement ID, one
-`uint16` packing `quorumSlot * 400 + memberIndex`, and the 1,248-byte
-authenticated child signature. A recipient accepts the ID only when it names
-one of its at-most-two already-published immutable signing contexts, then
-reconstructs the complete signed transcript from that statement and its frozen
-roster. The self-contained 3,039-byte `ChainLockShare` remains the historical
-form embedded in payment-audit evidence.
+A live share names the signing statement by its 32-byte logical ID and packs
+`quorumSlot * 400 + memberIndex` into two bytes. On a cold link the sender
+appends the 1,248-byte authenticated child signature, for 1,282 bytes total.
+When the peer advertises the exact signer's descriptor, the sender appends
+the 592-byte one-sibling signature, for **626 bytes**. The receiver restores
+the proof using the roster for the named, locally prepared signing statement.
+It runs the same share verification and counts the same member position. A
+receiver missing the descriptor can send the 34-byte statement and position
+back on that authenticated connection to request the full share. The sender
+can repair an offered position once from its verified collector. The
+self-contained 3,039-byte share is used in historical payment-audit evidence.
+
+Scheduled-WOTS verification can process independent chains in parallel on
+supported x86-64 CPUs. Runtime CPU detection selects a supported backend.
+The scalar path covers other machines and builds configured with
+`--disable-asm`. Signing parameters, the message transcript, the public-key
+check and the one-time signing journal are shared across these paths.
 
 All eligible child-key members across the four active rosters form one
 deterministic union relay overlay keyed by the quorum-context hash. A separate
@@ -2858,8 +2873,8 @@ Expected failures are fail-closed:
 - Golden bytes for global registration, rotation, child commitments/proofs,
   MNAUTH, quorum descriptors, share transcripts, and final CLSIG.
 - Exact size tests for the 704-byte child signature, 1,248-byte authenticated
-  signer, 1,282-byte live share envelope, 3,039-byte self-contained share, and
-  1,001,572-byte final CLSIG; reject
+  signer, 626-byte warm live share, 1,282-byte cold live share, 34-byte repair
+  request, 3,039-byte self-contained share, and 1,001,572-byte final CLSIG; reject
   one-byte-over, truncated, and length-confusion encodings.
 - Bitmap tests for 266/267/268 bits, including non-byte-aligned residual bits,
   duplicate/reordered slots, selected masks with 2/3/4 bits, and non-zero

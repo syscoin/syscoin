@@ -604,6 +604,97 @@ BOOST_AUTO_TEST_CASE(payment_audit_kill_switch_allows_only_required_fetch)
         /*peer_already_knows=*/true, /*required_dependency=*/true));
 }
 
+BOOST_AUTO_TEST_CASE(pq_descriptor_downloads_assign_one_source_and_repair)
+{
+    using namespace std::chrono_literals;
+    using Response = ChainLockDescriptorDownloads::Response;
+    ChainLockDescriptorDownloads downloads;
+    std::map<NodeId, size_t> cursors;
+    llmq::pq::ChainLockRelayAvailability local, remote;
+    const uint256 roster{9};
+    local.roster_ids[2] = roster;
+    remote.roster_ids[0] = roster; // Different slots across a rotation.
+    llmq::pq::SetQuorumMember(local.members[2], 0);
+    for (uint16_t member{0}; member <= 18; ++member) llmq::pq::SetQuorumMember(remote.members[0], member);
+    const auto first{downloads.Assign(1, local, remote, 0s, cursors[1])};
+    const auto second{downloads.Assign(2, local, remote, 0s, cursors[2])};
+    BOOST_REQUIRE(first && second);
+    BOOST_CHECK(first->IsValid());
+    BOOST_CHECK(second->IsValid());
+    BOOST_CHECK_EQUAL(GetSerializeSize(*first, PROTOCOL_VERSION), 82U);
+    for (uint16_t i{0}; i <= 18; ++i) {
+        BOOST_CHECK_EQUAL(llmq::pq::IsQuorumMemberSet(first->members, i), i >= 1 && i <= 16);
+        BOOST_CHECK_EQUAL(llmq::pq::IsQuorumMemberSet(second->members, i), i == 17 || i == 18);
+    }
+    BOOST_CHECK(!downloads.Assign(3, local, remote, 0s, cursors[3]));
+    BOOST_CHECK(downloads.Received(2, roster, 1, 1s) == Response::UNREQUESTED);
+    BOOST_CHECK(downloads.Received(2, uint256{4}, 17, 1s) == Response::UNREQUESTED);
+    BOOST_CHECK(downloads.Received(2, roster, 17, 1s) == Response::PARTIAL);
+    BOOST_CHECK(downloads.Received(2, roster, 17, 1s) == Response::UNREQUESTED);
+    BOOST_CHECK(downloads.Received(2, roster, 18, 1s) == Response::COMPLETE);
+    llmq::pq::SetQuorumMember(local.members[2], 17);
+    llmq::pq::SetQuorumMember(local.members[2], 18);
+    const auto replacement{downloads.Assign(3, local, remote, downloads.TIMEOUT, cursors[3])};
+    BOOST_REQUIRE(replacement);
+    BOOST_CHECK(replacement->members == first->members);
+    BOOST_CHECK(downloads.Received(1, roster, 1, downloads.TIMEOUT) == Response::UNREQUESTED);
+    downloads.Release(3);
+    BOOST_CHECK(downloads.Assign(4, local, remote, downloads.TIMEOUT, cursors[4]));
+}
+
+BOOST_AUTO_TEST_CASE(pq_descriptor_downloads_progress_past_an_unserved_batch)
+{
+    using namespace std::chrono_literals;
+    ChainLockDescriptorDownloads downloads;
+    size_t cursor{0};
+    llmq::pq::ChainLockRelayAvailability local, remote;
+    local.roster_ids[0] = remote.roster_ids[0] = uint256{7};
+    local.roster_ids[1] = remote.roster_ids[1] = uint256{8};
+    for (unsigned i{0}; i < ChainLockDescriptorRequest::MAX_MEMBERS + 1; ++i) llmq::pq::SetQuorumMember(remote.members[0], i);
+    llmq::pq::SetQuorumMember(remote.members[1], 399);
+    const auto stalled{downloads.Assign(1, local, remote, 0s, cursor)};
+    BOOST_REQUIRE(stalled && stalled->roster_id == local.roster_ids[0]);
+    BOOST_CHECK(!llmq::pq::IsQuorumMemberSet(stalled->members, 16));
+    const auto retry_time{downloads.TIMEOUT + downloads.RETRY_DELAY};
+    const auto next_member{downloads.Assign(1, local, remote, retry_time, cursor)};
+    BOOST_REQUIRE(next_member && next_member->roster_id == local.roster_ids[0]);
+    BOOST_CHECK(llmq::pq::IsQuorumMemberSet(next_member->members, 16));
+    BOOST_CHECK(downloads.Received(1, local.roster_ids[0], 16, retry_time) == ChainLockDescriptorDownloads::Response::COMPLETE);
+    llmq::pq::SetQuorumMember(local.members[0], 16);
+    const auto next_roster{downloads.Assign(1, local, remote, retry_time, cursor)};
+    BOOST_REQUIRE(next_roster && next_roster->roster_id == local.roster_ids[1]);
+    BOOST_CHECK(llmq::pq::IsQuorumMemberSet(next_roster->members, 399));
+    BOOST_CHECK(downloads.Received(1, local.roster_ids[1], 399, retry_time) == ChainLockDescriptorDownloads::Response::COMPLETE);
+    llmq::pq::SetQuorumMember(local.members[1], 399);
+    const auto repair{downloads.Assign(1, local, remote, retry_time, cursor)};
+    BOOST_REQUIRE(repair && repair->roster_id == stalled->roster_id);
+    BOOST_CHECK(repair->members == stalled->members);
+}
+
+BOOST_AUTO_TEST_CASE(pq_descriptor_downloads_bound_source_count_and_request_size)
+{
+    using namespace std::chrono_literals;
+    ChainLockDescriptorDownloads downloads;
+    std::map<NodeId, size_t> cursors;
+    llmq::pq::ChainLockRelayAvailability local, remote;
+    local.roster_ids[0] = remote.roster_ids[0] = uint256{1};
+    remote.members[0].fill(0xff);
+    for (size_t i{0}; i < downloads.MAX_SOURCES; ++i) {
+        BOOST_REQUIRE(downloads.Assign(i, local, remote, 0s, cursors[i]));
+    }
+    BOOST_CHECK(!downloads.Assign(100, local, remote, 1s, cursors[100]));
+    BOOST_CHECK(downloads.Assign(100, local, remote, downloads.TIMEOUT, cursors[100]));
+    ChainLockDescriptorRequest request{uint256{1}, {}};
+    BOOST_CHECK(!request.IsValid());
+    for (unsigned i{0}; i < request.MAX_MEMBERS; ++i) llmq::pq::SetQuorumMember(request.members, i);
+    BOOST_CHECK(request.IsValid());
+    llmq::pq::SetQuorumMember(request.members, request.MAX_MEMBERS);
+    BOOST_CHECK(!request.IsValid());
+    request.roster_id.SetNull();
+    llmq::pq::ClearQuorumMember(request.members, request.MAX_MEMBERS);
+    BOOST_CHECK(!request.IsValid());
+}
+
 BOOST_AUTO_TEST_CASE(pq_chainlock_request_admission_is_bounded)
 {
     ChainLockRequestTracker tracker;

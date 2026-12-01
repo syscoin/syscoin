@@ -750,24 +750,41 @@ struct ChainLockShareSignerPosition {
                            const ChainLockShareSignerPosition&) = default;
 };
 
+/** Statement and roster position identify one verified share in a live collector.
+ * Sent alone when the receiver needs the descriptor-independent body. */
+struct ChainLockShareRef {
+    static constexpr std::size_t WIRE_SIZE{32 + sizeof(uint16_t)};
+    uint256 statement_logical_id;
+    uint16_t signer_position{std::numeric_limits<uint16_t>::max()};
+
+    SERIALIZE_METHODS(ChainLockShareRef, obj)
+    {
+        READWRITE(obj.statement_logical_id, obj.signer_position);
+        SER_READ(obj, if (!obj.IsStructurallyValid()) {
+            throw std::ios_base::failure("invalid PQ ChainLock share reference");
+        });
+    }
+
+    [[nodiscard]] bool IsStructurallyValid() const noexcept;
+    [[nodiscard]] std::optional<ChainLockShareSignerPosition> GetSignerPosition() const noexcept;
+    friend bool operator==(const ChainLockShareRef&, const ChainLockShareRef&) = default;
+};
+
 /**
  * Live P2P envelope for a share whose immutable statement and rosters are
  * already published locally. Historical evidence retains the self-contained
  * ChainLockShare above.
  */
-struct CompactChainLockShare {
+struct CompactChainLockShare : ChainLockShareRef {
     static constexpr std::size_t WIRE_SIZE{
-        32 + sizeof(uint16_t) + AuthenticatedChildSignature::WIRE_SIZE};
+        ChainLockShareRef::WIRE_SIZE + AuthenticatedChildSignature::WIRE_SIZE};
     static_assert(WIRE_SIZE == 1'282);
 
-    uint256 statement_logical_id;
-    uint16_t signer_position{std::numeric_limits<uint16_t>::max()};
     AuthenticatedChildSignature authenticated_signature;
 
     SERIALIZE_METHODS(CompactChainLockShare, obj)
     {
-        READWRITE(obj.statement_logical_id, obj.signer_position,
-                  obj.authenticated_signature);
+        READWRITE(AsBase<ChainLockShareRef>(obj), obj.authenticated_signature);
         SER_READ(obj, if (!obj.IsStructurallyValid()) {
             throw std::ios_base::failure(
                 "non-canonical compact PQ ChainLock share");
@@ -775,10 +792,22 @@ struct CompactChainLockShare {
     }
 
     [[nodiscard]] bool IsStructurallyValid() const noexcept;
-    [[nodiscard]] std::optional<ChainLockShareSignerPosition>
-    GetSignerPosition() const noexcept;
     friend bool operator==(const CompactChainLockShare&,
                            const CompactChainLockShare&) = default;
+};
+
+/** For a recipient that advertised this exact roster member's descriptor. */
+struct DescriptorChainLockShare : ChainLockShareRef {
+    static constexpr std::size_t WIRE_SIZE{ChainLockShareRef::WIRE_SIZE + sizeof(scheduled_wots::CompactSignature)};
+    static_assert(WIRE_SIZE == 626);
+    scheduled_wots::CompactSignature signature{};
+
+    SERIALIZE_METHODS(DescriptorChainLockShare, obj)
+    {
+        READWRITE(AsBase<ChainLockShareRef>(obj), obj.signature);
+    }
+
+    [[nodiscard]] static DescriptorChainLockShare FromFull(const CompactChainLockShare& full);
 };
 
 [[nodiscard]] std::optional<uint16_t> PackChainLockShareSignerPosition(

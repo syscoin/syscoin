@@ -11,55 +11,55 @@
 #include <vector>
 
 namespace llmq::pq {
-namespace {
-uint256 RosterId(const uint256& genesis, const QuorumDescriptor& roster)
+uint256 GetRelayRosterId(const uint256& genesis, const QuorumDescriptor& roster)
 {
     return TaggedHash("SYS_PQ_RELAY_DESCRIPTOR_ROSTER_V1", genesis, roster);
 }
-} // namespace
 
-std::optional<size_t> ChainLockRelayCache::Find(const uint256& id) const
+std::optional<ChainLockRelayCache::RosterSlot> ChainLockRelayCache::Find(const uint256& id) const
 {
-    if (!m_rosters || id.IsNull()) return std::nullopt;
-    const auto it{std::find(m_ids.begin(), m_ids.end(), id)};
-    if (it == m_ids.end()) return std::nullopt;
-    return it - m_ids.begin();
+    if (id.IsNull()) return std::nullopt;
+    for (const auto* view : {&m_accepted, &m_prepared}) {
+        const auto it{std::find(view->ids.begin(), view->ids.end(), id)};
+        if (it != view->ids.end()) return RosterSlot{*view, static_cast<size_t>(it - view->ids.begin())};
+    }
+    return std::nullopt;
 }
 
 void ChainLockRelayCache::SetRosters(VerifiedRosterSetPtr rosters)
 {
+    UpdateRosters(std::move(rosters), false);
+}
+
+void ChainLockRelayCache::SetPreparedRosters(VerifiedRosterSetPtr rosters)
+{
+    UpdateRosters(std::move(rosters), true);
+}
+
+void ChainLockRelayCache::UpdateRosters(VerifiedRosterSetPtr rosters, bool prepared)
+{
     std::vector<LocalDescriptor> ready;
     {
         LOCK(m_mutex);
+        auto& view{prepared ? m_prepared : m_accepted};
         if (!rosters) {
-            m_rosters.reset();
-            m_ids = {};
-            m_entries = {};
-            m_pending_local.clear();
+            view = {};
+            if (!prepared) {
+                m_prepared = {};
+                m_pending_local.clear();
+            }
             return;
         }
-        if (rosters == m_rosters) return;
-        std::array<uint256, ACTIVE_QUORUMS> new_ids;
-        std::array<QuorumDescriptor, ACTIVE_QUORUMS> descriptors;
+        if (rosters == view.rosters) return;
+        RosterView next;
+        next.rosters = std::move(rosters);
         for (size_t slot{0}; slot < ACTIVE_QUORUMS; ++slot) {
-            descriptors[slot] = rosters->Rosters()[slot].descriptor;
-            new_ids[slot] = RosterId(rosters->GenesisHash(), descriptors[slot]);
+            auto& id{next.ids[slot]};
+            id = GetRelayRosterId(next.rosters->GenesisHash(), next.rosters->Rosters()[slot].descriptor);
+            const auto existing{Find(id)};
+            next.entries[slot] = existing ? existing->view.entries[existing->slot] : std::make_shared<RosterEntries>();
         }
-        if (new_ids != m_ids) {
-            decltype(m_entries) new_entries;
-            std::array<std::optional<size_t>, ACTIVE_QUORUMS> old_slots;
-            for (size_t slot{0}; slot < ACTIVE_QUORUMS; ++slot) {
-                old_slots[slot] = Find(new_ids[slot]);
-                if (!old_slots[slot]) new_entries[slot] = std::make_unique<RosterEntries>();
-            }
-            for (size_t slot{0}; slot < ACTIVE_QUORUMS; ++slot) {
-                if (old_slots[slot]) new_entries[slot] = std::move(m_entries[*old_slots[slot]]);
-            }
-            m_entries = std::move(new_entries);
-            m_ids = new_ids;
-            m_descriptors = std::move(descriptors);
-        }
-        m_rosters = std::move(rosters);
+        view = std::move(next);
         for (auto it{m_pending_local.begin()}; it != m_pending_local.end();) {
             if (Find(it->id)) {
                 ready.push_back(std::move(*it));
@@ -72,18 +72,18 @@ void ChainLockRelayCache::SetRosters(VerifiedRosterSetPtr rosters)
     for (const auto& local : ready) (void)Accept(local.id, local.member, local.descriptor);
 }
 
-ChainLockRelayAvailability ChainLockRelayCache::Availability() const
+ChainLockRelayAvailability ChainLockRelayCache::Availability(bool for_signing_peer) const
 {
     LOCK(m_mutex);
-    return AvailabilityLocked();
+    return AvailabilityLocked(for_signing_peer && m_prepared.rosters ? m_prepared : m_accepted);
 }
 
-ChainLockRelayAvailability ChainLockRelayCache::AvailabilityLocked() const
+ChainLockRelayAvailability ChainLockRelayCache::AvailabilityLocked(const RosterView& view) const
 {
     ChainLockRelayAvailability result;
-    result.roster_ids = m_ids;
+    result.roster_ids = view.ids;
     for (size_t slot{0}; slot < ACTIVE_QUORUMS; ++slot) {
-        if (m_entries[slot]) result.members[slot] = m_entries[slot]->members;
+        if (view.entries[slot]) result.members[slot] = view.entries[slot]->members;
     }
     return result;
 }
@@ -91,15 +91,37 @@ ChainLockRelayAvailability ChainLockRelayCache::AvailabilityLocked() const
 std::shared_ptr<const ChainLockRelaySnapshot> ChainLockRelayCache::Snapshot() const
 {
     LOCK(m_mutex);
-    if (!m_rosters) return {};
+    if (!m_accepted.rosters) return {};
     auto snapshot{std::shared_ptr<ChainLockRelaySnapshot>{new ChainLockRelaySnapshot}};
-    snapshot->m_genesis = m_rosters->GenesisHash();
-    snapshot->m_descriptors = m_descriptors;
-    snapshot->m_availability = AvailabilityLocked();
+    snapshot->m_genesis = m_accepted.rosters->GenesisHash();
+    snapshot->m_availability = AvailabilityLocked(m_accepted);
     for (size_t slot{0}; slot < ACTIVE_QUORUMS; ++slot) {
-        snapshot->m_entries[slot] = m_entries[slot]->entries;
+        snapshot->m_descriptors[slot] = m_accepted.rosters->Rosters()[slot].descriptor;
+        snapshot->m_entries[slot] = m_accepted.entries[slot]->entries;
     }
     return snapshot;
+}
+
+std::optional<CompactChainLockShare> ChainLockRelayCache::ExpandShare(
+    const DescriptorChainLockShare& share, const PreparedChainLockContext& context) const
+{
+    const auto signer{share.GetSignerPosition()};
+    if (!signer || share.statement_logical_id != context.StatementLogicalId()) return std::nullopt;
+    const auto& roster{context.Rosters()[signer->quorum_slot].descriptor};
+    const auto leaf{ChainLockLeafIndex(context.Schedule(), roster.epoch, context.Statement().height)};
+    if (!leaf) return std::nullopt;
+    const auto id{GetRelayRosterId(context.GenesisHash(), roster)};
+    std::shared_ptr<const ChainLockRelaySnapshot::Entry> entry;
+    {
+        LOCK(m_mutex);
+        const auto found{Find(id)};
+        if (found) entry = found->view.entries[found->slot]->entries[signer->member_index];
+    }
+    if (!entry) return std::nullopt;
+    CompactChainLockShare result{static_cast<const ChainLockShareRef&>(share), {}};
+    result.authenticated_signature.key_proof = entry->key_proof;
+    if (!entry->prepared.Expand(*leaf, share.signature, result.authenticated_signature.signature)) return std::nullopt;
+    return result;
 }
 
 std::optional<ChildRelayDescriptor> ChainLockRelayCache::Get(const uint256& id, uint16_t member) const
@@ -107,7 +129,7 @@ std::optional<ChildRelayDescriptor> ChainLockRelayCache::Get(const uint256& id, 
     LOCK(m_mutex);
     const auto slot{Find(id)};
     if (!slot || member >= QUORUM_SIZE) return std::nullopt;
-    const auto& entry{m_entries[*slot]->entries[member]};
+    const auto& entry{slot->view.entries[slot->slot]->entries[member]};
     if (!entry) return std::nullopt;
     ChildRelayDescriptor descriptor;
     descriptor.key_proof = entry->key_proof;
@@ -124,12 +146,12 @@ RelayDescriptorAdmission ChainLockRelayCache::Accept(const uint256& id, uint16_t
         LOCK(m_mutex);
         const auto current{Find(id)};
         if (!current) return RelayDescriptorAdmission::INACTIVE;
-        if (member >= QUORUM_SIZE || !IsQuorumMemberSet(m_descriptors[*current].valid_members, member)) {
+        if (member >= QUORUM_SIZE || !IsQuorumMemberSet(current->view.rosters->Rosters()[current->slot].descriptor.valid_members, member)) {
             return RelayDescriptorAdmission::INVALID;
         }
-        if (m_entries[*current]->entries[member]) return RelayDescriptorAdmission::ALREADY_KNOWN;
-        slot = *current;
-        rosters = m_rosters;
+        if (current->view.entries[current->slot]->entries[member]) return RelayDescriptorAdmission::ALREADY_KNOWN;
+        slot = current->slot;
+        rosters = current->view.rosters;
     }
     const auto& roster{rosters->Rosters()[slot]};
     const auto& frozen{roster.members[member]};
@@ -145,7 +167,7 @@ RelayDescriptorAdmission ChainLockRelayCache::Accept(const uint256& id, uint16_t
     LOCK(m_mutex);
     const auto current{Find(id)};
     if (!current) return RelayDescriptorAdmission::INACTIVE;
-    auto& cached{*m_entries[*current]};
+    auto& cached{*current->view.entries[current->slot]};
     if (cached.entries[member]) return RelayDescriptorAdmission::ALREADY_KNOWN;
     cached.entries[member] = std::make_shared<const ChainLockRelaySnapshot::Entry>(descriptor.key_proof,
                                                                                   std::move(*prepared));
@@ -158,12 +180,12 @@ void ChainLockRelayCache::RememberLocal(const uint256& genesis, const QuorumDesc
                                         const scheduled_wots::SecretKey& key)
 {
     if (member >= QUORUM_SIZE) return;
-    const auto id{RosterId(genesis, roster)};
+    const auto id{GetRelayRosterId(genesis, roster)};
     ChildRelayDescriptor descriptor;
     {
         LOCK(m_mutex);
         const auto slot{Find(id)};
-        if (slot && m_entries[*slot]->entries[member]) return;
+        if (slot && slot->view.entries[slot->slot]->entries[member]) return;
         if (std::any_of(m_pending_local.begin(), m_pending_local.end(), [&](const auto& local) {
                 return local.id == id && local.member == member;
             })) return;
