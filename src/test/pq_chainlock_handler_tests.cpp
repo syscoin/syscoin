@@ -558,7 +558,8 @@ public:
         std::shared_ptr<const pq::FinalChainLock> certificate)
     {
         LOCK(::cs_main);
-        handler.m_historical_sync_servable[0] = std::move(certificate);
+        handler.m_historical_sync_servable[0] = pq::ServableChainLock::FromCertificate(
+            handler.m_genesis_hash, std::move(certificate));
     }
 
     static pq::BTCCReceipt BTCCReceiptForCarrier(
@@ -10292,7 +10293,11 @@ BOOST_FIXTURE_TEST_CASE(
     Access::SetServableHistoricalCertificate(*handler, certificate);
     const uint256 logical_id{certificate->GetLogicalId(genesis)};
     BOOST_REQUIRE(handler->AlreadyHave(logical_id));
-    const std::vector<CInv> inventory{{MSG_CLSIG, logical_id}};
+    const auto offer{handler->GetRelayAnnouncement(logical_id)};
+    BOOST_REQUIRE(offer);
+    BOOST_CHECK(offer->witness_id == certificate->GetWitnessId(genesis));
+    const ChainLockDataRequest full_request{logical_id, offer->witness_id, ChainLockDataRequest::FULL};
+    const ChainLockDataRequest compact_request{logical_id, offer->witness_id, ChainLockDataRequest::COMPACT};
 
     in_addr ipv4_addr;
     ipv4_addr.s_addr = 0xa0b0c009;
@@ -10360,18 +10365,18 @@ BOOST_FIXTURE_TEST_CASE(
         BOOST_CHECK(!peer->m_should_discourage);
         BOOST_CHECK(!node.fDisconnect);
     };
-    const std::size_t inventory_bytes{
-        CMessageHeader::HEADER_SIZE + GetSerializeSize(inventory)};
+    const std::size_t announcement_bytes{CMessageHeader::HEADER_SIZE + ChainLockAnnouncement::WIRE_SIZE};
+    const std::size_t compact_bytes{CMessageHeader::HEADER_SIZE + CompactFinalChainLock::WIRE_SIZE};
     const std::size_t certificate_bytes{
         CMessageHeader::HEADER_SIZE + FinalChainLockSerializedSize()};
 
     // Two other providers may occupy the required download lanes for sixty
     // seconds. This honest standby receives the scheduler's five-second
-    // GETCLSIG polls but no GETDATA throughout that interval.
+    // GETCLSIG polls but no data request throughout that interval.
     for (int seconds{0}; seconds <= 65; seconds += 5) {
         SetMockTime(start + std::chrono::seconds{seconds});
         dispatch(NetMsgType::GETCLSIG, logical_id);
-        BOOST_CHECK_EQUAL(drain_reply(NetMsgType::INV), inventory_bytes);
+        BOOST_CHECK_EQUAL(drain_reply(NetMsgType::CLANN), announcement_bytes);
         check_score(0);
         LOCK(peer->m_pq_certificate_mutex);
         BOOST_CHECK(peer->m_clsig_uploads
@@ -10379,18 +10384,19 @@ BOOST_FIXTURE_TEST_CASE(
     }
 
     // Repeated polls left exactly one consumable payload grant.
-    dispatch(NetMsgType::GETDATA, inventory);
+    dispatch(NetMsgType::GETCLDATA, full_request);
     BOOST_CHECK_EQUAL(drain_reply(NetMsgType::CLSIG), certificate_bytes);
     check_score(0);
-    dispatch(NetMsgType::GETDATA, inventory);
+    dispatch(NetMsgType::GETCLDATA, full_request);
     BOOST_CHECK_EQUAL(drain_reply(""), 0U);
-    check_score(20); // Ungranted GETDATA remains a protocol violation.
+    check_score(20); // Ungranted request remains a protocol violation.
 
-    // An explicit retry can grant the second and final payload.
+    // The same verified historical object serves compact on the second grant
+    // even though the serving node has no descriptors for this roster.
     dispatch(NetMsgType::GETCLSIG, logical_id);
-    BOOST_CHECK_EQUAL(drain_reply(NetMsgType::INV), inventory_bytes);
-    dispatch(NetMsgType::GETDATA, inventory);
-    BOOST_CHECK_EQUAL(drain_reply(NetMsgType::CLSIG), certificate_bytes);
+    BOOST_CHECK_EQUAL(drain_reply(NetMsgType::CLANN), announcement_bytes);
+    dispatch(NetMsgType::GETCLDATA, compact_request);
+    BOOST_CHECK_EQUAL(drain_reply(NetMsgType::CMPCLSIG), compact_bytes);
     check_score(20);
 
     // The requester may still be waiting for local verification or another
@@ -10404,7 +10410,7 @@ BOOST_FIXTURE_TEST_CASE(
         BOOST_CHECK(!peer->m_clsig_uploads
                          .HasActiveTargetedAuthorization(logical_id));
     }
-    dispatch(NetMsgType::GETDATA, inventory);
+    dispatch(NetMsgType::GETCLDATA, full_request);
     BOOST_CHECK_EQUAL(drain_reply(""), 0U);
     check_score(40);
 }

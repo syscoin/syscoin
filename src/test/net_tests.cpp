@@ -714,54 +714,111 @@ BOOST_AUTO_TEST_CASE(pq_chainlock_request_timeout_and_disconnect_cleanup)
     BOOST_CHECK_EQUAL(tracker.Size(), 0U);
 }
 
-BOOST_AUTO_TEST_CASE(pq_chainlock_snapshot_released_on_timeout_and_promotion)
+BOOST_AUTO_TEST_CASE(pq_chainlock_requests_keep_each_peers_witness_and_coverage)
 {
     using namespace llmq::pq;
     const auto context{ChainLockStoreTestContextFactory::CreateDurable(uint256{1}, {}, {})};
     BOOST_REQUIRE(context);
     ChainLockRelayCache cache;
     cache.SetRosters(context->RosterSetPtr());
-    ChainLockRequestTracker tracker;
+    const auto cold{cache.Snapshot()};
+    BOOST_REQUIRE(cold);
+
+    ChainLockAnnouncement first;
+    first.logical_id = uint256{9};
+    first.witness_id = uint256{10};
+    first.height = 2315;
+    first.block_hash = uint256{11};
+    first.quorum_context_hash = uint256{12};
+    first.selected_quorum_mask = 7;
+    for (size_t slot{0}; slot < REQUIRED_QUORUMS; ++slot) {
+        for (size_t member{0}; member < QUORUM_THRESHOLD; ++member) {
+            SetQuorumMember(first.signer_bitmaps[slot], member);
+        }
+    }
+    BOOST_REQUIRE(first.IsStructurallyValid());
+    auto second{first};
+    second.witness_id = uint256{20};
     const NodeId peer{20}, replacement{21};
-    const uint256 logical_id{9};
-    const auto now{100us}, expiry{200us};
+    const auto priority{ChainLockRequestTracker::SourcePriority::OUTBOUND};
+    ChainLockRequestTracker tracker;
+    BOOST_REQUIRE(tracker.Announce(peer, first.logical_id, priority, false, {}, 0, &first));
+    BOOST_REQUIRE(tracker.Announce(replacement, second.logical_id, priority, false, {}, 0, &second));
+    BOOST_REQUIRE(tracker.Request(peer, 100us, 200us));
+    const auto request{tracker.GetRequest(peer)};
+    BOOST_REQUIRE(request && request->offer);
+    BOOST_CHECK(*request->offer == first);
+    BOOST_CHECK(!tracker.PinRelaySnapshot(peer, first.logical_id, cold));
 
-    auto snapshot{cache.Snapshot()};
-    BOOST_REQUIRE(snapshot);
-    BOOST_CHECK(!tracker.PinRelaySnapshot(peer, logical_id, snapshot));
-    BOOST_REQUIRE(tracker.Announce(peer, logical_id));
-    BOOST_REQUIRE(tracker.Request(peer, now, expiry));
-    BOOST_REQUIRE(tracker.PinRelaySnapshot(peer, logical_id, snapshot));
-    BOOST_CHECK(!tracker.PinRelaySnapshot(peer, logical_id, snapshot));
-    BOOST_CHECK(tracker.RelaySnapshot(peer, logical_id) == snapshot);
-    BOOST_CHECK(!tracker.RelaySnapshot(replacement, logical_id));
-    std::weak_ptr<const ChainLockRelaySnapshot> retained{snapshot};
-    snapshot.reset();
-    cache.SetRosters(nullptr);
-    BOOST_CHECK(!retained.expired());
+    // The second source can legitimately have a different witness for the
+    // same ChainLock. A timed-out first request must not dictate its format.
+    BOOST_REQUIRE(tracker.Request(replacement, 201us, 300us));
+    const auto retry{tracker.GetRequest(replacement)};
+    BOOST_REQUIRE(retry && retry->offer);
+    BOOST_CHECK(*retry->offer == second);
+    BOOST_CHECK(!retry->relay_snapshot);
 
-    std::vector<ChainLockRequestTracker::InFlight> expired;
-    BOOST_CHECK(!tracker.Request(replacement, expiry, 300us, &expired));
-    BOOST_REQUIRE_EQUAL(expired.size(), 1U);
-    BOOST_CHECK(!expired.front().relay_snapshot);
-    BOOST_CHECK(retained.expired());
+    // A serving peer may replace W1 with W2 while the W1 request is in flight.
+    // Its new offer cannot rewrite W1, and an exact miss permits one prompt retry.
+    ChainLockRequestTracker updated;
+    const auto advertise = [&](const ChainLockAnnouncement& offer) {
+        return updated.Announce(peer, offer.logical_id, priority, false, {}, 0, &offer);
+    };
+    BOOST_REQUIRE(advertise(first));
+    BOOST_REQUIRE(updated.Request(peer, 100us, 200us));
+    BOOST_REQUIRE(advertise(second));
+    BOOST_REQUIRE(updated.GetRequest(peer)->offer);
+    BOOST_CHECK(*updated.GetRequest(peer)->offer == first);
+    BOOST_REQUIRE(updated.ReceivedUnavailable(peer, first.logical_id, 120us));
+    BOOST_REQUIRE(updated.Request(peer, 121us, 221us));
+    BOOST_CHECK(*updated.GetRequest(peer)->offer == second);
+    auto third{first};
+    third.witness_id = uint256{30};
+    BOOST_REQUIRE(advertise(third));
+    BOOST_REQUIRE(updated.ReceivedUnavailable(peer, second.logical_id, 122us));
+    BOOST_CHECK(!updated.Request(peer, 123us, 223us));
 
-    // A required fetch can replace a speculative fetch on the same peer
-    // and for the same logical ID. Only the late-response token survives.
-    cache.SetRosters(context->RosterSetPtr());
-    snapshot = cache.Snapshot();
-    BOOST_REQUIRE(snapshot);
-    retained = snapshot;
-    BOOST_REQUIRE(tracker.Announce(replacement, logical_id));
-    BOOST_REQUIRE(tracker.Request(replacement, expiry, 400us));
-    BOOST_REQUIRE(tracker.PinRelaySnapshot(replacement, logical_id, std::move(snapshot)));
-    cache.SetRosters(nullptr);
-    BOOST_REQUIRE(tracker.Announce(replacement, logical_id,
-        ChainLockRequestTracker::SourcePriority::OUTBOUND, /*required=*/true));
-    BOOST_REQUIRE(tracker.Request(replacement, expiry, 400us));
-    BOOST_CHECK(retained.expired());
-    BOOST_CHECK(!tracker.RelaySnapshot(replacement, logical_id));
-    BOOST_CHECK(tracker.TakeCancelled(replacement, logical_id, expiry));
+    ChainLockRequestTracker timed_out;
+    BOOST_REQUIRE(timed_out.Announce(peer, first.logical_id, priority, false, {}, 0, &first));
+    BOOST_REQUIRE(timed_out.Request(peer, 100us, 200us));
+    BOOST_REQUIRE(timed_out.Announce(peer, second.logical_id, priority, false, {}, 0, &second));
+    BOOST_CHECK(!timed_out.Request(peer, 200us, 300us));
+    const auto retry_at{200us + ChainLockRequestTracker::SOURCE_FAILURE_COOLDOWN};
+    BOOST_REQUIRE(timed_out.Request(peer, retry_at, retry_at + 100us));
+    BOOST_REQUIRE(timed_out.GetRequest(peer)->offer);
+    BOOST_CHECK(*timed_out.GetRequest(peer)->offer == second);
+
+    ChainLockUploadTracker uploads;
+    using Admission = ChainLockUploadTracker::WitnessAdmission;
+    BOOST_REQUIRE(uploads.Announce(first.logical_id, first.witness_id));
+    BOOST_REQUIRE(uploads.Announce(second.logical_id, second.witness_id));
+    // An unsolicited witness receives one control reply, without a lookup or
+    // use of either grant. A retired but previously offered W1 is looked up.
+    BOOST_CHECK(uploads.ClaimWitness(first.logical_id, third.witness_id) == Admission::UNAVAILABLE);
+    BOOST_CHECK(uploads.ChargeWitnessMiss(first.logical_id));
+    BOOST_CHECK(uploads.ClaimWitness(first.logical_id, third.witness_id) == Admission::UNAUTHORIZED);
+    BOOST_CHECK(uploads.ClaimWitness(first.logical_id, first.witness_id) == Admission::ACCEPTED);
+    BOOST_CHECK(uploads.ChargeWitnessMiss(first.logical_id));
+    BOOST_CHECK(!uploads.ChargeWitnessMiss(first.logical_id));
+    // Both large payload credits remain after those small misses. Full and
+    // compact share the same two credits, regardless of later witness changes.
+    BOOST_CHECK(uploads.ClaimWitness(second.logical_id, second.witness_id) == Admission::ACCEPTED);
+    BOOST_CHECK(uploads.ChargeWitnessUpload(second.logical_id));
+    BOOST_REQUIRE(uploads.Announce(third.logical_id, third.witness_id));
+    BOOST_CHECK(uploads.ClaimWitness(third.logical_id, third.witness_id) == Admission::ACCEPTED);
+    BOOST_CHECK(uploads.ChargeWitnessUpload(third.logical_id));
+    BOOST_CHECK(!uploads.Announce(first.logical_id, first.witness_id));
+    BOOST_CHECK(!uploads.Reauthorize(first.logical_id));
+
+    ChainLockUploadTracker retained;
+    BOOST_REQUIRE(retained.Announce(first.logical_id, first.witness_id));
+    BOOST_REQUIRE(retained.Announce(second.logical_id, second.witness_id));
+    BOOST_CHECK(retained.ClaimWitness(first.logical_id, first.witness_id) == Admission::ACCEPTED);
+    BOOST_CHECK(retained.ChargeWitnessUpload(first.logical_id));
+    BOOST_CHECK(retained.ClaimWitness(first.logical_id, first.witness_id) == Admission::UNAVAILABLE);
+    BOOST_CHECK(retained.ChargeWitnessMiss(first.logical_id));
+    BOOST_CHECK(retained.ClaimWitness(second.logical_id, second.witness_id) == Admission::ACCEPTED);
+    BOOST_CHECK(retained.ChargeWitnessUpload(second.logical_id));
 }
 
 BOOST_AUTO_TEST_CASE(pq_chainlock_higher_trust_source_gets_reserved_lane)
@@ -1247,6 +1304,33 @@ BOOST_AUTO_TEST_CASE(pq_chainlock_required_reuses_cancelled_provider_immediately
     BOOST_CHECK(tracker.TakeCancelled(only_provider, generic, now));
     BOOST_CHECK(tracker.IsRequested(only_provider, required));
     BOOST_CHECK(!tracker.TakeCancelled(only_provider, generic, now));
+}
+
+BOOST_AUTO_TEST_CASE(pq_chainlock_two_cancelled_requests_for_same_witness_allow_two_late_replies)
+{
+    ChainLockRequestTracker tracker;
+    const NodeId provider{1290};
+    const NodeId winner{1291};
+    const auto priority{ChainLockRequestTracker::SourcePriority::OUTBOUND};
+    llmq::pq::ChainLockAnnouncement offer;
+    offer.logical_id = uint256{41};
+    offer.witness_id = uint256{42};
+
+    BOOST_REQUIRE(tracker.Announce(provider, offer.logical_id, priority, false, {}, 1, &offer));
+    BOOST_REQUIRE(tracker.Request(provider, 100us, 200us));
+    // Promoting the same certificate to required sends this provider a second
+    // full request. Both responses may still be on the wire when the hedge wins.
+    BOOST_REQUIRE(tracker.Announce(provider, offer.logical_id, priority, true, {}, 1, &offer));
+    BOOST_REQUIRE(tracker.Request(provider, 110us, 300us));
+    BOOST_REQUIRE(tracker.Announce(winner, offer.logical_id, priority, true, {}, 2, &offer));
+    BOOST_REQUIRE(tracker.Request(winner, 111us, 300us));
+    tracker.ReceivedResponse(winner, offer.logical_id);
+    tracker.Forget(offer.logical_id);
+
+    BOOST_CHECK(!tracker.TakeCancelled(provider, offer.logical_id, 120us, true, &offer.witness_id));
+    BOOST_CHECK(tracker.TakeCancelled(provider, offer.logical_id, 120us, false, &offer.witness_id));
+    BOOST_CHECK(tracker.TakeCancelled(provider, offer.logical_id, 220us, false, &offer.witness_id));
+    BOOST_CHECK(!tracker.TakeCancelled(provider, offer.logical_id, 221us, false, &offer.witness_id));
 }
 
 BOOST_AUTO_TEST_CASE(pq_chainlock_multiple_replacements_preserve_late_responses)

@@ -32,7 +32,11 @@ from test_framework.messages import (
     MSG_CLSIG,
     MSG_PQPOSECERT,
     hash256,
+    msg_clann,
     msg_clcache,
+    msg_clnotfound,
+    msg_getcldata,
+    msg_getdata,
     msg_cldesc,
     msg_clsig,
     msg_cmpclsig,
@@ -131,6 +135,7 @@ RECOVERY_READY_TIP_BTC_HEIGHT = RECOVERY_FUTURE_BTC_HEIGHT + 5
 RECOVERY_FUTURE_BTC_HASH = "%064x" % 0xb8000000
 RECOVERY_READY_TIP_BTC_HASH = "%064x" % 0xb9000000
 LOGICAL_ID_DOMAIN = b"SYS_PQ_CHAINLOCK_LOGICAL_ID_V1"
+WITNESS_ID_DOMAIN = b"SYS_PQ_CHAINLOCK_WITNESS_ID_V1"
 SHARE_BUNDLE_MAGIC = 0x315246534C435150
 SHARE_BUNDLE_VERSION = 1
 SHARE_BUNDLE_MAX_SIZE = 8 << 20
@@ -394,37 +399,55 @@ def compact_chainlock_payload(certificate):
     return bytes(compact)
 
 
-def send_chainlock_descriptors(peer, bundle, rosters):
+def chainlock_announcement(genesis, certificate):
+    assert_equal(len(certificate), FINAL_CHAINLOCK_WIRE_SIZE)
+    statement = certificate[:CHAINLOCK_STATEMENT_WIRE_SIZE]
+    height = struct.unpack_from("<i", statement, 4)[0]
+    block_hash = uint256_from_str(statement[8:40])
+    quorum_context_hash = uint256_from_str(statement[76:108])
+    bitmap_offset = len(statement) + 1
+    return msg_clann(
+        logical_id(genesis, statement),
+        uint256_from_str(hash256(WITNESS_ID_DOMAIN + ser_uint256(genesis) + certificate)),
+        height, block_hash, quorum_context_hash, certificate[len(statement)],
+        certificate[bitmap_offset:bitmap_offset + ACTIVE_QUORUMS * BITMAP_SIZE])
+
+
+def chainlock_descriptors(bundle, rosters):
     descriptors = []
     for share, proof in zip(bundle["shares"], bundle["relay_descriptors"]):
         packed = struct.unpack_from("<H", share, 32)[0]
         slot, member = divmod(packed, QUORUM_SIZE)
         roster_id = rosters[slot * 32:(slot + 1) * 32]
-        descriptor = roster_id + struct.pack("<H", member) + proof
-        peer.send_message(msg_cldesc(descriptor))
-        descriptors.append(descriptor)
-    peer.sync_with_ping(timeout=90)
+        descriptors.append(roster_id + struct.pack("<H", member) + proof)
     return descriptors
 
 
+def send_chainlock_descriptors(peer, descriptors):
+    for descriptor in descriptors:
+        peer.send_message(msg_cldesc(descriptor))
+    peer.sync_with_ping(timeout=90)
+
+
 class ChainLockRelayPeer(P2PInterface):
-    def __init__(self, logical_id=None, members=None):
+    def __init__(self, members=None):
         super().__init__()
-        self.logical_id = logical_id
         self.members = members
         self.rosters = None
-        self.cache_request = None
+        self.remote_members = None
 
     def on_clcache(self, message):
-        if message.payload[:32] == bytes(32):
-            self.rosters = message.payload[32:32 + ACTIVE_QUORUMS * 32]
-        else:
-            self.cache_request = message.payload
+        self.rosters = message.payload[:ACTIVE_QUORUMS * 32]
+        self.remote_members = message.payload[ACTIVE_QUORUMS * 32:]
 
-    def on_inv(self, message):
-        if self.rosters and any(i.type == MSG_CLSIG and i.hash == self.logical_id for i in message.inv):
-            self.send_message(msg_clcache(ser_uint256(self.logical_id) + self.rosters + self.members))
-        super().on_inv(message)
+    def on_clann(self, message):
+        if self.members is None:
+            return
+        available = all(
+            (available_byte & signers_byte) == signers_byte
+            for available_byte, signers_byte in zip(self.members, message.signer_bitmaps))
+        encoding = msg_getcldata.COMPACT if available else msg_getcldata.FULL
+        self.send_message(msg_getcldata(message.logical_id, message.witness_id, encoding))
 
 
 class PaymentAuditDependencyPeer(P2PInterface):
@@ -778,13 +801,13 @@ class PQChainLocksTest(SyscoinTestFramework):
         best_peer = self.connect_peer("pq-getclsig-best")
         best_peer.send_and_ping(msg_getclsig())
         assert best_peer.is_connected
-        assert "inv" not in best_peer.last_message
+        assert "clann" not in best_peer.last_message
         self.assert_no_chainlock_rpcs(node)
 
         unknown_peer = self.connect_peer("pq-getclsig-unknown")
         unknown_peer.send_and_ping(msg_getclsig(1))
         assert unknown_peer.is_connected
-        assert "inv" not in unknown_peer.last_message
+        assert "clann" not in unknown_peer.last_message
 
         null_peer = self.connect_peer("pq-getclsig-null")
         with node.assert_debug_log(["bad-getclsig-id"]):
@@ -797,14 +820,21 @@ class PQChainLocksTest(SyscoinTestFramework):
                 b"getclsig", ser_uint256(1) + b"\x00"))
             trailing_peer.wait_for_disconnect(timeout=10)
 
-    def request_chainlock(self, peer, logical_hash):
-        peer.send_message(msg_inv([CInv(MSG_CLSIG, logical_hash)]))
-        peer.wait_for_getdata([logical_hash], timeout=15)
-        assert_equal(peer.last_message["getdata"].inv[0].type, MSG_CLSIG)
+    def request_chainlock(self, peer, certificate, *, encoding=msg_getcldata.FULL, witness_id=None):
+        announcement = chainlock_announcement(int(self.nodes[0].getblockhash(0), 16), certificate)
+        if witness_id is not None:
+            announcement.witness_id = witness_id
+        with p2p_lock:
+            peer.last_message.pop("getcldata", None)
+        peer.send_message(announcement)
+        peer.wait_until(lambda: "getcldata" in peer.last_message, timeout=15)
+        request = peer.last_message["getcldata"]
+        assert_equal((request.logical_id, request.witness_id, request.encoding),
+                     (announcement.logical_id, announcement.witness_id, encoding))
+        return request
 
     def test_final_chainlock_admission(self, activation_predecessor):
         node = self.nodes[0]
-        genesis_hash = int(node.getblockhash(0), 16)
         previous_hash = int(activation_predecessor["blockHash"], 16)
 
         requested_statement = serialize_statement(
@@ -814,7 +844,6 @@ class PQChainLocksTest(SyscoinTestFramework):
             previous_hash,
             0x52,
         )
-        requested_id = logical_id(genesis_hash, requested_statement)
         requested_certificate = serialize_final_chainlock(requested_statement)
 
         # Size checks precede request matching. Cover both independently so a
@@ -823,7 +852,7 @@ class PQChainLocksTest(SyscoinTestFramework):
         short_marker = "pq-clsig-short"
         short_peer = self.authenticate_peer(
             self.connect_peer(short_marker), short_marker, 0x101)
-        self.request_chainlock(short_peer, requested_id)
+        self.request_chainlock(short_peer, requested_certificate)
         with node.assert_debug_log(["bad-pq-clsig-size"]):
             short_peer.send_message(msg_clsig(b"\x00"))
             short_peer.wait_for_disconnect(timeout=10)
@@ -845,7 +874,7 @@ class PQChainLocksTest(SyscoinTestFramework):
         wrong_marker = "pq-clsig-wrong-response"
         wrong_peer = self.authenticate_peer(
             self.connect_peer(wrong_marker), wrong_marker, 0x102)
-        self.request_chainlock(wrong_peer, requested_id)
+        self.request_chainlock(wrong_peer, requested_certificate)
         with node.assert_debug_log(["wrong-pq-clsig-response"]):
             wrong_peer.send_message(msg_clsig(wrong_response))
             wrong_peer.wait_for_disconnect(timeout=30)
@@ -853,22 +882,28 @@ class PQChainLocksTest(SyscoinTestFramework):
         requested_marker = "pq-clsig-requested"
         requested_peer = self.authenticate_peer(
             self.connect_peer(requested_marker), requested_marker, 0x103)
-        self.request_chainlock(requested_peer, requested_id)
+        self.request_chainlock(requested_peer, requested_certificate)
         requested_peer.send_and_ping(msg_clsig(requested_certificate))
         assert requested_peer.is_connected
         self.assert_no_chainlock_rpcs(node)
 
-        # The logical ID excludes signatures. A different exact-size witness
-        # for the same statement must pass request matching but still fail
-        # closed when no production roster context exists.
+        # The same logical statement can have another witness. Substituting it
+        # after negotiation must fail even when the signer sets also match.
         alternate_marker = "pq-clsig-alternate-witness"
         alternate_peer = self.authenticate_peer(
             self.connect_peer(alternate_marker), alternate_marker, 0x104)
-        self.request_chainlock(alternate_peer, requested_id)
-        alternate_peer.send_and_ping(
-            msg_clsig(serialize_final_chainlock(
-                requested_statement, signature_byte=1)))
-        assert alternate_peer.is_connected
+        self.request_chainlock(alternate_peer, requested_certificate)
+        alternate = serialize_final_chainlock(requested_statement, signature_byte=1)
+        with node.assert_debug_log(["wrong-chainlock-response-witness"]):
+            alternate_peer.send_message(msg_clsig(alternate))
+            alternate_peer.wait_for_disconnect(timeout=30)
+
+        wrong_format = "pq-clsig-full-request-compact-response"
+        provider = self.authenticate_peer(self.connect_peer(wrong_format), wrong_format, 0x105)
+        self.request_chainlock(provider, requested_certificate)
+        with node.assert_debug_log(["wrong-chainlock-response-format"]):
+            provider.send_message(msg_cmpclsig(compact_chainlock_payload(requested_certificate)))
+            provider.wait_for_disconnect(timeout=30)
         self.assert_no_chainlock_rpcs(node)
 
     def test_no_winner_survives_restart(self, preparation_state):
@@ -1530,34 +1565,38 @@ class PQChainLocksTest(SyscoinTestFramework):
         missing[byte_index] ^= bit
 
         def connect(marker, mask):
-            peer = self.connect_peer(marker, peer=ChainLockRelayPeer(bundle["logical_hash"], mask))
+            peer = self.connect_peer(marker, peer=ChainLockRelayPeer(mask))
             peer.wait_until(lambda: peer.rosters is not None, timeout=60)
             return peer
 
         cold = connect("pq-relay-missing", bytes(missing))
-        cold.send_and_ping(msg_clcache(bytes(32) + cold.rosters + bytes(missing)))
+        cold.send_and_ping(msg_clcache(cold.rosters + bytes(missing)))
 
         warm = connect("pq-relay-warm", bitmaps)
-        descriptors = send_chainlock_descriptors(warm, bundle, warm.rosters)
-        # The cold peer is missing this signer. Only a descriptor authenticated
-        # by the receiver's active roster can be forwarded to it.
-        descriptor = descriptors[0]
-        cold.wait_until(lambda: cold.message_count["cldesc"] >= 1, timeout=60)
-        assert_equal(cold.last_message["cldesc"].payload, descriptor)
+        # The serving daemon was given signed shares, not the voters' public
+        # descriptors. Both encodings must work while its relay cache is empty.
+        assert_equal(warm.remote_members, bytes(ACTIVE_QUORUMS * BITMAP_SIZE))
         cold.send_message(msg_getclsig())
         cold.wait_until(lambda: cold.message_count["clsig"] >= 1, timeout=60)
         assert_equal(cold.last_message["clsig"].payload, certificate)
         assert_equal(cold.message_count["cmpclsig"], 0)
-        # Both peers share the same two-upload source bucket. The hot response
-        # must also work on the remaining credit.
         warm.send_message(msg_getclsig())
         warm.wait_until(lambda: warm.message_count["cmpclsig"] >= 1, timeout=60)
         assert_equal(warm.last_message["cmpclsig"].payload, compact_chainlock_payload(certificate))
         assert_equal(warm.message_count["clsig"], 0)
+        announcement = chainlock_announcement(int(self.nodes[0].getblockhash(0), 16), certificate)
+        assert_equal(warm.last_message["clann"].serialize(), announcement.serialize())
+        assert_equal((announcement.logical_id, announcement.witness_id),
+                     (bundle["logical_hash"], bundle["witness_hash"]))
 
+        descriptors = chainlock_descriptors(bundle, warm.rosters)
+        send_chainlock_descriptors(warm, descriptors)
+        descriptor = descriptors[0]
+        cold.wait_until(lambda: cold.message_count["cldesc"] >= 1, timeout=60)
+        assert_equal(cold.last_message["cldesc"].payload, descriptor)
         # Retracting this bit immediately cannot renew the per-member upload.
         warm.send_and_ping(msg_cldesc(descriptor))
-        cold.send_and_ping(msg_clcache(bytes(32) + cold.rosters + bytes(missing)))
+        cold.send_and_ping(msg_clcache(cold.rosters + bytes(missing)))
         cold.wait_until(lambda: cold.message_count["clcache"] >= 2, timeout=60)
         assert_equal(cold.message_count["cldesc"], 1)
 
@@ -1574,7 +1613,7 @@ class PQChainLocksTest(SyscoinTestFramework):
 
         def report_at(seconds, mask):
             node.setmocktime(now + seconds)
-            subscriber.send_and_ping(msg_clcache(bytes(32) + subscriber.rosters + mask))
+            subscriber.send_and_ping(msg_clcache(subscriber.rosters + mask))
             # SendMessages runs once per mock second and can run before CLCACHE.
             node.setmocktime(now + seconds + 1)
             subscriber.sync_with_ping()
@@ -1702,17 +1741,41 @@ class PQChainLocksTest(SyscoinTestFramework):
               "chainlock": True, "mempool": False}],
         )
 
-        retrieval = self.connect_peer("pq-full-restart-retrieval")
-        retrieval.send_and_ping(msg_getclsig(), timeout=60)
+        retrieval = self.connect_peer("pq-full-restart-retrieval", peer=ChainLockRelayPeer())
+        retrieval.send_message(msg_getclsig())
+        retrieval.wait_until(lambda: "clann" in retrieval.last_message, timeout=60)
+        with node.assert_debug_log(["unbound-chainlock-getdata"]):
+            retrieval.send_and_ping(msg_getdata([CInv(MSG_CLSIG, bundle["logical_hash"])]))
+        assert_equal(retrieval.message_count["clsig"], 0)
+        assert_equal(retrieval.message_count["cmpclsig"], 0)
+        retrieval.send_message(msg_getcldata(bundle["logical_hash"], bundle["witness_hash"]))
         retrieval.wait_until(
             lambda: retrieval.message_count["clsig"] >= 1,
             timeout=600)
         assert_equal(
             retrieval.last_message["clsig"].payload,
             bundle["certificate"])
+
+        # An unknown witness gets one small miss without using the payload
+        # credit for the witness this peer was actually offered.
+        unavailable = self.connect_peer("pq-unavailable-witness", peer=ChainLockRelayPeer())
+        unavailable.send_message(msg_getclsig(bundle["logical_hash"]))
+        unavailable.wait_until(lambda: "clann" in unavailable.last_message, timeout=60)
+        witness_request = msg_getcldata(bundle["logical_hash"], bundle["witness_hash"] ^ 1, msg_getcldata.COMPACT)
+        unavailable.send_and_ping(witness_request)
+        unavailable.wait_until(lambda: "clnotfound" in unavailable.last_message, timeout=60)
+        assert_equal(unavailable.last_message["clnotfound"].serialize(), witness_request.serialize())
+        assert_equal(unavailable.message_count["clsig"], 0)
+        assert_equal(unavailable.message_count["cmpclsig"], 0)
+        with node.assert_debug_log(["unannounced-pq-certificate-getdata"]):
+            unavailable.send_and_ping(witness_request)
+        assert_equal(unavailable.message_count["clnotfound"], 1)
+        unavailable.send_message(msg_getcldata(bundle["logical_hash"], bundle["witness_hash"]))
+        unavailable.wait_until(lambda: "clsig" in unavailable.last_message, timeout=60)
+        assert_equal(unavailable.last_message["clsig"].payload, bundle["certificate"])
         return bundle["certificate"]
 
-    def generate_payment_audit_fixture(self, authorizer):
+    def generate_payment_audit_fixture(self, authorizer, delayed):
         node = self.nodes[0]
         assert node.getblockcount() >= FIRST_ELIGIBLE_TARGET_HEIGHT + 6
         # The preceding persistence check restarts the daemon. Finish MN sync
@@ -1808,9 +1871,32 @@ class PQChainLocksTest(SyscoinTestFramework):
                 assert_equal(node.getblockcount(), target_height + SIGN_LAG)
                 node.spork("SPORK_19_CHAINLOCKS_ENABLED", 0)
                 force_finish_mnsync(node)
+                pending = None
+                if target_height == PAYMENT_AUDIT_RESPONSE_HEIGHT:
+                    # This epoch-four winner replaces the oldest of the four
+                    # rosters. Keep the second lane free for that real winner.
+                    pending = self.connect_peer("pq-delayed-old-roster", peer=ChainLockRelayPeer())
+                    pending.wait_until(lambda: pending.rosters is not None, timeout=60)
+                    old_rosters = pending.rosters
+                    send_chainlock_descriptors(pending, chainlock_descriptors(delayed, old_rosters))
+                    request = self.request_chainlock(pending, delayed["certificate"], encoding=msg_getcldata.COMPACT)
+                    assert_equal(request.witness_id, delayed["witness_hash"])
                 self.admit_chainlock_artifact(
                     artifact, target_height, target_hash,
                     "pq-audit-%s-%s" % (label, stage))
+                if pending is not None:
+                    pending.wait_until(lambda: pending.rosters != old_rosters, timeout=30)
+                    assert_equal(pending.rosters[:-32], old_rosters[32:])
+                    # Canonical admission reports the superseded candidate
+                    # only after reconstructing and matching its exact witness.
+                    late = "CLSIG %064x at %d deferred/rejected: pq-clsig-predecessor-mismatch" % (
+                        delayed["logical_hash"], CURRENT_CATCHUP_TIP_HEIGHT)
+                    with node.assert_debug_log([late]):
+                        pending.send_and_ping(msg_cmpclsig(compact_chainlock_payload(delayed["certificate"])))
+                    assert pending.is_connected
+                    assert_equal(node.getbestchainlock()["witnessid"], "%064x" % artifact["witness_hash"])
+                    pending.peer_disconnect()
+
                 return {
                     "artifact": artifact,
                     "fixture_args": fixture_args,
@@ -2081,7 +2167,7 @@ class PQChainLocksTest(SyscoinTestFramework):
         node = self.nodes[0]
         peer = self.authenticate_peer(
             self.connect_peer(marker), marker, 0xc100 + height)
-        self.request_chainlock(peer, artifact["logical_hash"])
+        self.request_chainlock(peer, artifact["certificate"])
         with node.assert_debug_log(
                 ["accepted PQ ChainLock"], timeout=1200):
             # Accepting a winner can immediately invalidate the sender's
@@ -2220,7 +2306,7 @@ class PQChainLocksTest(SyscoinTestFramework):
         # Answer the observed exact GETCLSIG through INV/GETDATA. The specific
         # acceptance marker and unchanged winner rule out generic finality
         # admission or a fixture helper silently supplying the seal first.
-        self.request_chainlock(provider, seal["logical_hash"])
+        self.request_chainlock(provider, seal["certificate"])
         seal_acceptance = (
             "accepted payment-audit dependency CLSIG %064x at height %d "
             "as authorization only" %
@@ -2443,9 +2529,9 @@ class PQChainLocksTest(SyscoinTestFramework):
         self.assert_payment_audit_retired(
             bundle, "pq-audit-reindex-retired", 0xc301)
 
-    def test_payment_audit_receipt(self, authorizer):
+    def test_payment_audit_receipt(self, authorizer, delayed):
         node = self.nodes[0]
-        context = self.generate_payment_audit_fixture(authorizer)
+        context = self.generate_payment_audit_fixture(authorizer, delayed)
         bundle = context["bundle"]
         # Fetch the seal only after the pending carrier's first audit response
         # discovers it; the older ordinary anchor remains the durable winner.
@@ -2569,29 +2655,24 @@ class PQChainLocksTest(SyscoinTestFramework):
         assert os.path.isfile(helper), \
             "missing pq_chainlock_fixture test helper"
 
+        def generate(target, target_hash, previous_hash, snapshots, shares):
+            subprocess.run([
+                helper, snapshots, shares, genesis_hash,
+                str(target), target_hash, str(target - CHAINLOCK_PERIOD), previous_hash,
+                self.payment_btcprev(target), str(RECOVERY_ANCHOR_BTC_HEIGHT),
+                RECOVERY_FUTURE_BTC_HASH, str(EPOCH_ORIGIN), str(REGISTRATION_CUTOFF_BLOCKS),
+                str(ROSTER_SNAPSHOT_LAG), str(FUTURE_HORIZON_EPOCHS),
+                *base_hashes, *snapshot_hashes, authorizer_path,
+            ], check=True, capture_output=True, text=True, timeout=900 * self.options.timeout_factor)
+            return self.read_full_dimension_bundle(shares)
+
         self.stop_node(0)
-        subprocess.run([
-            helper,
-            snapshot_path,
-            shares_path,
-            genesis_hash,
-            str(CURRENT_CATCHUP_TARGET_HEIGHT),
-            side_target,
-            str(CURRENT_CATCHUP_PREDECESSOR_HEIGHT),
-            predecessor_hash,
-            self.payment_btcprev(CURRENT_CATCHUP_TARGET_HEIGHT),
-            str(RECOVERY_ANCHOR_BTC_HEIGHT),
-            RECOVERY_FUTURE_BTC_HASH,
-            str(EPOCH_ORIGIN),
-            str(REGISTRATION_CUTOFF_BLOCKS),
-            str(ROSTER_SNAPSHOT_LAG),
-            str(FUTURE_HORIZON_EPOCHS),
-            *base_hashes,
-            *snapshot_hashes,
-            authorizer_path,
-        ], check=True, capture_output=True, text=True,
-            timeout=900 * self.options.timeout_factor)
-        catchup = self.read_full_dimension_bundle(shares_path)
+        catchup = generate(CURRENT_CATCHUP_TARGET_HEIGHT, side_target, predecessor_hash, snapshot_path, shares_path)
+        # Withhold this genuine old-roster certificate. Its target stays on the
+        # canonical branch after this test, but it is not stored as a winner.
+        delayed = generate(CURRENT_CATCHUP_TIP_HEIGHT, side_tip, side_target,
+                           Path(self.options.tmpdir) / "pq-delayed-snapshots.dat",
+                           Path(self.options.tmpdir) / "pq-delayed-shares.dat")
         fixture_args = [
             arg for arg in self.extra_args[0]
             if not arg.startswith("-pqchainlocktestfixture=")
@@ -2614,13 +2695,43 @@ class PQChainLocksTest(SyscoinTestFramework):
         assert_equal(node.getbestblockhash(), canonical_tip)
         assert_equal(node.getbestchainlock()["height"],
                      FIRST_ELIGIBLE_TARGET_HEIGHT)
-        marker = "pq-current-catchup-side"
-        provider = self.authenticate_peer(
-            self.connect_peer(marker, peer=ChainLockRelayPeer()), marker, 0xc500)
-        provider.wait_until(lambda: provider.rosters is not None, timeout=60)
-        send_chainlock_descriptors(provider, catchup, provider.rosters)
-        self.request_chainlock(provider, catchup["logical_hash"])
-        assert_equal(provider.cache_request[:32], ser_uint256(catchup["logical_hash"]))
+
+        def provider_for(marker, identity):
+            peer = self.authenticate_peer(
+                self.connect_peer(marker, peer=ChainLockRelayPeer()), marker, identity)
+            peer.wait_until(lambda: peer.rosters is not None, timeout=60)
+            return peer
+
+        # All but one signer are warm. A full request can receive a small,
+        # exact unavailable response without consuming the winning witness.
+        partial = provider_for("pq-side-one-missing", 0xc501)
+        descriptors = chainlock_descriptors(catchup, partial.rosters)
+        send_chainlock_descriptors(partial, descriptors[:-1])
+        certificate = catchup["certificate"]
+        request = self.request_chainlock(partial, certificate)
+        partial.send_and_ping(msg_clnotfound(request.logical_id, request.witness_id, request.encoding))
+        assert partial.is_connected
+        assert_equal(node.getbestchainlock()["height"], FIRST_ELIGIBLE_TARGET_HEIGHT)
+
+        wrong_format = provider_for("pq-side-compact-request-full-response", 0xc502)
+        send_chainlock_descriptors(wrong_format, descriptors[-1:])
+        self.request_chainlock(wrong_format, certificate, encoding=msg_getcldata.COMPACT)
+        with node.assert_debug_log(["wrong-chainlock-response-format"]):
+            wrong_format.send_message(msg_clsig(certificate))
+            wrong_format.wait_for_disconnect(timeout=30)
+
+        # Agree on the logical statement and all 801 signers, but advertise a
+        # different witness. The reconstructed certificate is still refused.
+        alternate = provider_for("pq-side-compact-wrong-witness", 0xc503)
+        self.request_chainlock(alternate, certificate, encoding=msg_getcldata.COMPACT,
+                               witness_id=catchup["witness_hash"] ^ 1)
+        with node.assert_debug_log(["wrong-chainlock-response-witness"]):
+            alternate.send_message(msg_cmpclsig(compact_chainlock_payload(certificate)))
+            alternate.wait_for_disconnect(timeout=30)
+        assert_equal(node.getbestchainlock()["height"], FIRST_ELIGIBLE_TARGET_HEIGHT)
+
+        provider = provider_for("pq-current-catchup-side", 0xc500)
+        self.request_chainlock(provider, certificate, encoding=msg_getcldata.COMPACT)
         with node.assert_debug_log(["accepted PQ ChainLock"], timeout=1200):
             # This side-branch switch exercises the actual compact receive path,
             # including canonical verification and finality enforcement.
@@ -2639,6 +2750,7 @@ class PQChainLocksTest(SyscoinTestFramework):
         assert_equal(node.getblockcount(), CURRENT_CATCHUP_TIP_HEIGHT)
         assert node.getblock(side_target)["confirmations"] > 0
         assert_equal(node.getblock(canonical_target)["confirmations"], -1)
+        return delayed
 
     def run_test(self):
         preparation_state, activation_predecessor = self.configure_private_migration()
@@ -2649,8 +2761,8 @@ class PQChainLocksTest(SyscoinTestFramework):
         self.test_no_winner_survives_restart(preparation_state)
         authorizer = self.test_full_dimension_collection(
             activation_predecessor)
-        self.test_current_catchup_side_branch_reorg(authorizer)
-        self.test_payment_audit_receipt(authorizer)
+        delayed = self.test_current_catchup_side_branch_reorg(authorizer)
+        self.test_payment_audit_receipt(authorizer, delayed)
 
 
 if __name__ == "__main__":

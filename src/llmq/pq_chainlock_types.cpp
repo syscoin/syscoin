@@ -461,6 +461,22 @@ bool FinalChainLock::IsStructurallyValid() const
            });
 }
 
+bool ChainLockAnnouncement::IsStructurallyValid() const
+{
+    return !logical_id.IsNull() && !witness_id.IsNull() && height >= 0 &&
+           !block_hash.IsNull() && !quorum_context_hash.IsNull() &&
+           IsSelectedQuorumMask(selected_quorum_mask) &&
+           AreChainLockSignerBitmapsValid(selected_quorum_mask, signer_bitmaps);
+}
+
+ChainLockAnnouncement ChainLockAnnouncement::FromFull(const FinalChainLock& full,
+                                                      const uint256& logical_id,
+                                                      const uint256& witness_id)
+{
+    return {logical_id, witness_id, full.statement.height, full.statement.block_hash,
+            full.statement.quorum_context_hash, full.selected_quorum_mask, full.signer_bitmaps};
+}
+
 bool CompactFinalChainLock::IsStructurallyValid() const
 {
     return signatures.size() == FINAL_SIGNATURE_COUNT && statement.IsStructurallyValid() &&

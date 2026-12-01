@@ -39,8 +39,8 @@ The design fixes the following decisions:
   verification vector, threshold-key recovery, or mined DKG commitment.
 - A final ChainLock contains raw signatures: exactly 267 member signatures from
   each of exactly three of the four active quorums.
-- The final ChainLock is carried by the existing `CLSIG`/`GETCLSIG` live P2P
-  path. No DA service, SNARK, Flock proof, or unbounded historical signature archive is
+- Full nodes announce final ChainLocks with `CLANN` and request a specific
+  witness in full or compact form with `GETCLDATA`. No DA service, SNARK, Flock proof, or unbounded historical signature archive is
   part of the security model.
 - ChainLocks continue to target one absolute eligible height every five blocks.
   A syncing node does not download every historical ChainLock. After old
@@ -1150,20 +1150,31 @@ from 128 subtree roots before storing the descriptor. Each descriptor costs
 2,592 bytes before its roster ID and member index. Rotation retains the entries
 for rosters still active. Restart rebuilds the in-memory descriptor cache.
 
-For an exact certificate request, the downloader retains the verified entries
-it advertises until the request ends. When the advertised entries cover all
-801 signers and the serving node can reconstruct its stored witness exactly,
-it sends `CMPCLSIG`. Each signer
-contributes the original 16-byte randomizer, 560-byte WOTS+ signature and one
-16-byte sibling. The payload is **476,116 bytes** including the 1,924-byte
-header. The receiver restores the cached outer proof, reconstructs the seven
-omitted inner siblings and runs ordinary verification on the full certificate.
-The witness ID is derived from those full bytes.
+A serving peer announces the exact certificate in a 333-byte `CLANN`. It
+includes the logical ID, full witness ID, target height and block hash, quorum
+context hash, selected quorum mask and four signer bitmaps. Different peers
+can hold different valid witnesses for the same logical ID. For each download,
+the receiver chooses the format using **that peer's** announcement.
 
-A missing signer at either end makes the sender serve the complete
-1,001,572-byte certificate on the same request. A roster change during
-download leaves the advertised entries available to reconstruct that reply
-using the original upload credit. At most two downloads can pin entries.
+When the receiver has authenticated descriptors for all 801 listed signers in
+the announced context, it pins those entries and requests compact. Otherwise
+it requests full. `GETCLDATA` names the logical ID, witness ID and format.
+The sender strips the omitted paths directly from its verified full certificate.
+It can serve compact immediately after restart, even with an empty descriptor
+cache. A full request returns `CLSIG` (1,001,572 bytes). A compact request
+returns `CMPCLSIG` (476,116 bytes). A peer that has lost the exact witness
+returns a 65-byte `CLNOTFOUND` identifying the request. When it holds a
+replacement witness for that logical ID, it can offer the replacement before
+reporting the old witness unavailable.
+
+Each compact signer entry contains the original 16-byte randomizer, 560-byte
+WOTS+ signature and one 16-byte sibling. The receiver restores the cached
+outer proof and seven omitted inner siblings. It checks the full witness ID
+and signer information against the announcement and runs ordinary certificate
+verification. A reply in the wrong format fails request admission. A roster
+rotation while a download is in flight preserves its pinned entries. At most
+two downloads can pin entries.
+
 A peer's bitmap describes its own cache. Locally accepted roster changes
 retire the node's verified entries. A node sends up to 16 descriptors per
 peer and 256 across all peers per second. A fresh report of the same miss
@@ -1223,7 +1234,8 @@ finality events only. They never call `PoSePunish` or `PoSeDecrease` and never
 mutate `nPoSePenalty`, `nPoSeBanHeight`, or `nPoSeRevivedHeight`.
 `validMembers` records frozen child-key eligibility; it is not a blame bitmap.
 
-The final `CLSIG` is available to ordinary full nodes and through `GETCLSIG`.
+Ordinary full nodes receive final ChainLock announcements. `GETCLSIG` can
+solicit an announcement for the best certificate or an exact logical ID.
 Durable CLSIG storage contains exactly one best certificate, at most one fully
 verified exact-slot `KEEP` or `ADVANCE` certificate awaiting its fixed BTCC
 carrier, at most 128 exact fully verified roster-authorization records, and
@@ -1591,9 +1603,9 @@ For a payment audit it is the audit window's exclusive carrier end. Once
 entered, the exact crash-durable marker may sustain `PENDING` while the node
 catches up, but unrelated ancestry and an early header fail closed.
 
-The exact 1,001,572-byte certificate every five blocks is a material bandwidth
-and verification cost. It must be benchmarked under adversarial load. Its size
-being below a protocol cap is not evidence of production viability.
+At the five-block interval the warm certificate payload is 476,116 bytes and
+the cold payload is 1,001,572 bytes. Benchmark both paths under adversarial
+load, including descriptor traffic and verification of all 801 signatures.
 
 ## 8. Crash-safe signer leaf journal
 
@@ -2295,9 +2307,10 @@ to derive its reporter rosters is no longer in the recent winner set, that
 pending carrier owns one `PAYMENT_AUDIT_SEAL` request lane. The immutable audit
 statement supplies the exact seal statement and logical ID. If its ordinary
 authorization base is missing, the receiver follows the branch-selected base
-identities through strictly decreasing heights in that same lane. Each
-`GETCLSIG(id)` requests one exact certificate; received bytes must rebuild the
-ordinary branch-bound authorization and pass all 801 signatures before they
+identities through strictly decreasing heights in that same lane. For each
+dependency, `GETCLSIG(id)` solicits an offer and `GETCLDATA` requests the
+chosen witness. Its bytes must rebuild the ordinary branch-bound
+authorization and pass all 801 signatures before they
 become a verified authorization-only record. As dependencies become available,
 the receiver retries the seal and then the exact audit witness. No peer may
 substitute an unrelated old certificate or use the request as finality.

@@ -615,4 +615,36 @@ BOOST_AUTO_TEST_CASE(share_hash_binds_member_epoch_btcc_and_genesis)
     BOOST_CHECK(baseline != GetChainLockShareHash(NonNullHash(101), transcript));
 }
 
+BOOST_AUTO_TEST_CASE(chainlock_announcement_wire_identifies_exact_witness)
+{
+    const uint256 genesis{NonNullHash(400)};
+    auto certificate{ValidChainLock()};
+    const uint256 logical_id{certificate.GetLogicalId(genesis)};
+    const auto offer{ChainLockAnnouncement::FromFull(certificate, logical_id, certificate.GetWitnessId(genesis))};
+    BOOST_REQUIRE(offer.IsStructurallyValid());
+    DataStream wire;
+    wire << offer;
+    BOOST_CHECK_EQUAL(wire.size(), ChainLockAnnouncement::WIRE_SIZE);
+    ChainLockAnnouncement parsed;
+    wire >> parsed;
+    BOOST_CHECK(parsed == offer);
+    BOOST_CHECK(wire.empty());
+
+    // Changing only the witness cannot be detected by the logical ID.
+    certificate.signatures.back().signature[0] ^= 1;
+    auto alternate{ChainLockAnnouncement::FromFull(
+        certificate, certificate.GetLogicalId(genesis), certificate.GetWitnessId(genesis))};
+    BOOST_CHECK(alternate.logical_id == offer.logical_id);
+    BOOST_CHECK(alternate.witness_id != offer.witness_id);
+    BOOST_CHECK(alternate.signer_bitmaps == offer.signer_bitmaps);
+    BOOST_CHECK(alternate != offer);
+    alternate.witness_id.SetNull();
+    BOOST_CHECK(!alternate.IsStructurallyValid());
+    parsed.selected_quorum_mask = 0;
+    BOOST_CHECK(!parsed.IsStructurallyValid());
+    parsed = offer;
+    parsed.signer_bitmaps[0].fill(0);
+    BOOST_CHECK(!parsed.IsStructurallyValid());
+}
+
 BOOST_AUTO_TEST_SUITE_END()

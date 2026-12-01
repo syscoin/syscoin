@@ -1073,6 +1073,8 @@ public:
     [[nodiscard]] bool AlreadyHave(const uint256& logical_id) const;
     [[nodiscard]] bool GetChainLockByHash(const uint256& logical_id,
                                           CChainLockSig& result) const;
+    [[nodiscard]] std::optional<pq::ChainLockAnnouncement> GetRelayAnnouncement(const uint256& logical_id) const;
+    [[nodiscard]] CChainLockSigCPtr GetServableChainLock(const uint256& logical_id, const uint256& witness_id) const;
     [[nodiscard]] CChainLockSigCPtr GetMostRecentChainLock() const;
     [[nodiscard]] CChainLockSigCPtr GetBestChainLock() const;
     [[nodiscard]] bool IsChainLockVerificationAvailable() const
@@ -1085,8 +1087,6 @@ public:
     [[nodiscard]] std::shared_ptr<const pq::ChainLockRelaySnapshot> GetRelaySnapshot() const;
     [[nodiscard]] bool ExpandRelayChainLock(const pq::ChainLockRelaySnapshot& snapshot,
                                             const pq::CompactFinalChainLock& compact, pq::FinalChainLock& full) const;
-    [[nodiscard]] bool CanRelayCompactChainLock(const pq::FinalChainLock& full,
-                                                const pq::ChainLockRelayAvailability& receiver) const;
     /** Revalidate only an already-published local-share fallback source. */
     [[nodiscard]] bool IsCurrentChainLockRelaySource(const PQShareRelayFallbackKey& key) const
         EXCLUSIVE_LOCKS_REQUIRED(!m_collector_mutex, !m_lookup_mutex, !m_btcc_preseal_mutex);
@@ -1288,7 +1288,9 @@ public:
 
     void ProcessMessage(CNode* from,
                         const std::string& command,
-                        CDataStream& payload)
+                        CDataStream& payload,
+                        const pq::ChainLockAnnouncement* expected = nullptr,
+                        bool compact_transport = false)
         EXCLUSIVE_LOCKS_REQUIRED(!cs_main,
                                  !m_share_lifecycle_mutex,
                                  !m_context_build_mutex,
@@ -1308,7 +1310,9 @@ public:
         NodeId from,
         const CChainLockSig& chainlock,
         BlockValidationState& state,
-        bool* peer_fault = nullptr)
+        bool* peer_fault = nullptr,
+        const pq::ChainLockAnnouncement* expected = nullptr,
+        bool compact_transport = false)
         EXCLUSIVE_LOCKS_REQUIRED(!cs_main,
                                  !m_context_build_mutex,
                                  !m_chainlock_admission_mutex,
@@ -2067,7 +2071,9 @@ private:
         const LocalChainLockFinalization* local_finalization,
         const PendingVerifiedHistoricalChainLock* continuation = nullptr,
         bool* retain_continuation = nullptr,
-        bool retained_local_promotion = false)
+        bool retained_local_promotion = false,
+        const pq::ChainLockAnnouncement* expected = nullptr,
+        bool compact_transport = false)
         EXCLUSIVE_LOCKS_REQUIRED(!cs_main,
                                  !m_context_build_mutex,
                                  !m_chainlock_admission_mutex,
@@ -2647,6 +2653,8 @@ private:
     [[nodiscard]] std::optional<bool> ProcessPaymentAuditSealCertificate(
         NodeId from,
         const pq::FinalChainLock& chainlock,
+        const uint256& logical_id,
+        const uint256& witness_id,
         BlockValidationState& state,
         bool* peer_fault)
         EXCLUSIVE_LOCKS_REQUIRED(
@@ -2709,10 +2717,12 @@ private:
         const HistoricalSyncAuthorization& imported) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
     std::shared_ptr<const HistoricalSyncAuthorization> m_historical_sync
         GUARDED_BY(cs_main);
-    std::array<std::shared_ptr<const pq::FinalChainLock>, 2>
+    std::array<std::optional<pq::ServableChainLock>, 2>
         m_historical_sync_servable GUARDED_BY(cs_main);
-    std::shared_ptr<const pq::FinalChainLock> m_historical_sync_bootstrap_servable
+    std::optional<pq::ServableChainLock> m_historical_sync_bootstrap_servable
         GUARDED_BY(cs_main);
+    [[nodiscard]] std::optional<pq::ServableChainLock> FindServableChainLock(
+        const uint256& logical_id, const uint256& witness_id = {}) const;
     void RefreshHistoricalSyncServableRecords() EXCLUSIVE_LOCKS_REQUIRED(cs_main);
     uint256 m_historical_sync_requested GUARDED_BY(cs_main);
     // An untrusted fetch hint only; receipt import never validates this candidate.

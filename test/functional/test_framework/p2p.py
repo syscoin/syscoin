@@ -77,7 +77,10 @@ from test_framework.messages import (
     PQ_MNAUTH_PROTO_VERSION,  # SYSCOIN: transcript-bound MNAUTH version.
     sha256,
     # Syscoin Specific
+    msg_clann,
     msg_clcache,
+    msg_clnotfound,
+    msg_getcldata,
     msg_cldesc,
     msg_clsig,
     msg_cmpclsig,
@@ -154,7 +157,10 @@ MESSAGEMAP = {
     b"version": msg_version,
     b"wtxidrelay": msg_wtxidrelay,
     # Syscoin Specific
+    b"clann": msg_clann,
     b"clcache": msg_clcache,
+    b"clnotfound": msg_clnotfound,
+    b"getcldata": msg_getcldata,
     b"cldesc": msg_cldesc,
     b"clsig": msg_clsig,
     b"cmpclsig": msg_cmpclsig,
@@ -476,7 +482,12 @@ class P2PInterface(P2PConnection):
     def on_wtxidrelay(self, message): pass
 
     # SYSCOIN
+    def on_clann(self, message):
+        self.send_message(msg_getcldata(message.logical_id, message.witness_id))
+
     def on_clcache(self, message): pass
+    def on_clnotfound(self, message): pass
+    def on_getcldata(self, message): pass
     def on_cldesc(self, message): pass
     def on_clsig(self, message): pass
     def on_cmpclsig(self, message): pass

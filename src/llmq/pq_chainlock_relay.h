@@ -23,6 +23,7 @@ enum class RelayDescriptorAdmission { ACCEPTED, ALREADY_KNOWN, INACTIVE, INVALID
 class ChainLockRelaySnapshot final {
 public:
     [[nodiscard]] const ChainLockRelayAvailability& Availability() const noexcept { return m_availability; }
+    [[nodiscard]] bool Covers(const ChainLockAnnouncement& announcement) const;
     [[nodiscard]] bool Expand(const ChainLockScheduleConfig& schedule, const CompactFinalChainLock& compact,
                               FinalChainLock& result) const;
 private:
@@ -53,8 +54,6 @@ public:
     [[nodiscard]] std::optional<ChildRelayDescriptor> Get(const uint256& id, uint16_t member) const EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
     [[nodiscard]] RelayDescriptorAdmission Accept(const uint256& id, uint16_t member,
                                                   const ChildRelayDescriptor& descriptor) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
-    [[nodiscard]] bool CanRelay(const ChainLockScheduleConfig& schedule, const FinalChainLock& full,
-                                const ChainLockRelayAvailability& receiver) const EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
     [[nodiscard]] std::shared_ptr<const ChainLockRelaySnapshot> Snapshot() const EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
 
 private:

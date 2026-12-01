@@ -2221,6 +2221,69 @@ class msg_getclsig:
 
 
 # SYSCOIN BEGIN: Post-quantum ChainLock and payment-audit wire messages.
+class msg_clann:
+    """A final ChainLock's exact witness and scheduled signer set."""
+    msgtype = b"clann"
+    wire = struct.Struct("<32s32si32s32sB200s")
+
+    def __init__(self, logical_id=0, witness_id=0, height=0, block_hash=0,
+                 quorum_context_hash=0, selected_quorum_mask=0, signer_bitmaps=bytes(200)):
+        self.logical_id = logical_id
+        self.witness_id = witness_id
+        self.height = height
+        self.block_hash = block_hash
+        self.quorum_context_hash = quorum_context_hash
+        self.selected_quorum_mask = selected_quorum_mask
+        self.signer_bitmaps = signer_bitmaps
+
+    def deserialize(self, f):
+        logical, witness, self.height, block, context, self.selected_quorum_mask, self.signer_bitmaps = self.wire.unpack(f.read())
+        self.logical_id = uint256_from_str(logical)
+        self.witness_id = uint256_from_str(witness)
+        self.block_hash = uint256_from_str(block)
+        self.quorum_context_hash = uint256_from_str(context)
+
+    def serialize(self):
+        assert len(self.signer_bitmaps) == 200
+        return self.wire.pack(ser_uint256(self.logical_id), ser_uint256(self.witness_id),
+                              self.height, ser_uint256(self.block_hash), ser_uint256(self.quorum_context_hash),
+                              self.selected_quorum_mask, self.signer_bitmaps)
+
+    def __repr__(self):
+        return "msg_clann(logical_id=%064x, witness_id=%064x, height=%d)" % (
+            self.logical_id, self.witness_id, self.height)
+
+
+class msg_getcldata:
+    """Request an exact ChainLock witness in exactly one encoding."""
+    msgtype = b"getcldata"
+    wire = struct.Struct("<32s32sB")
+    FULL = 0
+    COMPACT = 1
+
+    def __init__(self, logical_id=0, witness_id=0, encoding=FULL):
+        self.logical_id = logical_id
+        self.witness_id = witness_id
+        self.encoding = encoding
+
+    def deserialize(self, f):
+        logical, witness, self.encoding = self.wire.unpack(f.read())
+        self.logical_id = uint256_from_str(logical)
+        self.witness_id = uint256_from_str(witness)
+
+    def serialize(self):
+        return self.wire.pack(ser_uint256(self.logical_id), ser_uint256(self.witness_id), self.encoding)
+
+    def __repr__(self):
+        return "%s(logical_id=%064x, witness_id=%064x, encoding=%d)" % (
+            type(self).__name__, self.logical_id, self.witness_id, self.encoding)
+
+
+class msg_clnotfound(msg_getcldata):
+    """The exact witness requested is unavailable."""
+    msgtype = b"clnotfound"
+
+
 class msg_pqclshare:
     """Opaque fixed-width post-quantum ChainLock share."""
     msgtype = b"pqclshare"
@@ -2265,7 +2328,7 @@ class msg_cldesc(msg_clsig):
 
 
 class msg_clcache(msg_clsig):
-    """Per-roster descriptor availability for a peer or an exact request."""
+    """Per-roster descriptor availability for a peer."""
     msgtype = b"clcache"
 
 

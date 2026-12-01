@@ -376,6 +376,17 @@ struct PreparedFinalChainLockCandidate {
     uint64_t store_revision{0};
 };
 
+/** An immutable certificate and the two identities computed from its canonical
+ * bytes. Serving an announcement never hashes or copies the large payload. */
+struct ServableChainLock {
+    uint256 logical_id;
+    uint256 witness_id;
+    std::shared_ptr<const FinalChainLock> chainlock;
+
+    [[nodiscard]] static ServableChainLock FromCertificate(
+        const uint256& genesis, std::shared_ptr<const FinalChainLock> certificate);
+};
+
 /** Precomputed identity and statement for an already validated certificate. */
 struct FinalChainLockRecordMetadata {
     uint256 logical_id;
@@ -703,6 +714,10 @@ public:
     /** Exact CLSIG inventory, including authorization-only retained records. */
     [[nodiscard]] std::shared_ptr<const FinalChainLock>
     GetServableByLogicalId(const uint256& logical_id) const
+        EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
+    /** An optional witness ID selects the exact encoding among retained records. */
+    [[nodiscard]] std::optional<ServableChainLock> GetServableRecord(
+        const uint256& logical_id, const uint256& witness_id = {}) const
         EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
     [[nodiscard]] std::size_t RecentSizeForTesting() const
         EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);

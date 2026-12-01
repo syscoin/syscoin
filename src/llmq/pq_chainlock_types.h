@@ -845,6 +845,36 @@ struct FinalChainLock {
     friend bool operator==(const FinalChainLock&, const FinalChainLock&) = default;
 };
 
+/** Bounded relay advertisement for one exact witness. The roster context and
+ * signer bitmaps let the receiver select its encoding before the transfer. */
+struct ChainLockAnnouncement {
+    static constexpr std::size_t WIRE_SIZE{4 * uint256::size() + sizeof(int32_t) +
+                                           sizeof(uint8_t) + ACTIVE_QUORUMS * BITMAP_SIZE};
+    static_assert(WIRE_SIZE == 333);
+
+    uint256 logical_id;
+    uint256 witness_id;
+    int32_t height{-1};
+    uint256 block_hash;
+    uint256 quorum_context_hash;
+    uint8_t selected_quorum_mask{0};
+    std::array<QuorumBitmap, ACTIVE_QUORUMS> signer_bitmaps{};
+
+    SERIALIZE_METHODS(ChainLockAnnouncement, obj)
+    {
+        READWRITE(obj.logical_id, obj.witness_id, obj.height, obj.block_hash,
+                  obj.quorum_context_hash, obj.selected_quorum_mask);
+        for (auto& bitmap : obj.signer_bitmaps) READWRITE(bitmap);
+    }
+
+    [[nodiscard]] bool IsStructurallyValid() const;
+    /** Both IDs must come from this certificate's canonical bytes. */
+    [[nodiscard]] static ChainLockAnnouncement FromFull(const FinalChainLock& full,
+                                                         const uint256& logical_id,
+                                                         const uint256& witness_id);
+    friend bool operator==(const ChainLockAnnouncement&, const ChainLockAnnouncement&) = default;
+};
+
 /** Transport encoding of the same votes. Receivers supply the authenticated
  * paths from their roster descriptors and validate the resulting FinalChainLock. */
 struct CompactFinalChainLock {

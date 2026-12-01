@@ -178,35 +178,13 @@ void ChainLockRelayCache::RememberLocal(const uint256& genesis, const QuorumDesc
     (void)Accept(id, member, descriptor);
 }
 
-bool ChainLockRelayCache::CanRelay(const ChainLockScheduleConfig& schedule, const FinalChainLock& full,
-                                   const ChainLockRelayAvailability& receiver) const
+bool ChainLockRelaySnapshot::Covers(const ChainLockAnnouncement& announcement) const
 {
-    LOCK(m_mutex);
-    if (!m_rosters || receiver.roster_ids != m_ids ||
-        GetQuorumContextHash(m_rosters->GenesisHash(), full.statement.height, full.statement.block_hash,
-                             m_descriptors) != full.statement.quorum_context_hash) return false;
+    if (!announcement.IsStructurallyValid() ||
+        GetQuorumContextHash(m_genesis, announcement.height, announcement.block_hash,
+                             m_descriptors) != announcement.quorum_context_hash) return false;
     for (size_t slot{0}; slot < ACTIVE_QUORUMS; ++slot) {
-        if (!IsQuorumBitmapSubset(full.signer_bitmaps[slot], receiver.members[slot]) ||
-            !IsQuorumBitmapSubset(full.signer_bitmaps[slot], m_entries[slot]->members)) return false;
-    }
-    // Only strip paths when this cache reconstructs the exact stored witness.
-    // Logical ChainLock IDs can represent more than one valid witness.
-    if (!full.IsStructurallyValid()) return false;
-    size_t offset{0};
-    for (size_t slot{0}; slot < ACTIVE_QUORUMS; ++slot) {
-        if (!(full.selected_quorum_mask & (1U << slot))) continue;
-        const auto leaf{ChainLockLeafIndex(schedule, m_descriptors[slot].epoch, full.statement.height)};
-        if (!leaf) return false;
-        for (size_t member{0}; member < QUORUM_SIZE; ++member) {
-            if (!IsQuorumMemberSet(full.signer_bitmaps[slot], member)) continue;
-            const auto& entry{*m_entries[slot]->entries[member]};
-            const auto& sig{full.signatures[offset++]};
-            if (sig.key_proof != entry.key_proof) return false;
-            scheduled_wots::CompactSignature compact;
-            std::copy_n(sig.signature.begin(), compact.size(), compact.begin());
-            scheduled_wots::Signature restored;
-            if (!entry.prepared.Expand(*leaf, compact, restored) || restored != sig.signature) return false;
-        }
+        if (!IsQuorumBitmapSubset(announcement.signer_bitmaps[slot], m_availability.members[slot])) return false;
     }
     return true;
 }

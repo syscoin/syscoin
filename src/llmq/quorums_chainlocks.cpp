@@ -4128,50 +4128,59 @@ void CChainLocksHandler::RefreshHistoricalSyncServableRecords()
     if (!m_persistence) return;
     const auto serving{m_persistence->LoadHistoricalSyncBoundaries()};
     for (std::size_t i{0}; i < serving.size(); ++i) {
-        m_historical_sync_servable[i] = std::make_shared<const pq::FinalChainLock>(
-            serving[i].record.ChainLock());
+        m_historical_sync_servable[i] = pq::ServableChainLock::FromCertificate(
+            m_genesis_hash, std::make_shared<const pq::FinalChainLock>(serving[i].record.ChainLock()));
     }
     if (const auto bootstrap{m_persistence->LoadHistoricalSyncBootstrap()}) {
-        m_historical_sync_bootstrap_servable =
-            std::make_shared<const pq::FinalChainLock>(bootstrap->record.ChainLock());
+        m_historical_sync_bootstrap_servable = pq::ServableChainLock::FromCertificate(
+            m_genesis_hash, std::make_shared<const pq::FinalChainLock>(bootstrap->record.ChainLock()));
     }
+}
+
+std::optional<pq::ServableChainLock> CChainLocksHandler::FindServableChainLock(
+    const uint256& logical_id, const uint256& witness_id) const
+{
+    if (!m_store || logical_id.IsNull()) return std::nullopt;
+    if (auto record{m_store->GetServableRecord(logical_id, witness_id)}) return record;
+    const auto matches = [&](const std::optional<pq::ServableChainLock>& record) {
+        return record && record->logical_id == logical_id &&
+               (witness_id.IsNull() || record->witness_id == witness_id);
+    };
+    LOCK(cs_main);
+    if (matches(m_historical_sync_bootstrap_servable)) return m_historical_sync_bootstrap_servable;
+    for (const auto& record : m_historical_sync_servable) {
+        if (matches(record)) return record;
+    }
+    return std::nullopt;
 }
 
 bool CChainLocksHandler::AlreadyHave(const uint256& logical_id) const
 {
-    if (!m_store || logical_id.IsNull()) return false;
-    if (m_store->GetServableByLogicalId(logical_id)) return true;
-    LOCK(cs_main);
-    if (m_historical_sync_bootstrap_servable &&
-        m_historical_sync_bootstrap_servable->GetLogicalId(m_genesis_hash) == logical_id) return true;
-    return std::any_of(m_historical_sync_servable.begin(), m_historical_sync_servable.end(),
-        [&](const auto& certificate) {
-            return certificate && certificate->GetLogicalId(m_genesis_hash) == logical_id;
-        });
+    return FindServableChainLock(logical_id).has_value();
 }
 
 bool CChainLocksHandler::GetChainLockByHash(const uint256& logical_id,
                                             CChainLockSig& result) const
 {
-    if (!m_store || logical_id.IsNull()) return false;
-    const auto found{m_store->GetServableByLogicalId(logical_id)};
-    if (found) {
-        result = *found;
-        return true;
-    }
-    LOCK(cs_main);
-    if (m_historical_sync_bootstrap_servable &&
-        m_historical_sync_bootstrap_servable->GetLogicalId(m_genesis_hash) == logical_id) {
-        result = *m_historical_sync_bootstrap_servable;
-        return true;
-    }
-    for (const auto& historical : m_historical_sync_servable) {
-        if (historical && historical->GetLogicalId(m_genesis_hash) == logical_id) {
-            result = *historical;
-            return true;
-        }
-    }
-    return false;
+    const auto found{FindServableChainLock(logical_id)};
+    if (!found) return false;
+    result = *found->chainlock;
+    return true;
+}
+
+std::optional<pq::ChainLockAnnouncement> CChainLocksHandler::GetRelayAnnouncement(const uint256& logical_id) const
+{
+    if (!m_chainman.IsPQParticipationAllowed()) return std::nullopt;
+    const auto found{FindServableChainLock(logical_id)};
+    if (!found) return std::nullopt;
+    return pq::ChainLockAnnouncement::FromFull(*found->chainlock, found->logical_id, found->witness_id);
+}
+
+CChainLockSigCPtr CChainLocksHandler::GetServableChainLock(const uint256& logical_id, const uint256& witness_id) const
+{
+    if (!m_chainman.IsPQParticipationAllowed() || witness_id.IsNull()) return nullptr;
+    const auto found{FindServableChainLock(logical_id, witness_id)};
+    return found ? found->chainlock : nullptr;
 }
 
 CChainLockSigCPtr CChainLocksHandler::GetMostRecentChainLock() const
@@ -4212,12 +4221,6 @@ bool CChainLocksHandler::ExpandRelayChainLock(
     const pq::ChainLockRelaySnapshot& snapshot, const pq::CompactFinalChainLock& compact, pq::FinalChainLock& full) const
 {
     return m_config && snapshot.Expand(m_config->chainlock_schedule, compact, full);
-}
-
-bool CChainLocksHandler::CanRelayCompactChainLock(
-    const pq::FinalChainLock& full, const pq::ChainLockRelayAvailability& receiver) const
-{
-    return m_config && m_chainlock_relay_cache.CanRelay(m_config->chainlock_schedule, full, receiver);
 }
 
 pq::VerifiedRosterSetPtr
@@ -9836,9 +9839,8 @@ bool CChainLocksHandler::RefreshPoWHistoricalSyncBoundary()
         if (!local) local = m_store->GetServableByLogicalId(m_historical_sync_requested);
         if (!local) {
             for (const auto& saved : m_historical_sync_servable) {
-                if (saved && saved->GetLogicalId(m_genesis_hash) ==
-                        m_historical_sync_requested) {
-                    local = saved;
+                if (saved && saved->logical_id == m_historical_sync_requested) {
+                    local = saved->chainlock;
                     break;
                 }
             }
@@ -11506,8 +11508,7 @@ void CChainLocksHandler::RequestNeededBTCCCertificate()
             CompletePaymentAuditSealFetch(*capability);
             return;
         }
-        CChainLockSig retained;
-        if (GetChainLockByHash(*logical_id, retained)) {
+        if (const auto retained{FindServableChainLock(*logical_id)}) {
             // Historical B is a byte source only. Never pass this request to
             // retained-finality promotion, even if ownership changes here.
             TRY_LOCK(m_chainlock_admission_mutex, admission_lock);
@@ -11517,7 +11518,8 @@ void CChainLocksHandler::RequestNeededBTCCCertificate()
             }
             BlockValidationState state;
             (void)ProcessPaymentAuditSealCertificate(
-                /*from=*/-1, retained, state, /*peer_fault=*/nullptr);
+                /*from=*/-1, *retained->chainlock, retained->logical_id,
+                retained->witness_id, state, /*peer_fault=*/nullptr);
             return;
         }
     }
@@ -19512,7 +19514,9 @@ void CChainLocksHandler::ProcessPaymentAuditResponse(
 
 void CChainLocksHandler::ProcessMessage(CNode* from,
                                         const std::string& command,
-                                        CDataStream& payload)
+                                        CDataStream& payload,
+                                        const pq::ChainLockAnnouncement* expected,
+                                        bool compact_transport)
 {
     if (!m_chainman.IsPQParticipationAllowed()) return;
     if (!m_store) {
@@ -19641,7 +19645,7 @@ void CChainLocksHandler::ProcessMessage(CNode* from,
 
     BlockValidationState state;
     bool peer_fault{false};
-    if (!ProcessNewChainLock(node_id, chainlock, state, &peer_fault) &&
+    if (!ProcessNewChainLock(node_id, chainlock, state, &peer_fault, expected, compact_transport) &&
         peer_fault && state.IsInvalid()) {
         if (PeerRef peer{m_peerman.GetPeerRef(node_id)}) {
             m_peerman.Misbehaving(*peer, 100, state.GetRejectReason());
@@ -19653,11 +19657,14 @@ bool CChainLocksHandler::ProcessNewChainLock(
     NodeId from,
     const CChainLockSig& chainlock,
     BlockValidationState& state,
-    bool* peer_fault)
+    bool* peer_fault,
+    const pq::ChainLockAnnouncement* expected,
+    bool compact_transport)
 {
     const bool accepted{ProcessNewChainLockInternal(
-        from, chainlock, state, peer_fault,
-        /*local_finalization=*/nullptr)};
+        from, chainlock, state, peer_fault, /*local_finalization=*/nullptr,
+        /*continuation=*/nullptr, /*retain_continuation=*/nullptr,
+        /*retained_local_promotion=*/false, expected, compact_transport)};
     if (!accepted) {
         LogPrint(BCLog::CHAINLOCKS, "CChainLocksHandler::%s -- CLSIG %s at %d deferred/rejected: %s\n",
                  __func__, chainlock.GetLogicalId(m_genesis_hash).ToString(),
@@ -19762,11 +19769,11 @@ std::optional<bool>
 CChainLocksHandler::ProcessPaymentAuditSealCertificate(
     NodeId from,
     const pq::FinalChainLock& chainlock,
+    const uint256& logical_id,
+    const uint256& witness_id,
     BlockValidationState& state,
     bool* peer_fault)
 {
-    const uint256 logical_id{chainlock.GetLogicalId(m_genesis_hash)};
-    const uint256 witness_id{chainlock.GetWitnessId(m_genesis_hash)};
     const auto capability{
         GetPaymentAuditSealFetchCapability(logical_id)};
     if (!capability) return std::nullopt;
@@ -19914,7 +19921,9 @@ bool CChainLocksHandler::ProcessNewChainLockInternal(
     const LocalChainLockFinalization* local_finalization,
     const PendingVerifiedHistoricalChainLock* continuation,
     bool* retain_continuation,
-    bool retained_local_promotion)
+    bool retained_local_promotion,
+    const pq::ChainLockAnnouncement* expected,
+    bool compact_transport)
 {
     if (peer_fault != nullptr) *peer_fault = false;
     if (retain_continuation != nullptr) *retain_continuation = false;
@@ -19930,6 +19939,15 @@ bool CChainLocksHandler::ProcessNewChainLockInternal(
 
     const uint256 logical_id{chainlock.GetLogicalId(m_genesis_hash)};
     const uint256 witness_id{chainlock.GetWitnessId(m_genesis_hash)};
+    if (expected && *expected != pq::ChainLockAnnouncement::FromFull(chainlock, logical_id, witness_id)) {
+        {
+            LOCK(cs_main);
+            if (m_peerman.TakeCancelledChainLockWitness(from, logical_id, witness_id, compact_transport)) return true;
+        }
+        if (peer_fault) *peer_fault = true;
+        FailPeerResponse(from, logical_id);
+        return state.Invalid(BlockValidationResult::BLOCK_CHAINLOCK, "wrong-chainlock-response-witness");
+    }
     if (continuation != nullptr &&
         (from != -1 || local_finalization != nullptr ||
          continuation->logical_id != logical_id ||
@@ -19967,7 +19985,7 @@ bool CChainLocksHandler::ProcessNewChainLockInternal(
     // its authorization edge; the PoW-history import below cannot supply it.
     if (!retained_local_promotion) {
         if (const auto payment_seal{ProcessPaymentAuditSealCertificate(
-                from, chainlock, state, peer_fault)}) {
+                from, chainlock, logical_id, witness_id, state, peer_fault)}) {
             return *payment_seal;
         }
     }

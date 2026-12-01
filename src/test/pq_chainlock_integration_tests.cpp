@@ -10,6 +10,7 @@
 #include <llmq/quorums_chainlocks.h>
 
 #include <chain.h>
+#include <net_processing.h>
 #include <streams.h>
 #include <support/cleanse.h>
 #include <test/pq_test_util.h>
@@ -700,6 +701,42 @@ std::unique_ptr<FullDimensionFixture> MakeFullDimensionFixture()
     return fixture;
 }
 
+void CheckPinnedRequestLifetime(const ChainLockRelayCache& cache, const ChainLockAnnouncement& offer)
+{
+    using namespace std::chrono_literals;
+    using Priority = ChainLockRequestTracker::SourcePriority;
+    ChainLockRequestTracker tracker;
+    constexpr NodeId first{20};
+    constexpr NodeId next{21};
+
+    BOOST_REQUIRE(tracker.Announce(first, offer.logical_id, Priority::INBOUND, false, {}, 0, &offer));
+    BOOST_REQUIRE(tracker.Request(first, 100us, 200us));
+    auto snapshot{cache.Snapshot()};
+    std::weak_ptr<const ChainLockRelaySnapshot> pinned{snapshot};
+    BOOST_REQUIRE(tracker.PinRelaySnapshot(first, offer.logical_id, std::move(snapshot)));
+    BOOST_CHECK(!pinned.expired());
+
+    std::vector<ChainLockRequestTracker::InFlight> expired;
+    BOOST_CHECK(!tracker.Request(next, 200us, 300us, &expired));
+    BOOST_REQUIRE_EQUAL(expired.size(), 1U);
+    BOOST_CHECK(!expired.front().relay_snapshot);
+    BOOST_CHECK(pinned.expired());
+
+    // Required-receipt promotion replaces a speculative download and retains
+    // only the late-reply token for the exact retired witness and format.
+    snapshot = cache.Snapshot();
+    pinned = snapshot;
+    BOOST_REQUIRE(tracker.Announce(next, offer.logical_id, Priority::OUTBOUND, false, {}, 0, &offer));
+    BOOST_REQUIRE(tracker.Request(next, 200us, 400us));
+    BOOST_REQUIRE(tracker.PinRelaySnapshot(next, offer.logical_id, std::move(snapshot)));
+    BOOST_REQUIRE(tracker.Announce(next, offer.logical_id, Priority::OUTBOUND, true, {}, 0, &offer));
+    BOOST_REQUIRE(tracker.Request(next, 200us, 400us));
+    BOOST_CHECK(pinned.expired());
+    BOOST_CHECK(!tracker.RelaySnapshot(next, offer.logical_id));
+    BOOST_CHECK(tracker.TakeCancelled(next, offer.logical_id, 200us, true, &offer.witness_id));
+    BOOST_CHECK(!tracker.TakeCancelled(next, offer.logical_id, 200us, true, &offer.witness_id));
+}
+
 void CheckCompactRelay(const FullDimensionFixture& fixture, const VerifiedRosterSetPtr& rosters,
                        const FinalChainLock& full, ChainLockRelayCache& receiver,
                        FinalChainLock& altered)
@@ -710,6 +747,11 @@ void CheckCompactRelay(const FullDimensionFixture& fixture, const VerifiedRoster
     const auto cold_snapshot{receiver.Snapshot()};
     BOOST_REQUIRE(cold_snapshot);
     const auto cold{cold_snapshot->Availability()};
+    const auto announcement{ChainLockAnnouncement::FromFull(
+        full, full.GetLogicalId(fixture.genesis_hash), full.GetWitnessId(fixture.genesis_hash))};
+    BOOST_REQUIRE(announcement.IsStructurallyValid());
+    BOOST_CHECK(!cold_snapshot->Covers(announcement));
+    // The sender needs only the stored certificate, even before either cache has a descriptor.
     auto compact{CompactFinalChainLock::FromFull(full)};
     BOOST_REQUIRE(compact);
     BOOST_CHECK(!cold_snapshot->Expand(schedule, *compact, altered));
@@ -752,10 +794,8 @@ void CheckCompactRelay(const FullDimensionFixture& fixture, const VerifiedRoster
         if (index + 1 == fixture.shares.size()) {
             missing_snapshot = receiver.Snapshot();
             BOOST_REQUIRE(missing_snapshot);
-            BOOST_CHECK(!sender.CanRelay(schedule, full, missing_snapshot->Availability()));
+            BOOST_CHECK(!missing_snapshot->Covers(announcement));
             BOOST_CHECK(!missing_snapshot->Expand(schedule, *compact, altered));
-            // A receiver's claimed coverage cannot manufacture the sender's witness paths.
-            BOOST_CHECK(!receiver.CanRelay(schedule, full, sender.Availability()));
         }
         BOOST_REQUIRE(receiver.Accept(id, member, *descriptor) == RelayDescriptorAdmission::ACCEPTED);
         if (index == 0) {
@@ -776,16 +816,27 @@ void CheckCompactRelay(const FullDimensionFixture& fixture, const VerifiedRoster
     BOOST_CHECK(!IsQuorumMemberSet(missing_snapshot->Availability().members[last_slot], last_signer.member_index));
     BOOST_CHECK(!missing_snapshot->Expand(schedule, *compact, altered));
     BOOST_CHECK(cold_snapshot->Availability() == cold);
-    BOOST_CHECK(sender.CanRelay(schedule, full, warm));
+    BOOST_CHECK(warm_snapshot->Covers(announcement));
+    CheckPinnedRequestLifetime(receiver, announcement);
+    BOOST_CHECK(!missing_snapshot->Covers(announcement));
     auto wrong_context{*compact};
     wrong_context.statement.block_hash.begin()[0] ^= 1;
     BOOST_CHECK(!warm_snapshot->Expand(schedule, wrong_context, altered));
-    auto wrong_manifest{warm};
-    wrong_manifest.roster_ids.front().begin()[0] ^= 1;
-    BOOST_CHECK(!sender.CanRelay(schedule, full, wrong_manifest));
-    auto wrong_path{full};
-    wrong_path.signatures.back().signature.back() ^= 1;
-    BOOST_CHECK(!sender.CanRelay(schedule, wrong_path, warm));
+    auto wrong_manifest{announcement};
+    wrong_manifest.quorum_context_hash.begin()[0] ^= 1;
+    BOOST_CHECK(!warm_snapshot->Covers(wrong_manifest));
+
+    // A different witness for the same logical ID can require a different member.
+    auto different_signers{announcement};
+    auto& bitmap{different_signers.signer_bitmaps[last_slot]};
+    size_t uncached{0};
+    while (uncached < QUORUM_SIZE && IsQuorumMemberSet(bitmap, uncached)) ++uncached;
+    BOOST_REQUIRE_LT(uncached, QUORUM_SIZE);
+    bitmap[last_signer.member_index / 8] ^= uint8_t{1} << (last_signer.member_index % 8);
+    SetQuorumMember(bitmap, uncached);
+    different_signers.witness_id = NonNullHash(987'002);
+    BOOST_REQUIRE(different_signers.IsStructurallyValid());
+    BOOST_CHECK(!warm_snapshot->Covers(different_signers));
 
     DataStream stream;
     stream << *compact;
@@ -1274,7 +1325,10 @@ BOOST_AUTO_TEST_CASE(full_dimension_builder_collector_wire_and_verifier)
     BOOST_CHECK(!later_snapshot->Expand(fixture->config.schedule, *delayed_response, restored));
     BOOST_CHECK(!receiver_cache.Get(old_id, first_member));
     BOOST_CHECK(receiver_cache.Accept(old_id, first_member, *stale_descriptor) == RelayDescriptorAdmission::INACTIVE);
-    BOOST_CHECK(!receiver_cache.CanRelay(fixture->config.schedule, decoded, warm_availability));
+    const auto old_announcement{ChainLockAnnouncement::FromFull(
+        decoded, decoded.GetLogicalId(fixture->genesis_hash), decoded.GetWitnessId(fixture->genesis_hash))};
+    BOOST_CHECK(!later_snapshot->Covers(old_announcement));
+    BOOST_CHECK(requested_snapshot->Covers(old_announcement));
     receiver_cache.SetRosters(nullptr);
     BOOST_CHECK(!receiver_cache.Snapshot());
     BOOST_CHECK(receiver_cache.Availability() == ChainLockRelayAvailability{});

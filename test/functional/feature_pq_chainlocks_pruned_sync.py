@@ -39,7 +39,7 @@ from feature_pq_chainlocks import (
     SIGN_LAG,
 )
 from test_framework.authproxy import JSONRPCException
-from test_framework.messages import MSG_CLSIG, msg_clsig, msg_getclsig
+from test_framework.messages import msg_clsig, msg_getclsig
 from test_framework.p2p import P2PInterface, p2p_lock
 from test_framework.util import assert_equal, force_finish_mnsync, p2p_port
 
@@ -59,10 +59,9 @@ class CertificateProbe(P2PInterface):
         self.certificate_inventory = set()
         self.requested_certificates = set()
 
-    def on_inv(self, message):
-        self.certificate_inventory.update(
-            inv.hash for inv in message.inv if inv.type == MSG_CLSIG)
-        super().on_inv(message)
+    def on_clann(self, message):
+        self.certificate_inventory.add(message.logical_id)
+        super().on_clann(message)
 
     def on_getclsig(self, message):
         if message.logical_id is not None:
@@ -365,7 +364,7 @@ class PQPrunedSyncTest(PQChainLocksTest):
 
             self.wait_until(selected, timeout=180)
             self.assert_unchanged_finality(node, durable)
-            self.request_chainlock(peer, artifact["logical_hash"])
+            self.request_chainlock(peer, artifact["certificate"])
             peer.send_message(msg_clsig(artifact["certificate"]))
             outcome = None
 
@@ -771,7 +770,7 @@ class PQPrunedSyncTest(PQChainLocksTest):
         for attempt in range(4):
             offset = node.debug_log_size(encoding="utf8")
             peer = self.certificate_provider(node, "%s-%d" % (marker, attempt), identity + attempt)
-            self.request_chainlock(peer, artifact["logical_hash"])
+            self.request_chainlock(peer, artifact["certificate"])
             peer.send_message(msg_clsig(artifact["certificate"]))
 
             def accepted_or_busy():
@@ -883,7 +882,7 @@ class PQPrunedSyncTest(PQChainLocksTest):
         bad = bytearray(recovery["certificate"])
         bad[-1] ^= 1
         provider = self.certificate_provider(fresh, "first-recovery-invalid", 0xc901)
-        self.request_chainlock(provider, recovery["logical_hash"])
+        self.request_chainlock(provider, bytes(bad))
         with fresh.assert_debug_log(["pq-clsig-invalid-signatures"], timeout=120):
             provider.send_message(msg_clsig(bytes(bad)))
         assert_equal(self.best_id(fresh), None)

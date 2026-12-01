@@ -2012,24 +2012,38 @@ std::shared_ptr<const FinalChainLock> ChainLockFinalityStore::GetByLogicalId(
     return nullptr;
 }
 
-std::shared_ptr<const FinalChainLock>
-ChainLockFinalityStore::GetServableByLogicalId(
-    const uint256& logical_id) const
+ServableChainLock ServableChainLock::FromCertificate(
+    const uint256& genesis, std::shared_ptr<const FinalChainLock> certificate)
 {
-    if (logical_id.IsNull()) return nullptr;
+    return {certificate->GetLogicalId(genesis), certificate->GetWitnessId(genesis), std::move(certificate)};
+}
+
+std::optional<ServableChainLock> ChainLockFinalityStore::GetServableRecord(
+    const uint256& logical_id, const uint256& witness_id) const
+{
+    if (logical_id.IsNull()) return std::nullopt;
+    const auto matches = [&](const AcceptedRecord& record) {
+        return record.logical_id == logical_id && (witness_id.IsNull() || record.witness_id == witness_id);
+    };
+    const auto view = [](const AcceptedRecord& record) {
+        return ServableChainLock{record.logical_id, record.witness_id, record.chainlock};
+    };
     LOCK(m_mutex);
     for (const auto& [height, record] : m_recent_by_height) {
         (void)height;
-        if (record.logical_id == logical_id) return record.chainlock;
+        if (matches(record)) return view(record);
     }
-    if (m_unsealed_btcc && m_unsealed_btcc->logical_id == logical_id) {
-        return m_unsealed_btcc->chainlock;
-    }
+    if (m_unsealed_btcc && matches(*m_unsealed_btcc)) return view(*m_unsealed_btcc);
     const auto retained{m_authorization_bases.find(logical_id)};
-    if (retained != m_authorization_bases.end()) {
-        return retained->second.chainlock;
-    }
-    return nullptr;
+    if (retained != m_authorization_bases.end() && matches(retained->second)) return view(retained->second);
+    return std::nullopt;
+}
+
+std::shared_ptr<const FinalChainLock>
+ChainLockFinalityStore::GetServableByLogicalId(const uint256& logical_id) const
+{
+    const auto record{GetServableRecord(logical_id)};
+    return record ? record->chainlock : nullptr;
 }
 
 std::size_t ChainLockFinalityStore::RecentSizeForTesting() const

@@ -584,7 +584,13 @@ BOOST_AUTO_TEST_CASE(verified_authorization_base_is_exact_and_not_finality)
         store.GetServableByLogicalId(first.GetLogicalId(genesis)));
     BOOST_CHECK(*store.GetServableByLogicalId(
                     first.GetLogicalId(genesis)) == first);
-    BOOST_CHECK(store.AlreadyHaveWitness(first.GetWitnessId(genesis)));
+    const uint256 witness_id{first.GetWitnessId(genesis)};
+    BOOST_CHECK(store.AlreadyHaveWitness(witness_id));
+    const auto exact{store.GetServableRecord(first.GetLogicalId(genesis), witness_id)};
+    BOOST_REQUIRE(exact);
+    BOOST_CHECK(*exact->chainlock == first);
+    BOOST_CHECK(exact->witness_id == witness_id);
+    BOOST_CHECK(!store.GetServableRecord(exact->logical_id, NonNullHash(99'999)));
 
     const RosterAuthorizationBaseIdentity identity{
         first.statement.height, first.statement.block_hash,

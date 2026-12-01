@@ -86,6 +86,17 @@ static const unsigned int MAX_CMPCTBLOCKS_INFLIGHT_PER_BLOCK = 3;
 [[nodiscard]] bool QueuePQCertificateInventory(Peer& peer,
                                                const CInv& inv);
 
+/** Exact witness request, also echoed by CLNOTFOUND when the offer expires. */
+struct ChainLockDataRequest {
+    static constexpr uint8_t FULL{0}, COMPACT{1};
+    static constexpr size_t WIRE_SIZE{2 * uint256::size() + sizeof(uint8_t)};
+    uint256 logical_id, witness_id;
+    uint8_t encoding{FULL};
+
+    SERIALIZE_METHODS(ChainLockDataRequest, obj) { READWRITE(obj.logical_id, obj.witness_id, obj.encoding); }
+    [[nodiscard]] bool IsValid() const { return !logical_id.IsNull() && !witness_id.IsNull() && encoding <= COMPACT; }
+};
+
 /**
  * Consume-once authorization for serving a PQ ChainLock certificate.
  *
@@ -100,8 +111,14 @@ public:
     static constexpr std::size_t MAX_ANNOUNCED{2};
     static constexpr std::size_t MAX_UPLOAD_HISTORY{16};
     static constexpr uint8_t MAX_UPLOADS_PER_LOGICAL_ID{2};
+    static constexpr uint8_t MAX_MISSES_PER_LOGICAL_ID{2};
 
-    void Announce(const uint256& logical_id);
+    enum class WitnessAdmission { ACCEPTED, UNAVAILABLE, UNAUTHORIZED };
+    bool Announce(const uint256& logical_id, const uint256& witness_id = {});
+    /** Claim one offered witness before lookup. No payload is charged until served. */
+    [[nodiscard]] WitnessAdmission ClaimWitness(const uint256& logical_id, const uint256& witness_id);
+    [[nodiscard]] bool ChargeWitnessUpload(const uint256& logical_id);
+    [[nodiscard]] bool ChargeWitnessMiss(const uint256& logical_id);
     [[nodiscard]] bool Reauthorize(const uint256& logical_id,
                                    bool upload_budget_reserved = false);
     [[nodiscard]] bool HasActiveTargetedAuthorization(
@@ -118,10 +135,21 @@ private:
         bool targeted_request_active{false};
         /** GETPQPOSE already charged the process-wide source bucket. */
         bool upload_budget_reserved{false};
+        uint256 witness_id{};
+        uint256 previous_witness_id{};
+        bool previous_consumed{true};
+        bool reported_missing{false};
     };
+    struct History {
+        uint256 logical_id;
+        uint8_t uploads{0};
+        uint8_t misses{0};
+    };
+    History& GetOrAddHistory(const uint256& logical_id);
+    [[nodiscard]] bool Exhausted(const uint256& logical_id) const;
 
     std::vector<Authorization> m_authorizations;
-    std::vector<std::pair<uint256, uint8_t>> m_upload_history;
+    std::vector<History> m_history;
 };
 
 /**
@@ -221,6 +249,8 @@ public:
         /** The exact certificate currently blocking best-chain activation. */
         bool required{false};
         uint64_t sequence{0};
+        std::optional<llmq::pq::ChainLockAnnouncement> offer{};
+        bool retried_replacement{false};
 
         friend bool operator==(const Announcement&,
                                const Announcement&) = default;
@@ -236,12 +266,15 @@ public:
         std::size_t advertiser_count{0};
         // Only the two admitted downloads may retain retired roster entries.
         std::shared_ptr<const llmq::pq::ChainLockRelaySnapshot> relay_snapshot{};
+        std::optional<llmq::pq::ChainLockAnnouncement> offer{};
 
         friend bool operator==(const InFlight&, const InFlight&) = default;
     };
 
     struct Cancelled {
         uint256 logical_id;
+        uint256 witness_id;
+        bool compact;
         std::chrono::microseconds expiry{0};
     };
 
@@ -250,13 +283,14 @@ public:
         SourcePriority priority = SourcePriority::INBOUND,
         bool required = false,
         const uint256& authenticated_pro_tx = {},
-        uint64_t keyed_net_group = 0);
+        uint64_t keyed_net_group = 0, const llmq::pq::ChainLockAnnouncement* offer = nullptr);
     [[nodiscard]] std::optional<uint256> Request(NodeId peer,
                                                  std::chrono::microseconds now,
                                                  std::chrono::microseconds expiry,
                                                  std::vector<InFlight>* expired = nullptr);
     [[nodiscard]] bool IsRequested(NodeId peer, const uint256& logical_id) const;
     [[nodiscard]] std::optional<uint256> RequestedBy(NodeId peer) const;
+    [[nodiscard]] std::optional<InFlight> GetRequest(NodeId peer) const;
     [[nodiscard]] bool PinRelaySnapshot(NodeId peer, const uint256& logical_id,
         std::shared_ptr<const llmq::pq::ChainLockRelaySnapshot> snapshot);
     [[nodiscard]] std::shared_ptr<const llmq::pq::ChainLockRelaySnapshot> RelaySnapshot(
@@ -264,7 +298,8 @@ public:
     [[nodiscard]] std::optional<uint256> RequiredLogicalId() const;
     [[nodiscard]] bool TakeCancelled(
         NodeId peer, const uint256& logical_id,
-        std::chrono::microseconds now);
+        std::chrono::microseconds now, std::optional<bool> compact = std::nullopt,
+        const uint256* witness_id = nullptr);
     [[nodiscard]] bool HasCancelled(
         NodeId peer, std::chrono::microseconds now) const;
     void ClearRequired(const uint256& logical_id);
@@ -272,6 +307,8 @@ public:
     [[nodiscard]] bool ReceivedFailure(
         NodeId peer, const uint256& logical_id,
         std::chrono::microseconds now);
+    [[nodiscard]] bool ReceivedUnavailable(NodeId peer, const uint256& logical_id,
+                                           std::chrono::microseconds now);
     void UpdateSourceIdentity(NodeId peer,
                               const uint256& authenticated_pro_tx,
                               uint64_t keyed_net_group,
@@ -288,8 +325,8 @@ private:
     void EraseAnnouncement(NodeId peer, const uint256& logical_id);
     [[nodiscard]] bool HasAnnouncement(const uint256& logical_id) const;
     void RequeueAnnouncement(const uint256& logical_id);
-    void RememberCancelled(NodeId peer, const uint256& logical_id,
-                           std::chrono::microseconds expiry);
+    bool KeepReplacement(const InFlight& request);
+    void RememberCancelled(const InFlight& request);
     void Expire(std::chrono::microseconds now,
                 std::vector<InFlight>* expired);
 
@@ -669,7 +706,6 @@ struct Peer {
         using MemberRetryDeadlines = std::array<std::chrono::microseconds, llmq::pq::QUORUM_SIZE>;
         std::array<std::unique_ptr<MemberRetryDeadlines>, llmq::pq::ACTIVE_QUORUMS> retry_after{};
         std::chrono::microseconds remote_report_time{0};
-        std::optional<std::pair<uint256, llmq::pq::ChainLockRelayAvailability>> compact_offer;
         std::chrono::microseconds next_send{0};
         std::chrono::microseconds next_advertisement{0};
         std::chrono::microseconds renew_subscription{0};
@@ -946,6 +982,7 @@ public:
         NodeId nodeId) const = 0;
     virtual bool TakeCancelledChainLockResponse(
         NodeId nodeId, const uint256& logical_id) = 0;
+    virtual bool TakeCancelledChainLockWitness(NodeId, const uint256&, const uint256&, bool) { return false; }
     virtual bool HasCancelledPaymentAuditResponse(NodeId nodeId) const = 0;
     virtual bool TakeCancelledPaymentAuditResponse(
         NodeId nodeId, const uint256& witness_id) = 0;
