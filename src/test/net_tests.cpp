@@ -951,6 +951,58 @@ BOOST_AUTO_TEST_CASE(pq_chainlock_requests_keep_each_peers_witness_and_coverage)
     BOOST_CHECK(!once_served.Reauthorize(first.logical_id));
 }
 
+BOOST_AUTO_TEST_CASE(pq_chainlock_partial_request_formats_and_repair_credit)
+{
+    using namespace llmq::pq;
+    using Admission = ChainLockUploadTracker::WitnessAdmission;
+    const uint256 id{17}, witness{18};
+    const ChainLockDataRequest whole{id, witness, ChainLockDataRequest::FULL, 11};
+    BOOST_REQUIRE(whole.IsValid());
+    BOOST_CHECK_EQUAL(GetSerializeSize(whole, PROTOCOL_VERSION), 73U);
+    for (const auto encoding : {ChainLockDataRequest::PARTIAL_FULL, ChainLockDataRequest::PARTIAL_COMPACT}) {
+        auto request{whole};
+        request.encoding = encoding;
+        BOOST_CHECK(!request.IsValid());
+        SetQuorumMember(request.missing[2], 9);
+        BOOST_CHECK(request.IsValid());
+        BOOST_CHECK_EQUAL(request.IsCompact(), encoding == ChainLockDataRequest::PARTIAL_COMPACT);
+        CDataStream stream{SER_NETWORK, PROTOCOL_VERSION};
+        stream << request;
+        BOOST_CHECK_EQUAL(stream.size(), 273U);
+        ChainLockDataRequest decoded;
+        stream >> decoded;
+        BOOST_REQUIRE(stream.empty());
+        BOOST_CHECK(decoded.missing == request.missing);
+        BOOST_CHECK_EQUAL(decoded.encoding, encoding);
+        for (std::size_t slot{0}; slot < REQUIRED_QUORUMS; ++slot) {
+            for (std::size_t member{0}; member < QUORUM_THRESHOLD; ++member) SetQuorumMember(request.missing[slot], member);
+        }
+        BOOST_CHECK(!request.IsValid());
+    }
+    for (const bool partial_used_last_credit : {false, true}) {
+        ChainLockUploadTracker uploads;
+        if (partial_used_last_credit) {
+            const uint256 previous{19};
+            BOOST_REQUIRE(uploads.Announce(id, previous));
+            BOOST_REQUIRE(uploads.ClaimWitness(id, previous) == Admission::ACCEPTED);
+            BOOST_REQUIRE(uploads.ChargeWitnessUpload(id));
+        }
+        BOOST_REQUIRE(uploads.Announce(id, witness));
+        BOOST_REQUIRE(uploads.ClaimWitness(id, witness) == Admission::ACCEPTED);
+        BOOST_REQUIRE(uploads.ChargeWitnessUpload(id, &witness));
+        // A later announcement can evict the original offer before the repair arrives.
+        BOOST_REQUIRE(uploads.Announce(uint256{20}, uint256{21}));
+        BOOST_REQUIRE(uploads.Announce(uint256{22}, uint256{23}));
+        BOOST_CHECK(uploads.ClaimWitness(id, witness) == Admission::UNAUTHORIZED);
+        BOOST_CHECK(uploads.ClaimWitness(id, uint256{24}, true) == Admission::UNAUTHORIZED);
+        BOOST_CHECK(uploads.ClaimWitness(id, witness, true) ==
+                    (partial_used_last_credit ? Admission::UNAVAILABLE : Admission::ACCEPTED));
+        if (!partial_used_last_credit) BOOST_REQUIRE(uploads.ChargeWitnessUpload(id));
+        BOOST_CHECK(uploads.ClaimWitness(id, witness, true) == Admission::UNAUTHORIZED);
+        BOOST_CHECK(!uploads.ChargeWitnessUpload(id));
+    }
+}
+
 BOOST_AUTO_TEST_CASE(pq_chainlock_higher_trust_source_gets_reserved_lane)
 {
     ChainLockRequestTracker tracker;
@@ -1449,8 +1501,9 @@ BOOST_AUTO_TEST_CASE(pq_chainlock_two_cancelled_requests_for_same_witness_allow_
     BOOST_REQUIRE(tracker.Announce(provider, offer.logical_id, priority, false, {}, 1, &offer));
     BOOST_REQUIRE(tracker.Request(provider, 100us, 200us));
     BOOST_REQUIRE(tracker.PrepareDataRequest(provider, offer.logical_id, {}));
-    // Promoting the same certificate to required sends this provider a second
-    // full request. Both responses may still be on the wire when the hedge wins.
+    // A different dependency displaces this request. Both attempts for the
+    // original ID can still be on the wire when its required hedge wins.
+    BOOST_REQUIRE(tracker.Announce(provider, uint256{43}, priority, true, {}, 1));
     BOOST_REQUIRE(tracker.Announce(provider, offer.logical_id, priority, true, {}, 1, &offer));
     BOOST_REQUIRE(tracker.Request(provider, 110us, 300us));
     BOOST_REQUIRE(tracker.PrepareDataRequest(provider, offer.logical_id, {}));
@@ -1481,6 +1534,7 @@ BOOST_AUTO_TEST_CASE(pq_chainlock_unavailable_only_resolves_its_own_attempt)
         BOOST_REQUIRE(tracker.Request(peer, 100us, 200us));
         const auto old{tracker.PrepareDataRequest(peer, offer.logical_id, {})};
         BOOST_REQUIRE(old && old->IsValid());
+        BOOST_REQUIRE(tracker.Announce(peer, uint256{43}, priority, true, {}, 1));
         BOOST_REQUIRE(tracker.Announce(peer, offer.logical_id, priority, true, {}, 1, &offer));
         BOOST_REQUIRE(tracker.Request(peer, reissue, 300us));
         const auto live{tracker.PrepareDataRequest(peer, offer.logical_id, {})};
@@ -1511,6 +1565,7 @@ BOOST_AUTO_TEST_CASE(pq_chainlock_positive_reply_then_duplicate_or_miss)
         BOOST_REQUIRE(tracker.Request(peer, 100us, 200us));
         const auto first{tracker.PrepareDataRequest(peer, offer.logical_id, {})};
         BOOST_REQUIRE(first);
+        BOOST_REQUIRE(tracker.Announce(peer, uint256{43}, priority, true, {}, 1));
         BOOST_REQUIRE(tracker.Announce(peer, offer.logical_id, priority, true, {}, 1, &offer));
         if (reissue >= 200us) {
             BOOST_CHECK(!tracker.HasCancelled(peer, reissue));

@@ -25,7 +25,7 @@
 #include <vector>
 // SYSCOIN: end bounded fork peer-state support.
 
-namespace llmq::pq { class ChainLockRelaySnapshot; }
+namespace llmq::pq { class ChainLockRelaySnapshot; class PartialChainLockPlan; } // SYSCOIN: Pinned ChainLock download inputs.
 
 // SYSCOIN: begin ChainLock descriptor request and download tracking.
 struct ChainLockDescriptorRequest {
@@ -122,16 +122,25 @@ static const unsigned int MAX_CMPCTBLOCKS_INFLIGHT_PER_BLOCK = 3;
 [[nodiscard]] bool QueuePQCertificateInventory(Peer& peer,
                                                const CInv& inv);
 
-/** Exact witness request, also echoed by CLNOTFOUND when the offer expires. */
+/** SYSCOIN: Exact witness request, also echoed by CLNOTFOUND when the offer expires. */
 struct ChainLockDataRequest {
-    static constexpr uint8_t FULL{0}, COMPACT{1};
+    static constexpr uint8_t FULL{0}, COMPACT{1}, PARTIAL_FULL{2}, PARTIAL_COMPACT{3};
     static constexpr size_t WIRE_SIZE{2 * uint256::size() + sizeof(uint8_t) + sizeof(uint64_t)};
+    static constexpr size_t PARTIAL_WIRE_SIZE{WIRE_SIZE + llmq::pq::ACTIVE_QUORUMS * llmq::pq::BITMAP_SIZE};
     uint256 logical_id, witness_id;
     uint8_t encoding{FULL};
     uint64_t attempt_id{0};
+    std::array<llmq::pq::QuorumBitmap, llmq::pq::ACTIVE_QUORUMS> missing{};
 
-    SERIALIZE_METHODS(ChainLockDataRequest, obj) { READWRITE(obj.logical_id, obj.witness_id, obj.encoding, obj.attempt_id); }
-    [[nodiscard]] bool IsValid() const { return !logical_id.IsNull() && !witness_id.IsNull() && encoding <= COMPACT && attempt_id != 0; }
+    SERIALIZE_METHODS(ChainLockDataRequest, obj) {
+        READWRITE(obj.logical_id, obj.witness_id, obj.encoding, obj.attempt_id);
+        if (obj.IsPartial()) {
+            for (auto& bitmap : obj.missing) READWRITE(bitmap);
+        }
+    }
+    [[nodiscard]] bool IsPartial() const { return encoding == PARTIAL_FULL || encoding == PARTIAL_COMPACT; }
+    [[nodiscard]] bool IsCompact() const { return encoding == COMPACT || encoding == PARTIAL_COMPACT; }
+    [[nodiscard]] bool IsValid() const;
 };
 
 /**
@@ -153,8 +162,9 @@ public:
     enum class WitnessAdmission { ACCEPTED, UNAVAILABLE, UNAUTHORIZED };
     bool Announce(const uint256& logical_id, const uint256& witness_id = {});
     /** Claim one offered witness before lookup. No payload is charged until served. */
-    [[nodiscard]] WitnessAdmission ClaimWitness(const uint256& logical_id, const uint256& witness_id);
-    [[nodiscard]] bool ChargeWitnessUpload(const uint256& logical_id);
+    [[nodiscard]] WitnessAdmission ClaimWitness(const uint256& logical_id, const uint256& witness_id, bool whole_full = false);
+    /** SYSCOIN: A served partial may open one full repair under the existing upload cap. */
+    [[nodiscard]] bool ChargeWitnessUpload(const uint256& logical_id, const uint256* partial_witness = nullptr);
     [[nodiscard]] bool ChargeWitnessMiss(const uint256& logical_id);
     [[nodiscard]] bool Reauthorize(const uint256& logical_id,
                                    bool upload_budget_reserved = false);
@@ -180,8 +190,10 @@ private:
     struct HistoryEntry {
         uint256 logical_id;
         uint8_t count{0};
+        // Only a partial upload reserves a whole-witness repair, even if its offer is evicted.
+        uint256 full_repair_witness{};
     };
-    static uint8_t& GetOrAddCount(std::vector<HistoryEntry>& history, const uint256& logical_id);
+    static HistoryEntry& GetOrAddHistory(std::vector<HistoryEntry>& history, const uint256& logical_id);
     [[nodiscard]] bool Exhausted(const uint256& logical_id) const;
 
     std::vector<Authorization> m_authorizations;
@@ -307,6 +319,9 @@ public:
         std::optional<llmq::pq::ChainLockAnnouncement> offer{};
         uint64_t attempt_id{0};
         std::chrono::microseconds requested_at{0};
+        // SYSCOIN: Only active partial requests retain a collector's verified shares.
+        std::shared_ptr<const llmq::pq::PartialChainLockPlan> partial_plan{};
+        [[nodiscard]] uint8_t Encoding() const;
 
         friend bool operator==(const InFlight&, const InFlight&) = default;
     };
@@ -314,7 +329,7 @@ public:
     struct Cancelled {
         uint256 logical_id;
         uint256 witness_id;
-        bool compact;
+        uint8_t encoding;
         std::chrono::microseconds expiry{0};
         uint64_t attempt_id;
     };
@@ -333,7 +348,11 @@ public:
     [[nodiscard]] std::optional<uint256> RequestedBy(NodeId peer) const;
     [[nodiscard]] std::optional<InFlight> GetRequest(NodeId peer) const;
     [[nodiscard]] std::optional<ChainLockDataRequest> PrepareDataRequest(NodeId peer, const uint256& logical_id,
-        std::shared_ptr<const llmq::pq::ChainLockRelaySnapshot> snapshot);
+        std::shared_ptr<const llmq::pq::ChainLockRelaySnapshot> snapshot,
+        std::shared_ptr<const llmq::pq::PartialChainLockPlan> partial_plan = {});
+    // SYSCOIN: Repair one completed but nonmatching partial reconstruction on the same connection.
+    [[nodiscard]] std::optional<ChainLockDataRequest> RetryFullAfterPartial(NodeId peer, const uint256& logical_id,
+        uint64_t partial_attempt, std::chrono::microseconds now);
     [[nodiscard]] std::shared_ptr<const llmq::pq::ChainLockRelaySnapshot> RelaySnapshot(
         NodeId peer, const uint256& logical_id) const;
     [[nodiscard]] std::optional<uint256> RequiredLogicalId() const;
@@ -341,6 +360,11 @@ public:
         NodeId peer, const uint256& logical_id,
         std::chrono::microseconds now, std::optional<bool> compact = std::nullopt,
         const uint256* witness_id = nullptr, std::optional<uint64_t> attempt_id = std::nullopt);
+    [[nodiscard]] bool TakeCancelledPartial(NodeId peer, const uint256& logical_id, const uint256& witness_id,
+        uint64_t attempt_id, std::chrono::microseconds now);
+    /** SYSCOIN: Recheck the pinned partial attempt after reconstruction outside cs_main. */
+    [[nodiscard]] bool CanCompletePartial(NodeId peer, const uint256& logical_id, const uint256& witness_id,
+        uint64_t attempt_id, std::chrono::microseconds now);
     [[nodiscard]] bool HasCancelled(
         NodeId peer, std::chrono::microseconds now) const;
     void ClearRequired(const uint256& logical_id);
@@ -368,6 +392,8 @@ private:
     void RequeueAnnouncement(const uint256& logical_id);
     bool KeepReplacement(const InFlight& request);
     void RememberCancelled(const InFlight& request);
+    bool ConsumeCancelled(NodeId peer, const uint256& logical_id, std::chrono::microseconds now,
+        bool partial, std::optional<uint8_t> encoding, const uint256* witness_id, std::optional<uint64_t> attempt_id);
     bool CanIssueWithCancelled(NodeId peer, bool required, std::chrono::microseconds now) const;
     void Expire(std::chrono::microseconds now,
                 std::vector<InFlight>* expired);

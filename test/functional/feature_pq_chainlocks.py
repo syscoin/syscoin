@@ -41,6 +41,7 @@ from test_framework.messages import (
     msg_getcldesc,
     msg_clsig,
     msg_cmpclsig,
+    msg_partclsig,
     msg_generic,
     msg_getclsig,
     msg_getpqpose,
@@ -399,6 +400,14 @@ def warm_share_payload(share):
     return payload
 
 
+def share_position_mask(share):
+    position = struct.unpack_from("<H", share, 32)[0]
+    slot, member = divmod(position, QUORUM_SIZE)
+    mask = bytearray(ACTIVE_QUORUMS * BITMAP_SIZE)
+    mask[slot * BITMAP_SIZE + member // 8] = 1 << (member % 8)
+    return bytes(mask)
+
+
 def compact_chainlock_payload(certificate):
     compact = bytearray(certificate[:FINAL_CHAINLOCK_FIXED_WIRE_SIZE])
     for start in range(FINAL_CHAINLOCK_FIXED_WIRE_SIZE, len(certificate), AUTHENTICATED_CHILD_SIGNATURE_SIZE):
@@ -504,6 +513,8 @@ class PaymentAuditDependencyPeer(P2PInterface):
 class PQChainLocksTest(SyscoinTestFramework):
     def add_options(self, parser):
         self.add_wallet_options(parser, descriptors=True, legacy=False)
+        parser.add_argument("--partial-download", action="store_true",
+                            help="Exercise the partial download using the first full-size ChainLock fixture")
 
     def set_test_params(self):
         self.num_nodes = 1
@@ -1627,6 +1638,30 @@ class PQChainLocksTest(SyscoinTestFramework):
         assert_equal((announcement.logical_id, announcement.witness_id),
                      (bundle["logical_hash"], bundle["witness_hash"]))
 
+        # The sender serves both subset encodings directly from the stored
+        # witness, including when its descriptor cache is cold.
+        first = bundle["shares"][0]
+        mask = share_position_mask(first)
+        for attempt, (mode, expected) in enumerate((
+                (msg_getcldata.PARTIAL_FULL, first[34:]),
+                (msg_getcldata.PARTIAL_COMPACT, warm_share_payload(first)[34:])), start=1):
+            # The preceding public peers have used the loopback netgroup's
+            # upload burst. Give each supplier test its own authenticated identity.
+            marker = f"pq-relay-subset-{mode}"
+            subset = self.authenticate_peer(connect(marker, None), marker, 0xc700 + mode)
+            subset.send_message(msg_getclsig())
+            subset.wait_until(lambda: "clann" in subset.last_message)
+            subset.send_message(msg_getcldata(announcement.logical_id, announcement.witness_id,
+                                              mode, attempt, missing=mask))
+            subset.wait_until(lambda: subset.message_count["partclsig"] == 1)
+            part = subset.last_message["partclsig"]
+            assert_equal((part.logical_id, part.witness_id, part.attempt_id, part.signatures),
+                         (announcement.logical_id, announcement.witness_id, attempt, expected))
+            subset.send_message(msg_getcldata(announcement.logical_id, announcement.witness_id,
+                                              msg_getcldata.FULL, attempt + 1))
+            subset.wait_until(lambda: "clsig" in subset.last_message)
+            assert_equal(subset.last_message["clsig"].payload, certificate)
+
         descriptors = chainlock_descriptors(bundle, warm.rosters)
         descriptor = descriptors[0]
         request = descriptor_request(descriptor)
@@ -1730,9 +1765,12 @@ class PQChainLocksTest(SyscoinTestFramework):
             node.protx_migration_info()["dmnStateHash"], dmn_state_before)
         self.assert_no_chainlock_rpcs(node)
 
-        with node.assert_debug_log(
-                ["accepted PQ ChainLock"], timeout=1200):
-            sender.send_message(msg_pqclshare(warm_share_payload(bundle["shares"][-1])))
+        if self.options.partial_download:
+            self.complete_partial_download(bundle)
+        else:
+            with node.assert_debug_log(
+                    ["accepted PQ ChainLock"], timeout=1200):
+                sender.send_message(msg_pqclshare(warm_share_payload(bundle["shares"][-1])))
         # Finality changes the active identity view and deliberately retires
         # stale authenticated test peers. Exact post-restart retrieval below
         # proves certificate serving without depending on that connection.
@@ -1751,6 +1789,8 @@ class PQChainLocksTest(SyscoinTestFramework):
             node.protx_migration_info()["dmnStateHash"], dmn_state_before)
 
         self.test_compact_chainlock_relay(bundle)
+        if self.options.partial_download:
+            return bundle["certificate"]
         compatible = node.getchainlocks()
         assert_equal(compatible["recent_chainlock"]["logicalid"],
                      expected_logical)
@@ -1817,6 +1857,43 @@ class PQChainLocksTest(SyscoinTestFramework):
         unavailable.wait_until(lambda: "clsig" in unavailable.last_message, timeout=60)
         assert_equal(unavailable.last_message["clsig"].payload, bundle["certificate"])
         return bundle["certificate"]
+
+    def complete_partial_download(self, bundle):
+        node = self.nodes[0]
+        last = bundle["shares"][-1]
+        expected_mask = share_position_mask(last)
+        tail = warm_share_payload(last)[34:]
+
+        def request_from(marker, identity):
+            peer = self.authenticate_peer(self.connect_peer(marker, peer=ChainLockRelayPeer()),
+                                          marker, identity)
+            request = self.request_chainlock(peer, bundle["certificate"], encoding=msg_getcldata.PARTIAL_COMPACT)
+            assert_equal(request.missing, expected_mask)
+            return peer, request
+
+        # A body of the right length can still reconstruct the wrong witness.
+        # The receiver gets one whole retry. A late miss for the earlier
+        # attempt must leave that retry open.
+        first, request = request_from("pq-partial-retry", 0xc601)
+        damaged = tail[:-1] + bytes([tail[-1] ^ 1])
+        first.send_message(msg_partclsig(request.logical_id, request.witness_id, request.attempt_id, damaged))
+        first.wait_until(lambda: first.last_message["getcldata"].encoding == msg_getcldata.FULL)
+        retry = first.last_message["getcldata"]
+        assert_equal((retry.logical_id, retry.witness_id), (request.logical_id, request.witness_id))
+        assert retry.attempt_id != request.attempt_id
+        first.send_and_ping(msg_clnotfound(request.logical_id, request.witness_id, request.encoding,
+                                           request.attempt_id, missing=request.missing))
+        self.assert_no_chainlock_rpcs(node)
+        first.peer_disconnect()
+        first.wait_for_disconnect()
+        self.wait_until(lambda: all("pq-partial-retry" not in p["subver"] for p in node.getpeerinfo()))
+
+        # The replacement supplier returns only the last 592-byte signature.
+        # The authenticated local 800 and this reply must rebuild the exact
+        # original certificate before durable publication.
+        second, request = request_from("pq-partial-winner", 0xc602)
+        with node.assert_debug_log(["accepted PQ ChainLock"], timeout=1200):
+            second.send_message(msg_partclsig(request.logical_id, request.witness_id, request.attempt_id, tail))
 
     def generate_payment_audit_fixture(self, authorizer, delayed):
         node = self.nodes[0]
@@ -2816,6 +2893,8 @@ class PQChainLocksTest(SyscoinTestFramework):
         self.test_no_winner_survives_restart(preparation_state)
         authorizer = self.test_full_dimension_collection(
             activation_predecessor)
+        if self.options.partial_download:
+            return
         delayed = self.test_current_catchup_side_branch_reorg(authorizer)
         self.test_payment_audit_receipt(authorizer, delayed)
 

@@ -1084,7 +1084,9 @@ public:
     [[nodiscard]] std::optional<pq::ChildRelayDescriptor> GetRelayDescriptor(const uint256& roster_id, uint16_t member) const;
     [[nodiscard]] pq::RelayDescriptorAdmission AcceptRelayDescriptor(const uint256& roster_id, uint16_t member,
                                                                      const pq::ChildRelayDescriptor& descriptor);
-    [[nodiscard]] std::shared_ptr<const pq::ChainLockRelaySnapshot> GetRelaySnapshot() const;
+    [[nodiscard]] std::shared_ptr<const pq::ChainLockRelaySnapshot> GetRelaySnapshot(const pq::ChainLockAnnouncement* offer = nullptr) const;
+    [[nodiscard]] std::shared_ptr<const pq::PartialChainLockPlan> GetPartialRelayPlan(
+        const pq::ChainLockAnnouncement& offer) const EXCLUSIVE_LOCKS_REQUIRED(!m_collector_mutex);
     [[nodiscard]] bool ExpandRelayChainLock(const pq::ChainLockRelaySnapshot& snapshot,
                                             const pq::CompactFinalChainLock& compact, pq::FinalChainLock& full) const;
     /** Revalidate only an already-published local-share fallback source. */

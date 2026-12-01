@@ -3,6 +3,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <llmq/pq_chainlock_collector.h>
+#include <llmq/pq_chainlock_relay.h>
 
 #include <algorithm>
 #include <utility>
@@ -247,6 +248,39 @@ std::optional<CompactChainLockShare> ChainLockCollector::GetVerifiedShare(const 
     const auto it{shares.find(signer->member_index)};
     if (it == shares.end()) return std::nullopt;
     return CompactChainLockShare{ref, it->second};
+}
+
+std::shared_ptr<const PartialChainLockPlan> ChainLockCollector::GetPartialRelayPlan(
+    const ChainLockAnnouncement& offer) const
+{
+    const auto& statement{m_context->Statement()};
+    if (offer.logical_id != m_context->StatementLogicalId() || offer.height != statement.height ||
+        offer.block_hash != statement.block_hash || offer.quorum_context_hash != statement.quorum_context_hash ||
+        (offer.selected_quorum_mask & ~m_context->AuthorizationMask()) != 0 || !offer.IsStructurallyValid()) return {};
+
+    auto missing{offer.signer_bitmaps};
+    size_t found{0};
+    for (size_t slot{0}; slot < ACTIVE_QUORUMS; ++slot) {
+        if (!IsQuorumBitmapSubset(offer.signer_bitmaps[slot], m_context->Rosters()[slot].descriptor.valid_members)) return {};
+        for (const auto& share : m_shares[slot]) {
+            if (!IsQuorumMemberSet(missing[slot], share.first)) continue;
+            ClearQuorumMember(missing[slot], share.first);
+            ++found;
+        }
+    }
+    if (found == 0 || found == FINAL_SIGNATURE_COUNT) return {};
+
+    // Each map is in member order. Pending verification reservations never
+    // enter m_shares and cannot be pinned in the decoder.
+    std::vector<AuthenticatedChildSignature> local;
+    local.reserve(found);
+    for (size_t slot{0}; slot < ACTIVE_QUORUMS; ++slot) {
+        for (const auto& [member, signature] : m_shares[slot]) {
+            if (IsQuorumMemberSet(offer.signer_bitmaps[slot], member)) local.push_back(signature);
+        }
+    }
+    return std::shared_ptr<const PartialChainLockPlan>{
+        new PartialChainLockPlan{*m_context, offer, std::move(missing), std::move(local)}};
 }
 
 bool ChainLockCollector::IsComplete() const

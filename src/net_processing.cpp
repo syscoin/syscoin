@@ -270,6 +270,15 @@ bool ShouldProcessPQCertificateAnnouncement(
     return !peer_already_knows || required_dependency;
 }
 
+bool ChainLockDataRequest::IsValid() const
+{
+    if (logical_id.IsNull() || witness_id.IsNull() || encoding > PARTIAL_COMPACT || attempt_id == 0) return false;
+    if (!IsPartial()) return missing == decltype(missing){};
+    size_t count{0};
+    for (const auto& bitmap : missing) count += llmq::pq::CountSet(bitmap);
+    return count > 0 && count < llmq::pq::FINAL_SIGNATURE_COUNT;
+}
+
 bool ChainLockUploadTracker::Announce(const uint256& logical_id, const uint256& witness_id)
 {
     if (logical_id.IsNull() || Exhausted(logical_id)) return false;
@@ -304,20 +313,22 @@ bool ChainLockUploadTracker::Exhausted(const uint256& logical_id) const
     });
 }
 
-uint8_t& ChainLockUploadTracker::GetOrAddCount(std::vector<HistoryEntry>& history, const uint256& logical_id)
+ChainLockUploadTracker::HistoryEntry& ChainLockUploadTracker::GetOrAddHistory(
+    std::vector<HistoryEntry>& history, const uint256& logical_id)
 {
     for (auto& entry : history) {
-        if (entry.logical_id == logical_id) return entry.count;
+        if (entry.logical_id == logical_id) return entry;
     }
     if (history.size() == MAX_UPLOAD_HISTORY) history.erase(history.begin());
-    return history.emplace_back(HistoryEntry{logical_id}).count;
+    return history.emplace_back(HistoryEntry{logical_id});
 }
 
-bool ChainLockUploadTracker::ChargeWitnessUpload(const uint256& logical_id)
+bool ChainLockUploadTracker::ChargeWitnessUpload(const uint256& logical_id, const uint256* partial_witness)
 {
-    auto& count{GetOrAddCount(m_upload_history, logical_id)};
-    if (count >= MAX_UPLOADS_PER_LOGICAL_ID) return false;
-    if (++count == MAX_UPLOADS_PER_LOGICAL_ID) {
+    auto& entry{GetOrAddHistory(m_upload_history, logical_id)};
+    if (entry.count >= MAX_UPLOADS_PER_LOGICAL_ID) return false;
+    if (partial_witness) entry.full_repair_witness = *partial_witness;
+    if (++entry.count == MAX_UPLOADS_PER_LOGICAL_ID) {
         for (auto& grant : m_authorizations) {
             if (grant.logical_id != logical_id) continue;
             grant.consumed = true;
@@ -330,7 +341,7 @@ bool ChainLockUploadTracker::ChargeWitnessUpload(const uint256& logical_id)
 
 bool ChainLockUploadTracker::ChargeWitnessMiss(const uint256& logical_id)
 {
-    auto& count{GetOrAddCount(m_miss_history, logical_id)};
+    auto& count{GetOrAddHistory(m_miss_history, logical_id).count};
     if (count >= MAX_MISSES_PER_LOGICAL_ID) return false;
     ++count;
     return true;
@@ -410,8 +421,16 @@ bool ChainLockUploadTracker::Consume(
 }
 
 ChainLockUploadTracker::WitnessAdmission ChainLockUploadTracker::ClaimWitness(
-    const uint256& logical_id, const uint256& witness_id)
+    const uint256& logical_id, const uint256& witness_id, bool whole_full)
 {
+    if (whole_full && !witness_id.IsNull()) {
+        for (auto& entry : m_upload_history) {
+            if (entry.logical_id == logical_id && entry.full_repair_witness == witness_id) {
+                entry.full_repair_witness.SetNull();
+                return entry.count < MAX_UPLOADS_PER_LOGICAL_ID ? WitnessAdmission::ACCEPTED : WitnessAdmission::UNAVAILABLE;
+            }
+        }
+    }
     for (auto& grant : m_authorizations) {
         if (grant.logical_id != logical_id) continue;
         const bool current{grant.witness_id == witness_id};
@@ -512,13 +531,16 @@ bool ChainLockRequestTracker::Announce(
     if (required && m_required_logical_id != logical_id) {
         if (m_required_logical_id) ClearRequired(*m_required_logical_id);
 
-        // A block-activation dependency outranks speculative certificate
-        // sync. Cancel every generic lane before admitting the required ID;
-        // a bounded set of late payloads per displaced peer remains
-        // recognizable below.
+        // Keep an already-issued exact request for this dependency. Promotion
+        // must not throw away bytes in flight or consume another upload credit.
+        // Displaced speculative downloads retain bounded late-reply tokens.
         std::vector<uint256> displaced;
-        for (const auto& request : m_in_flight) {
+        for (auto& request : m_in_flight) {
             if (request.required) continue;
+            if (request.offer && request.attempt_id != 0 && request.logical_id == logical_id) {
+                request.required = true;
+                continue;
+            }
             RememberCancelled(request);
             displaced.push_back(request.logical_id);
         }
@@ -741,7 +763,6 @@ void ChainLockRequestTracker::RememberCancelled(const InFlight& request)
     if (request.offer && request.attempt_id == 0) return; // No GETCLDATA was sent.
     auto& cancelled{m_cancelled[request.peer]};
     const uint256 witness_id{request.offer ? request.offer->witness_id : uint256{}};
-    const bool compact{request.relay_snapshot != nullptr};
     // Multiple attempts can expect identical certificate bytes. Keep one
     // token per attempt so each late certificate or echoed miss is accounted for.
     if (cancelled.size() == MAX_CANCELLED_PER_PEER) {
@@ -752,7 +773,7 @@ void ChainLockRequestTracker::RememberCancelled(const InFlight& request)
         Assume(oldest->expiry <= request.requested_at);
         cancelled.erase(oldest);
     }
-    cancelled.push_back({request.logical_id, witness_id, compact, request.expiry, request.attempt_id});
+    cancelled.push_back({request.logical_id, witness_id, request.Encoding(), request.expiry, request.attempt_id});
 }
 
 bool ChainLockRequestTracker::CanIssueWithCancelled(NodeId peer, bool required, std::chrono::microseconds now) const
@@ -802,6 +823,7 @@ void ChainLockRequestTracker::Expire(
         // the expired records across subsequent request rounds.
         if (it->offer) RememberCancelled(*it);
         it->relay_snapshot.reset();
+        it->partial_plan.reset();
         const InFlight stale{*it};
         if (!KeepReplacement(stale)) EraseAnnouncement(stale.peer, stale.logical_id);
         RequeueAnnouncement(stale.logical_id);
@@ -1001,22 +1023,51 @@ std::optional<ChainLockRequestTracker::InFlight> ChainLockRequestTracker::GetReq
     return std::nullopt;
 }
 
+uint8_t ChainLockRequestTracker::InFlight::Encoding() const
+{
+    if (partial_plan) return relay_snapshot ? ChainLockDataRequest::PARTIAL_COMPACT : ChainLockDataRequest::PARTIAL_FULL;
+    return relay_snapshot ? ChainLockDataRequest::COMPACT : ChainLockDataRequest::FULL;
+}
+
 std::optional<ChainLockDataRequest> ChainLockRequestTracker::PrepareDataRequest(
-    NodeId peer, const uint256& logical_id, std::shared_ptr<const llmq::pq::ChainLockRelaySnapshot> snapshot)
+    NodeId peer, const uint256& logical_id, std::shared_ptr<const llmq::pq::ChainLockRelaySnapshot> snapshot,
+    std::shared_ptr<const llmq::pq::PartialChainLockPlan> partial_plan)
 {
     for (auto& request : m_in_flight) {
         if (request.peer != peer || request.logical_id != logical_id) continue;
         if (!request.offer || request.attempt_id != 0) return std::nullopt;
         if (++m_last_attempt_id == 0) ++m_last_attempt_id;
         request.attempt_id = m_last_attempt_id;
-        if (snapshot && snapshot->Covers(*request.offer)) request.relay_snapshot = std::move(snapshot);
-        const bool compact{request.relay_snapshot != nullptr};
+        const auto cancelled_it{m_cancelled.find(peer)};
+        if (cancelled_it != m_cancelled.end()) {
+            for (const auto& old : cancelled_it->second) {
+                if (old.logical_id != logical_id || old.witness_id != request.offer->witness_id) continue;
+                // A retired whole response may satisfy this request. After a
+                // retired partial the sender's only repair grant is whole FULL.
+                partial_plan.reset();
+                if (old.encoding != ChainLockDataRequest::COMPACT) snapshot.reset();
+            }
+        }
+        // A required dependency can also be requested on an independent lane.
+        // One whole witness remains independent of the first lane's local votes.
+        if (partial_plan && partial_plan->Offer() == *request.offer &&
+            std::none_of(m_in_flight.begin(), m_in_flight.end(), [&](const InFlight& other) {
+                return other.partial_plan && other.logical_id == logical_id;
+            })) {
+            request.partial_plan = std::move(partial_plan);
+        }
+        if (snapshot &&
+            (request.partial_plan ? request.partial_plan->CanUseCompact(*snapshot) : snapshot->Covers(*request.offer))) {
+            request.relay_snapshot = std::move(snapshot);
+        }
+        const uint8_t encoding{request.Encoding()};
         // One of two identical positive replies can satisfy the live request.
         // Keep its duplicate allowance through the later request's deadline.
-        if (const auto it{m_cancelled.find(peer)}; it != m_cancelled.end()) {
-            auto& cancelled{it->second};
+        if (cancelled_it != m_cancelled.end()) {
+            auto& cancelled{cancelled_it->second};
             const auto matches = [&](const Cancelled& entry) {
-                return entry.logical_id == logical_id && entry.witness_id == request.offer->witness_id && entry.compact == compact;
+                return !request.partial_plan && entry.logical_id == logical_id &&
+                       entry.witness_id == request.offer->witness_id && entry.encoding == encoding;
             };
             if (cancelled.size() == MAX_CANCELLED_PER_PEER) {
                 // Admission reserved one slot. Prefer retiring dormant metadata
@@ -1033,8 +1084,28 @@ std::optional<ChainLockDataRequest> ChainLockRequestTracker::PrepareDataRequest(
                 if (matches(entry)) entry.expiry = std::max(entry.expiry, request.expiry);
             }
         }
-        return ChainLockDataRequest{logical_id, request.offer->witness_id,
-            compact ? ChainLockDataRequest::COMPACT : ChainLockDataRequest::FULL, request.attempt_id};
+        ChainLockDataRequest data{logical_id, request.offer->witness_id, encoding, request.attempt_id};
+        if (request.partial_plan) data.missing = request.partial_plan->Missing();
+        return data;
+    }
+    return std::nullopt;
+}
+
+std::optional<ChainLockDataRequest> ChainLockRequestTracker::RetryFullAfterPartial(
+    NodeId peer, const uint256& logical_id, uint64_t partial_attempt, std::chrono::microseconds now)
+{
+    for (auto& request : m_in_flight) {
+        if (request.peer != peer || request.logical_id != logical_id || !request.partial_plan ||
+            request.attempt_id != partial_attempt || now >= request.expiry) continue;
+        // The partial reply was consumed. A new deadline covers the complete payload,
+        // and dropping the plan makes the same-source repair strictly one-shot.
+        const auto transfer_time{request.expiry - request.requested_at};
+        request.requested_at = now;
+        request.expiry = now + transfer_time;
+        request.attempt_id = 0;
+        request.partial_plan.reset();
+        request.relay_snapshot.reset();
+        return PrepareDataRequest(peer, logical_id, {});
     }
     return std::nullopt;
 }
@@ -1058,21 +1129,53 @@ bool ChainLockRequestTracker::TakeCancelled(
     std::chrono::microseconds now, std::optional<bool> compact, const uint256* witness_id,
     std::optional<uint64_t> attempt_id)
 {
+    return ConsumeCancelled(peer, logical_id, now, false, compact, witness_id, attempt_id);
+}
+
+bool ChainLockRequestTracker::TakeCancelledPartial(NodeId peer, const uint256& logical_id,
+    const uint256& witness_id, uint64_t attempt_id, std::chrono::microseconds now)
+{
+    return ConsumeCancelled(peer, logical_id, now, true, std::nullopt, &witness_id, attempt_id);
+}
+
+bool ChainLockRequestTracker::CanCompletePartial(NodeId peer, const uint256& logical_id, const uint256& witness_id,
+    uint64_t attempt_id, std::chrono::microseconds now)
+{
+    const auto request{GetRequest(peer)};
+    if (request && request->partial_plan && request->logical_id == logical_id &&
+        request->offer->witness_id == witness_id && request->attempt_id == attempt_id) return true;
+    (void)TakeCancelledPartial(peer, logical_id, witness_id, attempt_id, now);
+    return false;
+}
+
+bool ChainLockRequestTracker::ConsumeCancelled(
+    NodeId peer, const uint256& logical_id, std::chrono::microseconds now, bool partial,
+    std::optional<uint8_t> encoding, const uint256* witness_id, std::optional<uint64_t> attempt_id)
+{
     const auto it{m_cancelled.find(peer)};
     if (it == m_cancelled.end()) return false;
     auto& cancelled{it->second};
     const auto match{std::find_if(
         cancelled.begin(), cancelled.end(),
         [&](const Cancelled& entry) {
-            // An exact negative consumes its own metadata even after expiry.
-            // A payload can consume only a currently outstanding allowance.
+            // Attempt-addressed partial replies and negative replies can consume
+            // their own metadata after expiry. Untagged payloads need a live allowance.
             return (entry.expiry > now || attempt_id.has_value()) &&
-                   entry.logical_id == logical_id && (!compact || entry.compact == *compact) &&
+                   (!partial || entry.attempt_id != 0) &&
+                   entry.logical_id == logical_id && (entry.encoding >= ChainLockDataRequest::PARTIAL_FULL) == partial &&
+                   (!encoding || entry.encoding == *encoding) &&
                    (!witness_id || entry.witness_id == *witness_id) &&
                    (!attempt_id || entry.attempt_id == *attempt_id);
         })};
     const bool found{match != cancelled.end()};
-    if (found) cancelled.erase(match);
+    if (found && partial) {
+        // No late reply is outstanding. Retain only the full-repair hint, so
+        // draining a retired reply before reissue never reuses a partial grant.
+        match->attempt_id = 0;
+        match->expiry = std::chrono::microseconds{0};
+    } else if (found) {
+        cancelled.erase(match);
+    }
     if (cancelled.empty()) m_cancelled.erase(it);
     return found;
 }
@@ -1099,14 +1202,14 @@ void ChainLockRequestTracker::ReceivedResponse(
     const auto request{GetRequest(peer)};
     if (!request || request->logical_id != logical_id) return;
 
-    // Positive replies have no attempt ID. When two attempts expect identical
+    // Whole replies have no attempt ID. When two attempts expect identical
     // bytes, the first reply fulfills the current download. In FIFO order the
     // remaining reply belongs to the latest attempt and can also be a miss.
-    if (const auto it{m_cancelled.find(peer)}; it != m_cancelled.end() && request->offer) {
+    if (const auto it{m_cancelled.find(peer)}; it != m_cancelled.end() && request->offer && !request->partial_plan) {
         auto& cancelled{it->second};
         const auto first{std::find_if(cancelled.begin(), cancelled.end(), [&](const Cancelled& entry) {
             return entry.logical_id == logical_id && entry.witness_id == request->offer->witness_id &&
-                   entry.compact == (request->relay_snapshot != nullptr);
+                   entry.encoding == request->Encoding();
         })};
         if (first != cancelled.end()) {
             cancelled.erase(first);
@@ -1172,14 +1275,14 @@ bool ChainLockRequestTracker::ReceivedUnavailable(NodeId peer, const ChainLockDa
                                                   std::chrono::microseconds now)
 {
     const auto request{GetRequest(peer)};
-    const bool compact{reply.encoding == ChainLockDataRequest::COMPACT};
     // A required download can reissue the same witness and encoding on the
     // same connection. Its predecessor's miss belongs only to the old attempt,
     // even when the predecessor's cancellation token has already expired.
     if (!request || request->attempt_id != reply.attempt_id ||
         request->logical_id != reply.logical_id || !request->offer ||
-        request->offer->witness_id != reply.witness_id || (request->relay_snapshot != nullptr) != compact) {
-        return TakeCancelled(peer, reply.logical_id, now, compact, &reply.witness_id, reply.attempt_id);
+        request->offer->witness_id != reply.witness_id || request->Encoding() != reply.encoding ||
+        (request->partial_plan && request->partial_plan->Missing() != reply.missing)) {
+        return ConsumeCancelled(peer, reply.logical_id, now, reply.IsPartial(), reply.encoding, &reply.witness_id, reply.attempt_id);
     }
     // An explicit miss allows one replacement to start immediately. A silent
     // timeout preserves the same replacement but still cools down the source.
@@ -3304,6 +3407,9 @@ private:
     void ProcessChainLockDescriptor(Peer& peer, CDataStream& payload)
         EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex);
     void ProcessChainLockReply(CNode& node, Peer& peer, CDataStream& payload, bool compact)
+        EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex, !::cs_main, !m_peer_mutex);
+    // SYSCOIN: Merge the requested shares into the pinned ChainLock witness.
+    void ProcessPartialChainLockReply(CNode& node, Peer& peer, CDataStream& payload)
         EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex, !::cs_main, !m_peer_mutex);
     void ProcessPQCertificateAnnouncement(CNode& node, Peer& peer, const CInv& inv,
                                           const llmq::pq::ChainLockAnnouncement* offer)
@@ -8638,7 +8744,7 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
     if (msg_type == NetMsgType::CLANN || msg_type == NetMsgType::GETCLDATA ||
         msg_type == NetMsgType::CLNOTFOUND || msg_type == NetMsgType::CLCACHE ||
         msg_type == NetMsgType::GETCLDESC || msg_type == NetMsgType::CLDESC ||
-        msg_type == NetMsgType::CMPCLSIG || msg_type == NetMsgType::CLSIG) {
+        msg_type == NetMsgType::PARTCLSIG || msg_type == NetMsgType::CMPCLSIG || msg_type == NetMsgType::CLSIG) {
         if (!SupportsPQChainLocks(pfrom.GetCommonVersion()) ||
             !m_chainman.IsPQParticipationAllowed() || !llmq::chainLocksHandler) return;
         if (msg_type == NetMsgType::CLANN) {
@@ -8656,12 +8762,17 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
             ProcessPQCertificateAnnouncement(pfrom, *peer, CInv{MSG_CLSIG, offer.logical_id}, &offer);
         } else if (msg_type == NetMsgType::GETCLDATA || msg_type == NetMsgType::CLNOTFOUND) {
             ChainLockDataRequest request;
-            if (vRecv.size() != request.WIRE_SIZE) {
+            if (vRecv.size() != request.WIRE_SIZE && vRecv.size() != request.PARTIAL_WIRE_SIZE) {
                 Misbehaving(*peer, 100, "bad-chainlock-request-size");
                 return;
             }
-            vRecv >> request;
-            if (!request.IsValid()) {
+            try {
+                vRecv >> request;
+            } catch (const std::ios_base::failure&) {
+                Misbehaving(*peer, 100, "bad-chainlock-request-size");
+                return;
+            }
+            if (!vRecv.empty() || !request.IsValid()) {
                 Misbehaving(*peer, 100, "invalid-chainlock-request");
                 return;
             }
@@ -8671,6 +8782,8 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
                 LOCK(cs_main);
                 (void)m_clsig_requests.ReceivedUnavailable(pfrom.GetId(), request, GetTime<std::chrono::microseconds>());
             }
+        } else if (msg_type == NetMsgType::PARTCLSIG) {
+            ProcessPartialChainLockReply(pfrom, *peer, vRecv);
         } else if (msg_type == NetMsgType::CMPCLSIG || msg_type == NetMsgType::CLSIG) {
             ProcessChainLockReply(pfrom, *peer, vRecv, msg_type == NetMsgType::CMPCLSIG);
         } else if (CanExchangeChainLockDescriptors(pfrom)) {
@@ -9944,7 +10057,8 @@ void PeerManagerImpl::ProcessChainLockDataRequest(CNode& node, Peer& peer, const
     ChainLockUploadTracker::WitnessAdmission admission;
     {
         LOCK(peer.m_pq_certificate_mutex);
-        admission = peer.m_clsig_uploads.ClaimWitness(request.logical_id, request.witness_id);
+        admission = peer.m_clsig_uploads.ClaimWitness(request.logical_id, request.witness_id,
+                                                      request.encoding == ChainLockDataRequest::FULL);
     }
     if (admission == ChainLockUploadTracker::WitnessAdmission::UNAUTHORIZED) {
         Misbehaving(peer, 20, "unannounced-pq-certificate-getdata");
@@ -9981,6 +10095,11 @@ void PeerManagerImpl::ProcessChainLockDataRequest(CNode& node, Peer& peer, const
         report_missing();
         return;
     }
+    // SYSCOIN: The requester can name only signers in this exact stored certificate.
+    if (request.IsPartial() && !llmq::pq::IsValidPartialChainLockMask(full->signer_bitmaps, request.missing)) {
+        Misbehaving(peer, 100, "bad-chainlock-partial-mask");
+        return;
+    }
     // The message loop processes one request at a time and pauses reads on a
     // full send buffer. Charge the reconnect-resistant credit before copying
     // or encoding any certificate bytes.
@@ -9992,7 +10111,20 @@ void PeerManagerImpl::ProcessChainLockDataRequest(CNode& node, Peer& peer, const
         return;
     }
     CSerializedNetMsg response;
-    if (request.encoding == ChainLockDataRequest::FULL) {
+    // SYSCOIN: A partial reply carries only the requested rows of the offered witness.
+    if (request.IsPartial()) {
+        response = maker.Make(NetMsgType::PARTCLSIG, request.logical_id, request.witness_id, request.attempt_id);
+        size_t missing_count{0};
+        for (const auto& bitmap : request.missing) missing_count += llmq::pq::CountSet(bitmap);
+        const size_t width{request.IsCompact() ? sizeof(scheduled_wots::CompactSignature)
+                                               : llmq::pq::AuthenticatedChildSignature::WIRE_SIZE};
+        response.data.reserve(response.data.size() + missing_count * width);
+        CVectorWriter writer{SER_NETWORK, node.GetCommonVersion(), response.data, response.data.size()};
+        if (!llmq::pq::WritePartialChainLockSignatures(writer, *full, request.missing, request.IsCompact())) {
+            report_missing();
+            return;
+        }
+    } else if (request.encoding == ChainLockDataRequest::FULL) {
         response = maker.Make(NetMsgType::CLSIG, *full);
     } else {
         const auto compact{llmq::pq::CompactFinalChainLock::FromFull(*full)};
@@ -10004,7 +10136,8 @@ void PeerManagerImpl::ProcessChainLockDataRequest(CNode& node, Peer& peer, const
     }
     {
         LOCK(peer.m_pq_certificate_mutex);
-        if (!peer.m_clsig_uploads.ChargeWitnessUpload(request.logical_id)) return;
+        if (!peer.m_clsig_uploads.ChargeWitnessUpload(request.logical_id,
+                                                       request.IsPartial() ? &request.witness_id : nullptr)) return;
     }
     m_connman.PushMessage(&node, std::move(response));
 }
@@ -10052,7 +10185,8 @@ void PeerManagerImpl::ProcessChainLockReply(CNode& node, Peer& peer, CDataStream
         LOCK(cs_main);
         return m_clsig_requests.TakeCancelled(node.GetId(), id, GetTime<std::chrono::microseconds>(), compact);
     };
-    if (!request || !request->offer || request->logical_id != id || (request->relay_snapshot != nullptr) != compact) {
+    if (!request || !request->offer || request->logical_id != id || request->partial_plan ||
+        (request->relay_snapshot != nullptr) != compact) {
         if (take_cancelled()) return;
         if (!request) reject(compact ? "unexpected-cmpclsig" : "unsolicited-pq-clsig");
         else if (request->logical_id != id) reject(compact ? "unexpected-cmpclsig" : "wrong-pq-clsig-response");
@@ -10088,6 +10222,87 @@ void PeerManagerImpl::ProcessChainLockReply(CNode& node, Peer& peer, CDataStream
     canonical << full;
     llmq::chainLocksHandler->ProcessMessage(&node, NetMsgType::CLSIG, canonical, &offer, true);
 }
+
+// SYSCOIN BEGIN: Source-bound reconstruction of a partially downloaded ChainLock.
+void PeerManagerImpl::ProcessPartialChainLockReply(CNode& node, Peer& peer, CDataStream& payload)
+{
+    uint256 logical_id, witness_id;
+    uint64_t attempt_id;
+    constexpr size_t prefix_size{2 * uint256::size() + sizeof(attempt_id)};
+    constexpr size_t max_body_size{(llmq::pq::FINAL_SIGNATURE_COUNT - 1) * llmq::pq::AuthenticatedChildSignature::WIRE_SIZE};
+    if (payload.size() < prefix_size || payload.size() > prefix_size + max_body_size) {
+        Misbehaving(peer, 100, "bad-partclsig-prefix");
+        return;
+    }
+    payload >> logical_id >> witness_id >> attempt_id;
+    if (logical_id.IsNull() || witness_id.IsNull() || attempt_id == 0) {
+        Misbehaving(peer, 100, "bad-partclsig-prefix");
+        return;
+    }
+    const NodeId peer_id{node.GetId()};
+    std::optional<ChainLockRequestTracker::InFlight> request;
+    {
+        LOCK(cs_main);
+        request = m_clsig_requests.GetRequest(peer_id);
+        if (!request || request->attempt_id != attempt_id) {
+            if (m_clsig_requests.TakeCancelledPartial(peer_id, logical_id, witness_id, attempt_id,
+                                                      GetTime<std::chrono::microseconds>())) return;
+            // A stale attempt cannot consume or fail a newer download.
+            if (!request) Misbehaving(peer, 100, "unsolicited-partclsig");
+            return;
+        }
+    }
+    if (!request->partial_plan || !request->offer || logical_id != request->logical_id ||
+        witness_id != request->offer->witness_id) {
+        Misbehaving(peer, 100, "wrong-partclsig-request");
+        LOCK(cs_main);
+        ReceivedChainLockFailure(peer_id, request->logical_id);
+        return;
+    }
+    if (!llmq::chainLocksHandler->IsChainLockVerificationAvailable()) {
+        LOCK(cs_main);
+        ReceivedResponse(peer_id, logical_id);
+        return;
+    }
+    const size_t width{request->relay_snapshot ? sizeof(scheduled_wots::CompactSignature)
+                                              : llmq::pq::AuthenticatedChildSignature::WIRE_SIZE};
+    if (payload.size() != request->partial_plan->MissingCount() * width) {
+        Misbehaving(peer, 100, "bad-partclsig-size");
+        LOCK(cs_main);
+        ReceivedChainLockFailure(peer_id, logical_id);
+        return;
+    }
+    llmq::pq::FinalChainLock full;
+    if (!request->partial_plan->Reconstruct(payload, request->relay_snapshot.get(), full)) {
+        // A locally verified signature can have different bytes from the offered
+        // witness. Fetch its whole encoding once before assigning any blame.
+        std::optional<ChainLockDataRequest> retry;
+        {
+            LOCK(cs_main);
+            retry = m_clsig_requests.RetryFullAfterPartial(peer_id, logical_id, attempt_id,
+                                                          GetTime<std::chrono::microseconds>());
+        }
+        if (retry) {
+            m_connman.PushMessage(&node, CNetMsgMaker{node.GetCommonVersion()}.Make(NetMsgType::GETCLDATA, *retry));
+        }
+        return;
+    }
+    // Local collection or source-identity reconciliation can retire the lease
+    // while we expand the signatures. Recheck it before handing the exact
+    // reconstructed object to the same validator used by whole CLSIG replies.
+    {
+        LOCK(cs_main);
+        if (!m_clsig_requests.CanCompletePartial(peer_id, logical_id, witness_id, attempt_id,
+                                                 GetTime<std::chrono::microseconds>())) return;
+    }
+    BlockValidationState state;
+    bool peer_fault{false};
+    if (!llmq::chainLocksHandler->ProcessNewChainLock(peer_id, full, state, &peer_fault, &*request->offer) &&
+        peer_fault && state.IsInvalid()) {
+        Misbehaving(peer, 100, state.GetRejectReason());
+    }
+}
+// SYSCOIN END: Source-bound reconstruction of a partially downloaded ChainLock.
 
 bool PeerManagerImpl::RejectIncomingTxs(const CNode& peer) const
 {
@@ -10813,9 +11028,14 @@ bool PeerManagerImpl::SendMessages(CNode* pto)
                     LogPrint(BCLog::NET,
                              "Requesting PQ ChainLock %s peer=%d\n",
                              clsig_request->ToString(), pto->GetId());
-                    if (const auto data{m_clsig_requests.PrepareDataRequest(pto->GetId(), *clsig_request,
-                            llmq::chainLocksHandler->GetRelaySnapshot())}) {
-                        m_connman.PushMessage(pto, msgMaker.Make(NetMsgType::GETCLDATA, *data));
+                    const auto pending{m_clsig_requests.GetRequest(pto->GetId())};
+                    if (pending && pending->offer) {
+                        const auto& offer{*pending->offer};
+                        if (const auto data{m_clsig_requests.PrepareDataRequest(pto->GetId(), *clsig_request,
+                                llmq::chainLocksHandler->GetRelaySnapshot(&offer),
+                                llmq::chainLocksHandler->GetPartialRelayPlan(offer))}) {
+                            m_connman.PushMessage(pto, msgMaker.Make(NetMsgType::GETCLDATA, *data));
+                        }
                     }
                 } else {
                     m_clsig_requests.Forget(*clsig_request);

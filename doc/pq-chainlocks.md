@@ -40,7 +40,7 @@ The design fixes the following decisions:
 - A final ChainLock contains raw signatures: exactly 267 member signatures from
   each of exactly three of the four active quorums.
 - Full nodes announce final ChainLocks with `CLANN` and request a specific
-  witness in full or compact form with `GETCLDATA`. No DA service, SNARK, Flock proof, or unbounded historical signature archive is
+  witness with `GETCLDATA`. A collector can request just its missing signatures. No DA service, SNARK, Flock proof, or unbounded historical signature archive is
   part of the security model.
 - ChainLocks continue to target one absolute eligible height every five blocks.
   A syncing node does not download every historical ChainLock. After old
@@ -1160,15 +1160,15 @@ context hash, selected quorum mask and four signer bitmaps. Different peers
 can hold different valid witnesses for the same logical ID. For each download,
 the receiver chooses the format using **that peer's** announcement.
 
-When the receiver has authenticated descriptors for all 801 listed signers in
-the announced context, it pins those entries and requests compact. Otherwise
-it requests full. `GETCLDATA` names the logical ID, witness ID, format and a
+For a whole download, a receiver with authenticated descriptors for all 801
+listed signers pins those entries and requests compact. Otherwise it
+requests full. `GETCLDATA` names the logical ID, witness ID, format and a
 fresh nonzero 64-bit attempt ID.
 The sender strips the omitted paths directly from its verified full certificate.
 It can serve compact immediately after restart, even with an empty descriptor
 cache. A full request returns `CLSIG` (1,001,572 bytes). A compact request
 returns `CMPCLSIG` (476,116 bytes). A peer that has lost the exact witness
-returns a 73-byte `CLNOTFOUND` echoing the request. A delayed miss resolves
+returns `CLNOTFOUND` echoing the request (73 bytes for a whole download). A delayed miss resolves
 only the attempt it names, including when a newer request is for the same
 witness in the same format. When the peer holds a
 replacement witness for that logical ID, it can offer the replacement before
@@ -1181,6 +1181,25 @@ and signer information against the announcement and runs ordinary certificate
 verification. A reply in the wrong format fails request admission. A roster
 rotation while a download is in flight preserves its pinned entries. At most
 two downloads can pin entries.
+
+A collector holding verified signatures for some of the exact signer positions
+in the announcement can request the remaining positions in one message. It pins
+its local signatures and adds a 200-byte missing-member bitmap to `GETCLDATA`.
+When it has descriptors for every missing member it requests compact entries.
+Otherwise it requests full entries. The supplier reads its own stored certificate
+in signer order and sends one `PARTCLSIG` containing the logical ID, witness ID,
+attempt ID and the requested signatures. With 700 local signatures and 101
+missing, that reply is 59,864 bytes compact or 126,120 bytes full, including
+its 72-byte prefix and excluding P2P framing.
+
+Ordinary downloads use one supplier at a time. When a missing certificate
+blocks chain activation, the node keeps an exact request already in flight
+and can ask a second independent source for a whole certificate. A collector checks the
+reconstructed witness ID and runs normal final certificate validation. When
+the bytes fail to rebuild the advertised witness, it can request the entire
+full certificate with a fresh attempt ID. Both replies share the existing
+two-upload limit. The receiver can select another announced source on timeout
+or disconnect.
 
 The receiver assigns each missing roster member to one supplier at a time.
 Up to 16 suppliers can each have one batch in flight. A disconnect releases

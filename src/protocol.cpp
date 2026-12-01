@@ -61,6 +61,7 @@ const char *CLCACHE="clcache";
 const char *GETCLDESC="getcldesc";
 const char *CLDESC="cldesc";
 const char *CMPCLSIG="cmpclsig";
+const char *PARTCLSIG="partclsig";
 const char *CLANN="clann";
 const char *GETCLDATA="getcldata";
 const char *CLNOTFOUND="clnotfound";
@@ -119,6 +120,7 @@ const static std::vector<std::string> g_all_net_message_types{
     NetMsgType::GETCLDESC,
     NetMsgType::CLDESC,
     NetMsgType::CMPCLSIG,
+    NetMsgType::PARTCLSIG,
     NetMsgType::CLANN,
     NetMsgType::GETCLDATA,
     NetMsgType::CLNOTFOUND,

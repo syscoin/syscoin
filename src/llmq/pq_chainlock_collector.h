@@ -21,6 +21,7 @@ class ChainLockCollectorTestAccess;
 namespace llmq::pq {
 
 class ChainLockCollector;
+class PartialChainLockPlan;
 
 /**
  * Process-local proof that one exact certificate was assembled exclusively
@@ -157,6 +158,7 @@ public:
     [[nodiscard]] bool IsComplete() const;
     /** Only completed, verified shares can answer a live peer's repair request. */
     [[nodiscard]] std::optional<CompactChainLockShare> GetVerifiedShare(const ChainLockShareRef& ref) const;
+    [[nodiscard]] std::shared_ptr<const PartialChainLockPlan> GetPartialRelayPlan(const ChainLockAnnouncement& offer) const;
 
     /**
      * Return the first complete process-local proof. Later accepted shares

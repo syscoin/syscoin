@@ -13,12 +13,22 @@
 #include <deque>
 #include <memory>
 #include <optional>
+#include <vector>
+
+class CDataStream;
+class CVectorWriter;
 
 namespace llmq::pq {
 
 [[nodiscard]] uint256 GetRelayRosterId(const uint256& genesis, const QuorumDescriptor& roster);
 
 enum class RelayDescriptorAdmission { ACCEPTED, ALREADY_KNOWN, INACTIVE, INVALID };
+
+/** A partial request selects at least one, but fewer than all, offered signatures. */
+[[nodiscard]] bool IsValidPartialChainLockMask(const ChainLockSignerBitmaps& offered,
+                                               const ChainLockSignerBitmaps& missing);
+[[nodiscard]] bool WritePartialChainLockSignatures(CVectorWriter& body, const FinalChainLock& full,
+                                                  const ChainLockSignerBitmaps& missing, bool compact);
 
 /** The exact paths advertised for one CompactFinalChainLock request. A later
  * rotation or cache refill cannot change the request's decoder. */
@@ -30,6 +40,11 @@ public:
                               FinalChainLock& result) const;
 private:
     friend class ChainLockRelayCache;
+    friend class PartialChainLockPlan;
+    [[nodiscard]] bool Covers(const ChainLockAnnouncement& announcement, const ChainLockSignerBitmaps& members) const;
+    [[nodiscard]] bool ExpandSignature(size_t slot, size_t member, uint16_t leaf,
+                                      const scheduled_wots::CompactSignature& signature,
+                                      AuthenticatedChildSignature& result) const;
     ChainLockRelaySnapshot() = default;
     ChainLockRelaySnapshot(const ChainLockRelaySnapshot&) = delete;
     ChainLockRelaySnapshot& operator=(const ChainLockRelaySnapshot&) = delete;
@@ -43,6 +58,28 @@ private:
     std::array<QuorumDescriptor, ACTIVE_QUORUMS> m_descriptors{};
     ChainLockRelayAvailability m_availability;
     std::array<MemberEntries, ACTIVE_QUORUMS> m_entries{};
+};
+
+/** Immutable local inputs to one exact partial transfer. Only the collector can
+ * pin verified signatures. Reconstruction supplies bytes for ordinary validation. */
+class PartialChainLockPlan final {
+public:
+    [[nodiscard]] const ChainLockAnnouncement& Offer() const noexcept { return m_offer; }
+    [[nodiscard]] const ChainLockSignerBitmaps& Missing() const noexcept { return m_missing; }
+    [[nodiscard]] size_t MissingCount() const noexcept { return FINAL_SIGNATURE_COUNT - m_local.size(); }
+    [[nodiscard]] bool CanUseCompact(const ChainLockRelaySnapshot& snapshot) const;
+    [[nodiscard]] bool Reconstruct(CDataStream& body, const ChainLockRelaySnapshot* compact_snapshot,
+                                   FinalChainLock& result) const;
+private:
+    friend class ChainLockCollector;
+    PartialChainLockPlan(const PreparedChainLockContext& context, const ChainLockAnnouncement& offer,
+                         ChainLockSignerBitmaps missing, std::vector<AuthenticatedChildSignature> local);
+    const uint256 m_genesis;
+    const ChainLockScheduleConfig m_schedule;
+    const ChainLockStatement m_statement;
+    const ChainLockAnnouncement m_offer;
+    const ChainLockSignerBitmaps m_missing;
+    const std::vector<AuthenticatedChildSignature> m_local;
 };
 
 /** Accepted certificates and locally prepared signing contexts have independent roster
@@ -59,7 +96,7 @@ public:
                                                   const ChildRelayDescriptor& descriptor) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
     [[nodiscard]] std::optional<CompactChainLockShare> ExpandShare(
         const DescriptorChainLockShare& share, const PreparedChainLockContext& context) const EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
-    [[nodiscard]] std::shared_ptr<const ChainLockRelaySnapshot> Snapshot() const EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
+    [[nodiscard]] std::shared_ptr<const ChainLockRelaySnapshot> Snapshot(const ChainLockAnnouncement* offer = nullptr) const EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
 
 private:
     struct RosterEntries {

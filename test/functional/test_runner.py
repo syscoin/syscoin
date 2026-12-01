@@ -90,6 +90,8 @@ EXTENDED_SCRIPTS = [
     'feature_pruning.py',
     # SYSCOIN: full-size certificate history must exceed authorization retention.
     'feature_pq_chainlocks_pruned_sync.py --descriptors',
+    # SYSCOIN: exercise the partial P2P download against a live share collector.
+    'feature_pq_chainlocks.py --descriptors --partial-download',
     'feature_dbcrash.py',
     'feature_index_prune.py',
     'wallet_pruning.py --legacy-wallet',

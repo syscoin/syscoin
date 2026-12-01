@@ -2260,20 +2260,26 @@ class msg_getcldata:
     wire = struct.Struct("<32s32sBQ")
     FULL = 0
     COMPACT = 1
+    PARTIAL_FULL = 2
+    PARTIAL_COMPACT = 3
 
-    def __init__(self, logical_id=0, witness_id=0, encoding=FULL, attempt_id=1):
+    def __init__(self, logical_id=0, witness_id=0, encoding=FULL, attempt_id=1, missing=b""):
         self.logical_id = logical_id
         self.witness_id = witness_id
         self.encoding = encoding
         self.attempt_id = attempt_id
+        self.missing = missing
 
     def deserialize(self, f):
-        logical, witness, self.encoding, self.attempt_id = self.wire.unpack(f.read())
+        logical, witness, self.encoding, self.attempt_id = self.wire.unpack(f.read(self.wire.size))
         self.logical_id = uint256_from_str(logical)
         self.witness_id = uint256_from_str(witness)
+        self.missing = f.read()
+        assert len(self.missing) == (200 if self.encoding in (self.PARTIAL_FULL, self.PARTIAL_COMPACT) else 0)
 
     def serialize(self):
-        return self.wire.pack(ser_uint256(self.logical_id), ser_uint256(self.witness_id), self.encoding, self.attempt_id)
+        assert len(self.missing) == (200 if self.encoding in (self.PARTIAL_FULL, self.PARTIAL_COMPACT) else 0)
+        return self.wire.pack(ser_uint256(self.logical_id), ser_uint256(self.witness_id), self.encoding, self.attempt_id) + self.missing
 
     def __repr__(self):
         return "%s(logical_id=%064x, witness_id=%064x, encoding=%d, attempt_id=%d)" % (
@@ -2321,6 +2327,31 @@ class msg_clsig:
 class msg_cmpclsig(msg_clsig):
     """One-sibling ChainLock certificate."""
     msgtype = b"cmpclsig"
+
+
+class msg_partclsig:
+    """Exact requested signatures in roster and member order."""
+    msgtype = b"partclsig"
+    prefix = struct.Struct("<32s32sQ")
+
+    def __init__(self, logical_id=0, witness_id=0, attempt_id=1, signatures=b""):
+        self.logical_id = logical_id
+        self.witness_id = witness_id
+        self.attempt_id = attempt_id
+        self.signatures = signatures
+
+    def deserialize(self, f):
+        logical, witness, self.attempt_id = self.prefix.unpack(f.read(self.prefix.size))
+        self.logical_id = uint256_from_str(logical)
+        self.witness_id = uint256_from_str(witness)
+        self.signatures = f.read()
+
+    def serialize(self):
+        return self.prefix.pack(ser_uint256(self.logical_id), ser_uint256(self.witness_id), self.attempt_id) + self.signatures
+
+    def __repr__(self):
+        return "msg_partclsig(witness_id=%064x, attempt_id=%d, bytes=%d)" % (
+            self.witness_id, self.attempt_id, len(self.signatures))
 
 
 class msg_cldesc(msg_clsig):

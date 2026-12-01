@@ -4212,9 +4212,21 @@ pq::RelayDescriptorAdmission CChainLocksHandler::AcceptRelayDescriptor(
     return m_chainlock_relay_cache.Accept(roster_id, member, descriptor);
 }
 
-std::shared_ptr<const pq::ChainLockRelaySnapshot> CChainLocksHandler::GetRelaySnapshot() const
+std::shared_ptr<const pq::ChainLockRelaySnapshot> CChainLocksHandler::GetRelaySnapshot(const pq::ChainLockAnnouncement* offer) const
 {
-    return m_chainlock_relay_cache.Snapshot();
+    return m_chainlock_relay_cache.Snapshot(offer);
+}
+
+std::shared_ptr<const pq::PartialChainLockPlan> CChainLocksHandler::GetPartialRelayPlan(
+    const pq::ChainLockAnnouncement& offer) const
+{
+    LOCK(m_collector_mutex);
+    for (const auto& collector : m_collectors) {
+        if (collector && collector->GetPreparedContext()->StatementLogicalId() == offer.logical_id) {
+            return collector->GetPartialRelayPlan(offer);
+        }
+    }
+    return {};
 }
 
 bool CChainLocksHandler::ExpandRelayChainLock(

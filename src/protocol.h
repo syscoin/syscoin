@@ -276,6 +276,7 @@ extern const char *CLCACHE;
 extern const char *GETCLDESC;
 extern const char *CLDESC;
 extern const char *CMPCLSIG;
+extern const char *PARTCLSIG;
 extern const char *CLANN;
 extern const char *GETCLDATA;
 extern const char *CLNOTFOUND;

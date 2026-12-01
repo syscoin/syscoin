@@ -130,6 +130,7 @@ using GlobalSignature = std::array<uint8_t, GLOBAL_SIGNATURE_SIZE>;
 using ChildPublicKey = std::array<uint8_t, CHILD_PUBLIC_KEY_SIZE>;
 using ChildSignature = std::array<uint8_t, CHILD_SIGNATURE_SIZE>;
 using QuorumBitmap = std::array<uint8_t, BITMAP_SIZE>;
+using ChainLockSignerBitmaps = std::array<QuorumBitmap, ACTIVE_QUORUMS>;
 
 [[nodiscard]] inline bool IsQuorumMemberSet(
     const QuorumBitmap& bitmap, std::size_t member) noexcept

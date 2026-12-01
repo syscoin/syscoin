@@ -5,6 +5,7 @@
 #include <llmq/pq_chainlock_collector.h>
 #include <llmq/pq_chainlock_relay.h>
 
+#include <net_processing.h>
 #include <streams.h>
 #include <test/pq_test_util.h>
 #include <test/util/setup_common.h>
@@ -655,6 +656,123 @@ BOOST_AUTO_TEST_CASE(descriptor_share_bootstraps_before_finality_and_repairs_fro
     BOOST_CHECK_THROW(bad_position >> wire, std::ios_base::failure);
 }
 
+BOOST_AUTO_TEST_CASE(partial_certificate_pins_verified_shares_and_expands_only_requested_descriptors)
+{
+    auto fixture{MakeFixture()};
+    BOOST_REQUIRE(fixture);
+    const auto context{PrepareContext(*fixture)};
+    BOOST_REQUIRE(context);
+    auto source{ChainLockCollector::Create(context)};
+    auto receiver{ChainLockCollector::Create(context)};
+    BOOST_REQUIRE(source && receiver);
+    const auto first{SignFirstShare(*fixture)};
+    BOOST_REQUIRE(source->AddVerifiedShare(first) == ShareCollectionResult::ACCEPTED);
+
+    using Access = llmq_tests::ChainLockCollectorTestAccess;
+    for (size_t slot{0}; slot < REQUIRED_QUORUMS; ++slot) {
+        const size_t begin{slot == 0 ? 1U : 0U};
+        Access::InsertFrom(*source, slot, begin, QUORUM_THRESHOLD - begin, 0x31 + slot);
+        Access::InsertFrom(*receiver, slot, begin, QUORUM_THRESHOLD - begin, 0x31 + slot);
+    }
+    const auto finalized{source->FinalizeCollection()};
+    BOOST_REQUIRE(finalized);
+    const auto& full{finalized->Certificate()};
+    const auto offer{ChainLockAnnouncement::FromFull(full, context->StatementLogicalId(), full.GetWitnessId(context->GenesisHash()))};
+    BOOST_CHECK(!source->GetPartialRelayPlan(offer));
+    BOOST_CHECK(!ChainLockCollector::Create(context)->GetPartialRelayPlan(offer));
+    auto wrong_offer{offer};
+    wrong_offer.block_hash.begin()[0] ^= 1;
+    BOOST_CHECK(!receiver->GetPartialRelayPlan(wrong_offer));
+    const auto pending{receiver->ReserveShareVerification(first)};
+    BOOST_REQUIRE(pending);
+    const auto plan{receiver->GetPartialRelayPlan(offer)};
+    BOOST_REQUIRE(plan);
+    BOOST_CHECK_EQUAL(plan->MissingCount(), 1U);
+    BOOST_CHECK(IsQuorumMemberSet(plan->Missing()[0], 0));
+    receiver.reset();
+
+    ChainLockRelayCache cache;
+    cache.SetPreparedRosters(context->RosterSetPtr());
+    const auto cold{cache.Snapshot(&offer)};
+    BOOST_REQUIRE(cold);
+    BOOST_CHECK(!plan->CanUseCompact(*cold));
+    ChildRelayDescriptor descriptor{fixture->member_key_proof, {}};
+    BOOST_REQUIRE(fixture->member_secret_key->GetSubtreeRoots(descriptor.subtree_roots));
+    const auto id{GetRelayRosterId(context->GenesisHash(), context->Rosters()[0].descriptor)};
+    BOOST_REQUIRE(cache.Accept(id, 0, descriptor) == RelayDescriptorAdmission::ACCEPTED);
+    const auto warm{cache.Snapshot(&offer)};
+    BOOST_REQUIRE(warm);
+    BOOST_CHECK(!warm->Covers(offer));
+    BOOST_CHECK(plan->CanUseCompact(*warm));
+    cache.SetPreparedRosters(nullptr);
+    for (const bool compact : {false, true}) {
+        std::vector<unsigned char> bytes;
+        CVectorWriter writer{SER_NETWORK, 0, bytes, 0};
+        BOOST_REQUIRE(WritePartialChainLockSignatures(writer, full, plan->Missing(), compact));
+        BOOST_CHECK_EQUAL(bytes.size(), compact ? sizeof(scheduled_wots::CompactSignature) : AuthenticatedChildSignature::WIRE_SIZE);
+        CDataStream body{bytes, SER_NETWORK, 0};
+        FinalChainLock reconstructed;
+        BOOST_REQUIRE(plan->Reconstruct(body, compact ? warm.get() : nullptr, reconstructed));
+        BOOST_CHECK(body.empty());
+        BOOST_CHECK(reconstructed == full);
+
+        bytes.back() ^= 1;
+        CDataStream altered{bytes, SER_NETWORK, 0};
+        BOOST_CHECK(!plan->Reconstruct(altered, compact ? warm.get() : nullptr, reconstructed));
+        bytes.pop_back();
+        CDataStream short_body{bytes, SER_NETWORK, 0};
+        BOOST_CHECK(!plan->Reconstruct(short_body, compact ? warm.get() : nullptr, reconstructed));
+    }
+}
+
+BOOST_AUTO_TEST_CASE(partial_certificate_uses_canonical_wire_order_and_exact_offered_witness)
+{
+    auto fixture{MakeFixture()};
+    BOOST_REQUIRE(fixture);
+    const auto context{PrepareContext(*fixture)};
+    auto sender{ChainLockCollector::Create(context)};
+    auto receiver{ChainLockCollector::Create(context)};
+    using Access = llmq_tests::ChainLockCollectorTestAccess;
+    for (size_t slot{0}; slot < REQUIRED_QUORUMS; ++slot) {
+        Access::Insert(*sender, slot, QUORUM_THRESHOLD, 0x53 + slot);
+        for (size_t member{0}; member < QUORUM_THRESHOLD; member += 2) {
+            Access::InsertFrom(*receiver, slot, member, 1, 0x53 + slot);
+        }
+    }
+    const auto finalized{sender->FinalizeCollection()};
+    BOOST_REQUIRE(finalized);
+    const auto& full{finalized->Certificate()};
+    auto offer{ChainLockAnnouncement::FromFull(full, context->StatementLogicalId(), full.GetWitnessId(context->GenesisHash()))};
+    const auto plan{receiver->GetPartialRelayPlan(offer)};
+    BOOST_REQUIRE(plan);
+    BOOST_CHECK_EQUAL(plan->MissingCount(), REQUIRED_QUORUMS * (QUORUM_THRESHOLD / 2));
+    std::vector<unsigned char> bytes;
+    CVectorWriter writer{SER_NETWORK, 0, bytes, 0};
+    BOOST_CHECK(!WritePartialChainLockSignatures(writer, full, {}, false));
+    BOOST_CHECK(!WritePartialChainLockSignatures(writer, full, offer.signer_bitmaps, false));
+    auto out_of_offer{plan->Missing()};
+    SetQuorumMember(out_of_offer[3], 0);
+    BOOST_CHECK(!WritePartialChainLockSignatures(writer, full, out_of_offer, false));
+    BOOST_CHECK(bytes.empty());
+    BOOST_REQUIRE(WritePartialChainLockSignatures(writer, full, plan->Missing(), false));
+    CDataStream body{bytes, SER_NETWORK, 0};
+    FinalChainLock reconstructed;
+    BOOST_REQUIRE(plan->Reconstruct(body, nullptr, reconstructed));
+    BOOST_CHECK(reconstructed == full);
+    BOOST_CHECK(body.empty());
+
+    auto alternative{full};
+    alternative.signatures[0].signature.back() ^= 1; // A locally held slot.
+    offer.witness_id = alternative.GetWitnessId(context->GenesisHash());
+    const auto alternate_plan{receiver->GetPartialRelayPlan(offer)};
+    BOOST_REQUIRE(alternate_plan);
+    CDataStream incompatible{bytes, SER_NETWORK, 0};
+    BOOST_CHECK(!alternate_plan->Reconstruct(incompatible, nullptr, reconstructed));
+    bytes.push_back(0);
+    CDataStream oversized{bytes, SER_NETWORK, 0};
+    BOOST_CHECK(!plan->Reconstruct(oversized, nullptr, reconstructed));
+}
+
 BOOST_AUTO_TEST_CASE(pending_reservation_deduplicates_before_crypto)
 {
     auto fixture{MakeFixture()};
@@ -1040,6 +1158,129 @@ BOOST_AUTO_TEST_CASE(one_transition_ignores_and_rejects_newest_roster)
     BOOST_REQUIRE(finalized);
     const auto* final{&finalized->Certificate()};
     BOOST_CHECK_EQUAL(final->selected_quorum_mask, 0b0111);
+}
+
+BOOST_AUTO_TEST_CASE(partial_download_attempt_fallback_and_cancellation)
+{
+    using namespace std::chrono_literals;
+    const auto fixture{MakeFixture()};
+    const auto context{PrepareContext(*fixture)};
+    auto collector{ChainLockCollector::Create(context)};
+    BOOST_REQUIRE(collector);
+    BOOST_REQUIRE(collector->AddVerifiedShare(SignFirstShare(*fixture)) == ShareCollectionResult::ACCEPTED);
+    const auto& statement{context->Statement()};
+    ChainLockAnnouncement offer{context->StatementLogicalId(), uint256{211}, statement.height, statement.block_hash,
+                                statement.quorum_context_hash, 7, {}};
+    for (size_t slot{0}; slot < REQUIRED_QUORUMS; ++slot) {
+        for (size_t member{0}; member < QUORUM_THRESHOLD; ++member) SetQuorumMember(offer.signer_bitmaps[slot], member);
+    }
+    const auto plan{collector->GetPartialRelayPlan(offer)};
+    BOOST_REQUIRE(plan);
+    const NodeId peer{12}, alternate{13};
+    const auto priority{ChainLockRequestTracker::SourcePriority::OUTBOUND};
+    const auto& id{offer.logical_id};
+    ChainLockRequestTracker tracker;
+    BOOST_REQUIRE(tracker.Announce(peer, id, priority, false, {}, 1, &offer));
+    BOOST_REQUIRE(tracker.Request(peer, 100us, 200us));
+    const auto partial{tracker.PrepareDataRequest(peer, id, {}, plan)};
+    BOOST_REQUIRE(partial && partial->encoding == ChainLockDataRequest::PARTIAL_FULL && partial->missing == plan->Missing());
+    auto other_offer{offer};
+    other_offer.witness_id = uint256{212};
+    auto other_plan{collector->GetPartialRelayPlan(other_offer)};
+    BOOST_REQUIRE(other_plan);
+    BOOST_REQUIRE(tracker.Announce(alternate, id, priority, true, {}, 2, &other_offer));
+    const auto promoted{tracker.GetRequest(peer)};
+    BOOST_REQUIRE(promoted && promoted->required && promoted->partial_plan == plan);
+    BOOST_CHECK_EQUAL(promoted->attempt_id, partial->attempt_id);
+    BOOST_CHECK(promoted->expiry == 200us);
+    BOOST_CHECK(!tracker.HasCancelled(peer, 101us));
+    BOOST_CHECK(!tracker.Request(peer, 101us, 201us));
+    BOOST_REQUIRE(tracker.Request(alternate, 101us, 201us));
+    const auto hedge{tracker.PrepareDataRequest(alternate, id, {}, other_plan)};
+    BOOST_REQUIRE(hedge && hedge->witness_id == other_offer.witness_id && hedge->encoding == ChainLockDataRequest::FULL);
+    auto wrong_mask{*partial};
+    ClearQuorumMember(wrong_mask.missing[0], 1);
+    BOOST_CHECK(!tracker.ReceivedUnavailable(peer, wrong_mask, 110us));
+    BOOST_CHECK(!tracker.RetryFullAfterPartial(peer, id, hedge->attempt_id, 111us));
+    const auto full{tracker.RetryFullAfterPartial(peer, id, partial->attempt_id, 112us)};
+    BOOST_REQUIRE(full && full->encoding == ChainLockDataRequest::FULL);
+    BOOST_CHECK_NE(full->attempt_id, partial->attempt_id);
+    BOOST_CHECK(!tracker.RetryFullAfterPartial(peer, id, full->attempt_id, 114us));
+    BOOST_CHECK(!tracker.ReceivedUnavailable(peer, *partial, 115us));
+    BOOST_CHECK_EQUAL(tracker.GetRequest(peer)->attempt_id, full->attempt_id);
+    BOOST_REQUIRE(tracker.ReceivedUnavailable(peer, *full, 116us));
+    BOOST_CHECK(tracker.IsRequested(alternate, id));
+
+    ChainLockRequestTracker cancelled;
+    BOOST_REQUIRE(cancelled.Announce(peer, id, priority, false, {}, 1, &offer));
+    BOOST_REQUIRE(cancelled.Request(peer, 100us, 200us));
+    const auto old{cancelled.PrepareDataRequest(peer, id, {}, plan)};
+    BOOST_REQUIRE(old && old->IsPartial());
+    BOOST_CHECK(cancelled.CanCompletePartial(peer, id, offer.witness_id, old->attempt_id, 104us));
+    cancelled.Forget(id);
+    BOOST_REQUIRE(cancelled.Announce(peer, id, priority, true, {}, 1, &offer));
+    BOOST_REQUIRE(cancelled.Request(peer, 105us, 205us));
+    const auto replacement{cancelled.PrepareDataRequest(peer, id, {}, plan)};
+    BOOST_REQUIRE(replacement && replacement->encoding == ChainLockDataRequest::FULL);
+    BOOST_CHECK(!cancelled.TakeCancelled(peer, id, 105us, false, &offer.witness_id));
+    BOOST_CHECK(!cancelled.TakeCancelledPartial(peer, id, offer.witness_id, old->attempt_id + 1, 105us));
+    BOOST_CHECK(!cancelled.CanCompletePartial(peer, id, offer.witness_id, old->attempt_id, 110us));
+    BOOST_CHECK(!cancelled.TakeCancelledPartial(peer, id, offer.witness_id, old->attempt_id, 111us));
+    BOOST_CHECK_EQUAL(cancelled.GetRequest(peer)->attempt_id, replacement->attempt_id);
+
+    // The original offer remains consumed even if the canceled partial arrives
+    // and its duplicate allowance is drained before the exact witness is reissued.
+    ChainLockRequestTracker drained;
+    BOOST_REQUIRE(drained.Announce(peer, id, priority, false, {}, 1, &offer));
+    BOOST_REQUIRE(drained.Request(peer, 100us, 200us));
+    const auto retired{drained.PrepareDataRequest(peer, id, {}, plan)};
+    BOOST_REQUIRE(retired && retired->IsPartial());
+    drained.Forget(id);
+    BOOST_REQUIRE(drained.TakeCancelledPartial(peer, id, offer.witness_id, retired->attempt_id, 110us));
+    BOOST_CHECK(!drained.HasCancelled(peer, 110us));
+    BOOST_CHECK(!drained.TakeCancelledPartial(peer, id, offer.witness_id, retired->attempt_id, 111us));
+    BOOST_REQUIRE(drained.Announce(peer, id, priority, false, {}, 1, &offer));
+    BOOST_REQUIRE(drained.Request(peer, 112us, 212us));
+    const auto repaired{drained.PrepareDataRequest(peer, id, {}, plan)};
+    BOOST_REQUIRE(repaired && repaired->encoding == ChainLockDataRequest::FULL);
+
+    // Authenticating two live connections as the same source can retire the
+    // first partial. Its grant still repairs after the second connection drops.
+    ChainLockRequestTracker merged;
+    const uint256 identity{219};
+    BOOST_REQUIRE(merged.Announce(peer, id, priority, true, identity, 1, &offer));
+    BOOST_REQUIRE(merged.Request(peer, 100us, 200us));
+    const auto merging{merged.PrepareDataRequest(peer, id, {}, plan)};
+    BOOST_REQUIRE(merging && merging->IsPartial());
+    BOOST_REQUIRE(merged.Announce(alternate, id, priority, true, {}, 2, &offer));
+    BOOST_REQUIRE(merged.Request(alternate, 101us, 201us));
+    BOOST_REQUIRE(merged.PrepareDataRequest(alternate, id, {}, plan));
+    merged.UpdateSourceIdentity(alternate, identity, 2, ChainLockRequestTracker::SourcePriority::AUTHENTICATED_OUTBOUND);
+    BOOST_REQUIRE(!merged.IsRequested(peer, id));
+    BOOST_REQUIRE(merged.TakeCancelledPartial(peer, id, offer.witness_id, merging->attempt_id, 102us));
+    merged.DisconnectedPeer(alternate, 103us);
+    BOOST_REQUIRE(merged.Request(peer, 3min, 4min));
+    const auto merged_repair{merged.PrepareDataRequest(peer, id, {}, plan)};
+    BOOST_REQUIRE(merged_repair && merged_repair->encoding == ChainLockDataRequest::FULL);
+
+    // Promotion keeps the consumed attempt both for a whole repair and for an
+    // original whole download that could now have been encoded as a partial.
+    for (const bool repair : {false, true}) {
+        ChainLockRequestTracker live;
+        BOOST_REQUIRE(live.Announce(peer, id, priority, false, {}, 1, &offer));
+        BOOST_REQUIRE(live.Request(peer, 100us, 200us));
+        auto whole{live.PrepareDataRequest(peer, id, {}, repair ? plan : nullptr)};
+        BOOST_REQUIRE(whole);
+        if (repair) whole = live.RetryFullAfterPartial(peer, id, whole->attempt_id, 110us);
+        BOOST_REQUIRE(whole && whole->encoding == ChainLockDataRequest::FULL);
+        const auto before{live.GetRequest(peer)};
+        BOOST_REQUIRE(live.Announce(peer, id, priority, true, {}, 1, &offer));
+        const auto after{live.GetRequest(peer)};
+        BOOST_REQUIRE(before && after && after->required && after->expiry == before->expiry);
+        BOOST_CHECK_EQUAL(after->attempt_id, whole->attempt_id);
+        BOOST_CHECK(!live.PrepareDataRequest(peer, id, {}, plan));
+        BOOST_CHECK(!live.HasCancelled(peer, 111us));
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()

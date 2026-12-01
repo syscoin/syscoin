@@ -5,6 +5,7 @@
 #include <llmq/pq_chainlock_relay.h>
 
 #include <llmq/pq_child_key_tree.h>
+#include <streams.h>
 
 #include <algorithm>
 #include <utility>
@@ -88,18 +89,23 @@ ChainLockRelayAvailability ChainLockRelayCache::AvailabilityLocked(const RosterV
     return result;
 }
 
-std::shared_ptr<const ChainLockRelaySnapshot> ChainLockRelayCache::Snapshot() const
+std::shared_ptr<const ChainLockRelaySnapshot> ChainLockRelayCache::Snapshot(const ChainLockAnnouncement* offer) const
 {
     LOCK(m_mutex);
-    if (!m_accepted.rosters) return {};
-    auto snapshot{std::shared_ptr<ChainLockRelaySnapshot>{new ChainLockRelaySnapshot}};
-    snapshot->m_genesis = m_accepted.rosters->GenesisHash();
-    snapshot->m_availability = AvailabilityLocked(m_accepted);
-    for (size_t slot{0}; slot < ACTIVE_QUORUMS; ++slot) {
-        snapshot->m_descriptors[slot] = m_accepted.rosters->Rosters()[slot].descriptor;
-        snapshot->m_entries[slot] = m_accepted.entries[slot]->entries;
+    for (const auto* view : {&m_accepted, &m_prepared}) {
+        if (!view->rosters || (!offer && view == &m_prepared)) continue;
+        std::array<QuorumDescriptor, ACTIVE_QUORUMS> descriptors;
+        for (size_t slot{0}; slot < ACTIVE_QUORUMS; ++slot) descriptors[slot] = view->rosters->Rosters()[slot].descriptor;
+        const auto& genesis{view->rosters->GenesisHash()};
+        if (offer && GetQuorumContextHash(genesis, offer->height, offer->block_hash, descriptors) != offer->quorum_context_hash) continue;
+        auto snapshot{std::shared_ptr<ChainLockRelaySnapshot>{new ChainLockRelaySnapshot}};
+        snapshot->m_genesis = genesis;
+        snapshot->m_availability = AvailabilityLocked(*view);
+        snapshot->m_descriptors = std::move(descriptors);
+        for (size_t slot{0}; slot < ACTIVE_QUORUMS; ++slot) snapshot->m_entries[slot] = view->entries[slot]->entries;
+        return snapshot;
     }
-    return snapshot;
+    return {};
 }
 
 std::optional<CompactChainLockShare> ChainLockRelayCache::ExpandShare(
@@ -202,13 +208,28 @@ void ChainLockRelayCache::RememberLocal(const uint256& genesis, const QuorumDesc
 
 bool ChainLockRelaySnapshot::Covers(const ChainLockAnnouncement& announcement) const
 {
+    return Covers(announcement, announcement.signer_bitmaps);
+}
+
+bool ChainLockRelaySnapshot::Covers(const ChainLockAnnouncement& announcement, const ChainLockSignerBitmaps& members) const
+{
     if (!announcement.IsStructurallyValid() ||
         GetQuorumContextHash(m_genesis, announcement.height, announcement.block_hash,
                              m_descriptors) != announcement.quorum_context_hash) return false;
     for (size_t slot{0}; slot < ACTIVE_QUORUMS; ++slot) {
-        if (!IsQuorumBitmapSubset(announcement.signer_bitmaps[slot], m_availability.members[slot])) return false;
+        if (!IsQuorumBitmapSubset(members[slot], m_availability.members[slot])) return false;
     }
     return true;
+}
+
+bool ChainLockRelaySnapshot::ExpandSignature(size_t slot, size_t member, uint16_t leaf,
+                                           const scheduled_wots::CompactSignature& signature,
+                                           AuthenticatedChildSignature& result) const
+{
+    const auto& entry{m_entries[slot][member]};
+    if (!entry) return false;
+    result.key_proof = entry->key_proof;
+    return entry->prepared.Expand(leaf, signature, result.signature);
 }
 
 bool ChainLockRelaySnapshot::Expand(const ChainLockScheduleConfig& schedule, const CompactFinalChainLock& compact,
@@ -228,13 +249,88 @@ bool ChainLockRelaySnapshot::Expand(const ChainLockScheduleConfig& schedule, con
         if (!leaf) return false;
         for (size_t member{0}; member < QUORUM_SIZE; ++member) {
             if (!IsQuorumMemberSet(compact.signer_bitmaps[slot], member)) continue;
-            const auto& entry{*m_entries[slot][member]};
             const auto& signature{compact.signatures[full.signatures.size()]};
             auto& restored{full.signatures.emplace_back()};
-            restored.key_proof = entry.key_proof;
-            if (!entry.prepared.Expand(*leaf, signature, restored.signature)) return false;
+            if (!ExpandSignature(slot, member, *leaf, signature, restored)) return false;
         }
     }
+    result = std::move(full);
+    return true;
+}
+
+bool IsValidPartialChainLockMask(const ChainLockSignerBitmaps& offered, const ChainLockSignerBitmaps& missing)
+{
+    size_t count{0};
+    for (size_t slot{0}; slot < ACTIVE_QUORUMS; ++slot) {
+        if (!IsQuorumBitmapSubset(missing[slot], offered[slot])) return false;
+        count += CountSet(missing[slot]);
+    }
+    return count > 0 && count < FINAL_SIGNATURE_COUNT && missing != offered;
+}
+
+bool WritePartialChainLockSignatures(CVectorWriter& body, const FinalChainLock& full,
+                                    const ChainLockSignerBitmaps& missing, bool compact)
+{
+    if (!full.IsStructurallyValid() || !IsValidPartialChainLockMask(full.signer_bitmaps, missing)) return false;
+    size_t offset{0};
+    for (size_t slot{0}; slot < ACTIVE_QUORUMS; ++slot) {
+        for (size_t member{0}; member < QUORUM_SIZE; ++member) {
+            if (!IsQuorumMemberSet(full.signer_bitmaps[slot], member)) continue;
+            const auto& signature{full.signatures[offset++]};
+            if (!IsQuorumMemberSet(missing[slot], member)) continue;
+            if (compact) {
+                body.write(AsBytes(Span{signature.signature}.first(sizeof(scheduled_wots::CompactSignature))));
+            } else {
+                body << signature;
+            }
+        }
+    }
+    return true;
+}
+
+PartialChainLockPlan::PartialChainLockPlan(const PreparedChainLockContext& context, const ChainLockAnnouncement& offer,
+                                           ChainLockSignerBitmaps missing, std::vector<AuthenticatedChildSignature> local)
+    : m_genesis{context.GenesisHash()}, m_schedule{context.Schedule()}, m_statement{context.Statement()},
+      m_offer{offer}, m_missing{std::move(missing)}, m_local{std::move(local)}
+{
+}
+
+bool PartialChainLockPlan::CanUseCompact(const ChainLockRelaySnapshot& snapshot) const
+{
+    return snapshot.Covers(m_offer, m_missing);
+}
+
+bool PartialChainLockPlan::Reconstruct(CDataStream& body, const ChainLockRelaySnapshot* compact_snapshot,
+                                       FinalChainLock& result) const
+{
+    const size_t entry_size{compact_snapshot ? sizeof(scheduled_wots::CompactSignature) : AuthenticatedChildSignature::WIRE_SIZE};
+    if (body.size() != MissingCount() * entry_size || (compact_snapshot && !CanUseCompact(*compact_snapshot))) return false;
+
+    FinalChainLock full{m_statement, m_offer.selected_quorum_mask, m_offer.signer_bitmaps, {}};
+    full.signatures.reserve(FINAL_SIGNATURE_COUNT);
+    auto local{m_local.begin()};
+    for (size_t slot{0}; slot < ACTIVE_QUORUMS; ++slot) {
+        std::optional<uint16_t> leaf;
+        if (compact_snapshot && CountSet(m_missing[slot]) != 0) {
+            leaf = ChainLockLeafIndex(m_schedule, compact_snapshot->m_descriptors[slot].epoch, m_statement.height);
+            if (!leaf) return false;
+        }
+        for (size_t member{0}; member < QUORUM_SIZE; ++member) {
+            if (!IsQuorumMemberSet(m_offer.signer_bitmaps[slot], member)) continue;
+            if (!IsQuorumMemberSet(m_missing[slot], member)) {
+                full.signatures.push_back(*local++);
+            } else if (compact_snapshot) {
+                scheduled_wots::CompactSignature signature;
+                body >> signature;
+                if (!compact_snapshot->ExpandSignature(slot, member, *leaf, signature, full.signatures.emplace_back())) return false;
+            } else {
+                body >> full.signatures.emplace_back();
+            }
+        }
+    }
+    // Even an independently valid local signature may differ from the
+    // advertised witness. Only the exact bytes can proceed to normal validation.
+    if (!full.IsStructurallyValid() || full.GetWitnessId(m_genesis) != m_offer.witness_id) return false;
     result = std::move(full);
     return true;
 }
