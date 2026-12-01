@@ -10366,6 +10366,7 @@ BOOST_FIXTURE_TEST_CASE(
         BOOST_CHECK(!node.fDisconnect);
     };
     const std::size_t announcement_bytes{CMessageHeader::HEADER_SIZE + ChainLockAnnouncement::WIRE_SIZE};
+    const std::size_t unavailable_bytes{CMessageHeader::HEADER_SIZE + ChainLockDataRequest::WIRE_SIZE};
     const std::size_t compact_bytes{CMessageHeader::HEADER_SIZE + CompactFinalChainLock::WIRE_SIZE};
     const std::size_t certificate_bytes{
         CMessageHeader::HEADER_SIZE + FinalChainLockSerializedSize()};
@@ -10388,8 +10389,8 @@ BOOST_FIXTURE_TEST_CASE(
     BOOST_CHECK_EQUAL(drain_reply(NetMsgType::CLSIG), certificate_bytes);
     check_score(0);
     dispatch(NetMsgType::GETCLDATA, full_request);
-    BOOST_CHECK_EQUAL(drain_reply(""), 0U);
-    check_score(20); // Ungranted request remains a protocol violation.
+    BOOST_CHECK_EQUAL(drain_reply(NetMsgType::CLNOTFOUND), unavailable_bytes);
+    check_score(0); // A duplicate can arrive during promotion to a required download.
 
     // The same verified historical object serves compact on the second grant
     // even though the serving node has no descriptors for this roster.
@@ -10397,7 +10398,7 @@ BOOST_FIXTURE_TEST_CASE(
     BOOST_CHECK_EQUAL(drain_reply(NetMsgType::CLANN), announcement_bytes);
     dispatch(NetMsgType::GETCLDATA, compact_request);
     BOOST_CHECK_EQUAL(drain_reply(NetMsgType::CMPCLSIG), compact_bytes);
-    check_score(20);
+    check_score(0);
 
     // The requester may still be waiting for local verification or another
     // provider. Exhausted polls neither punish it nor mint a third payload.
@@ -10405,14 +10406,18 @@ BOOST_FIXTURE_TEST_CASE(
         SetMockTime(start + std::chrono::seconds{seconds});
         dispatch(NetMsgType::GETCLSIG, logical_id);
         BOOST_CHECK_EQUAL(drain_reply(""), 0U);
-        check_score(20);
+        check_score(0);
         LOCK(peer->m_pq_certificate_mutex);
         BOOST_CHECK(!peer->m_clsig_uploads
                          .HasActiveTargetedAuthorization(logical_id));
     }
+    dispatch(NetMsgType::GETCLDATA, compact_request);
+    BOOST_CHECK_EQUAL(drain_reply(NetMsgType::CLNOTFOUND), unavailable_bytes);
+    check_score(0);
+    // Both payloads and both bounded duplicate replies have been used.
     dispatch(NetMsgType::GETCLDATA, full_request);
     BOOST_CHECK_EQUAL(drain_reply(""), 0U);
-    check_score(40);
+    check_score(20);
 }
 
 BOOST_FIXTURE_TEST_CASE(
