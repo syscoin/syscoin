@@ -204,7 +204,7 @@ bool ShouldProcessPQCertificateAnnouncement(
 
 bool ChainLockUploadTracker::Announce(const uint256& logical_id, const uint256& witness_id)
 {
-    if (logical_id.IsNull()) return false;
+    if (logical_id.IsNull() || Exhausted(logical_id)) return false;
     for (auto& authorization : m_authorizations) {
         if (authorization.logical_id == logical_id) {
             if (!witness_id.IsNull() && authorization.witness_id != witness_id) {
@@ -214,44 +214,42 @@ bool ChainLockUploadTracker::Announce(const uint256& logical_id, const uint256& 
                 authorization.previous_consumed = authorization.consumed;
                 authorization.witness_id = witness_id;
                 authorization.reported_missing = false;
-                authorization.consumed = Exhausted(logical_id);
+                authorization.consumed = false;
             }
             return !authorization.consumed;
         }
     }
+    const bool already_uploaded{std::any_of(m_upload_history.begin(), m_upload_history.end(),
+        [&](const HistoryEntry& entry) { return entry.logical_id == logical_id; })};
+    if (already_uploaded) return false;
     if (m_authorizations.size() == MAX_ANNOUNCED) {
         m_authorizations.erase(m_authorizations.begin());
     }
-    const bool already_uploaded{std::any_of(
-        m_history.begin(), m_history.end(), [&](const History& entry) {
-            return entry.logical_id == logical_id && entry.uploads != 0;
-        })};
-    m_authorizations.push_back(
-        Authorization{logical_id, already_uploaded, false, false, witness_id});
-    return !already_uploaded;
+    m_authorizations.push_back(Authorization{logical_id, false, false, false, witness_id});
+    return true;
 }
 
 bool ChainLockUploadTracker::Exhausted(const uint256& logical_id) const
 {
-    return std::any_of(m_history.begin(), m_history.end(), [&](const History& entry) {
-        return entry.logical_id == logical_id && entry.uploads >= MAX_UPLOADS_PER_LOGICAL_ID;
+    return std::any_of(m_upload_history.begin(), m_upload_history.end(), [&](const HistoryEntry& entry) {
+        return entry.logical_id == logical_id && entry.count >= MAX_UPLOADS_PER_LOGICAL_ID;
     });
 }
 
-ChainLockUploadTracker::History& ChainLockUploadTracker::GetOrAddHistory(const uint256& logical_id)
+uint8_t& ChainLockUploadTracker::GetOrAddCount(std::vector<HistoryEntry>& history, const uint256& logical_id)
 {
-    for (auto& entry : m_history) {
-        if (entry.logical_id == logical_id) return entry;
+    for (auto& entry : history) {
+        if (entry.logical_id == logical_id) return entry.count;
     }
-    if (m_history.size() == MAX_UPLOAD_HISTORY) m_history.erase(m_history.begin());
-    return m_history.emplace_back(History{logical_id});
+    if (history.size() == MAX_UPLOAD_HISTORY) history.erase(history.begin());
+    return history.emplace_back(HistoryEntry{logical_id}).count;
 }
 
 bool ChainLockUploadTracker::ChargeWitnessUpload(const uint256& logical_id)
 {
-    auto& entry{GetOrAddHistory(logical_id)};
-    if (entry.uploads >= MAX_UPLOADS_PER_LOGICAL_ID) return false;
-    if (++entry.uploads == MAX_UPLOADS_PER_LOGICAL_ID) {
+    auto& count{GetOrAddCount(m_upload_history, logical_id)};
+    if (count >= MAX_UPLOADS_PER_LOGICAL_ID) return false;
+    if (++count == MAX_UPLOADS_PER_LOGICAL_ID) {
         for (auto& grant : m_authorizations) {
             if (grant.logical_id != logical_id) continue;
             grant.consumed = true;
@@ -264,9 +262,9 @@ bool ChainLockUploadTracker::ChargeWitnessUpload(const uint256& logical_id)
 
 bool ChainLockUploadTracker::ChargeWitnessMiss(const uint256& logical_id)
 {
-    auto& entry{GetOrAddHistory(logical_id)};
-    if (entry.misses >= MAX_MISSES_PER_LOGICAL_ID) return false;
-    ++entry.misses;
+    auto& count{GetOrAddCount(m_miss_history, logical_id)};
+    if (count >= MAX_MISSES_PER_LOGICAL_ID) return false;
+    ++count;
     return true;
 }
 
@@ -8605,9 +8603,12 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
                 // including peers waiting behind the two download lanes.
                 // Repeat their offer without reopening an unconsumed grant.
                 peer->m_clsig_uploads.Announce(inv.hash, offer->witness_id);
-                upload_authorized =
-                    peer->m_clsig_uploads.HasActiveTargetedAuthorization(inv.hash) ||
-                    peer->m_clsig_uploads.Reauthorize(inv.hash);
+                upload_authorized = peer->m_clsig_uploads.HasActiveTargetedAuthorization(inv.hash);
+                if (!upload_authorized && peer->m_clsig_uploads.Reauthorize(inv.hash)) {
+                    // An evicted, once-served ID may reopen only through this
+                    // targeted poll. Bind that newly admitted slot to its witness.
+                    upload_authorized = peer->m_clsig_uploads.Announce(inv.hash, offer->witness_id);
+                }
             }
             if (!upload_authorized) {
                 // Exhausted polls are harmless. GETCLDATA still consumes each

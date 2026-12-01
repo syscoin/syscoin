@@ -810,6 +810,24 @@ BOOST_AUTO_TEST_CASE(pq_chainlock_requests_keep_each_peers_witness_and_coverage)
     BOOST_CHECK(!uploads.Announce(first.logical_id, first.witness_id));
     BOOST_CHECK(!uploads.Reauthorize(first.logical_id));
 
+    // Cheap misses on other announced IDs cannot retire payload history, even
+    // when they evict the original authorization and fill the whole miss FIFO.
+    for (size_t i{0}; i < ChainLockUploadTracker::MAX_UPLOAD_HISTORY; ++i) {
+        const uint256 logical_id{static_cast<uint8_t>(100 + i)};
+        BOOST_REQUIRE(uploads.Announce(logical_id, first.witness_id));
+        BOOST_REQUIRE(uploads.ClaimWitness(logical_id, first.witness_id) == Admission::ACCEPTED);
+        BOOST_REQUIRE(uploads.ChargeWitnessMiss(logical_id));
+    }
+    const uint256 pending_a{200}, pending_b{201};
+    BOOST_REQUIRE(uploads.Announce(pending_a, first.witness_id));
+    BOOST_REQUIRE(uploads.Announce(pending_b, second.witness_id));
+    BOOST_CHECK(!uploads.Announce(first.logical_id, first.witness_id));
+    BOOST_CHECK(!uploads.Reauthorize(first.logical_id));
+    BOOST_CHECK(!uploads.ChargeWitnessUpload(first.logical_id));
+    // Reannouncing the exhausted ID must leave both independent grants intact.
+    BOOST_CHECK(uploads.ClaimWitness(pending_a, first.witness_id) == Admission::ACCEPTED);
+    BOOST_CHECK(uploads.ClaimWitness(pending_b, second.witness_id) == Admission::ACCEPTED);
+
     ChainLockUploadTracker retained;
     BOOST_REQUIRE(retained.Announce(first.logical_id, first.witness_id));
     BOOST_REQUIRE(retained.Announce(second.logical_id, second.witness_id));
@@ -819,6 +837,22 @@ BOOST_AUTO_TEST_CASE(pq_chainlock_requests_keep_each_peers_witness_and_coverage)
     BOOST_CHECK(retained.ChargeWitnessMiss(first.logical_id));
     BOOST_CHECK(retained.ClaimWitness(second.logical_id, second.witness_id) == Admission::ACCEPTED);
     BOOST_CHECK(retained.ChargeWitnessUpload(second.logical_id));
+
+    ChainLockUploadTracker once_served;
+    BOOST_REQUIRE(once_served.Announce(first.logical_id, first.witness_id));
+    BOOST_REQUIRE(once_served.ClaimWitness(first.logical_id, first.witness_id) == Admission::ACCEPTED);
+    BOOST_REQUIRE(once_served.ChargeWitnessUpload(first.logical_id));
+    BOOST_REQUIRE(once_served.Announce(pending_a, first.witness_id));
+    BOOST_REQUIRE(once_served.Announce(pending_b, second.witness_id));
+    BOOST_CHECK(!once_served.Announce(first.logical_id, second.witness_id));
+    BOOST_CHECK(once_served.ClaimWitness(pending_a, first.witness_id) == Admission::ACCEPTED);
+    BOOST_CHECK(once_served.ClaimWitness(pending_b, second.witness_id) == Admission::ACCEPTED);
+    // A subsequent exact poll can still spend the one remaining payload credit.
+    BOOST_REQUIRE(once_served.Reauthorize(first.logical_id));
+    BOOST_REQUIRE(once_served.Announce(first.logical_id, second.witness_id));
+    BOOST_CHECK(once_served.ClaimWitness(first.logical_id, second.witness_id) == Admission::ACCEPTED);
+    BOOST_CHECK(once_served.ChargeWitnessUpload(first.logical_id));
+    BOOST_CHECK(!once_served.Reauthorize(first.logical_id));
 }
 
 BOOST_AUTO_TEST_CASE(pq_chainlock_higher_trust_source_gets_reserved_lane)

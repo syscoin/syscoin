@@ -98,13 +98,13 @@ struct ChainLockDataRequest {
 };
 
 /**
- * Consume-once authorization for serving a PQ ChainLock certificate.
+ * Bounded per-peer authorization for PQ certificate uploads.
  *
- * Final certificates are multi-megabyte objects. Only hashes explicitly
- * announced by us may be requested, repeating an INV never replenishes a
- * consumed authorization, and an explicit by-ID retry permits at most one
- * second upload per logical ID on the connection. Callers serialize access
- * with the peer's m_pq_certificate_mutex.
+ * CLANN offers bind an exact ChainLock witness. The full and compact encodings
+ * share two payload credits per logical ID. Small unavailable replies have
+ * their own budget. Payment-audit certificates use witness-addressed inventory
+ * and GETDATA. A targeted retry can reopen a grant within the payload limit.
+ * Callers serialize access with the peer's m_pq_certificate_mutex.
  */
 class ChainLockUploadTracker final {
 public:
@@ -140,16 +140,17 @@ private:
         bool previous_consumed{true};
         bool reported_missing{false};
     };
-    struct History {
+    struct HistoryEntry {
         uint256 logical_id;
-        uint8_t uploads{0};
-        uint8_t misses{0};
+        uint8_t count{0};
     };
-    History& GetOrAddHistory(const uint256& logical_id);
+    static uint8_t& GetOrAddCount(std::vector<HistoryEntry>& history, const uint256& logical_id);
     [[nodiscard]] bool Exhausted(const uint256& logical_id) const;
 
     std::vector<Authorization> m_authorizations;
-    std::vector<History> m_history;
+    // Control replies may never evict an exhausted payload allowance.
+    std::vector<HistoryEntry> m_upload_history;
+    std::vector<HistoryEntry> m_miss_history;
 };
 
 /**
