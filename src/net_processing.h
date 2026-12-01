@@ -666,7 +666,8 @@ struct Peer {
         llmq::pq::ChainLockRelayAvailability advertised;
         llmq::pq::ChainLockRelayAvailability sent;
         std::array<llmq::pq::QuorumBitmap, llmq::pq::ACTIVE_QUORUMS> retried{};
-        std::array<std::chrono::microseconds, llmq::pq::ACTIVE_QUORUMS> retry_after{};
+        using MemberRetryDeadlines = std::array<std::chrono::microseconds, llmq::pq::QUORUM_SIZE>;
+        std::array<std::unique_ptr<MemberRetryDeadlines>, llmq::pq::ACTIVE_QUORUMS> retry_after{};
         std::chrono::microseconds remote_report_time{0};
         std::optional<std::pair<uint256, llmq::pq::ChainLockRelayAvailability>> compact_offer;
         std::chrono::microseconds next_send{0};

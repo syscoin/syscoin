@@ -1561,6 +1561,42 @@ class PQChainLocksTest(SyscoinTestFramework):
         cold.wait_until(lambda: cold.message_count["clcache"] >= 2, timeout=60)
         assert_equal(cold.message_count["cldesc"], 1)
 
+        # A subscriber loses another signer from the same roster later.
+        # Its first send must not extend the earlier signer's retry deadline.
+        subscriber = connect("pq-relay-staggered", bytes(missing))
+        first_missing = bytes(missing)
+        second_packed = struct.unpack_from("<H", bundle["shares"][1], 32)[0]
+        second_slot, second_member = divmod(second_packed, QUORUM_SIZE)
+        assert_equal(second_slot, slot)
+        missing[slot * BITMAP_SIZE + second_member // 8] &= ~(1 << (second_member % 8))
+        node = self.nodes[0]
+        now = int(time.time())
+
+        def report_at(seconds, mask):
+            node.setmocktime(now + seconds)
+            subscriber.send_and_ping(msg_clcache(bytes(32) + subscriber.rosters + mask))
+            # SendMessages runs once per mock second and can run before CLCACHE.
+            node.setmocktime(now + seconds + 1)
+            subscriber.sync_with_ping()
+
+        try:
+            report_at(10, first_missing)
+            subscriber.wait_until(lambda: subscriber.message_count["cldesc"] == 1, timeout=10)
+            assert_equal(subscriber.last_message["cldesc"].payload, descriptors[0])
+            report_at(80, missing)
+            subscriber.wait_until(lambda: subscriber.message_count["cldesc"] == 2, timeout=10)
+            assert_equal(subscriber.last_message["cldesc"].payload, descriptors[1])
+            report_at(135, missing)
+            subscriber.wait_until(lambda: subscriber.message_count["cldesc"] == 3, timeout=10)
+            assert_equal(subscriber.last_message["cldesc"].payload, descriptors[0])
+            report_at(215, missing)
+            subscriber.wait_until(lambda: subscriber.message_count["cldesc"] == 4, timeout=10)
+            assert_equal(subscriber.last_message["cldesc"].payload, descriptors[1])
+            report_at(355, missing)
+            assert_equal(subscriber.message_count["cldesc"], 4)
+        finally:
+            node.setmocktime(0)
+
     def test_full_dimension_collection(self, activation_predecessor):
         node = self.nodes[0]
         (target_hash, fixture_args, bundle,

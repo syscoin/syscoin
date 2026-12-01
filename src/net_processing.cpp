@@ -9601,11 +9601,11 @@ void PeerManagerImpl::MaybeSendChainLockDescriptors(
             const auto old_slot{it - relay.sent.roster_ids.begin()};
             next.members[slot] = relay.sent.members[old_slot];
             retried[slot] = relay.retried[old_slot];
-            retry_after[slot] = relay.retry_after[old_slot];
+            retry_after[slot] = std::move(relay.retry_after[old_slot]);
         }
         relay.sent = next;
         relay.retried = retried;
-        relay.retry_after = retry_after;
+        relay.retry_after = std::move(retry_after);
     }
     if (now >= m_cldesc_upload_window) {
         m_cldesc_upload_window = now + 1s;
@@ -9619,6 +9619,7 @@ void PeerManagerImpl::MaybeSendChainLockDescriptors(
         const auto it{std::find(relay.remote.roster_ids.begin(), relay.remote.roster_ids.end(), roster_id)};
         if (it == relay.remote.roster_ids.end()) continue;
         const auto& remote{relay.remote.members[it - relay.remote.roster_ids.begin()]};
+        auto& deadlines{relay.retry_after[slot]};
         for (uint16_t member{0}; member < llmq::pq::QUORUM_SIZE; ++member) {
             if (sent >= 16 || m_cldesc_upload_count >= 256 || node.fPauseSend) return;
             if (!llmq::pq::IsQuorumMemberSet(local.members[slot], member) ||
@@ -9627,16 +9628,17 @@ void PeerManagerImpl::MaybeSendChainLockDescriptors(
             // Repair one lost cache entry after a fresh report still shows it
             // missing. A peer that repeatedly advertises zero can obtain at
             // most two copies per member during this local roster's lifetime.
-            if (retry && (relay.remote_report_time < relay.retry_after[slot] ||
+            if (retry && (relay.remote_report_time < (*deadlines)[member] ||
                           llmq::pq::IsQuorumMemberSet(relay.retried[slot], member))) continue;
             const auto descriptor{llmq::chainLocksHandler->GetRelayDescriptor(roster_id, member)};
             if (!descriptor) continue;
+            if (!deadlines) deadlines = std::make_unique<Peer::ChainLockRelayState::MemberRetryDeadlines>();
             m_connman.PushMessage(&node, maker.Make(NetMsgType::CLDESC, roster_id, member, *descriptor));
             if (retry) {
                 llmq::pq::SetQuorumMember(relay.retried[slot], member);
             } else {
                 llmq::pq::SetQuorumMember(relay.sent.members[slot], member);
-                relay.retry_after[slot] = now + 2min;
+                (*deadlines)[member] = now + 2min;
             }
             ++m_cldesc_upload_count;
             ++sent;
