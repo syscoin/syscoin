@@ -11613,9 +11613,112 @@ VerifyDBResult CVerifyDB::VerifyDB(
     return VerifyDBResult::SUCCESS;
 }
 
+// SYSCOIN BEGIN: Recover external registration collateral from the validated replay branch.
+class Chainstate::ReplayExternalCollateral
+{
+    const CBlockIndex& m_tip;
+    // An empty Coin marks a registration whose spend has not been found.
+    std::unordered_map<COutPoint, Coin, SaltedOutpointHasher> m_spent;
+    bool m_scanned{false};
+
+    static std::optional<COutPoint> ExternalCollateral(const CTransaction& tx)
+    {
+        if (tx.nVersion != SYSCOIN_TX_VERSION_MN_REGISTER) return std::nullopt;
+        CProRegTx registration;
+        if (!GetTxPayload(tx, registration) || registration.collateralOutpoint.hash.IsNull()) return std::nullopt;
+        return registration.collateralOutpoint;
+    }
+
+    bool IndexBlock(const node::BlockManager& blockman, const CBlockIndex& index, const CBlock& block,
+                    const CCoinsViewCache& inputs) EXCLUSIVE_LOCKS_REQUIRED(cs_main)
+    {
+        for (const auto& tx : block.vtx) {
+            const auto outpoint{ExternalCollateral(*tx)};
+            if (outpoint && !inputs.HaveCoin(*outpoint)) m_spent.try_emplace(*outpoint);
+        }
+        std::optional<CBlockUndo> undo;
+        for (size_t i = 1; i < block.vtx.size(); ++i) {
+            const auto& vin{block.vtx[i]->vin};
+            for (size_t j = 0; j < vin.size(); ++j) {
+                const auto it{m_spent.find(vin[j].prevout)};
+                if (it == m_spent.end() || !it->second.IsSpent()) continue;
+                if (!undo) {
+                    undo.emplace();
+                    bool mutated{false};
+                    if (!index.IsValid(BLOCK_VALID_SCRIPTS) || index.IsAssumedValid() ||
+                        BlockMerkleRoot(block, &mutated) != index.hashMerkleRoot || mutated ||
+                        !blockman.UndoReadFromDisk(*undo, index) || undo->vtxundo.size() != block.vtx.size() - 1) {
+                        return error("Cannot read validated external collateral undo for block %s", index.GetBlockHash().ToString());
+                    }
+                }
+                const auto& prevouts{undo->vtxundo[i - 1].vprevout};
+                if (prevouts.size() != vin.size() || prevouts[j].IsSpent()) {
+                    return error("Inconsistent external collateral undo for %s in block %s",
+                                 vin[j].prevout.ToString(), index.GetBlockHash().ToString());
+                }
+                it->second = prevouts[j];
+            }
+        }
+        return true;
+    }
+
+    bool Scan(const node::BlockManager& blockman, const CBlockIndex& first, const CBlock& current,
+              const CCoinsViewCache& inputs) EXCLUSIVE_LOCKS_REQUIRED(cs_main)
+    {
+        // Walk this suffix once. Read an undo file only for a block that spends
+        // a known missing external collateral, including same-block spends.
+        std::vector<const CBlockIndex*> suffix;
+        const CBlockIndex* cursor{&m_tip};
+        while (cursor && cursor->nHeight > first.nHeight) {
+            suffix.push_back(cursor);
+            cursor = cursor->pprev;
+        }
+        if (cursor != &first) return error("External collateral replay range is on a different branch");
+        if (!IndexBlock(blockman, first, current, inputs)) return false;
+        for (auto it = suffix.rbegin(); it != suffix.rend(); ++it) {
+            CBlock block;
+            if (!blockman.ReadBlockFromDisk(block, **it, /*load_auxiliary_data=*/false) ||
+                !IndexBlock(blockman, **it, block, inputs)) return false;
+        }
+        m_scanned = true;
+        return true;
+    }
+
+public:
+    explicit ReplayExternalCollateral(const CBlockIndex& tip) : m_tip(tip) {}
+
+    bool RestoreForBlock(const node::BlockManager& blockman, const CBlockIndex& index, const CBlock& block,
+                         CCoinsViewCache& inputs, std::optional<CCoinsViewCache>& overlay) EXCLUSIVE_LOCKS_REQUIRED(cs_main)
+    {
+        for (const auto& tx : block.vtx) {
+            const auto outpoint{ExternalCollateral(*tx)};
+            if (!outpoint || inputs.HaveCoin(*outpoint)) continue;
+            if (!overlay) {
+                bool mutated{false};
+                if (!index.IsValid(BLOCK_VALID_SCRIPTS) || index.IsAssumedValid() ||
+                    BlockMerkleRoot(block, &mutated) != index.hashMerkleRoot || mutated) {
+                    return error("Unvalidated external collateral registration at %s", index.GetBlockHash().ToString());
+                }
+                overlay.emplace(&inputs);
+            }
+            if (!m_scanned && !Scan(blockman, index, block, inputs)) return false;
+            const auto it{m_spent.find(*outpoint)};
+            if (it == m_spent.end() || it->second.IsSpent()) {
+                return error("Missing historical external collateral %s for registration %s", outpoint->ToString(), tx->GetHash().ToString());
+            }
+            if (it->second.nHeight >= static_cast<uint32_t>(index.nHeight)) {
+                return error("External collateral %s did not exist at the registration parent", outpoint->ToString());
+            }
+            if (!overlay->HaveCoin(*outpoint)) overlay->AddCoin(*outpoint, Coin{it->second}, false);
+        }
+        return true;
+    }
+};
+// SYSCOIN END: Recover external registration collateral from the validated replay branch.
+
 /** Apply the effects of a block on the utxo cache, ignoring that it may already have been applied. */
 // SYSCOIN: Rollforward reconstructs branch-bound receipt state before NEVM replay.
-bool Chainstate::RollforwardBlock(CBlockIndex* pindex, CCoinsViewCache& inputs, NEVMTxRootMap &mapNEVMTxRoots, NEVMMintTxSet &setMintTxs, PoDAMAPMemory &mapPoDA, std::vector<std::pair<uint256, uint32_t> > &vecTXIDPairs)
+bool Chainstate::RollforwardBlock(CBlockIndex* pindex, CCoinsViewCache& inputs, NEVMTxRootMap &mapNEVMTxRoots, NEVMMintTxSet &setMintTxs, PoDAMAPMemory &mapPoDA, std::vector<std::pair<uint256, uint32_t> > &vecTXIDPairs, ReplayExternalCollateral& collateral)
 {
     // TODO: merge with ConnectBlock
     CBlock block;
@@ -11624,6 +11727,9 @@ bool Chainstate::RollforwardBlock(CBlockIndex* pindex, CCoinsViewCache& inputs, 
     if (!m_blockman.ReadBlockFromDisk(block, *pindex)) {
         return error("ReplayBlock(): ReadBlockFromDisk failed at %d, hash=%s", pindex->nHeight, pindex->GetBlockHash().ToString());
     }
+    // SYSCOIN: Never resurrect historical spent outputs in the recovering UTXO database.
+    std::optional<CCoinsViewCache> collateral_overlay;
+    if (!collateral.RestoreForBlock(m_blockman, *pindex, block, inputs, collateral_overlay)) return false;
     const bool had_recovery_work_provenance{pindex->pqRecoveryRefreshWorkValidated};
     if (had_recovery_work_provenance) {
         pindex->pqRecoveryRefreshWorkValidated = false;
@@ -11718,7 +11824,7 @@ bool Chainstate::RollforwardBlock(CBlockIndex* pindex, CCoinsViewCache& inputs, 
     // SYSCOIN: Rollforward only reapplies database effects for blocks which completed
     // full validation before an interrupted coins-database flush.
     if (!ProcessSpecialTxsInBlock(
-            m_chainman, block, pindex, state, diff, inputs,
+            m_chainman, block, pindex, state, diff, collateral_overlay ? *collateral_overlay : inputs,
             false /*fJustCheck*/, false /*fScriptChecks*/, ibd,
             SpecialTxValidationContext::ALREADY_VALIDATED_ROLLFORWARD)) {
         return error("%s: ProcessSpecialTxsInBlock for block %s failed with %s", __func__,
@@ -12002,6 +12108,7 @@ bool Chainstate::ReplayBlocks()
     vecTXIDPairs.clear();
     // Roll forward from the forking point to the new tip.
     int nForkHeight = pindexFork ? pindexFork->nHeight : 0;
+    ReplayExternalCollateral collateral{*pindexNew};
     for (int nHeight = nForkHeight + 1; nHeight <= pindexNew->nHeight; ++nHeight) {
         const CBlockIndex* ancestor{Assert(pindexNew->GetAncestor(nHeight))};
         // SYSCOIN: Receipt replay mutates the persisted accumulator on the
@@ -12011,7 +12118,7 @@ bool Chainstate::ReplayBlocks()
         LogPrintf("Rolling forward %s (%i)\n", pindex->GetBlockHash().ToString(), nHeight);
         m_chainman.GetNotifications().progress(_("Replaying blocks…"), (int)((nHeight - nForkHeight) * 100.0 / (pindexNew->nHeight - nForkHeight)), false);
         // SYSCOIN
-        if (!RollforwardBlock(pindex, cache, mapNEVMTxRoots, setMintTxsConnect, mapPoDAConnect, vecTXIDPairs)) return false;
+        if (!RollforwardBlock(pindex, cache, mapNEVMTxRoots, setMintTxsConnect, mapPoDAConnect, vecTXIDPairs, collateral)) return false;
     }
 
     cache.SetBestBlock(pindexNew->GetBlockHash());

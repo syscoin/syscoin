@@ -27,6 +27,7 @@
 #include <masternode/activemasternode.h>
 #include <masternode/masternodepayments.h> // SYSCOIN: adaptive superblock budget consumer.
 #include <masternode/masternodemeta.h> // SYSCOIN: rebuild auxiliary fixture state.
+#include <messagesigner.h> // SYSCOIN: authenticate the external collateral and registrar in replay.
 #include <masternode/masternodesync.h> // SYSCOIN: replay before governance sync.
 #include <nevm/rlp.h> // SYSCOIN: committed NEVM header continuity fixtures.
 #include <nevm/sha3.h>
@@ -44,6 +45,7 @@
 #include <rpc/blockchain.h>
 #include <rpc/protocol.h> // SYSCOIN: mining recovery RPC errors.
 #include <rpc/server.h>
+#include <script/p2mr.h> // SYSCOIN: cold rollover output in interrupted-flush replay.
 #include <script/sign.h> // SYSCOIN: funded provider registration fixture.
 #include <services/assetconsensus.h> // SYSCOIN: coins-recovery NEVM roots and mint markers.
 #include <services/nevmconsensus.h> // SYSCOIN: rebuild auxiliary fixture databases.
@@ -16256,6 +16258,188 @@ BOOST_FIXTURE_TEST_CASE(nevm_verification_disconnect_keeps_root_authority,
     BOOST_CHECK(nevm->disconnected_blocks.empty());
 }
 // SYSCOIN END: Exercise real process loss and empty-HEADS startup recovery.
+
+BOOST_FIXTURE_TEST_CASE(coins_replay_restores_external_registration_height_from_rollover_undo,
+                        CoinsNEVMRecoverySetup)
+{
+    auto& chainman{*m_node.chainman};
+    auto& state{chainman.ActiveChainstate()};
+    const auto original{consensus};
+    const auto original_collateral{nMNCollateralRequired};
+    struct Restore {
+        Consensus::Params& params;
+        Consensus::Params saved;
+        CAmount amount;
+        ~Restore() { params = saved; nMNCollateralRequired = amount; }
+    } restore{consensus, original, original_collateral};
+    consensus.nPQPreparationHeight = 103;
+    consensus.nPQActivationHeight = 2305;
+    consensus.nPQChainLockEpochOrigin = 1440;
+    consensus.nPQRegistrationCutoffBlocks = 144;
+    consensus.nPQFutureHorizonEpochs = 8;
+    nMNCollateralRequired = 40 * COIN;
+
+    CKey collateral_key, owner, voter, payout;
+    for (auto* key : {&collateral_key, &owner, &voter, &payout}) key->MakeNewKey(true);
+    FillableSigningProvider signer;
+    signer.AddKey(coinbaseKey);
+    signer.AddKey(collateral_key);
+    const auto sign_input = [&](CMutableTransaction& tx, size_t vin, const CTransaction& previous) {
+        SignatureData sig;
+        BOOST_REQUIRE(SignSignature(signer, previous, tx, vin, SIGHASH_ALL, sig));
+    };
+    const auto mine = [&](const CMutableTransaction& tx) {
+        auto block_template{node::BlockAssembler{state, nullptr}.CreateNewBlock(CScript{} << OP_TRUE)};
+        CBlock block{block_template->block};
+        block.vtx.push_back(MakeTransactionRef(tx));
+        node::RegenerateCommitments(block, chainman, block_template->vchCoinbaseCommitmentExtra);
+        block.fChecked = false;
+        while (!CheckProofOfWork(block.GetHash(), block.nBits, consensus)) ++block.nNonce;
+        {
+            LOCK(::cs_main);
+            BlockValidationState valid;
+            BOOST_REQUIRE_MESSAGE(TestBlockValidity(valid, chainman.GetParams(), state, block,
+                chainman.ActiveTip(), chainman.m_options.adjusted_time_callback), valid.ToString());
+        }
+        BOOST_REQUIRE(chainman.ProcessNewBlock(std::make_shared<const CBlock>(block), true, true, nullptr));
+        BOOST_REQUIRE(WITH_LOCK(::cs_main, return chainman.ActiveTip()->GetBlockHash()) == block.GetHash());
+        SyncWithValidationInterfaceQueue();
+        return block.GetHash();
+    };
+    CMutableTransaction funding;
+    funding.vin.emplace_back(COutPoint{m_coinbase_txns[0]->GetHash(), 0});
+    funding.vout.emplace_back(nMNCollateralRequired, GetScriptForDestination(PKHash(collateral_key.GetPubKey())));
+    funding.vout.emplace_back(m_coinbase_txns[0]->vout[0].nValue - nMNCollateralRequired - 10000,
+                              CScript{} << OP_TRUE);
+    sign_input(funding, 0, *m_coinbase_txns[0]);
+    const auto old_head{mine(funding)};
+    const COutPoint old_collateral{funding.GetHash(), 0};
+    CMutableTransaction registration;
+    registration.nVersion = SYSCOIN_TX_VERSION_MN_REGISTER;
+    registration.vin.emplace_back(COutPoint{funding.GetHash(), 1});
+    registration.vout.emplace_back(funding.vout[1].nValue - 10000, CScript{} << OP_TRUE);
+    CProRegTx reg;
+    reg.nVersion = CProRegTx::LEGACY_BLS_VERSION;
+    reg.collateralOutpoint = old_collateral;
+    reg.keyIDOwner = owner.GetPubKey().GetID();
+    reg.keyIDVoting = voter.GetPubKey().GetID();
+    reg.scriptPayout = GetScriptForDestination(PKHash(payout.GetPubKey()));
+    std::array<uint8_t, CLegacyBLSPublicKey::SERIALIZED_SIZE> operator_bytes{};
+    operator_bytes.fill(1);
+    BOOST_REQUIRE(reg.pubKeyOperator.SetBytes(operator_bytes));
+    reg.inputsHash = CalcTxInputsHash(CTransaction{registration});
+    BOOST_REQUIRE(CMessageSigner::SignMessage(reg.MakeSignString(), reg.vchSig, collateral_key));
+    SetTxPayload(registration, reg);
+    const auto registration_block{mine(registration)};
+    const auto id{registration.GetHash()};
+    CMutableTransaction rollover;
+    rollover.nVersion = SYSCOIN_TX_VERSION_MN_UPDATE_REGISTRAR;
+    rollover.vin.emplace_back(old_collateral);
+    rollover.vin.emplace_back(COutPoint{id, 0});
+    CProUpRegTx update;
+    update.nVersion = CProUpRegTx::PQ_VERSION;
+    update.nMode = CProUpRegTx::COLLATERAL_ROLLOVER;
+    update.proTxHash = id;
+    update.keyIDVoting = reg.keyIDVoting;
+    update.scriptPayout = reg.scriptPayout;
+    update.pqOwnerCommitment.fill(0x54);
+    update.collateralOutputIndex = 0;
+    update.collateralKeyCommitment = uint256S("f102");
+    rollover.vout.emplace_back(nMNCollateralRequired,
+        p2mr::CollateralScript(consensus.hashGenesisBlock, update.collateralKeyCommitment));
+    rollover.vout.emplace_back(registration.vout[0].nValue - 10000, CScript{} << OP_TRUE);
+    update.inputsHash = CalcTxInputsHash(CTransaction{rollover});
+    BOOST_REQUIRE(CHashSigner::SignHash(GetProUpRegOwnerAuthorizationHash(consensus.hashGenesisBlock, update),
+                                        owner, update.vchSig));
+    SetTxPayload(rollover, update);
+    sign_input(rollover, 0, CTransaction{funding});
+    const auto new_head{mine(rollover)};
+    const COutPoint cold{rollover.GetHash(), 0};
+    CBlockIndex* spend;
+    CBlockUndo undo;
+    {
+        LOCK(::cs_main);
+        spend = chainman.ActiveTip();
+        BOOST_REQUIRE(chainman.m_blockman.UndoReadFromDisk(undo, *spend));
+        BOOST_REQUIRE_EQUAL(undo.vtxundo.size(), 1U);
+        BOOST_REQUIRE_EQUAL(undo.vtxundo[0].vprevout.size(), 2U);
+        BOOST_CHECK_EQUAL(undo.vtxundo[0].vprevout[0].nHeight, 101U);
+        BOOST_CHECK(undo.vtxundo[0].vprevout[0].out == funding.vout[0]);
+        const auto member{deterministicMNManager->GetListForBlock(spend).GetMN(id)};
+        BOOST_REQUIRE(member);
+        BOOST_REQUIRE(member->collateralOutpoint == cold);
+        BOOST_REQUIRE_EQUAL(member->pdmnState->nRegisteredHeight, 102);
+        BOOST_REQUIRE_EQUAL(member->pdmnState->nCollateralHeight, 101);
+        BOOST_REQUIRE(state.CoinsTip().Flush());
+        auto& lists{*deterministicMNManager->m_evoDb};
+        lists.EraseCache(registration_block);
+        lists.EraseCache(new_head);
+        BOOST_REQUIRE(lists.FlushCacheToDisk());
+        BOOST_REQUIRE(!lists.Exists(registration_block));
+        BOOST_REQUIRE(!lists.Exists(new_head));
+    }
+
+    PrepareInterruptedFlush(new_head, old_head);
+    const auto interrupted = [&] {
+        LOCK(::cs_main);
+        BOOST_REQUIRE(state.CoinsDB().GetBestBlock().IsNull());
+        BOOST_REQUIRE(state.CoinsDB().GetHeadBlocks() == (std::vector<uint256>{new_head, old_head}));
+        BOOST_CHECK(!state.CoinsDB().HaveCoin(old_collateral));
+        BOOST_CHECK(state.CoinsDB().HaveCoin(cold));
+        BOOST_CHECK(!deterministicMNManager->m_evoDb->Exists(registration_block));
+    };
+    interrupted();
+    {
+        LOCK(::cs_main);
+        const auto status{spend->nStatus};
+        spend->nStatus = static_cast<BlockStatus>(status & ~BLOCK_HAVE_UNDO);
+        BOOST_CHECK(!state.ReplayBlocks());
+        spend->nStatus = status;
+    }
+    interrupted();
+    auto checksum_pos{WITH_LOCK(::cs_main, return spend->GetUndoPos())};
+    checksum_pos.nPos += GetSerializeSize(undo, CLIENT_VERSION);
+    FlatFileSeq undo_files{m_args.GetBlocksDirPath(), "rev", node::UNDOFILE_CHUNK_SIZE};
+    const auto flip_checksum = [&] {
+        uint8_t value;
+        {
+            AutoFile file{undo_files.Open(checksum_pos, /*read_only=*/true)};
+            BOOST_REQUIRE(!file.IsNull());
+            file >> value;
+        }
+        AutoFile file{undo_files.Open(checksum_pos)};
+        BOOST_REQUIRE(!file.IsNull());
+        file << static_cast<uint8_t>(value ^ 1);
+        BOOST_REQUIRE_EQUAL(file.fclose(), 0);
+    };
+    flip_checksum();
+    BOOST_CHECK(!state.ReplayBlocks());
+    interrupted();
+    flip_checksum();
+    BOOST_REQUIRE(state.ReplayBlocks());
+    {
+        LOCK(::cs_main);
+        state.ResetCoinsViews();
+        state.InitCoinsDB(1U << 20, /*in_memory=*/false, /*should_wipe=*/false);
+    }
+    CheckRecoveredTip(new_head);
+    {
+        LOCK(::cs_main);
+        BOOST_CHECK(!state.CoinsDB().HaveCoin(old_collateral));
+        Coin recovered;
+        BOOST_REQUIRE(state.CoinsDB().GetCoin(cold, recovered));
+        BOOST_CHECK(recovered.out == rollover.vout[0]);
+        BOOST_CHECK_EQUAL(recovered.nHeight, 103U);
+        const auto registered{deterministicMNManager->GetListForBlock(spend->pprev).GetMN(id)};
+        const auto rolled{deterministicMNManager->GetListForBlock(spend).GetMN(id)};
+        BOOST_REQUIRE(registered && rolled);
+        BOOST_CHECK(registered->collateralOutpoint == old_collateral);
+        BOOST_CHECK(rolled->collateralOutpoint == cold);
+        BOOST_CHECK_EQUAL(registered->pdmnState->nCollateralHeight, 101);
+        BOOST_CHECK_EQUAL(rolled->pdmnState->nCollateralHeight, 101);
+        BOOST_CHECK_EQUAL(rolled->pdmnState->nRegisteredHeight, 102);
+    }
+}
 
 BOOST_FIXTURE_TEST_CASE(nevm_coins_replay_recovers_partial_forward_flush_locally,
                         CoinsNEVMRecoverySetup)
