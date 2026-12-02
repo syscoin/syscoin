@@ -1699,6 +1699,20 @@ BOOST_AUTO_TEST_CASE(syscoin_pq_btcc_activation_is_independent)
         regtest_genesis_origin->GetConsensus(), 10));
 }
 
+BOOST_AUTO_TEST_CASE(syscoin_regtest_nevm_start_height_range)
+{
+    for (const char* value : {"0", "-1", "2147483648", "4294967297", "1x", ""}) {
+        ArgsManager args;
+        args.ForceSetArg("-nevmstartheight", value);
+        BOOST_CHECK_THROW(CreateChainParams(args, ChainType::REGTEST), std::runtime_error);
+    }
+    for (const int height : {1, 2050, std::numeric_limits<int32_t>::max()}) {
+        ArgsManager args;
+        args.ForceSetArg("-nevmstartheight", std::to_string(height));
+        BOOST_CHECK_EQUAL(CreateChainParams(args, ChainType::REGTEST)->GetConsensus().nNEVMStartBlock, height);
+    }
+}
+
 BOOST_AUTO_TEST_CASE(syscoin_pq_recovery_refresh_is_regtest_only)
 {
     ArgsManager override_args;

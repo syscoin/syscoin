@@ -1251,6 +1251,29 @@ class FeatureNEVMConnectAfterConsensus(SyscoinTestFramework):
         assert_equal(self._connect_negotiations, negotiations + len(responses) * connects_per_attempt + 1)
         assert_equal(self._nonzero_connects_since(connect_len), expected_connects + [block.sha256])
 
+    def _check_external_startup_pair(self):
+        node = self.nodes[0]
+        child = self._build_block(node)
+        raw = self._serialize_nevm_block(child, self._last_nevm_block_data).hex()
+        previous = node.getbestblockhash()
+        self.stop_node(0)
+        # The engine retained one applied block beyond Core's last coins flush.
+        self._applied_syshashes.append(child.sha256)
+        delivered = len(self._connect_syshashes)
+        node.start(self.extra_args[0])
+        cli = node.cli("-rpcwait", "-rpcwaittimeout=60")
+        assert_equal(cli.getbestblockhash(), previous)
+        assert_equal(cli.getmempoolinfo()["loaded"], False)
+        assert_equal(cli.getblockchaininfo()["initialblockdownload"], True)
+        cli.submitblock(raw)
+        node.wait_for_rpc_connection()
+        assert_equal(node.getbestblockhash(), child.hash)
+        assert_equal(node.getblockchaininfo()["initialblockdownload"], False)
+        assert_equal(self._nonzero_connects_since(delivered), [])
+        node.invalidateblock(child.hash)
+        assert_equal(node.getbestblockhash(), previous)
+        force_finish_mnsync(node)
+
     def run_test(self):
         address = "tcp://127.0.0.1:29601"
         self._start_zmq_responder(address)
@@ -1265,6 +1288,8 @@ class FeatureNEVMConnectAfterConsensus(SyscoinTestFramework):
             self.generate(self.nodes[0], 1)
             # Healthy forward publication requires no recovery fence.
             assert_equal(self._durable_pair_replies[fence_len:], [])
+            self.log.info("An ordinary restart catches Core up to the external engine before loading the mempool")
+            self._check_external_startup_pair()
             tip_before = self.nodes[0].getbestblockhash()
             height_before = self.nodes[0].getblockcount()
 

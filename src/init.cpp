@@ -676,7 +676,7 @@ void SetupServerArgs(ArgsManager& argsman)
     argsman.AddArg("-dip3params=<n:m>", "DIP3 params used for testing only", ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
     argsman.AddArg("-hrp=<prefix>", "Bech32 HRP override used for testing only", ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
     argsman.AddArg("-dip19params=<n:m>", "DIP19 params used for testing only", ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
-    argsman.AddArg("-nevmstartheight=<n>", "NEVM Start height used for testing only", ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
+    argsman.AddArg("-nevmstartheight=<n>", "First regtest block with NEVM execution (1 to 2147483647)", ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
     argsman.AddArg("-clreceiptstartheight=<n>", "CL receipt start height used for testing only", ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
     // SYSCOIN BEGIN: Regtest PQ deployment arguments.
     argsman.AddArg("-pqactivationheight=<n>", "First block enforcing PQ-only provider authorization, root-qualified payments, and PQ finality; regtest only", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::OPTIONS);
@@ -2527,21 +2527,18 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
         if (!chainman.RecoverNEVMPendingConnect(count, hash, error)) {
             return InitError(Untranslated("Cannot recover NEVM pending connection: " + error));
         }
-        if (WITH_LOCK(cs_main, return chainman.GetPQLegacyUpgrade().has_value();)) {
-            // SYSCOIN: Classify the external regtest endpoint on every legacy
-            // migration startup, including REPLAY_READY crash restarts. Geth
-            // may retain a replayed prefix ahead of Core's durable coins even
-            // when there is no failed-connect record and no new paired reset.
-            GetMainSignals().NotifyGetNEVMBlockInfo(count, hash, error);
-            if (!error.empty()) {
-                return InitError(Untranslated("Cannot attach Geth for PQ legacy replay: " + error));
-            }
-            LOCK(cs_main);
-            if (!chainman.InitializeNEVMStartupPair(count, hash, error)) {
-                return InitError(Untranslated("Cannot align Geth for PQ legacy replay: " + error));
-            }
-            pq_legacy_geth_attached = true;
+        // An attached engine can survive any Core restart with a newer
+        // durable prefix. Classify its current pair before block import.
+        count = std::numeric_limits<uint64_t>::max();
+        GetMainSignals().NotifyGetNEVMBlockInfo(count, hash, error);
+        if (!error.empty()) {
+            return InitError(Untranslated("Cannot attach regtest NEVM engine: " + error));
         }
+        LOCK(cs_main);
+        if (!chainman.InitializeNEVMStartupPair(count, hash, error)) {
+            return InitError(Untranslated("Cannot align regtest NEVM engine: " + error));
+        }
+        pq_legacy_geth_attached = true;
     }
 
     if (pq_legacy_rebuild) {

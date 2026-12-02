@@ -144,7 +144,11 @@ void ReadRegTestArgs(const ArgsManager& args, CChainParams::RegTestOptions& opti
         }
     }
     if (args.IsArgSet("-nevmstartheight")) {
-        options.nevmstartblock = args.GetIntArg("-nevmstartheight", 2050);
+        int32_t height;
+        if (!ParseInt32(args.GetArg("-nevmstartheight", ""), &height) || height < 1) {
+            throw std::runtime_error("-nevmstartheight must be between 1 and 2147483647");
+        }
+        options.nevmstartblock = height;
     }
     if (args.IsArgSet("-clreceiptstartheight")) {
         options.clreceiptstartblock = args.GetIntArg("-clreceiptstartheight", std::numeric_limits<int>::max());

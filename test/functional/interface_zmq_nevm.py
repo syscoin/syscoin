@@ -265,11 +265,6 @@ class ZMQTest(AuxPoWMiningMixin, SyscoinTestFramework):
 
             num_blocks = 10
             self.log.info("Generate %(n)d blocks (and %(n)d coinbase txes)" % {"n": num_blocks})
-            t1 = Thread(target=receive_thread_nevm, args=(self, 0, nevmsub,))
-            t2 = Thread(target=receive_thread_nevm, args=(self, 1, nevmsub1,))
-            t1.start()
-            t2.start()
-            self.threads.extend([t1, t2])
             for i in range(len(self.nodes)):
                 force_finish_mnsync(self.nodes[i])
             self.generatetoaddress(self.nodes[0], num_blocks, ADDRESS_BCRT1_UNSPENDABLE)
@@ -338,10 +333,12 @@ class ZMQTest(AuxPoWMiningMixin, SyscoinTestFramework):
         subscriber = ZMQPublisher(self.log, socket)
         self.extra_args[idx] += ["-zmqpubnevm=%s" % address]
 
-        self.restart_node(idx, self.extra_args[idx])
-
         subscriber.socket.bind(address)
         subscriber.socket.setsockopt(zmq.RCVTIMEO, recv_timeout * 1000)
+        thread = Thread(target=receive_thread_nevm, args=(self, idx, subscriber))
+        thread.start()
+        self.threads.append(thread)
+        self.restart_node(idx, self.extra_args[idx])
         return subscriber
 
     def wait_for_nevm_mining(self, node):
