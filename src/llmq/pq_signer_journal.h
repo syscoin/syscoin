@@ -30,6 +30,7 @@ struct FinalChainLockRecordMetadata;
 namespace test {
 class PQPaymentAuditVerifyTestAccess;
 class PQSignerJournalTestAccess;
+class HiddenSlotJournalTestAccess;
 }
 
 inline constexpr std::size_t PQ_CHILD_SIGNATURE_SIZE{
@@ -203,6 +204,11 @@ public:
     explicit CPQSignerJournal(const fs::path& path, std::size_t cache_bytes = 1 << 20,
                               FailureCallback on_failure = {});
 
+    /** Open a dedicated journal for the given wire profile. An existing database
+     * recording a different profile fails its schema check before use. */
+    CPQSignerJournal(const fs::path& path, std::size_t cache_bytes,
+                     FailureCallback on_failure, std::uint16_t child_profile);
+
     CPQSignerJournal(const CPQSignerJournal&) = delete;
     CPQSignerJournal& operator=(const CPQSignerJournal&) = delete;
 
@@ -260,6 +266,7 @@ private:
     friend class CChainLocksHandler;
     friend class test::PQPaymentAuditVerifyTestAccess;
     friend class test::PQSignerJournalTestAccess;
+    friend class test::HiddenSlotJournalTestAccess;
 
     struct PendingReservation {
         uint256 message_hash;
@@ -274,6 +281,7 @@ private:
     };
 
     class FailureNotifier;
+    const std::uint16_t m_child_profile;
     CDBWrapper m_db;
     const FailureCallback m_on_failure;
     mutable Mutex m_mutex;

@@ -10,6 +10,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -39,6 +40,7 @@ struct ChildKeyTreeConfig {
     uint32_t generation{0};
     uint32_t first_epoch{0};
     uint16_t depth{0};
+    uint16_t profile{CHILD_SCHEDULED_WOTS_SHAKE_128_V1};
 
     [[nodiscard]] bool IsValid() const noexcept;
     [[nodiscard]] std::size_t LeafCount() const noexcept;
@@ -66,6 +68,13 @@ public:
         std::size_t worker_count = 1,
         const std::atomic<bool>* cancel = nullptr);
 
+    /** Assemble an outer commitment from profile-specific epoch keys or roots.
+     * The derivation can be called concurrently; all workers join before return. */
+    using EpochKeyDerivation = std::function<std::optional<ChildPublicKey>(uint32_t)>;
+    [[nodiscard]] static std::optional<ChildKeyTree> BuildFromEpochKeys(
+        const ChildKeyTreeConfig& config, const EpochKeyDerivation& derive_epoch_key,
+        std::size_t worker_count, const std::atomic<bool>* cancel);
+
     [[nodiscard]] const ChildKeyTreeConfig& GetConfig() const noexcept
     {
         return m_config;
@@ -85,7 +94,8 @@ public:
         const ChildPublicKey& public_key,
         uint32_t epoch) const;
 
-    /** Atomic, checksummed persistence for the public-only tree cache. */
+    /** Atomic, checksummed live-profile cache. Its v1 format has an implicit
+     * profile and cannot store or load experimental-profile trees. */
     [[nodiscard]] bool Save(const fs::path& path) const noexcept;
     [[nodiscard]] static std::optional<ChildKeyTree> Load(
         const fs::path& path,

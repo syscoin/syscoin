@@ -399,7 +399,8 @@ struct FinalChainLockRecordMetadata {
      * persistence views; non-null alone is not proof for arbitrary instances.
      */
     [[nodiscard]] bool IsInternallyConsistent(
-        const uint256& genesis_hash) const;
+        const uint256& genesis_hash,
+        uint16_t expected_child_profile = CHILD_SCHEDULED_WOTS_SHAKE_128_V1) const;
 
     [[nodiscard]] RosterAuthorizationBaseIdentity AuthorizationBase() const
         noexcept

@@ -688,7 +688,7 @@ struct ChainLockStatement {
                               roster_transition));
     }
 
-    [[nodiscard]] bool IsStructurallyValid() const;
+    [[nodiscard]] bool IsStructurallyValid(uint16_t expected_child_profile = CHILD_SCHEDULED_WOTS_SHAKE_128_V1) const;
     friend bool operator==(const ChainLockStatement&, const ChainLockStatement&) = default;
 };
 
@@ -823,10 +823,10 @@ struct DescriptorChainLockShare : ChainLockShareRef {
 
 /** Full and compact relay certificates have the same validated fixed header. */
 template <typename Type, typename Stream, typename Operation>
-void SerializeFinalChainLock(Type& obj, Stream& s, Operation ser_action)
+void SerializeFinalChainLockHeader(Type& obj, Stream& s, Operation ser_action, uint16_t expected_profile)
 {
     READWRITE(obj.statement, obj.selected_quorum_mask);
-    SER_READ(obj, if (!obj.statement.IsStructurallyValid() ||
+    SER_READ(obj, if (!obj.statement.IsStructurallyValid(expected_profile) ||
                       !IsSelectedQuorumMask(obj.selected_quorum_mask)) {
         throw std::ios_base::failure("invalid PQ ChainLock header");
     });
@@ -842,6 +842,13 @@ void SerializeFinalChainLock(Type& obj, Stream& s, Operation ser_action)
     SER_READ(obj, if (signature_count != FINAL_SIGNATURE_COUNT) {
         throw std::ios_base::failure("invalid PQ ChainLock signature count");
     });
+}
+
+template <typename Type, typename Stream, typename Operation>
+void SerializeFinalChainLock(Type& obj, Stream& s, Operation ser_action,
+                             uint16_t expected_profile = CHILD_SCHEDULED_WOTS_SHAKE_128_V1)
+{
+    SerializeFinalChainLockHeader(obj, s, ser_action, expected_profile);
     SER_READ(obj, obj.signatures.resize(FINAL_SIGNATURE_COUNT));
     for (auto& signature : obj.signatures) READWRITE(signature);
     SER_READ(obj, if (!obj.IsStructurallyValid()) {

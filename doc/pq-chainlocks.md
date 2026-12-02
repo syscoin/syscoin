@@ -472,6 +472,55 @@ domain separation before public activation. The superseded draft child
 implementation and its wire decoder are absent; no compatibility path selects
 an earlier child algorithm.
 
+### 3.3.1 Hidden-slot prototype
+
+The `pq_hidden_slot_tests` suite exercises profile 2, `SYS-HIDDEN-SLOT-WOTS-SHAKE-OUTER-V1`.
+The daemon uses profile 1. The prototype uses the same 16-level outer schedule, 235 authorized
+slots per epoch and 801-share certificate geometry. A fresh profile-2 registered root and a
+frozen roster selecting that profile are inputs to the prototype verifier.
+
+A signer derives each slot's WOTS secret, randomizer key and 16-byte public seed separately
+from the full 32-byte master. Its 32-byte leaf commits to the public seed and WOTS verification
+value. All eight inner Merkle levels are 32 bytes wide. The signing digest binds the frozen
+outer root, network, operator, tree ID and generation, epoch, slot, purpose, slot public seed,
+randomizer and complete application share hash. That hash includes the reporter's own
+observed-members bitmap for a payment audit. The verifier derives the slot from the schedule
+and reconstructs the epoch root before checking it against the frozen outer root. All slot
+keys and commitments are derived independently of the resulting outer root.
+
+The cold witness carries `R[16] || WOTS[560] || slot_public_seed[16]`, eight inner siblings
+and sixteen outer siblings. A receiver authenticates 118 pair roots once per signer/epoch.
+On first use it checks the supplied 32-byte sibling, caches both ordered child commitments,
+and can omit the sibling on later use of the pair. Slot 234's sibling is canonical padding.
+Requesting compact data requires retaining the advertised cache state through reconstruction
+and comparing the canonical full witness ID to the requested ID.
+
+| Certificate payload | Bytes |
+|---|---:|
+| Full | 1,091,284 |
+| Compact, every selected pair expanded | 476,116 |
+| Compact, `u` siblings requested | 476,116 + 32 × `u` |
+
+The journal reserves a physical slot under its genesis, profile, operator, tree ID, epoch and
+slot index. A changed outer root changes the replay digest without creating another slot.
+Audit signing requires the exact recorded seal. The prototype uses its own journal schema
+profile and the existing fixed-size disk signature field, with a zero-padded suffix after the
+592-byte body. A deployment must select a single signing profile for each height or coordinate
+the operator-wide vote lock across profiles.
+
+The test suite can be run with `src/test/test_syscoin --run_test=pq_hidden_slot_tests`. The
+full-sized certificate fixture generates each selected slot's WOTS key and signature. The
+unvisited subtrees in that fixture use synthetic commitments. Separate tests build whole
+epoch trees and exercise the ChainLock/audit boundary and padding. These checks establish
+wire and verification behavior. Independent cryptographic analysis is needed for the estimated
+single unopened-slot quantum work factor. The exposed 128-bit digest still has a generic
+roughly 2^64 quantum-query target.
+
+A separate local arm64 run built the complete 65,536-epoch registration tree in 190.818 seconds
+with 10 workers. It generated 15,400,960 real slot commitments and independently regenerated
+the first and last epoch to check both outer proofs. This timing covers tree construction.
+Live relay latency and network activation require separate qualification.
+
 ### 3.4 Separation requirements
 
 Every child secret must be distinct by tree generation and epoch. The global

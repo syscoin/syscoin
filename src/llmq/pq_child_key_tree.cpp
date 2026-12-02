@@ -5,6 +5,7 @@
 #include <llmq/pq_child_key_tree.h>
 
 #include <clientversion.h>
+#include <crypto/scheduled_wots/hidden_slots.h>
 #include <hash.h>
 #include <llmq/pq_child_key_derivation.h>
 #include <span.h>
@@ -109,7 +110,7 @@ bool ParallelFor(std::size_t count, std::size_t requested_workers,
 void WriteTreeMetadata(CHashWriter& writer, const ChildKeyTreeConfig& config)
 {
     writer << config.genesis_hash << config.tree_id << config.generation
-           << config.first_epoch << config.depth << CHILD_SCHEDULED_WOTS_SHAKE_128_V1
+           << config.first_epoch << config.depth << config.profile
            << SCHEDULED_WOTS_USAGE_CAP;
 }
 
@@ -133,7 +134,7 @@ bool SameConfig(const ChildKeyTreeConfig& lhs,
     return lhs.genesis_hash == rhs.genesis_hash &&
            lhs.tree_id == rhs.tree_id &&
            lhs.generation == rhs.generation &&
-           lhs.first_epoch == rhs.first_epoch && lhs.depth == rhs.depth;
+           lhs.first_epoch == rhs.first_epoch && lhs.depth == rhs.depth && lhs.profile == rhs.profile;
 }
 
 bool HasCanonicalInternalNodes(const ChildKeyTreeConfig& config,
@@ -170,6 +171,7 @@ std::size_t DefaultChildKeyTreeWorkerCount() noexcept
 bool ChildKeyTreeConfig::IsValid() const noexcept
 {
     if (genesis_hash.IsNull() || tree_id.IsNull() ||
+        (profile != CHILD_SCHEDULED_WOTS_SHAKE_128_V1 && profile != scheduled_wots::hidden::PROFILE_ID) ||
         !IsValidChildKeyTreeGeneration(generation) ||
         depth < CHILD_KEY_TREE_MIN_DEPTH || depth > CHILD_KEY_TREE_MAX_DEPTH) {
         return false;
@@ -203,7 +205,8 @@ std::optional<ChildKeyTreeConfig> ChildKeyTreeConfig::FromCommitment(
     const uint256& genesis_hash,
     const ChildKeyTreeCommitment& commitment) noexcept
 {
-    if (genesis_hash.IsNull() || !commitment.IsStructurallyValid()) {
+    if (genesis_hash.IsNull() || commitment.profile != CHILD_SCHEDULED_WOTS_SHAKE_128_V1 ||
+        !commitment.IsStructurallyValid()) {
         return std::nullopt;
     }
     ChildKeyTreeConfig config{
@@ -212,6 +215,7 @@ std::optional<ChildKeyTreeConfig> ChildKeyTreeConfig::FromCommitment(
         commitment.generation,
         commitment.first_epoch,
         commitment.depth,
+        commitment.profile,
     };
     return config.IsValid() ? std::optional<ChildKeyTreeConfig>{config}
                             : std::nullopt;
@@ -246,7 +250,18 @@ std::optional<ChildKeyTree> ChildKeyTree::Build(
     std::size_t worker_count,
     const std::atomic<bool>* cancel)
 {
-    if (!config.IsValid() || worker_count == 0 ||
+    if (config.profile != CHILD_SCHEDULED_WOTS_SHAKE_128_V1) return std::nullopt;
+    return BuildFromEpochKeys(config, [&](uint32_t epoch) {
+        return DeriveCommittedChildPublicKey(chainlock_master_seed, config.genesis_hash,
+                                             config.tree_id, config.generation, epoch);
+    }, worker_count, cancel);
+}
+
+std::optional<ChildKeyTree> ChildKeyTree::BuildFromEpochKeys(
+    const ChildKeyTreeConfig& config, const EpochKeyDerivation& derive_epoch_key,
+    std::size_t worker_count, const std::atomic<bool>* cancel)
+{
+    if (!derive_epoch_key || !config.IsValid() || worker_count == 0 ||
         worker_count > CHILD_KEY_TREE_MAX_WORKERS ||
         (cancel != nullptr &&
          cancel->load(std::memory_order_relaxed))) {
@@ -262,11 +277,7 @@ std::optional<ChildKeyTree> ChildKeyTree::Build(
                      [&](std::size_t index) {
                          const auto epoch{config.EpochAt(index)};
                          if (!epoch) return false;
-                         const auto public_key{
-                             DeriveCommittedChildPublicKey(
-                                 chainlock_master_seed,
-                                 config.genesis_hash, config.tree_id,
-                                 config.generation, *epoch)};
+                         const auto public_key{derive_epoch_key(*epoch)};
                          if (!public_key) return false;
                          tree.m_nodes[leaf_base + index] =
                              GetChildKeyTreeLeafHash(
@@ -328,7 +339,8 @@ std::optional<ChildKeyProof> ChildKeyTree::GetConsensusProof(
     const ChildPublicKey& public_key,
     uint32_t epoch) const
 {
-    if (m_config.depth != CHILD_KEY_TREE_DEPTH) return std::nullopt;
+    if (m_config.profile != CHILD_SCHEDULED_WOTS_SHAKE_128_V1 ||
+        m_config.depth != CHILD_KEY_TREE_DEPTH) return std::nullopt;
     auto variable{GetProof(public_key, epoch)};
     if (!variable || variable->siblings.size() != CHILD_KEY_TREE_DEPTH) {
         return std::nullopt;
@@ -348,7 +360,7 @@ std::optional<ChildKeyProof> ChildKeyTree::GetConsensusProof(
 
 bool ChildKeyTree::Save(const fs::path& path) const noexcept
 {
-    if (!m_config.IsValid() ||
+    if (m_config.profile != CHILD_SCHEDULED_WOTS_SHAKE_128_V1 || !m_config.IsValid() ||
         m_nodes.size() != 2 * m_config.LeafCount() - 1 ||
         m_nodes.front().IsNull()) {
         return false;
@@ -392,7 +404,8 @@ std::optional<ChildKeyTree> ChildKeyTree::Load(
     const ChildKeyTreeConfig& expected_config,
     const uint256& expected_root) noexcept
 {
-    if (!expected_config.IsValid() || expected_root.IsNull()) {
+    if (expected_config.profile != CHILD_SCHEDULED_WOTS_SHAKE_128_V1 ||
+        !expected_config.IsValid() || expected_root.IsNull()) {
         return std::nullopt;
     }
     try {

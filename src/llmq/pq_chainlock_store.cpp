@@ -1746,10 +1746,10 @@ std::shared_ptr<const FinalChainLock> ChainLockFinalityStore::GetBest() const
 }
 
 bool FinalChainLockRecordMetadata::IsInternallyConsistent(
-    const uint256& genesis_hash) const
+    const uint256& genesis_hash, uint16_t expected_child_profile) const
 {
     return !genesis_hash.IsNull() && !logical_id.IsNull() &&
-           !witness_id.IsNull() && statement.IsStructurallyValid() &&
+           !witness_id.IsNull() && statement.IsStructurallyValid(expected_child_profile) &&
            logical_id == GetLogicalChainLockId(genesis_hash, statement);
 }
 

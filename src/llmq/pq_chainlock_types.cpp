@@ -356,12 +356,12 @@ bool ChainLockShareTranscript::IsStructurallyValid() const
            member_index < QUORUM_SIZE && !member_pro_tx_hash.IsNull();
 }
 
-bool ChainLockStatement::IsStructurallyValid() const
+bool ChainLockStatement::IsStructurallyValid(uint16_t expected_child_profile) const
 {
     const bool initializes{
         roster_transition ==
             RosterAuthorizationTransitionKind::INITIALIZE};
-    return version == CHAINLOCK_VERSION && child_profile == CHILD_SCHEDULED_WOTS_SHAKE_128_V1 && height >= 0 &&
+    return version == CHAINLOCK_VERSION && child_profile == expected_child_profile && height >= 0 &&
            !block_hash.IsNull() && previous_chainlock_height < height &&
            (previous_chainlock_height >= 0 || previous_chainlock_hash.IsNull()) &&
            (previous_chainlock_height < 0 || !previous_chainlock_hash.IsNull()) &&
