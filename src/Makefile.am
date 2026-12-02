@@ -1183,7 +1183,12 @@ libsyscoinconsensus_la_SOURCES += crypto/sha256_sse4.cpp
 endif
 
 
-libsyscoinconsensus_la_LDFLAGS = $(AM_LDFLAGS) -no-undefined -export-symbols-regex '^_?syscoinconsensus_' $(RELDFLAGS)
+libsyscoinconsensus_la_LDFLAGS = $(AM_LDFLAGS) -no-undefined $(RELDFLAGS)
+# SYSCOIN: Windows exports the public API through dllexport. Its static-runtime
+# DLL link command in configure.ac is used when no libtool export list is supplied.
+if !TARGET_WINDOWS
+libsyscoinconsensus_la_LDFLAGS += -export-symbols-regex '^_?syscoinconsensus_'
+endif
 libsyscoinconsensus_la_LIBADD = $(LIBSECP256K1)
 libsyscoinconsensus_la_CPPFLAGS = $(AM_CPPFLAGS) -I$(builddir)/obj -I$(srcdir)/secp256k1/include -DBUILD_SYSCOIN_INTERNAL
 libsyscoinconsensus_la_CPPFLAGS += -I$(srcdir)/immer
