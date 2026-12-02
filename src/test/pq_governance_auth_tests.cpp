@@ -494,6 +494,15 @@ BOOST_FIXTURE_TEST_CASE(
             vote.GetSignatureHash(), encoded, error);
     };
     BOOST_REQUIRE(verify(branch.back(), list, snapshot));
+    OwnerKeyRecord reused_owner;
+    BOOST_REQUIRE(reused_owner.UpdateCommitment(OwnerAuthorityCommitment(genesis, voting_public), height));
+    const auto reused_list{CurrentMNList(branch.back(), pro_tx_hash, collateral, voting_key, {}, reused_owner)};
+    std::string reuse_error;
+    BOOST_CHECK(!VerifyGovernanceAuthorizationForBranch(branch.back(), reused_list, snapshot,
+        collateral, GovernanceAuthPurpose::PROPOSAL_FUNDING_VOTE,
+        vote.GetSignatureHash(), encoded, reuse_error));
+    BOOST_CHECK_EQUAL(reuse_error, "governance voting key exposes the owner key");
+    BOOST_CHECK(verify(branch.back(), list, snapshot)); // An independent owner can still cast the vote.
     BOOST_CHECK(!verify(branch.back(), CurrentMNList(branch.back(), pro_tx_hash, collateral, voting_key, {}, {}), snapshot));
     BOOST_CHECK(!verify(branch.back(), CurrentMNList(branch.back(), pro_tx_hash, collateral, voting_key, {},
         EnrolledOwner(authorization.signed_height + 1)), snapshot));

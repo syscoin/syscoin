@@ -1143,6 +1143,7 @@ std::optional<ChainLockDataRequest> ChainLockRequestTracker::PrepareDataRequest(
         if (!request.offer || request.attempt_id != 0) return std::nullopt;
         if (++m_last_attempt_id == 0) ++m_last_attempt_id;
         request.attempt_id = m_last_attempt_id;
+        m_last_issued_attempt[peer] = request.attempt_id;
         const auto cancelled_it{m_cancelled.find(peer)};
         std::array<size_t, 2> retired_whole{};
         const auto exact_whole = [&](const Cancelled& entry) {
@@ -1176,8 +1177,8 @@ std::optional<ChainLockDataRequest> ChainLockRequestTracker::PrepareDataRequest(
             request.relay_snapshot = std::move(snapshot);
         }
         const uint8_t encoding{request.Encoding()};
-        // Whole replies have no attempt ID. Keep the outstanding allowance for
-        // each retained exact encoding through the new request's deadline.
+        // Keep each retired allowance through the new request's deadline so a
+        // delayed reply can be identified without consuming the new attempt.
         if (cancelled_it != m_cancelled.end()) {
             auto& cancelled{cancelled_it->second};
             if (cancelled.size() == MAX_CANCELLED_PER_PEER) {
@@ -1311,6 +1312,12 @@ bool ChainLockRequestTracker::HasCancelled(
         [&](const Cancelled& entry) { return entry.expiry > now; });
 }
 
+bool ChainLockRequestTracker::WasIssuedAttempt(NodeId peer, uint64_t attempt_id) const
+{
+    const auto it{m_last_issued_attempt.find(peer)};
+    return attempt_id != 0 && it != m_last_issued_attempt.end() && attempt_id <= it->second;
+}
+
 void ChainLockRequestTracker::ClearRequired(const uint256& logical_id)
 {
     if (logical_id.IsNull() || m_required_logical_id != logical_id) return;
@@ -1322,21 +1329,6 @@ void ChainLockRequestTracker::ReceivedResponse(
 {
     const auto request{GetRequest(peer)};
     if (!request || request->logical_id != logical_id) return;
-
-    // Whole replies have no attempt ID. When two attempts expect identical
-    // bytes, the first reply fulfills the current download. In FIFO order the
-    // remaining reply belongs to the latest attempt and can also be a miss.
-    if (const auto it{m_cancelled.find(peer)}; it != m_cancelled.end() && request->offer && !request->partial_plan) {
-        auto& cancelled{it->second};
-        const auto first{std::find_if(cancelled.begin(), cancelled.end(), [&](const Cancelled& entry) {
-            return entry.attempt_id != 0 && entry.logical_id == logical_id && entry.witness_id == request->offer->witness_id &&
-                   entry.encoding == request->Encoding();
-        })};
-        if (first != cancelled.end()) {
-            cancelled.erase(first);
-            RememberCancelled(*request);
-        }
-    }
 
     EraseAnnouncement(peer, logical_id);
     m_in_flight.erase(
@@ -1532,6 +1524,7 @@ void ChainLockRequestTracker::DisconnectedPeer(
         }
     }
     m_cancelled.erase(peer);
+    m_last_issued_attempt.erase(peer);
     m_in_flight.erase(
         std::remove_if(
             m_in_flight.begin(), m_in_flight.end(),
@@ -10356,7 +10349,7 @@ void PeerManagerImpl::ProcessChainLockDataRequest(CNode& node, Peer& peer, const
             return;
         }
     } else if (request.encoding == ChainLockDataRequest::FULL) {
-        response = maker.Make(NetMsgType::CLSIG, *full);
+        response = maker.Make(NetMsgType::CLSIG, request.witness_id, request.attempt_id, *full);
     } else {
         const auto compact{llmq::pq::CompactFinalChainLock::FromFull(*full, request.needed_siblings)};
         if (!compact) {
@@ -10394,18 +10387,22 @@ void PeerManagerImpl::ProcessChainLockReply(CNode& node, Peer& peer, CDataStream
             ReceivedChainLockFailure(node.GetId(), request->logical_id);
         }
     };
-    uint256 compact_witness;
-    uint64_t compact_attempt{0};
+    uint256 reply_witness;
+    uint64_t reply_attempt{0};
+    const size_t prefix{uint256::size() + sizeof(reply_attempt)};
     if (compact) {
-        const size_t prefix{uint256::size() + sizeof(compact_attempt)};
         const size_t minimum{prefix + llmq::pq::CompactFinalChainLock::WIRE_SIZE};
         if (payload.size() < minimum || payload.size() > minimum + llmq::pq::FINAL_SIGNATURE_COUNT * sizeof(scheduled_wots::hidden::Hash)) {
             reject("bad-cmpclsig-size");
             return;
         }
-        payload >> compact_witness >> compact_attempt;
-    } else if (payload.size() != llmq::pq::FinalChainLock::WIRE_SIZE) {
-        reject(compact ? "bad-cmpclsig-size" : "bad-pq-clsig-size");
+    } else if (payload.size() != prefix + llmq::pq::FinalChainLock::WIRE_SIZE) {
+        reject("bad-pq-clsig-size");
+        return;
+    }
+    payload >> reply_witness >> reply_attempt;
+    if (reply_witness.IsNull() || reply_attempt == 0) {
+        reject(compact ? "bad-cmpclsig-prefix" : "bad-pq-clsig-prefix");
         return;
     }
     // Attribute wrong-format and superseded replies before allocating any votes.
@@ -10424,16 +10421,20 @@ void PeerManagerImpl::ProcessChainLockReply(CNode& node, Peer& peer, CDataStream
     const auto id{llmq::pq::GetLogicalChainLockId(m_chainparams.GetConsensus().hashGenesisBlock, statement)};
     const auto take_cancelled = [&] {
         LOCK(cs_main);
-        return m_clsig_requests.TakeCancelled(node.GetId(), id, GetTime<std::chrono::microseconds>(), compact, compact ? &compact_witness : nullptr, compact ? std::optional<uint64_t>{compact_attempt} : std::nullopt);
+        return m_clsig_requests.TakeCancelled(node.GetId(), id, GetTime<std::chrono::microseconds>(), compact,
+                                              &reply_witness, reply_attempt);
     };
     if (!request || !request->offer || request->logical_id != id || request->partial_plan ||
         (request->relay_snapshot != nullptr) != compact ||
-        (compact && (compact_attempt != request->attempt_id || compact_witness != request->offer->witness_id))) {
+        reply_attempt != request->attempt_id || reply_witness != request->offer->witness_id) {
         if (take_cancelled()) return;
-        // A late payload can outlive the bounded cancellation history. Its
-        // explicit attempt can never satisfy or cancel a newer compact request.
-        if (compact && compact_attempt && request && request->logical_id == id &&
-            compact_attempt < request->attempt_id) return;
+        // A valid-sized late reply can outlive the bounded cancellation table.
+        // Its attempt cannot satisfy or cancel a newer download on this peer.
+        {
+            LOCK(cs_main);
+            if (m_clsig_requests.WasIssuedAttempt(node.GetId(), reply_attempt) &&
+                (!request || reply_attempt < request->attempt_id)) return;
+        }
         if (!request) reject(compact ? "unexpected-cmpclsig" : "unsolicited-pq-clsig");
         else if (request->logical_id != id) reject(compact ? "unexpected-cmpclsig" : "wrong-pq-clsig-response");
         else reject("wrong-chainlock-response-format");
@@ -10494,6 +10495,8 @@ void PeerManagerImpl::ProcessPartialChainLockReply(CNode& node, Peer& peer, CDat
             if (m_clsig_requests.TakeCancelledPartial(peer_id, logical_id, witness_id, attempt_id,
                                                       GetTime<std::chrono::microseconds>())) return;
             // A stale attempt cannot consume or fail a newer download.
+            if (m_clsig_requests.WasIssuedAttempt(peer_id, attempt_id) &&
+                (!request || attempt_id < request->attempt_id)) return;
             if (!request) Misbehaving(peer, 100, "unsolicited-partclsig");
             return;
         }

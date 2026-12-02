@@ -10443,6 +10443,11 @@ BOOST_FIXTURE_TEST_CASE(
     dispatch(NetMsgType::GETCLDATA, full_request);
     {
         auto payload{drain_reply(NetMsgType::CLSIG)};
+        uint256 witness;
+        uint64_t attempt;
+        payload >> witness >> attempt;
+        BOOST_CHECK(witness == full_request.witness_id);
+        BOOST_CHECK_EQUAL(attempt, full_request.attempt_id);
         BOOST_CHECK(ReadFinalChainLock(payload, payload.size()) == *certificate);
         BOOST_CHECK(payload.empty());
     }

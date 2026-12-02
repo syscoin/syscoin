@@ -1285,7 +1285,8 @@ requests full. `GETCLDATA` names the logical ID, witness ID, format and a
 fresh nonzero 64-bit attempt ID. A compact request also pins a 200-byte sibling bitmap.
 The sender strips the omitted paths directly from its verified full certificate.
 It can serve compact immediately after restart, even with an empty descriptor
-cache. A full request returns `CLSIG` (1,091,284 bytes). A compact request
+cache. A full request returns `CLSIG` with a 40-byte witness and attempt prefix
+followed by the 1,091,284-byte certificate. A compact request
 returns `CMPCLSIG` with a 40-byte witness and attempt prefix, a 476,116-byte body and 32 bytes per requested sibling. A peer that has lost the exact witness
 returns `CLNOTFOUND` echoing the request (73 bytes for full or 273 bytes for compact). A delayed miss resolves
 only the attempt it names, including when a newer request is for the same

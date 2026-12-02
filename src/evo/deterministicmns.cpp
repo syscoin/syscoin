@@ -3308,6 +3308,7 @@ bool CDeterministicMNManager::BuildNewListFromBlock(const CBlock& block, const C
     std::unordered_map<uint256, size_t, StaticSaltedHasher> owner_consumer_counts;
     std::unordered_set<uint256, StaticSaltedHasher> owner_transitions;
     std::unordered_map<uint256, llmq::pq::GlobalPublicKey, StaticSaltedHasher> new_operator_keys;
+    std::unordered_map<uint256, llmq::pq::GlobalPublicKey, StaticSaltedHasher> opened_owner_keys;
     for (const auto& transaction : block.vtx) {
         if (!transaction) continue;
         if (transaction->nVersion == SYSCOIN_TX_VERSION_MN_UPDATE_REGISTRAR) {
@@ -3316,6 +3317,10 @@ bool CDeterministicMNManager::BuildNewListFromBlock(const CBlock& block, const C
             ++owner_consumer_counts[registrar.proTxHash];
             if (registrar.nVersion == CProUpRegTx::PQ_VERSION &&
                 !llmq::pq::IsNullOwnerPublicKey(registrar.pqOwnerCommitment)) owner_transitions.emplace(registrar.proTxHash);
+            if (registrar.nVersion == CProUpRegTx::PQ_VERSION &&
+                !llmq::pq::IsNullOwnerPublicKey(registrar.pqOwnerOpening)) {
+                opened_owner_keys.emplace(registrar.proTxHash, registrar.pqOwnerOpening);
+            }
         } else if (owner_preparation_active && transaction->nVersion == SYSCOIN_TX_VERSION_PQ_GLOBAL_KEY) {
             llmq::pq::GlobalKeyTxPayload payload;
             if (!GetTxPayload(*transaction, payload)) continue;
@@ -3323,6 +3328,10 @@ bool CDeterministicMNManager::BuildNewListFromBlock(const CBlock& block, const C
             // Enrollment also closes the legacy operator-only rotation path.
             ++owner_consumer_counts[payload.pro_tx_hash];
             if (payload.owner_type == llmq::pq::GlobalKeyOwner::P2MR) owner_transitions.insert(payload.pro_tx_hash);
+            if (payload.owner_type == llmq::pq::GlobalKeyOwner::P2MR &&
+                !llmq::pq::IsNullOwnerPublicKey(payload.owner_opening)) {
+                opened_owner_keys.emplace(payload.pro_tx_hash, payload.owner_opening);
+            }
         }
     }
     for (const auto& pro_tx_hash : owner_transitions) {
@@ -3426,6 +3435,20 @@ bool CDeterministicMNManager::BuildNewListFromBlock(const CBlock& block, const C
                 newState->addr = proTx.addr;
                 if (p2mr::MatchesAuthority(proTx.scriptOperatorPayout, newState->pqOwnerKey.commitment, newState->pqVotingKey.commitment)) {
                     return _state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-protx-payee-reuse");
+                }
+                if (const auto op{new_operator_keys.find(proTx.proTxHash)}; op != new_operator_keys.end()) {
+                    const auto& genesis{Params().GetConsensus().hashGenesisBlock};
+                    if (proTx.scriptOperatorPayout == p2mr::AuthorityScript(genesis,
+                            p2mr::KeyCommitment(genesis, op->second, p2mr::Role::PAYMENT), p2mr::Role::PAYMENT)) {
+                        return _state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-protx-payee-reuse");
+                    }
+                }
+                if (const auto owner{opened_owner_keys.find(proTx.proTxHash)}; owner != opened_owner_keys.end()) {
+                    const auto& genesis{Params().GetConsensus().hashGenesisBlock};
+                    if (proTx.scriptOperatorPayout == p2mr::AuthorityScript(genesis,
+                            p2mr::KeyCommitment(genesis, owner->second, p2mr::Role::PAYMENT), p2mr::Role::PAYMENT)) {
+                        return _state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-protx-payee-reuse");
+                    }
                 }
                 newState->scriptOperatorPayout = proTx.scriptOperatorPayout;
                 // Validate NEVM address only if non-empty

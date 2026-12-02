@@ -2346,9 +2346,7 @@ class msg_pqclack(msg_pqclshare):
     msgtype = b"pqclack"
 
 
-class msg_clsig:
-    """Opaque final post-quantum ChainLock certificate."""
-    msgtype = b"clsig"
+class _OpaqueChainLockMessage:
 
     def __init__(self, payload=b""):
         self.payload = payload
@@ -2363,7 +2361,30 @@ class msg_clsig:
         return "%s(bytes=%d)" % (type(self).__name__, len(self.payload))
 
 
-class msg_cmpclsig(msg_clsig):
+class msg_clsig(_OpaqueChainLockMessage):
+    """Full certificate returned for an exact witness and request attempt."""
+    msgtype = b"clsig"
+    prefix = struct.Struct("<32sQ")
+
+    def __init__(self, payload=b"", witness_id=0, attempt_id=0):
+        super().__init__(payload)
+        self.witness_id = witness_id
+        self.attempt_id = attempt_id
+
+    @classmethod
+    def for_request(cls, request, payload):
+        return cls(payload, request.witness_id, request.attempt_id)
+
+    def deserialize(self, f):
+        witness, self.attempt_id = self.prefix.unpack(f.read(self.prefix.size))
+        self.witness_id = uint256_from_str(witness)
+        super().deserialize(f)
+
+    def serialize(self):
+        return self.prefix.pack(ser_uint256(self.witness_id), self.attempt_id) + self.payload
+
+
+class msg_cmpclsig(_OpaqueChainLockMessage):
     """One-sibling ChainLock certificate."""
     msgtype = b"cmpclsig"
 
@@ -2393,17 +2414,17 @@ class msg_partclsig:
             self.witness_id, self.attempt_id, len(self.signatures))
 
 
-class msg_cldesc(msg_clsig):
+class msg_cldesc(_OpaqueChainLockMessage):
     """Public reconstruction data for one authenticated roster member."""
     msgtype = b"cldesc"
 
 
-class msg_getcldesc(msg_clsig):
+class msg_getcldesc(_OpaqueChainLockMessage):
     """One roster ID and a bitmap of requested descriptors."""
     msgtype = b"getcldesc"
 
 
-class msg_clcache(msg_clsig):
+class msg_clcache(_OpaqueChainLockMessage):
     """Per-roster descriptor availability for a peer."""
     msgtype = b"clcache"
 

@@ -912,12 +912,12 @@ class PQChainLocksTest(SyscoinTestFramework):
             self.connect_peer(short_marker), short_marker, 0x101)
         self.request_chainlock(short_peer, requested_certificate)
         with node.assert_debug_log(["bad-pq-clsig-size"]):
-            short_peer.send_message(msg_clsig(b"\x00"))
+            short_peer.send_message(msg_clsig.for_request(short_peer.last_message["getcldata"], b"\x00"))
             short_peer.wait_for_disconnect(timeout=10)
 
         unsolicited_peer = self.connect_peer("pq-clsig-unsolicited")
         with node.assert_debug_log(["unsolicited-pq-clsig"]):
-            unsolicited_peer.send_message(msg_clsig(requested_certificate))
+            unsolicited_peer.send_message(msg_clsig(requested_certificate, witness_id=1, attempt_id=1))
             unsolicited_peer.wait_for_disconnect(timeout=30)
 
         wrong_statement = serialize_statement(
@@ -934,14 +934,14 @@ class PQChainLocksTest(SyscoinTestFramework):
             self.connect_peer(wrong_marker), wrong_marker, 0x102)
         self.request_chainlock(wrong_peer, requested_certificate)
         with node.assert_debug_log(["wrong-pq-clsig-response"]):
-            wrong_peer.send_message(msg_clsig(wrong_response))
+            wrong_peer.send_message(msg_clsig.for_request(wrong_peer.last_message["getcldata"], wrong_response))
             wrong_peer.wait_for_disconnect(timeout=30)
 
         requested_marker = "pq-clsig-requested"
         requested_peer = self.authenticate_peer(
             self.connect_peer(requested_marker), requested_marker, 0x103)
         self.request_chainlock(requested_peer, requested_certificate)
-        requested_peer.send_and_ping(msg_clsig(requested_certificate))
+        requested_peer.send_and_ping(msg_clsig.for_request(requested_peer.last_message["getcldata"], requested_certificate))
         assert requested_peer.is_connected
         self.assert_no_chainlock_rpcs(node)
 
@@ -953,7 +953,7 @@ class PQChainLocksTest(SyscoinTestFramework):
         self.request_chainlock(alternate_peer, requested_certificate)
         alternate = serialize_final_chainlock(requested_statement, signature_byte=1)
         with node.assert_debug_log(["wrong-chainlock-response-witness"]):
-            alternate_peer.send_message(msg_clsig(alternate))
+            alternate_peer.send_message(msg_clsig.for_request(alternate_peer.last_message["getcldata"], alternate))
             alternate_peer.wait_for_disconnect(timeout=30)
 
         wrong_format = "pq-clsig-full-request-compact-response"
@@ -1952,7 +1952,7 @@ class PQChainLocksTest(SyscoinTestFramework):
                 node.setmocktime(int(time.time()) + 65)
                 first.sync_with_ping()
             second, request = request_from("pq-partial-winner", 0xc602)
-            first.send_and_ping(msg_clsig(bundle["certificate"]))
+            first.send_and_ping(msg_clsig.for_request(retry, bundle["certificate"]))
             assert first.is_connected
             self.assert_no_chainlock_rpcs(node)
         finally:
@@ -2363,7 +2363,7 @@ class PQChainLocksTest(SyscoinTestFramework):
             # Accepting a winner can immediately invalidate the sender's
             # authenticated PQ identity, so acceptance cannot depend on a
             # subsequent pong from that connection.
-            peer.send_message(msg_clsig(artifact["certificate"]))
+            peer.send_message(msg_clsig.for_request(peer.last_message["getcldata"], artifact["certificate"]))
         expected_logical = "%064x" % artifact["logical_hash"]
         expected_witness = "%064x" % artifact["witness_hash"]
         self.wait_until(
@@ -2505,7 +2505,7 @@ class PQChainLocksTest(SyscoinTestFramework):
         with node.assert_debug_log(
                 [seal_acceptance],
                 unexpected_msgs=["accepted PQ ChainLock"], timeout=1200):
-            provider.send_and_ping(msg_clsig(seal["certificate"]), timeout=1200)
+            provider.send_and_ping(msg_clsig.for_request(provider.last_message["getcldata"], seal["certificate"]), timeout=1200)
         assert_equal(node.getbestblockhash(), parent_hash)
         assert_equal(node.getbestchainlock(), anchor)
 
@@ -2914,7 +2914,7 @@ class PQChainLocksTest(SyscoinTestFramework):
         send_chainlock_descriptors(wrong_format, descriptors[-1:])
         prior_request = self.request_chainlock(wrong_format, certificate, encoding=msg_getcldata.COMPACT)
         with node.assert_debug_log(["wrong-chainlock-response-format"]):
-            wrong_format.send_message(msg_clsig(certificate))
+            wrong_format.send_message(msg_clsig.for_request(prior_request, certificate))
             wrong_format.wait_for_disconnect(timeout=30)
 
         # Agree on the logical statement and all 801 signers, but advertise a

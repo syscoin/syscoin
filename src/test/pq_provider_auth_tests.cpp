@@ -119,6 +119,7 @@ public:
         auto member = std::make_shared<CDeterministicMN>(0);
         member->proTxHash = pro_tx_hash;
         member->collateralOutpoint = COutPoint{NonNullHash(5), 0};
+        member->nOperatorReward = 100;
         auto state = std::make_shared<CDeterministicMNState>();
         state->nVersion = CProRegTx::PQ_VERSION;
         state->nRegisteredHeight = ACTIVATION_HEIGHT - 100;
@@ -1262,6 +1263,10 @@ BOOST_AUTO_TEST_CASE(pq_owner_migration_and_rotation_require_current_authority)
     changed.scriptPayout = p2mr::AuthorityScript(genesis, p2mr::KeyCommitment(genesis, successor_public, p2mr::Role::OWNER), p2mr::Role::OWNER);
     check(changed, false, "bad-protx-payee-reuse");
     changed = payload;
+    changed.scriptPayout = p2mr::AuthorityScript(genesis,
+        p2mr::KeyCommitment(genesis, owner_public, p2mr::Role::PAYMENT), p2mr::Role::PAYMENT);
+    check(changed, false, "bad-protx-payee-reuse");
+    changed = payload;
     changed.pqVotingCommitment = llmq::pq::VotingAuthorityCommitment(genesis, owner_public);
     check(changed, false, "bad-protx-pq-voting-reuse");
 
@@ -1392,6 +1397,80 @@ BOOST_AUTO_TEST_CASE(global_and_registrar_cannot_consume_the_same_owner_in_one_b
     BOOST_CHECK_EQUAL(reused_voter.GetRejectReason(), "bad-protx-pq-voting-reuse");
 }
 
+BOOST_AUTO_TEST_CASE(same_block_operator_registration_cannot_set_its_payment_payout)
+{
+    LOCK(cs_main);
+    using namespace llmq::pq;
+    // Exercise the preparation block, when role updates are active and the
+    // existing payee list still applies.
+    const_cast<Consensus::Params&>(Params().GetConsensus()).nPQActivationHeight = parent_index.nHeight + 2;
+    SetFixtureOwnerEnrolled(true);
+    LoadEmptyParentRegistry();
+    const auto parent{deterministicMNManager->GetListForBlock(&parent_index)};
+    const auto member{parent.GetMN(pro_tx_hash)};
+    BOOST_REQUIRE(member);
+
+    CMutableTransaction global{RegistryTransactions().front()};
+    GlobalKeyTxPayload install;
+    BOOST_REQUIRE(GetTxPayload(CTransaction{global}, install));
+    install.owner_type = GlobalKeyOwner::P2MR;
+    install.owner_key_version = 1;
+    install.owner_leaf_version = p2mr::SLH_LEAF_VERSION;
+    install.owner_opening.fill(0x31);
+    install.next_owner_commitment.fill(0x52);
+    install.next_owner_nonce = uint256{52};
+    install.owner_authorization = {};
+    install.pq_owner_authorization.front() = 1;
+    SetTxPayload(global, install);
+    CMutableTransaction service{ServiceMutation()};
+    CProUpServTx update;
+    BOOST_REQUIRE(GetTxPayload(CTransaction{service}, update));
+    const auto& genesis{Params().GetConsensus().hashGenesisBlock};
+    update.scriptOperatorPayout = p2mr::AuthorityScript(genesis,
+        p2mr::KeyCommitment(genesis, install.candidate.public_key, p2mr::Role::PAYMENT), p2mr::Role::PAYMENT);
+    SetTxPayload(service, update);
+
+    CCoinsView base;
+    CCoinsViewCache view{&base};
+    view.AddCoin(member->collateralOutpoint,
+        Coin{CTxOut{nMNCollateralRequired, CScript{} << OP_TRUE}, 1, false}, false);
+    const llmq::CFinalCommitmentTxPayload no_legacy;
+    for (const bool global_first : {false, true}) {
+        CBlock block;
+        block.vtx = {MakeTransactionRef(CMutableTransaction{}),
+                     global_first ? MakeTransactionRef(global) : MakeTransactionRef(service),
+                     global_first ? MakeTransactionRef(service) : MakeTransactionRef(global)};
+        CDeterministicMNList next, old;
+        BlockValidationState result;
+        BOOST_CHECK(!deterministicMNManager->BuildNewListFromBlock(
+            block, &parent_index, result, view, next, old, no_legacy));
+        BOOST_CHECK_EQUAL(result.GetRejectReason(), "bad-protx-payee-reuse");
+    }
+
+    CMutableTransaction registrar{RegistrarMutation(false)};
+    CProUpRegTx rotation;
+    BOOST_REQUIRE(GetTxPayload(CTransaction{registrar}, rotation));
+    rotation.ownerKeyVersion = 1;
+    rotation.pqOwnerLeafVersion = p2mr::SLH_LEAF_VERSION;
+    rotation.pqOwnerOpening = install.owner_opening;
+    rotation.pqOwnerCommitment.fill(0x53);
+    SetTxPayload(registrar, rotation);
+    update.scriptOperatorPayout = p2mr::AuthorityScript(genesis,
+        p2mr::KeyCommitment(genesis, rotation.pqOwnerOpening, p2mr::Role::PAYMENT), p2mr::Role::PAYMENT);
+    SetTxPayload(service, update);
+    for (const bool registrar_first : {false, true}) {
+        CBlock block;
+        block.vtx = {MakeTransactionRef(CMutableTransaction{}),
+                     registrar_first ? MakeTransactionRef(registrar) : MakeTransactionRef(service),
+                     registrar_first ? MakeTransactionRef(service) : MakeTransactionRef(registrar)};
+        CDeterministicMNList next, old;
+        BlockValidationState result;
+        BOOST_CHECK(!deterministicMNManager->BuildNewListFromBlock(
+            block, &parent_index, result, view, next, old, no_legacy));
+        BOOST_CHECK_EQUAL(result.GetRejectReason(), "bad-protx-payee-reuse");
+    }
+}
+
 BOOST_AUTO_TEST_CASE(unenrolled_sentry_operator_duties_end_at_activation)
 {
     LOCK(cs_main);
@@ -1470,6 +1549,26 @@ BOOST_AUTO_TEST_CASE(global_update_rejects_publishing_the_collateral_key)
     check(payload, independent, true);
     check(payload, payload.owner_opening, false);
     check(payload, payload.candidate.public_key, false);
+    const auto reused_payment_script{p2mr::AuthorityScript(genesis,
+        p2mr::KeyCommitment(genesis, payload.candidate.public_key, p2mr::Role::PAYMENT), p2mr::Role::PAYMENT)};
+    auto reused_payee{std::make_shared<CDeterministicMNState>(*enrolled)};
+    reused_payee->scriptPayout = reused_payment_script;
+    parent.UpdateMN(pro_tx_hash, reused_payee);
+    deterministicMNManager->m_evoDb->WriteCache(parent_hash, parent);
+    check(payload, independent, false, "bad-protx-payee-reuse");
+    reused_payee = std::make_shared<CDeterministicMNState>(*enrolled);
+    reused_payee->scriptOperatorPayout = reused_payment_script;
+    parent.UpdateMN(pro_tx_hash, reused_payee);
+    deterministicMNManager->m_evoDb->WriteCache(parent_hash, parent);
+    check(payload, independent, false, "bad-protx-payee-reuse");
+    reused_payee = std::make_shared<CDeterministicMNState>(*enrolled);
+    reused_payee->scriptPayout = p2mr::AuthorityScript(genesis,
+        p2mr::KeyCommitment(genesis, payload.owner_opening, p2mr::Role::PAYMENT), p2mr::Role::PAYMENT);
+    parent.UpdateMN(pro_tx_hash, reused_payee);
+    deterministicMNManager->m_evoDb->WriteCache(parent_hash, parent);
+    check(payload, independent, false, "bad-protx-payee-reuse");
+    parent.UpdateMN(pro_tx_hash, enrolled);
+    deterministicMNManager->m_evoDb->WriteCache(parent_hash, parent);
     auto displaced{payload};
     const auto cold_root{p2mr::CollateralRoot(genesis, p2mr::KeyCommitment(genesis, independent))};
     std::copy(cold_root.begin(), cold_root.end(), displaced.next_owner_commitment.begin());

@@ -208,8 +208,20 @@ const char* GlobalAuthorityError(const uint256& genesis, const GlobalKeyTxPayloa
     if (p2mr::MatchesRoot(member.scriptPayout, owner) || p2mr::MatchesRoot(member.scriptOperatorPayout, owner)) {
         return "bad-protx-payee-reuse";
     }
+    if (rotates_owner) {
+        const auto opened_payment{p2mr::AuthorityScript(genesis,
+            p2mr::KeyCommitment(genesis, payload.owner_opening, p2mr::Role::PAYMENT), p2mr::Role::PAYMENT)};
+        if (member.scriptPayout == opened_payment || member.scriptOperatorPayout == opened_payment) {
+            return "bad-protx-payee-reuse";
+        }
+    }
     if (OperatorOpensAuthority(genesis, payload.candidate.public_key, owner, voter)) {
         return "bad-protx-pq-operator-reuse";
+    }
+    const auto payment_script{p2mr::AuthorityScript(genesis,
+        p2mr::KeyCommitment(genesis, payload.candidate.public_key, p2mr::Role::PAYMENT), p2mr::Role::PAYMENT)};
+    if (member.scriptPayout == payment_script || member.scriptOperatorPayout == payment_script) {
+        return "bad-protx-payee-reuse";
     }
     return nullptr;
 }

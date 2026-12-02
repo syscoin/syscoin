@@ -549,6 +549,12 @@ bool CheckProUpServTx(const CTransaction& tx, const CBlockIndex* pindexPrev, TxV
                                           state, fJustCheck)) {
                     return false;
                 }
+                const auto& genesis{Params().GetConsensus().hashGenesisBlock};
+                if (ptx.scriptOperatorPayout == p2mr::AuthorityScript(genesis,
+                        p2mr::KeyCommitment(genesis, operator_state->global_key.public_key, p2mr::Role::PAYMENT),
+                        p2mr::Role::PAYMENT)) {
+                    return FormatSyscoinErrorMessage(state, "bad-protx-payee-reuse", fJustCheck);
+                }
                 if (ptx.globalKeyVersion != operator_state->global_key.key_version) {
                     return FormatSyscoinErrorMessage(
                         state, "bad-protx-pq-key", fJustCheck);
@@ -771,6 +777,11 @@ bool CheckProUpRegTx(const CTransaction& tx, const CBlockIndex* pindexPrev, TxVa
                 if (opened_voter == ptx.pqVotingCommitment) {
                     return FormatSyscoinErrorMessage(state, "bad-protx-pq-voting-reuse", fJustCheck);
                 }
+                const auto opened_payment{p2mr::AuthorityScript(genesis,
+                    p2mr::KeyCommitment(genesis, ptx.pqOwnerOpening, p2mr::Role::PAYMENT), p2mr::Role::PAYMENT)};
+                if (ptx.scriptPayout == opened_payment || dmn->pdmnState->scriptOperatorPayout == opened_payment) {
+                    return FormatSyscoinErrorMessage(state, "bad-protx-payee-reuse", fJustCheck);
+                }
                 if (!enrolls_owner || ptx.pqOwnerCommitment == owner.commitment) {
                     return FormatSyscoinErrorMessage(state, "bad-protx-pq-owner-key", fJustCheck);
                 }
@@ -791,6 +802,11 @@ bool CheckProUpRegTx(const CTransaction& tx, const CBlockIndex* pindexPrev, TxVa
                 if (op && (llmq::pq::OperatorOpensAuthority(genesis, op->global_key.public_key, ptx.pqOwnerCommitment, ptx.pqVotingCommitment) ||
                            (ptx.IsCollateralRollover() && p2mr::KeyCommitment(genesis, op->global_key.public_key) == ptx.collateralKeyCommitment))) {
                     return FormatSyscoinErrorMessage(state, "bad-protx-pq-operator-reuse", fJustCheck);
+                }
+                if (op && ptx.scriptPayout == p2mr::AuthorityScript(genesis,
+                        p2mr::KeyCommitment(genesis, op->global_key.public_key, p2mr::Role::PAYMENT),
+                        p2mr::Role::PAYMENT)) {
+                    return FormatSyscoinErrorMessage(state, "bad-protx-payee-reuse", fJustCheck);
                 }
             }
             const auto digest = GetProUpRegOwnerAuthorizationHash(genesis, ptx);

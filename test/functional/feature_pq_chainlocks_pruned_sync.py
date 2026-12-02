@@ -368,7 +368,7 @@ class PQPrunedSyncTest(PQChainLocksTest):
             self.wait_until(selected, timeout=180)
             self.assert_unchanged_finality(node, durable)
             self.request_chainlock(peer, artifact["certificate"])
-            peer.send_message(msg_clsig(artifact["certificate"]))
+            peer.send_message(msg_clsig.for_request(peer.last_message["getcldata"], artifact["certificate"]))
             outcome = None
 
             def imported_or_rejected():
@@ -774,7 +774,7 @@ class PQPrunedSyncTest(PQChainLocksTest):
             offset = node.debug_log_size(encoding="utf8")
             peer = self.certificate_provider(node, "%s-%d" % (marker, attempt), identity + attempt)
             self.request_chainlock(peer, artifact["certificate"])
-            peer.send_message(msg_clsig(artifact["certificate"]))
+            peer.send_message(msg_clsig.for_request(peer.last_message["getcldata"], artifact["certificate"]))
 
             def accepted_or_busy():
                 if self.best_id(node) == expected:
@@ -887,7 +887,7 @@ class PQPrunedSyncTest(PQChainLocksTest):
         provider = self.certificate_provider(fresh, "first-recovery-invalid", 0xc901)
         self.request_chainlock(provider, bytes(bad))
         with fresh.assert_debug_log(["pq-clsig-invalid-signatures"], timeout=120):
-            provider.send_message(msg_clsig(bytes(bad)))
+            provider.send_message(msg_clsig.for_request(provider.last_message["getcldata"], bytes(bad)))
         assert_equal(self.best_id(fresh), None)
         self.fixture_command([*journal_args, shares_path, report_path])
         assert_equal(json.loads(report_path.read_text(encoding="utf8"))["signed_slots"],

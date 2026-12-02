@@ -400,6 +400,8 @@ public:
         uint64_t attempt_id, std::chrono::microseconds now);
     [[nodiscard]] bool HasCancelled(
         NodeId peer, std::chrono::microseconds now) const;
+    /** A full reply can outlive the bounded cancellation table. */
+    [[nodiscard]] bool WasIssuedAttempt(NodeId peer, uint64_t attempt_id) const;
     void ClearRequired(const uint256& logical_id);
     void ReceivedResponse(NodeId peer, const uint256& logical_id);
     [[nodiscard]] bool ReceivedFailure(
@@ -434,6 +436,7 @@ private:
     std::map<NodeId, std::vector<Announcement>> m_announcements;
     std::vector<InFlight> m_in_flight;
     std::map<NodeId, std::vector<Cancelled>> m_cancelled;
+    std::map<NodeId, uint64_t> m_last_issued_attempt;
     std::map<SourceIdentity, std::chrono::microseconds> m_cooldowns;
     std::set<uint256> m_attempted;
     std::optional<uint256> m_required_logical_id;

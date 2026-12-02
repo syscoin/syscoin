@@ -1837,8 +1837,7 @@ BOOST_AUTO_TEST_CASE(pq_chainlock_positive_reply_then_duplicate_or_miss)
     llmq::pq::ChainLockAnnouncement offer;
     offer.logical_id = uint256{41};
     offer.witness_id = uint256{42};
-    for (const auto& [reissue, second_is_miss] : {std::pair{110us, false}, std::pair{110us, true},
-                                                  std::pair{210us, false}, std::pair{210us, true}}) {
+    for (const auto reissue : {110us, 210us}) {
         ChainLockRequestTracker tracker;
         BOOST_REQUIRE(tracker.Announce(peer, offer.logical_id, priority, false, {}, 1, &offer));
         BOOST_REQUIRE(tracker.Request(peer, 100us, 200us));
@@ -1853,15 +1852,14 @@ BOOST_AUTO_TEST_CASE(pq_chainlock_positive_reply_then_duplicate_or_miss)
         const auto second{tracker.PrepareDataRequest(peer, offer.logical_id, {})};
         BOOST_REQUIRE(second);
 
-        // Both replies arrive past the first deadline, within the second.
+        // The reply prefix identifies the current attempt independently of
+        // the older identical witness and its eventual late miss.
         BOOST_REQUIRE(tracker.HasCancelled(peer, 220us));
         tracker.ReceivedResponse(peer, offer.logical_id);
-        BOOST_CHECK(!tracker.ReceivedUnavailable(peer, *first, 221us));
-        if (second_is_miss) {
-            BOOST_CHECK(tracker.ReceivedUnavailable(peer, *second, 221us));
-        } else {
-            BOOST_CHECK(tracker.TakeCancelled(peer, offer.logical_id, 221us, false, &offer.witness_id));
-        }
+        BOOST_CHECK(tracker.ReceivedUnavailable(peer, *first, 221us));
+        BOOST_CHECK(!tracker.ReceivedUnavailable(peer, *second, 221us));
+        BOOST_CHECK(!tracker.TakeCancelled(peer, offer.logical_id, 221us, false,
+                                           &offer.witness_id, second->attempt_id));
         BOOST_CHECK(!tracker.HasCancelled(peer, 222us));
     }
 }
@@ -1895,6 +1893,32 @@ BOOST_AUTO_TEST_CASE(pq_chainlock_reissue_preserves_matching_expired_attempt_at_
     BOOST_REQUIRE(tracker.GetRequest(peer));
     BOOST_CHECK_EQUAL(tracker.GetRequest(peer)->attempt_id, live->attempt_id);
     BOOST_CHECK(tracker.ReceivedUnavailable(peer, *live, 262us));
+}
+
+BOOST_AUTO_TEST_CASE(pq_chainlock_late_full_after_cancellation_eviction)
+{
+    ChainLockRequestTracker tracker;
+    const NodeId peer{1290};
+    const auto priority{ChainLockRequestTracker::SourcePriority::OUTBOUND};
+    std::vector<ChainLockDataRequest> sent;
+    llmq::pq::ChainLockAnnouncement offer;
+    for (uint8_t i{1}; i <= ChainLockRequestTracker::MAX_CANCELLED_PER_PEER + 1; ++i) {
+        offer.logical_id = uint256{i};
+        offer.witness_id = uint256{static_cast<uint8_t>(i + 10)};
+        BOOST_REQUIRE(tracker.Announce(peer, offer.logical_id, priority, true, {}, 1, &offer));
+        BOOST_REQUIRE(tracker.Request(peer, 100us + i * 30us, 120us + i * 30us));
+        const auto request{tracker.PrepareDataRequest(peer, offer.logical_id, {})};
+        BOOST_REQUIRE(request && request->encoding == ChainLockDataRequest::FULL);
+        sent.push_back(*request);
+        tracker.Forget(offer.logical_id);
+    }
+    BOOST_CHECK(!tracker.TakeCancelled(peer, sent.front().logical_id, 300us, false,
+                                       &sent.front().witness_id, sent.front().attempt_id));
+    BOOST_CHECK(tracker.WasIssuedAttempt(peer, sent.front().attempt_id));
+    BOOST_CHECK(tracker.WasIssuedAttempt(peer, sent.back().attempt_id));
+    BOOST_CHECK(!tracker.WasIssuedAttempt(peer, sent.back().attempt_id + 1));
+    tracker.DisconnectedPeer(peer, 300us);
+    BOOST_CHECK(!tracker.WasIssuedAttempt(peer, sent.front().attempt_id));
 }
 
 BOOST_AUTO_TEST_CASE(pq_chainlock_multiple_replacements_preserve_late_responses)

@@ -95,9 +95,15 @@ bool CheckGovernanceAuthorizationContextImpl(
         return false;
     }
     if (purpose == GovernanceAuthPurpose::PROPOSAL_FUNDING_VOTE) {
+        const auto& genesis{Params().GetConsensus().hashGenesisBlock};
         if (!GovernanceAuthorizationMatchesCurrentVotingKey(
-                Params().GetConsensus().hashGenesisBlock, authorization, dmn->pdmnState->pqVotingKey)) {
+                genesis, authorization, dmn->pdmnState->pqVotingKey)) {
             error = "governance voting key is unset, revoked, rotated, or replaced";
+            return false;
+        }
+        if (OwnerAuthorityCommitment(genesis, authorization.voting_public_key,
+                                     authorization.voting_leaf_version) == dmn->pdmnState->pqOwnerKey.commitment) {
+            error = "governance voting key exposes the owner key";
             return false;
         }
         error.clear();
