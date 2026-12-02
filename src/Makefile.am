@@ -593,7 +593,6 @@ libsyscoin_node_a_SOURCES = \
   bip324.cpp \
   blockencodings.cpp \
   blockfilter.cpp \
-  chain.cpp \
   consensus/tx_verify.cpp \
   dbwrapper.cpp \
   deploymentstatus.cpp \
@@ -931,6 +930,7 @@ libsyscoin_common_a_SOURCES = \
   auxpow.cpp \
   base58.cpp \
   bech32.cpp \
+  chain.cpp \
   chainparams.cpp \
   coins.cpp \
   common/args.cpp \
