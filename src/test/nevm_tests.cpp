@@ -1338,35 +1338,20 @@ uint256 NEVMCacheTestKey(unsigned char value)
     return key;
 }
 
-struct SourceTestBlock : CBlockIndex {
-    const uint256 hash;
-    explicit SourceTestBlock(uint8_t id, CBlockIndex* parent = nullptr) : hash{NEVMCacheTestKey(id)}
-    {
-        phashBlock = &hash;
-        pprev = parent;
-        nHeight = parent ? parent->nHeight + 1 : 0;
-    }
-
-    void Connect(CNEVMTxRootsDB& db, const uint256& nevm_hash, const NEVMTxRoot& roots) const
-    {
-        db.StageConnect(hash, pprev->GetBlockHash(), nHeight, nevm_hash, roots);
-    }
-};
-
-struct SourceMintSetup : BasicTestingSetup {
+struct PaymentMintSetup : TestingSetup {
     std::unique_ptr<CNEVMTxRootsDB> previous_roots{std::move(pnevmtxrootsdb)};
     std::unique_ptr<CNEVMMintedTxDB> previous_mints{std::move(pnevmtxmintdb)};
     Consensus::Params& params{const_cast<Consensus::Params&>(Params().GetConsensus())};
     const int previous_activation{params.nPQActivationHeight};
-    SourceMintSetup() : BasicTestingSetup(ChainType::REGTEST)
+    PaymentMintSetup() : TestingSetup(ChainType::REGTEST)
     {
         params.nPQActivationHeight = 2051;
         pnevmtxrootsdb = std::make_unique<CNEVMTxRootsDB>(
-            DBParams{.path = "source_mint_roots", .cache_bytes = 1 << 20, .memory_only = true});
+            DBParams{.path = "payment_mint_roots", .cache_bytes = 1 << 20, .memory_only = true});
         pnevmtxmintdb = std::make_unique<CNEVMMintedTxDB>(
-            DBParams{.path = "source_mint_txs", .cache_bytes = 1 << 20, .memory_only = true});
+            DBParams{.path = "payment_mint_txs", .cache_bytes = 1 << 20, .memory_only = true});
     }
-    ~SourceMintSetup()
+    ~PaymentMintSetup()
     {
         params.nPQActivationHeight = previous_activation;
         pnevmtxrootsdb = std::move(previous_roots);
@@ -1888,7 +1873,7 @@ BOOST_AUTO_TEST_CASE(root_undo_preserves_absence_zero_tuples_and_canonical_alias
     CNEVMTxRootsDB db({.path = path, .cache_bytes = 1 << 20, .wipe_data = true});
     NEVMRootUndo undo;
     BOOST_CHECK(!db.ReadRootUndo(first, undo));
-    db.StageConnect(first, parent, 1, hash, zero);
+    db.StageConnect(first, parent, hash, zero);
     BOOST_REQUIRE(db.ReadRootUndo(first, undo));
     BOOST_CHECK(undo.parent == parent);
     BOOST_CHECK(undo.block_hash.IsNull());
@@ -1896,14 +1881,14 @@ BOOST_AUTO_TEST_CASE(root_undo_preserves_absence_zero_tuples_and_canonical_alias
     BOOST_CHECK(undo.roots.nTxRoot.IsNull());
     BOOST_REQUIRE(db.FlushCacheToDisk());
 
-    db.StageConnect(second, first, 2, hash, changed);
+    db.StageConnect(second, first, hash, changed);
     BOOST_REQUIRE(db.ReadRootUndo(second, undo));
     BOOST_REQUIRE(undo.previous);
     BOOST_CHECK(undo.previous->nTxRoot.IsNull());
     BOOST_CHECK(undo.previous->nReceiptRoot.IsNull());
     BOOST_CHECK(undo.roots.nTxRoot == changed.nTxRoot);
     // An alias with identical roots still has a present predecessor.
-    db.StageConnect(third, second, 3, hash, changed);
+    db.StageConnect(third, second, hash, changed);
     BOOST_REQUIRE(db.ReadRootUndo(third, undo));
     BOOST_REQUIRE(undo.previous);
     BOOST_CHECK(undo.previous->nTxRoot == changed.nTxRoot);
@@ -1920,125 +1905,60 @@ BOOST_AUTO_TEST_CASE(root_undo_exact_retries_never_capture_the_child_as_parent)
         new_roots{NEVMCacheTestKey(21), NEVMCacheTestKey(22)};
     {
         CNEVMTxRootsDB db({.path = path, .cache_bytes = 1 << 20, .wipe_data = true});
-        db.StageConnect(first, parent, 1, hash, old_roots);
-        db.StageConnect(first, parent, 1, hash, old_roots);
+        db.StageConnect(first, parent, hash, old_roots);
+        db.StageConnect(first, parent, hash, old_roots);
         NEVMRootUndo undo;
         BOOST_REQUIRE(db.ReadRootUndo(first, undo));
         BOOST_CHECK(!undo.previous);
-        db.StageConnect(second, first, 2, hash, new_roots);
-        db.StageConnect(second, first, 2, hash, new_roots);
+        db.StageConnect(second, first, hash, new_roots);
+        db.StageConnect(second, first, hash, new_roots);
         BOOST_REQUIRE(db.FlushCacheToDisk());
     }
     {
         CNEVMTxRootsDB db({.path = path, .cache_bytes = 1 << 20});
-        db.StageConnect(second, first, 2, hash, new_roots);
+        db.StageConnect(second, first, hash, new_roots);
         NEVMRootUndo undo;
         BOOST_REQUIRE(db.ReadRootUndo(second, undo));
         BOOST_REQUIRE(undo.previous);
         BOOST_CHECK(undo.previous->nTxRoot == old_roots.nTxRoot);
         BOOST_CHECK(undo.previous->nReceiptRoot == old_roots.nReceiptRoot);
-        BOOST_CHECK_THROW(db.StageConnect(second, parent, 2, hash, new_roots), dbwrapper_error);
-        BOOST_CHECK_THROW(db.StageConnect(second, first, 2, NEVMCacheTestKey(5), new_roots), dbwrapper_error);
-        BOOST_CHECK_THROW(db.StageConnect(second, first, 2, hash, old_roots), dbwrapper_error);
+        BOOST_CHECK_THROW(db.StageConnect(second, parent, hash, new_roots), dbwrapper_error);
+        BOOST_CHECK_THROW(db.StageConnect(second, first, NEVMCacheTestKey(5), new_roots), dbwrapper_error);
+        BOOST_CHECK_THROW(db.StageConnect(second, first, hash, old_roots), dbwrapper_error);
 
         // A real reconnect observes the recorded parent tuple again.
         db.FlushDataToCache({{hash, old_roots}});
-        db.StageConnect(second, first, 2, hash, new_roots);
+        db.StageConnect(second, first, hash, new_roots);
         BOOST_REQUIRE(db.ReadRootUndo(second, undo));
         BOOST_REQUIRE(undo.previous);
         BOOST_CHECK(undo.previous->nTxRoot == old_roots.nTxRoot);
         db.FlushDataToCache({{hash, NEVMTxRoot{NEVMCacheTestKey(31), NEVMCacheTestKey(32)}}});
-        BOOST_CHECK_THROW(db.StageConnect(second, first, 2, hash, new_roots), dbwrapper_error);
+        BOOST_CHECK_THROW(db.StageConnect(second, first, hash, new_roots), dbwrapper_error);
         BOOST_CHECK(NEVMCacheValueMatches(db, hash, 31));
     }
 }
 
-BOOST_AUTO_TEST_CASE(source_era_follows_exact_roots_across_reannouncements_undo_and_forks)
-{
-    SourceTestBlock base{1}, first{2, &base}, changed{3, &first}, repeated{4, &changed};
-    SourceTestBlock sibling{5, &base}, replacement{6, &sibling}, unpublished{7, &replacement};
-    const uint256 hash{NEVMCacheTestKey('H')};
-    const NEVMTxRoot a{NEVMCacheTestKey(10), NEVMCacheTestKey(11)};
-    const NEVMTxRoot b{a.nTxRoot, NEVMCacheTestKey(12)};
-    const DBParams params{.path = m_args.GetDataDirBase() / "source_epoch", .cache_bytes = 1 << 20};
-    constexpr int activation{2};
-    const NEVMRootDisconnect record{repeated.hash, hash, a.nTxRoot, a.nReceiptRoot};
-    {
-        FailingNEVMCacheDB<CNEVMTxRootsDB> db(params);
-        first.Connect(db, hash, a);
-        BOOST_REQUIRE(db.FlushCacheToDisk());
-        changed.Connect(db, hash, b);
-        repeated.Connect(db, hash, a);
-        repeated.Connect(db, hash, a); // Exact retry keeps the immutable predecessor.
-        db.FailNextWrite(false);
-        BOOST_CHECK(!db.RecordPublishedTip(repeated.hash));
-        BOOST_CHECK(db.ReadSourceEra(first, hash, a, activation) == NEVMSourceEra::PRE_PQ);
-        BOOST_CHECK(db.ReadSourceEra(changed, hash, b, activation) == NEVMSourceEra::PQ);
-        BOOST_CHECK(!db.ReadSourceEra(changed, hash, a, activation));
-        BOOST_CHECK(db.ReadSourceEra(repeated, hash, a, activation) == NEVMSourceEra::PRE_PQ);
-        BOOST_REQUIRE(db.RecordPublishedTip(repeated.hash));
-        BOOST_REQUIRE(db.FlushCacheToDisk());
-        BOOST_REQUIRE(db.BeginDisconnect(record));
-    }
-    {
-        FailingNEVMCacheDB<CNEVMTxRootsDB> db(params);
-        NEVMRootUndo undo;
-        BOOST_REQUIRE(db.ReadRootUndo(repeated.hash, undo));
-        BOOST_REQUIRE(undo.previous);
-        BOOST_CHECK(undo.previous->nReceiptRoot == b.nReceiptRoot);
-        db.StageRollforwardSource(repeated, hash, a);
-        BOOST_CHECK(!db.ReadSourceEra(repeated, hash, a, activation));
-        db.FailNextWrite(true);
-        BOOST_CHECK_THROW(db.CompleteRootRecovery(changed.hash, undo.previous), dbwrapper_error);
-        BOOST_REQUIRE(db.GetPendingDisconnect());
-        BOOST_REQUIRE(db.CompleteRootRecovery(changed.hash, undo.previous));
-        NEVMTxRoot visible;
-        BOOST_REQUIRE(db.ReadTxRoots(hash, visible));
-        BOOST_CHECK(db.ReadSourceEra(changed, hash, visible, activation) == NEVMSourceEra::PQ);
-        for (const auto* block : {&changed, &first}) {
-            BOOST_REQUIRE(db.ReadRootUndo(block->hash, undo));
-            BOOST_REQUIRE(db.BeginDisconnect({block->hash, hash, undo.roots.nTxRoot, undo.roots.nReceiptRoot}));
-            BOOST_REQUIRE(db.CompleteRootRecovery(block->pprev->GetBlockHash(), undo.previous));
-        }
-        BOOST_CHECK(!db.ReadTxRoots(hash, visible));
-        sibling.Connect(db, NEVMCacheTestKey(30), {});
-        replacement.Connect(db, hash, a);
-        BOOST_REQUIRE(db.FlushCacheToDisk());
-    }
-    CNEVMTxRootsDB db(params);
-    BOOST_CHECK(db.ReadSourceEra(replacement, hash, a, activation) == NEVMSourceEra::PQ);
-    BOOST_CHECK(db.ReadSourceEra(repeated, hash, a, activation) == NEVMSourceEra::PRE_PQ);
-    BOOST_CHECK(!db.ReadSourceEra(unpublished, hash, a, activation));
-    BOOST_CHECK(!db.ReadSourceEra(replacement, hash, {b.nReceiptRoot, a.nReceiptRoot}, activation));
-}
-
-BOOST_FIXTURE_TEST_CASE(postfork_mint_reports_the_deposit_era_on_both_sides_of_activation, SourceMintSetup)
+BOOST_FIXTURE_TEST_CASE(bridge_claim_height_selects_the_authenticated_payout_format, PaymentMintSetup)
 {
     const auto& consensus{Params().GetConsensus()};
     const int32_t activation{consensus.nPQActivationHeight};
     const uint32_t payout_height{static_cast<uint32_t>(activation + 1)};
-    SourceTestBlock base{1};
-    base.nHeight = activation - 2;
-    SourceTestBlock before{2, &base}, at{3, &before};
-    const auto check_mint = [&](const ValidNEVMMintFixture& fixture, NEVMSourceEra expected) {
+    const auto claim = [&](const ValidNEVMMintFixture& fixture, uint32_t height, std::string_view reason) {
         const CTransaction tx{fixture.tx};
-        CAssetsMap inputs, outputs{{1, 1}};
-        NEVMMintTxSet reservations;
-        TxValidationState state;
-        NEVMMintSource source{at};
-        BOOST_REQUIRE_MESSAGE(CheckSyscoinMint(tx, tx.GetHash(), state, payout_height, true, reservations,
-                                               inputs, outputs, &source), state.ToString());
-        BOOST_CHECK(source.era == expected);
         for (const bool just_check : {false, true}) {
-            CAssetsMap input_assets, output_assets{{1, 1}};
-            NEVMMintTxSet accepted;
-            TxValidationState input_state;
-            BOOST_REQUIRE_MESSAGE(CheckSyscoinInputs(consensus, tx, tx.GetHash(), input_state,
-                payout_height, just_check, accepted, input_assets, output_assets, &at), input_state.ToString());
-            BOOST_CHECK_EQUAL(accepted.size(), 1U);
+            CAssetsMap inputs, outputs{{1, 1}};
+            NEVMMintTxSet reserved;
+            TxValidationState state;
+            BOOST_CHECK_EQUAL(CheckSyscoinInputs(consensus, tx, tx.GetHash(), state, height,
+                              just_check, reserved, inputs, outputs), reason.empty());
+            BOOST_CHECK_EQUAL(state.GetRejectReason(), reason);
+            BOOST_CHECK_EQUAL(reserved.count(fixture.mint.nTxHash), reason.empty());
         }
     };
-    // Establish the payout parent before either proof is checked.
+    const auto anchor = [&](const ValidNEVMMintFixture& fixture, uint8_t carrier, uint8_t parent) {
+        pnevmtxrootsdb->StageConnect(NEVMCacheTestKey(carrier), NEVMCacheTestKey(parent),
+                                    fixture.mint.nBlockHash, {fixture.mint.nTxRoot, fixture.mint.nReceiptRoot});
+    };
     // The SDK regtest vector encodes both the Solidity bytes32 and the witness program in wire order.
     const uint256 commitment{ParseHex("62690d4c9a4e9576a8f14a0ed23c2905f838358c31bceb0a2c140cfcd1d1185a")};
     const auto root{p2mr::AuthorityRoot(consensus.hashGenesisBlock, commitment, p2mr::Role::PAYMENT)};
@@ -2047,10 +1967,36 @@ BOOST_FIXTURE_TEST_CASE(postfork_mint_reports_the_deposit_era_on_both_sides_of_a
     const NEVMMintReceiptLayout bundle{dev::bytes(20, 0x42), 0, {commitment}};
     auto post{MakeValidNEVMMintFixture(consensus, payout_height, destination, NEVMCacheTestKey(12), commitment, bundle)};
     const auto pre{MakeValidNEVMMintFixture(consensus, payout_height, WitnessV0KeyHash{uint160{}}, NEVMCacheTestKey(11))};
-    before.Connect(*pnevmtxrootsdb, pre.mint.nBlockHash, {pre.mint.nTxRoot, pre.mint.nReceiptRoot});
-    at.Connect(*pnevmtxrootsdb, post.mint.nBlockHash, {post.mint.nTxRoot, post.mint.nReceiptRoot});
-    check_mint(pre, NEVMSourceEra::PRE_PQ);
-    check_mint(post, NEVMSourceEra::PQ);
+    // The legacy deposit was anchored before activation. Its claim must settle by A-1.
+    anchor(pre, 2, 1);
+    claim(pre, activation - 1, "");
+    claim(pre, activation, "mint-payment-commitment-required");
+
+    anchor(post, 3, 2);
+    claim(post, activation - 1, "mint-missing-freeze-log");
+    claim(post, activation, "");
+    claim(post, payout_height, "");
+    {
+        LOCK(::cs_main);
+        auto& chainstate{m_node.chainman->ActiveChainstate()};
+        CBlockIndex private_parent, candidate;
+        const uint256 private_hash{NEVMCacheTestKey(90)};
+        private_parent.phashBlock = &private_hash;
+        private_parent.nHeight = activation - 1;
+        candidate.pprev = &private_parent;
+        candidate.nHeight = activation;
+        CBlock block;
+        block.hashPrevBlock = private_hash;
+        block.vtx.push_back(MakeTransactionRef(post.tx));
+        for (const bool just_check : {false, true}) {
+            CCoinsViewCache private_coins{&chainstate.CoinsTip()};
+            private_coins.SetBestBlock(private_hash);
+            BlockValidationState state;
+            BOOST_CHECK(!chainstate.ConnectBlock(block, state, &candidate, private_coins, just_check));
+            BOOST_CHECK(state.IsError());
+            BOOST_CHECK_EQUAL(state.GetRejectReason(), "PQ bridge mint requires the active parent root view");
+        }
+    }
     // Both payments reach the normal block and mempool entry points. Each one
     // reserves its own replay key even though the vault emitted identical data.
     const auto check_bundle = [&](bool just_check) {
@@ -2060,7 +2006,7 @@ BOOST_FIXTURE_TEST_CASE(postfork_mint_reports_the_deposit_era_on_both_sides_of_a
             TxValidationState state;
             CAssetsMap inputs, outputs{{1, 1}};
             BOOST_REQUIRE_MESSAGE(CheckSyscoinInputs(consensus, tx, tx.GetHash(), state, payout_height,
-                just_check, reserved, inputs, outputs, &at) == expected, state.ToString());
+                just_check, reserved, inputs, outputs) == expected, state.ToString());
             if (!expected) BOOST_CHECK_EQUAL(state.GetRejectReason(), "mint-duplicate-transfer");
         };
         submit(post.tx, true);
@@ -2077,75 +2023,16 @@ BOOST_FIXTURE_TEST_CASE(postfork_mint_reports_the_deposit_era_on_both_sides_of_a
     };
     check_bundle(false);
     check_bundle(true);
-    // At the first PQ payout height, its parent can only have anchored a legacy deposit.
-    const CTransaction legacy_at_fork{pre.tx};
-    for (const bool just_check : {false, true}) {
-        CAssetsMap inputs, outputs{{1, 1}};
-        NEVMMintTxSet accepted;
-        TxValidationState state;
-        BOOST_REQUIRE_MESSAGE(CheckSyscoinInputs(consensus, legacy_at_fork, legacy_at_fork.GetHash(), state,
-            activation, just_check, accepted, inputs, outputs, &before), state.ToString());
-    }
-    {
-        CAssetsMap inputs, outputs{{1, 1}};
-        const CTransaction payment{post.tx};
-        NEVMMintTxSet accepted;
-        TxValidationState state;
-        BOOST_CHECK(!CheckSyscoinInputs(consensus, payment, payment.GetHash(), state, activation - 1,
-                                       true, accepted, inputs, outputs, &before));
-        BOOST_CHECK_EQUAL(state.GetRejectReason(), "mint-missing-freeze-log");
-    }
-
     post.tx.vout[0].scriptPubKey = p2mr::AuthorityScript(consensus.hashGenesisBlock, commitment, p2mr::Role::OWNER);
-    const auto reject_mint = [&](const ValidNEVMMintFixture& fixture, const CBlockIndex& parent, std::string reason) {
-        for (const bool just_check : {false, true}) {
-            const CTransaction tx{fixture.tx};
-            CAssetsMap inputs, outputs{{1, 1}};
-            NEVMMintTxSet reservations;
-            TxValidationState state;
-            NEVMMintSource source{parent};
-            BOOST_REQUIRE(!CheckSyscoinMint(tx, tx.GetHash(), state, payout_height, just_check, reservations,
-                                            inputs, outputs, &source));
-            BOOST_CHECK_EQUAL(state.GetRejectReason(), reason);
-            BOOST_CHECK(reservations.empty());
-        }
-    };
-    reject_mint(post, at, "mint-mismatch-destination");
-    SourceTestBlock later{4, &at};
-    const auto legacy{MakeValidNEVMMintFixture(consensus, payout_height, destination, NEVMCacheTestKey(13))};
-    later.Connect(*pnevmtxrootsdb, legacy.mint.nBlockHash, {legacy.mint.nTxRoot, legacy.mint.nReceiptRoot});
-    reject_mint(legacy, later, "mint-source-deposit-format");
-    SourceTestBlock next{5, &later};
-    const auto empty{MakeValidNEVMMintFixture(consensus, payout_height, destination, NEVMCacheTestKey(14), uint256{})};
-    next.Connect(*pnevmtxrootsdb, empty.mint.nBlockHash, {empty.mint.nTxRoot, empty.mint.nReceiptRoot});
-    reject_mint(empty, next, "mint-log-invalid-payment-commitment");
-}
+    claim(post, payout_height, "mint-mismatch-destination");
 
-BOOST_AUTO_TEST_CASE(rollforward_records_the_validated_carrier_height_before_root_publication)
-{
-    SourceTestBlock base{1}, first{2, &base}, second{3, &first};
-    const uint256 hash{NEVMCacheTestKey(10)};
-    const NEVMTxRoot old_roots{}, new_roots{NEVMCacheTestKey(11), NEVMCacheTestKey(12)};
-    const DBParams params{.path = m_args.GetDataDirBase() / "rollforward_source", .cache_bytes = 1 << 20};
-    {
-        FailingNEVMCacheDB<CNEVMTxRootsDB> db(params);
-        first.Connect(db, hash, old_roots);
-        BOOST_REQUIRE(db.FlushCacheToDisk());
-        const NEVMRootUndo undo{first.hash, hash, new_roots, old_roots};
-        BOOST_REQUIRE(db.Write(std::pair{uint8_t{'U'}, second.hash}, undo, true));
-        BOOST_CHECK_THROW(db.StageRollforwardSource(second, hash, old_roots), dbwrapper_error);
-        db.StageRollforwardSource(second, hash, new_roots);
-        db.FailNextWrite(true);
-        BOOST_CHECK_THROW(db.FlushRootUndo(), dbwrapper_error);
-        BOOST_CHECK(db.ReadSourceEra(second, hash, new_roots, second.nHeight) == NEVMSourceEra::PQ);
-        BOOST_REQUIRE(db.FlushRootUndo());
-    }
-    CNEVMTxRootsDB db(params);
-    NEVMTxRoot published;
-    BOOST_REQUIRE(db.ReadTxRoots(hash, published));
-    BOOST_CHECK(published.nTxRoot == old_roots.nTxRoot && published.nReceiptRoot == old_roots.nReceiptRoot);
-    BOOST_CHECK(db.ReadSourceEra(first, hash, published, second.nHeight) == NEVMSourceEra::PRE_PQ);
-    BOOST_CHECK(db.ReadSourceEra(second, hash, new_roots, second.nHeight) == NEVMSourceEra::PQ);
+    // A legacy vault event may name a P2MR address. It still lacks an authenticated PAYMENT commitment.
+    const auto legacy{MakeValidNEVMMintFixture(consensus, payout_height, destination, NEVMCacheTestKey(13))};
+    anchor(legacy, 4, 3);
+    claim(legacy, payout_height, "mint-payment-commitment-required");
+    const auto empty{MakeValidNEVMMintFixture(consensus, payout_height, destination, NEVMCacheTestKey(14), uint256{})};
+    anchor(empty, 5, 4);
+    claim(empty, payout_height, "mint-log-invalid-payment-commitment");
 }
 
 BOOST_AUTO_TEST_CASE(root_undo_is_write_ahead_and_failed_writes_remain_retryable)
@@ -2158,7 +2045,7 @@ BOOST_AUTO_TEST_CASE(root_undo_is_write_ahead_and_failed_writes_remain_retryable
         {
             FailingNEVMCacheDB<CNEVMTxRootsDB> db(
                 {.path = path, .cache_bytes = 1 << 20, .wipe_data = true});
-            db.StageConnect(carrier, parent, 1, hash, roots);
+            db.StageConnect(carrier, parent, hash, roots);
             BOOST_CHECK(db.writes.empty());
             db.FailNextWrite(throw_error);
             CheckNEVMCacheWriteFailure(throw_error, [&] { return db.RecordPublishedTip(carrier); });
@@ -2188,7 +2075,7 @@ BOOST_AUTO_TEST_CASE(root_undo_is_write_ahead_and_failed_writes_remain_retryable
             NEVMRootUndo undo;
             BOOST_REQUIRE(db.ReadRootUndo(carrier, undo));
             BOOST_CHECK(!undo.previous);
-            db.StageConnect(carrier, parent, 1, hash, roots);
+            db.StageConnect(carrier, parent, hash, roots);
             BOOST_REQUIRE(db.FlushCacheToDisk(1, false));
             BOOST_CHECK(NEVMCacheValueMatches(db, hash, 11));
         }
@@ -2203,8 +2090,8 @@ BOOST_AUTO_TEST_CASE(root_undo_flush_retries_keep_every_unwritten_record)
     FailingNEVMCacheDB<CNEVMTxRootsDB> db(
         {.path = path, .cache_bytes = 1 << 20, .wipe_data = true});
     const auto empty_memory{db.GetRootUndoMemoryUsage()};
-    db.StageConnect(first, parent, 1, hash, NEVMTxRoot{});
-    db.StageConnect(second, first, 2, hash, NEVMTxRoot{NEVMCacheTestKey(11), NEVMCacheTestKey(12)});
+    db.StageConnect(first, parent, hash, NEVMTxRoot{});
+    db.StageConnect(second, first, hash, NEVMTxRoot{NEVMCacheTestKey(11), NEVMCacheTestKey(12)});
     const auto staged_memory{db.GetRootUndoMemoryUsage()};
     BOOST_CHECK_GT(staged_memory, empty_memory);
     db.FailNextWrite(false);
@@ -2236,7 +2123,7 @@ BOOST_AUTO_TEST_CASE(root_disconnect_persists_a_cached_inverse_before_revocation
         {
             FailingNEVMCacheDB<CNEVMTxRootsDB> db(
                 {.path = path, .cache_bytes = 1 << 20, .wipe_data = true});
-            db.StageConnect(carrier, parent, 1, hash, roots);
+            db.StageConnect(carrier, parent, hash, roots);
             db.FailNextWrite(throw_error);
             CheckNEVMCacheWriteFailure(throw_error, [&] { return db.BeginDisconnect(record); });
             BOOST_CHECK(!db.GetPendingDisconnect());
@@ -2275,8 +2162,7 @@ BOOST_AUTO_TEST_CASE(root_schema_and_undo_reject_missing_legacy_or_malformed_met
         BOOST_CHECK_THROW(CNEVMTxRootsDB{params}, dbwrapper_error);
     };
     check_schema(uint32_t{0});
-    check_schema(uint32_t{1}); // Unreleased undo-only development format.
-    check_schema(uint32_t{3});
+    check_schema(uint32_t{2});
     check_schema(uint8_t{1});
     check_schema(std::pair{uint32_t{1}, uint8_t{0}});
 
@@ -2289,7 +2175,7 @@ BOOST_AUTO_TEST_CASE(root_schema_and_undo_reject_missing_legacy_or_malformed_met
         CNEVMTxRootsDB db(params);
         NEVMRootUndo undo;
         BOOST_CHECK_THROW(db.ReadRootUndo(carrier, undo), dbwrapper_error);
-        BOOST_CHECK_THROW(db.StageConnect(carrier, parent, 1, hash, NEVMTxRoot{}), dbwrapper_error);
+        BOOST_CHECK_THROW(db.StageConnect(carrier, parent, hash, NEVMTxRoot{}), dbwrapper_error);
         BOOST_CHECK(!db.Exists(hash));
     };
     check_undo(uint8_t{1});
@@ -2300,7 +2186,7 @@ BOOST_AUTO_TEST_CASE(root_schema_and_undo_reject_missing_legacy_or_malformed_met
     check_undo(NEVMRootUndo{carrier, hash, NEVMTxRoot{}, std::nullopt});
     {
         CNEVMTxRootsDB db({.path = path, .cache_bytes = 1 << 20, .wipe_data = true, .obfuscate = true});
-        db.StageConnect(carrier, parent, 1, hash, NEVMTxRoot{});
+        db.StageConnect(carrier, parent, hash, NEVMTxRoot{});
         BOOST_REQUIRE(db.FlushCacheToDisk());
     }
     CNEVMTxRootsDB db(params);

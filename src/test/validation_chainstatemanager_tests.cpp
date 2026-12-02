@@ -661,7 +661,6 @@ struct StartupNEVMRecoverySetup : DeferredNEVMReplaySetup {
             BlockValidationState state;
             BOOST_REQUIRE(GetNEVMData(state, *block, header));
             pnevmtxrootsdb->StageConnect(block->GetHash(), block->hashPrevBlock,
-                WITH_LOCK(::cs_main, return chainman.ActiveTip()->nHeight),
                 header.nBlockHash, NEVMTxRoot{header.nTxRoot, header.nReceiptRoot});
         }
         SetMockTime(GetTime() + 1);
@@ -8913,7 +8912,7 @@ struct NEVMRootRollbackSetup : StartupNEVMRecoverySetup {
         chainstate.m_chain.SetTip(*index);
         // This fixture models a completed connection without invoking its
         // proof checks, so capture the same immutable undo as ConnectTip.
-        RootsDB().StageConnect(carrier.GetHash(), parent->GetHash(), index->nHeight,
+        RootsDB().StageConnect(carrier.GetHash(), parent->GetHash(),
             orphan_header.nBlockHash,
             NEVMTxRoot{orphan_header.nTxRoot, orphan_header.nReceiptRoot});
         if (lagging_coins) {
@@ -9369,10 +9368,6 @@ struct PrunedNEVMRootRecoverySetup : NEVMRootRollbackSetup {
         BOOST_CHECK(!recovered.CoinsDB().HaveCoin(COutPoint{carrier.vtx.front()->GetHash(), 0}));
         BOOST_CHECK(!RootsDB().GetPendingDisconnect());
         BOOST_CHECK(RootsDB().GetPublishedTip() == expected.GetHash());
-        const auto* payout_parent{reopened.m_blockman.LookupBlockIndex(expected.GetHash())};
-        BOOST_REQUIRE(payout_parent);
-        BOOST_CHECK(RootsDB().ReadSourceEra(*payout_parent, old_header.nBlockHash,
-            {old_header.nTxRoot, old_header.nReceiptRoot}, old_index->nHeight + 1) == NEVMSourceEra::PRE_PQ);
         NEVMTxRoot root;
         for (const auto* header : {&old_header, &expected_header}) {
             BOOST_REQUIRE(RootsDB().Read(header->nBlockHash, root));
@@ -10254,7 +10249,7 @@ struct DeferredNEVMContinuitySetup : CommittedNEVMContinuitySetup {
             CNEVMHeader header;
             BlockValidationState state;
             BOOST_REQUIRE(GetNEVMData(state, *candidate, header));
-            pnevmtxrootsdb->StageConnect(candidate->GetHash(), candidate->hashPrevBlock, candidate_index->nHeight,
+            pnevmtxrootsdb->StageConnect(candidate->GetHash(), candidate->hashPrevBlock,
                 header.nBlockHash, NEVMTxRoot{header.nTxRoot, header.nReceiptRoot});
         }
         prefix.push_back(candidate);
@@ -14703,6 +14698,65 @@ BOOST_FIXTURE_TEST_CASE(nevm_mint_a1_handoff_mismatch_preserves_parent_publicati
     CheckHandoffPublication(ImportedPin::MISMATCH);
 }
 
+BOOST_FIXTURE_TEST_CASE(legacy_mint_leaves_mempool_when_next_block_reaches_activation,
+                        NEVMMintHandoffSetup)
+{
+    auto& chainman{*Assert(m_node.chainman)};
+    auto& pool{*Assert(m_node.mempool)};
+    const int activation{consensus.nPQActivationHeight};
+    const auto destination{PKHash{coinbaseKey.GetPubKey()}};
+    const auto script{GetScriptForDestination(destination)};
+    auto fixture{MakeValidNEVMMintFixture(consensus, activation - 1,
+        destination, uint256S("cab1"))};
+    nevm->template_block_hash = fixture.mint.nBlockHash;
+    nevm->template_roots = NEVMTxRoot{fixture.mint.nTxRoot, fixture.mint.nReceiptRoot};
+    const auto funding{CreateValidMempoolTransaction(m_coinbase_txns.front(),
+        0, 1, coinbaseKey, script, COIN, /*submit=*/false)};
+    const auto source{MakeMintBlock(funding)};
+    BOOST_REQUIRE(chainman.ProcessNewBlock(source, true, true, nullptr));
+    BOOST_REQUIRE_EQUAL(WITH_LOCK(::cs_main, return chainman.ActiveHeight()), activation - 2);
+    nevm->template_block_hash.reset();
+    nevm->template_roots.reset();
+    SetMockTime(GetTime() + 1);
+
+    // The child spends ordinary fee change, leaving the asset payout untouched.
+    fixture.tx.vin.emplace_back(COutPoint{funding.GetHash(), 0});
+    fixture.tx.vout.emplace_back(COIN - fixture.tx.vout[0].nValue - 10000, script);
+    FillableSigningProvider signer;
+    signer.AddKey(coinbaseKey);
+    SignatureData signature;
+    BOOST_REQUIRE(SignSignature(signer, CTransaction{funding}, fixture.tx, 0, SIGHASH_ALL, signature));
+    const auto mint{MakeTransactionRef(fixture.tx)};
+    const auto child{MakeTransactionRef(CreateValidMempoolTransaction(mint, 2,
+        activation - 1, coinbaseKey, script, mint->vout[2].nValue - 10000, /*submit=*/false))};
+    const auto ordinary{MakeTransactionRef(CreateValidMempoolTransaction(m_coinbase_txns[1], 0,
+        2, coinbaseKey, script, m_coinbase_txns[1]->vout[0].nValue - 10000, /*submit=*/false))};
+    {
+        LOCK(::cs_main);
+        for (const auto& entry : {mint, child, ordinary}) {
+            const auto result{chainman.ProcessTransaction(entry)};
+            BOOST_REQUIRE_MESSAGE(result.m_result_type == MempoolAcceptResult::ResultType::VALID, result.m_state.ToString());
+        }
+        LOCK(pool.cs);
+        BOOST_REQUIRE_EQUAL(setMintTxsMempool.count(fixture.mint.nTxHash), 1U);
+    }
+
+    // This fixture builds a valid predecessor with no mempool transactions.
+    MineNEVMBlock();
+    LOCK(::cs_main);
+    BOOST_REQUIRE_EQUAL(chainman.ActiveHeight(), activation - 1);
+    {
+        LOCK(pool.cs);
+        BOOST_CHECK(!pool.exists(GenTxid::Txid(mint->GetHash())));
+        BOOST_CHECK(!pool.exists(GenTxid::Txid(child->GetHash())));
+        BOOST_CHECK(pool.exists(GenTxid::Txid(ordinary->GetHash())));
+        BOOST_CHECK_EQUAL(setMintTxsMempool.count(fixture.mint.nTxHash), 0U);
+    }
+    const auto rejected{chainman.ProcessTransaction(mint)};
+    BOOST_CHECK(rejected.m_result_type == MempoolAcceptResult::ResultType::INVALID);
+    BOOST_CHECK_EQUAL(rejected.m_state.GetRejectReason(), "mint-payment-commitment-required");
+}
+
 BOOST_FIXTURE_TEST_CASE(nevm_mint_a1_handoff_matching_pin_publishes_complete_state,
                         NEVMMintHandoffSetup)
 {
@@ -16539,17 +16593,6 @@ BOOST_FIXTURE_TEST_CASE(nevm_coins_replay_recovers_partial_forward_flush_locally
     BlockValidationState first_state, second_state;
     BOOST_REQUIRE(GetNEVMData(first_state, *first, first_header));
     BOOST_REQUIRE(GetNEVMData(second_state, *second, second_header));
-    const auto check_source_eras = [&] {
-        LOCK(::cs_main);
-        const auto* payout_parent{chainman.m_blockman.LookupBlockIndex(second->GetHash())};
-        BOOST_REQUIRE(payout_parent);
-        const int fork_height{payout_parent->nHeight};
-        BOOST_CHECK(pnevmtxrootsdb->ReadSourceEra(*payout_parent, first_header.nBlockHash,
-            {first_header.nTxRoot, first_header.nReceiptRoot}, fork_height) == NEVMSourceEra::PRE_PQ);
-        BOOST_CHECK(pnevmtxrootsdb->ReadSourceEra(*payout_parent, second_header.nBlockHash,
-            {second_header.nTxRoot, second_header.nReceiptRoot}, fork_height) == NEVMSourceEra::PQ);
-    };
-    check_source_eras();
     BOOST_REQUIRE(pnevmtxrootsdb->FlushErase(
         {first_header.nBlockHash, second_header.nBlockHash}));
     const uint256 retained_mint{RecoveryFixtureHash(90'001)};
@@ -16565,7 +16608,6 @@ BOOST_FIXTURE_TEST_CASE(nevm_coins_replay_recovers_partial_forward_flush_locally
     const auto flush_queries{nevm->flush_requests};
     BOOST_REQUIRE(chainstate.ReplayBlocks());
     CheckRecoveredTip(second->GetHash());
-    check_source_eras();
     {
         LOCK(::cs_main);
         BOOST_CHECK(chainstate.CoinsDB().HaveCoin(first_coin));

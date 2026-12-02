@@ -11,7 +11,7 @@ class CDBWrapper;
 
 namespace node {
 
-inline constexpr uint32_t NEVM_ROOT_SCHEMA_VERSION{2};
+inline constexpr uint32_t NEVM_ROOT_SCHEMA_VERSION{1};
 
 enum class NEVMRootSchema {
     EMPTY,
@@ -23,7 +23,7 @@ enum class NEVMRootSchema {
 /**
  * Inspect an already-open roots database without initializing or changing it.
  * LEGACY requires every application record to have the exact old root layout.
- * EMPTY provides no legacy provenance. CURRENT recognizes the indexed ownership-undo schema;
+ * EMPTY provides no legacy provenance. CURRENT recognizes schema version 1;
  * the ordinary typed database remains responsible for its record validation.
  * Unsupported formats and iterator/database errors return CORRUPT.
  * The caller must exclude concurrent writes and distinguish a missing path

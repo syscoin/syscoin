@@ -21,7 +21,6 @@
 #include <script/p2mr.h>
 
 #include <algorithm>
-#include <limits>
 #include <unordered_set>
 
 std::unique_ptr<CNEVMTxRootsDB> pnevmtxrootsdb;
@@ -458,10 +457,8 @@ bool CheckSyscoinMint(
     const bool &fJustCheck,
     NEVMMintTxSet &setMintTxs,
     CAssetsMap &mapAssetIn,
-    CAssetsMap &mapAssetOut,
-    NEVMMintSource* source
+    CAssetsMap &mapAssetOut
 ) {
-    if (source) source->era.reset();
     LogPrint(BCLog::SYS,"*** ASSET MINT blockHeight=%d tx=%s %s\n",
             nHeight, txHash.ToString(), fJustCheck ? "JUSTCHECK" : "BLOCK");
     const CMintSyscoin mintSyscoin(tx);
@@ -478,16 +475,9 @@ bool CheckSyscoinMint(
                                 nHeight, setMintTxs, nAssetFromLog, outputAmount, witnessAddress, &payment_commitment)) {
         return false; // state filled in by CheckSyscoinMintInternal
     }
-    // Both roots have matched the accepted commitment and their proofs. Only
-    // the caller knows the parent of its payout view (including private views).
-    const auto source_era{source ? pnevmtxrootsdb->ReadSourceEra(
-        source->parent, mintSyscoin.nBlockHash, {mintSyscoin.nTxRoot, mintSyscoin.nReceiptRoot},
-        Params().GetConsensus().nPQActivationHeight) : std::nullopt};
     const auto& consensus{Params().GetConsensus()};
-    if (p2mr::IsActive(consensus.nPQActivationHeight, nHeight)) {
-        if (!source_era) return state.Error("Cannot determine the source block for this bridge payout");
-        if ((*source_era == NEVMSourceEra::PQ) != payment_commitment.has_value())
-            return FormatSyscoinErrorMessage(state, "mint-source-deposit-format", fJustCheck);
+    if (p2mr::IsActive(consensus.nPQActivationHeight, nHeight) && !payment_commitment) {
+        return FormatSyscoinErrorMessage(state, "mint-payment-commitment-required", fJustCheck);
     }
     const CScript payment_script{payment_commitment ?
         p2mr::AuthorityScript(consensus.hashGenesisBlock, *payment_commitment, p2mr::Role::PAYMENT) : CScript{}};
@@ -552,7 +542,6 @@ bool CheckSyscoinMint(
     // The caller owns this block/package-local set, including for check-only validation.
     // Do not reserve a mint before its proof and outputs have both passed validation.
     setMintTxs.insert(mintSyscoin.nTxHash);
-    if (source) source->era = source_era;
     if (!fJustCheck) {
         if (nHeight > 0) {
             LogPrint(BCLog::SYS,"CONNECTED ASSET MINT: asset=%llu tx=%s height=%d fJustCheck=%s\n",
@@ -577,7 +566,7 @@ bool DisconnectMintAsset(const CTransaction &tx, NEVMMintTxSet &setMintTxs){
     return true;
 }
 
-bool CheckSyscoinInputs(const Consensus::Params& params, const CTransaction& tx, const uint256& txHash, TxValidationState& state, const uint32_t &nHeight, const bool &fJustCheck, NEVMMintTxSet &setMintTxs, CAssetsMap& mapAssetIn, CAssetsMap& mapAssetOut, const CBlockIndex* parent) {
+bool CheckSyscoinInputs(const Consensus::Params& params, const CTransaction& tx, const uint256& txHash, TxValidationState& state, const uint32_t &nHeight, const bool &fJustCheck, NEVMMintTxSet &setMintTxs, CAssetsMap& mapAssetIn, CAssetsMap& mapAssetOut) {
     bool good = true;
     if(nHeight < (uint32_t)params.nNexusStartBlock)
         return !tx.HasAssets();
@@ -594,10 +583,7 @@ bool CheckSyscoinInputs(const Consensus::Params& params, const CTransaction& tx,
             }
         }
         if(IsSyscoinMintTx(tx.nVersion)) {
-            std::optional<NEVMMintSource> source;
-            if (parent && p2mr::IsActive(params.nPQActivationHeight, nHeight)) source.emplace(*parent);
-            good = CheckSyscoinMint(tx, txHash, state, nHeight, fJustCheck, setMintTxs, mapAssetIn, mapAssetOut,
-                                    source ? &*source : nullptr);
+            good = CheckSyscoinMint(tx, txHash, state, nHeight, fJustCheck, setMintTxs, mapAssetIn, mapAssetOut);
         }
         else if (IsAssetAllocationTx(tx.nVersion)) {
             good = CheckAssetAllocationInputs(tx, txHash, state, nHeight, fJustCheck, mapAssetIn, mapAssetOut);
@@ -709,22 +695,6 @@ constexpr uint8_t DB_NEVM_ROOT_DISCONNECT{'D'};
 constexpr uint8_t DB_NEVM_ROOT_PUBLISHED_TIP{'T'};
 constexpr uint8_t DB_NEVM_ROOT_SCHEMA{'V'};
 constexpr uint8_t DB_NEVM_ROOT_UNDO{'U'};
-// Schema 2 adds only this 37-byte key. The live root row, journal, and
-// version-1 undo (including the nested predecessor) retain their exact bytes.
-constexpr uint8_t DB_NEVM_SOURCE_HEIGHT{'H'};
-struct SourceHeightKey {
-    uint256 block_hash;
-    uint32_t descending_height;
-    SERIALIZE_METHODS(SourceHeightKey, obj)
-    {
-        READWRITE(obj.block_hash, Using<BigEndianFormatter<4>>(obj.descending_height));
-    }
-};
-
-auto SourceHeightDBKey(const uint256& hash, int32_t height)
-{
-    return std::pair{DB_NEVM_SOURCE_HEIGHT, SourceHeightKey{hash, ~static_cast<uint32_t>(height)}};
-}
 
 bool SameNEVMRoots(const NEVMTxRoot& left, const NEVMTxRoot& right)
 {
@@ -736,15 +706,6 @@ bool SameNEVMRoots(const std::optional<NEVMTxRoot>& left,
 {
     return left.has_value() == right.has_value() &&
            (!left || SameNEVMRoots(*left, *right));
-}
-
-bool DecodeRootUndo(CDBIterator& it, const uint256& carrier, NEVMRootUndo& undo)
-{
-    constexpr size_t without_previous{2 + 4 * uint256::size()};
-    constexpr size_t with_previous{without_previous + 2 * uint256::size()};
-    const auto size{it.GetValueSize()};
-    return (size == without_previous || size == with_previous) && it.GetValueExact(undo) &&
-           !carrier.IsNull() && !undo.parent.IsNull() && undo.parent != carrier;
 }
 }
 
@@ -821,7 +782,7 @@ bool CNEVMTxRootsDB::ReadRootUndoLocked(const uint256& carrier, NEVMRootUndo& un
 {
     AssertLockHeld(cs_cache);
     if (const auto cached{m_root_undo.find(carrier)}; cached != m_root_undo.end()) {
-        undo = cached->second.undo;
+        undo = cached->second;
         return true;
     }
     const auto key{std::make_pair(DB_NEVM_ROOT_UNDO, carrier)};
@@ -831,7 +792,11 @@ bool CNEVMTxRootsDB::ReadRootUndoLocked(const uint256& carrier, NEVMRootUndo& un
     std::pair<uint8_t, uint256> stored_key;
     if (!it->Valid() || !it->GetKeyExact(stored_key) || stored_key != key) return false;
     NEVMRootUndo stored;
-    if (!DecodeRootUndo(*it, carrier, stored)) {
+    constexpr size_t without_previous{2 + 4 * uint256::size()};
+    constexpr size_t with_previous{without_previous + 2 * uint256::size()};
+    const auto size{it->GetValueSize()};
+    if ((size != without_previous && size != with_previous) || !it->GetValueExact(stored) || carrier.IsNull() ||
+        stored.parent.IsNull() || stored.parent == carrier) {
         throw dbwrapper_error("Malformed NEVM root undo; restart with -reindex");
     }
     undo = std::move(stored);
@@ -844,74 +809,11 @@ bool CNEVMTxRootsDB::ReadRootUndo(const uint256& carrier, NEVMRootUndo& undo)
     return ReadRootUndoLocked(carrier, undo);
 }
 
-std::optional<NEVMSourceEra> CNEVMTxRootsDB::ReadSourceEra(
-    const CBlockIndex& parent, const uint256& block_hash, const NEVMTxRoot& roots, int32_t activation_height)
-{
-    LOCK(cs_cache);
-    if (m_pending_erases.contains(block_hash) ||
-        (m_pending_disconnect && m_pending_disconnect->block_hash == block_hash)) return std::nullopt;
-    // A private or background parent without published ownership history
-    // cannot borrow the active tip's source era.
-    NEVMRootUndo undo;
-    if (!parent.pprev || !ReadRootUndoLocked(parent.GetBlockHash(), undo)) return std::nullopt;
-    if (undo.parent != parent.pprev->GetBlockHash()) throw dbwrapper_error("NEVM source parent mismatch");
-
-    // Seek directly to the newest possible carrier in each era. Even a long
-    // suffix reannouncing the same header needs only its newest owner and a
-    // pre-activation match. Unrelated NEVM hashes never enter either search.
-    const auto find_owner = [&](int32_t ceiling, bool require_exact) EXCLUSIVE_LOCKS_REQUIRED(cs_cache) {
-        int32_t best{-1};
-        bool matches{false};
-        const auto consider = [&](int32_t height) EXCLUSIVE_LOCKS_REQUIRED(cs_cache) {
-            const auto* index{parent.GetAncestor(height)};
-            if (!index || !index->pprev || !ReadRootUndoLocked(index->GetBlockHash(), undo) ||
-                undo.parent != index->pprev->GetBlockHash()) {
-                throw dbwrapper_error("Missing or inconsistent NEVM source carrier undo");
-            }
-            if (undo.block_hash != block_hash) return false; // Another branch indexed this height.
-            const bool exact{SameNEVMRoots(undo.roots, roots)};
-            if (require_exact && !exact) return false;
-            best = height;
-            matches = exact;
-            return true;
-        };
-        auto cached{m_source_heights.upper_bound({block_hash, ceiling})};
-        while (cached != m_source_heights.begin()) {
-            --cached;
-            if (cached->first != block_hash || consider(cached->second)) break;
-        }
-        const std::pair prefix{DB_NEVM_SOURCE_HEIGHT, block_hash};
-        std::unique_ptr<CDBIterator> it{NewIterator()};
-        it->Seek(SourceHeightDBKey(block_hash, ceiling));
-        for (; it->Valid(); it->Next()) {
-            std::pair<uint8_t, uint256> found;
-            if (!it->GetKey(found) || found != prefix) break;
-            std::pair<uint8_t, SourceHeightKey> key;
-            uint8_t present;
-            if (!it->GetKeyExact(key) || ~key.second.descending_height > uint32_t(std::numeric_limits<int32_t>::max()) ||
-                it->GetValueSize() != sizeof(present) || !it->GetValueExact(present) || present != 1) {
-                throw dbwrapper_error("Malformed NEVM source height index");
-            }
-            const int32_t height{static_cast<int32_t>(~key.second.descending_height)};
-            if (height <= best || consider(height)) break;
-        }
-        it->CheckStatus();
-        return std::pair{best, matches};
-    };
-    const auto [height, matches]{find_owner(parent.nHeight, /*require_exact=*/false)};
-    if (!matches) return std::nullopt;
-    if (activation_height == std::numeric_limits<int32_t>::max() || height < activation_height ||
-        (activation_height > 0 && find_owner(activation_height - 1, /*require_exact=*/true).second)) {
-        return NEVMSourceEra::PRE_PQ;
-    }
-    return NEVMSourceEra::PQ;
-}
-
-void CNEVMTxRootsDB::StageConnect(const uint256& carrier, const uint256& parent, int32_t height,
+void CNEVMTxRootsDB::StageConnect(const uint256& carrier, const uint256& parent,
                                 const uint256& block_hash, const NEVMTxRoot& roots)
 {
     LOCK(cs_cache);
-    if (height < 0 || carrier.IsNull() || parent.IsNull() || carrier == parent || m_pending_disconnect) {
+    if (carrier.IsNull() || parent.IsNull() || carrier == parent || m_pending_disconnect) {
         throw dbwrapper_error("Cannot stage NEVM root ownership against an unresolved parent");
     }
     std::optional<NEVMTxRoot> previous;
@@ -930,58 +832,23 @@ void CNEVMTxRootsDB::StageConnect(const uint256& carrier, const uint256& parent,
             throw dbwrapper_error("NEVM root undo conflicts with its carrier or parent ownership");
         }
     } else {
-        undo = NEVMRootUndo{parent, block_hash, roots, previous};
+        // Stage the inverse first. A failed allocation can leave extra inverse
+        // metadata, but must never publish a root without its recovery record.
+        m_root_undo.emplace(carrier, NEVMRootUndo{parent, block_hash, roots, previous});
     }
-    StageRootUndoLocked(carrier, height, undo);
     mapCache.insert_or_assign(block_hash, roots);
     m_pending_erases.erase(block_hash);
-}
-
-void CNEVMTxRootsDB::StageRootUndoLocked(const uint256& carrier, int32_t height, const NEVMRootUndo& undo)
-{
-    AssertLockHeld(cs_cache);
-    // The height is a lookup hint. Only the immutable undo at that exact
-    // ancestor can authenticate the hash and both roots on a caller's branch.
-    const auto [it, inserted]{m_root_undo.try_emplace(carrier, PendingUndo{undo, height})};
-    if (!inserted) {
-        if (it->second.height != height) throw dbwrapper_error("NEVM root carrier height mismatch");
-        return;
-    }
-    try {
-        m_source_heights.emplace(undo.block_hash, height);
-    } catch (...) {
-        m_root_undo.erase(it);
-        throw;
-    }
-}
-
-void CNEVMTxRootsDB::StageRollforwardSource(const CBlockIndex& carrier, const uint256& block_hash,
-                                           const NEVMTxRoot& roots)
-{
-    LOCK(cs_cache);
-    NEVMRootUndo undo;
-    if (!carrier.pprev || !ReadRootUndoLocked(carrier.GetBlockHash(), undo) ||
-        undo.parent != carrier.pprev->GetBlockHash() || undo.block_hash != block_hash ||
-        !SameNEVMRoots(undo.roots, roots)) {
-        throw dbwrapper_error("NEVM rollforward roots disagree with the carrier undo");
-    }
-    if (m_source_heights.contains({block_hash, carrier.nHeight}) ||
-        CDBWrapper::Exists(SourceHeightDBKey(block_hash, carrier.nHeight))) return;
-    StageRootUndoLocked(carrier.GetBlockHash(), carrier.nHeight, undo);
 }
 
 bool CNEVMTxRootsDB::FlushRootUndoLocked(bool sync)
 {
     AssertLockHeld(cs_cache);
-    if (!nevm_cache_detail::FlushCache(
+    return nevm_cache_detail::FlushCache(
         *this, m_root_undo, /*chunk_items=*/4096, sync,
         [](CDBBatch& batch, const auto& entry) {
-            batch.Write(std::make_pair(DB_NEVM_ROOT_UNDO, entry.first), entry.second.undo);
-            batch.Write(SourceHeightDBKey(entry.second.undo.block_hash, entry.second.height), uint8_t{1});
+            batch.Write(std::make_pair(DB_NEVM_ROOT_UNDO, entry.first), entry.second);
         },
-        [this](CDBBatch& batch, bool flush_sync) { return WriteCacheBatch(batch, flush_sync); })) return false;
-    m_source_heights.clear();
-    return true;
+        [this](CDBBatch& batch, bool flush_sync) { return WriteCacheBatch(batch, flush_sync); });
 }
 
 bool CNEVMTxRootsDB::FlushRootUndo(bool sync)
@@ -993,7 +860,7 @@ bool CNEVMTxRootsDB::FlushRootUndo(bool sync)
 std::size_t CNEVMTxRootsDB::GetRootUndoMemoryUsage() const
 {
     LOCK(cs_cache);
-    return memusage::DynamicUsage(m_root_undo) + memusage::DynamicUsage(m_source_heights);
+    return memusage::DynamicUsage(m_root_undo);
 }
 
 bool CNEVMTxRootsDB::RecordPublishedTip(const uint256& target)

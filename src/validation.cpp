@@ -1099,7 +1099,7 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws, NEVMMintTxSet& mint
     }
 
     // SYSCOIN
-    if (!CheckSyscoinInputs(params, tx, hash, state, (uint32_t)m_active_chainstate.m_chain.Tip()->nHeight + 1, args.m_test_accept, mint_txs, mapAssetIn, mapAssetOut, m_active_chainstate.m_chain.Tip())) {
+    if (!CheckSyscoinInputs(params, tx, hash, state, (uint32_t)m_active_chainstate.m_chain.Tip()->nHeight + 1, args.m_test_accept, mint_txs, mapAssetIn, mapAssetOut)) {
         return false; // state filled in by CheckSyscoinInputs
     }
     if (IsSyscoinMintTx(tx.nVersion)) {
@@ -6383,6 +6383,15 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
         return state.Error("Block is outside the validated legacy activation branch");
     }
 
+    // NEVM roots belong to the active parent. A private verification view
+    // at another parent cannot authenticate its PQ bridge payouts from this database.
+    if (pindex->pprev != m_chainman.ActiveTip() &&
+        p2mr::IsActive(m_chainman.GetConsensus().nPQActivationHeight, pindex->nHeight) &&
+        std::any_of(block.vtx.begin(), block.vtx.end(),
+                    [](const CTransactionRef& tx) { return IsSyscoinMintTx(tx->nVersion); })) {
+        return state.Error("PQ bridge mint requires the active parent root view");
+    }
+
     // SYSCOIN: Reject a local recovery alignment error before special-tx or
     // coins state can change. It does not make a competing block invalid.
     std::string startup_pair_error;
@@ -6783,7 +6792,7 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
             // SYSCOIN
             TxValidationState tx_statesys;
             // Keep block-local reservations even in TestBlockValidity's check-only mode.
-            if (!CheckSyscoinInputs(params.GetConsensus(), tx, txHash, tx_statesys, (uint32_t)pindex->nHeight, fJustCheck, setMintTxs, mapAssetIn, mapAssetOut, pindex->pprev)){
+            if (!CheckSyscoinInputs(params.GetConsensus(), tx, txHash, tx_statesys, (uint32_t)pindex->nHeight, fJustCheck, setMintTxs, mapAssetIn, mapAssetOut)){
                 // SYSCOIN: Storage errors must not retire a valid block candidate.
                 if (tx_statesys.IsError()) {
                     FatalError(m_chainman.GetNotifications(), state,
@@ -8199,7 +8208,7 @@ bool Chainstate::ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew,
                 }
                 for (const auto& [hash, roots] : connection.nevm_tx_roots) {
                     pnevmtxrootsdb->StageConnect(pindexNew->GetBlockHash(),
-                                               pindexNew->pprev->GetBlockHash(), pindexNew->nHeight, hash, roots);
+                                               pindexNew->pprev->GetBlockHash(), hash, roots);
                 }
             }
         } catch (const dbwrapper_error& e) {
@@ -9165,6 +9174,10 @@ bool Chainstate::ActivateBestChainStep(BlockValidationState& state, CBlockIndex*
             (!pindexOldTip || pindexOldTip->nHeight + 1 < params.nPQActivationHeight)) {
             // Reorg resurrection has restored any disconnected funding parents
             // and their descendant links. Finish before releasing the mempool lock.
+            if (!fBlocksDisconnected) {
+                // DisconnectTip already drops mints before reaccepting disconnected transactions.
+                m_mempool->RemoveMintTransactionsForReorg();
+            }
             m_mempool->RemoveInvalidNEVMBurnsForPQActivation(CoinsTip(), params.hashGenesisBlock);
         }
         m_mempool->check(CoinsTip(), next_height);
@@ -12151,15 +12164,6 @@ bool Chainstate::ReplayBlocks()
         // SYSCOIN
         NEVMTxRootMap roots;
         if (!RollforwardBlock(pindex, cache, roots, setMintTxsConnect, mapPoDAConnect, vecTXIDPairs, collateral)) return false;
-        if (root_recovery) {
-            try {
-                for (const auto& [hash, tuple] : roots) {
-                    pnevmtxrootsdb->StageRollforwardSource(*pindex, hash, tuple);
-                }
-            } catch (const dbwrapper_error& e) {
-                return error("ReplayBlocks(): Cannot restore NEVM source height at %d: %s", pindex->nHeight, e.what());
-            }
-        }
     }
 
     cache.SetBestBlock(pindexNew->GetBlockHash());

@@ -57,7 +57,7 @@ BOOST_AUTO_TEST_CASE(current_root_schema_permits_typed_records)
         const NEVMRootUndo undo{uint256{1}, uint256{2}, NEVMTxRoot{}, std::nullopt};
         BOOST_REQUIRE(db.Write(std::pair{uint8_t{'U'}, uint256{3}}, undo));
         BOOST_REQUIRE(db.Write(uint8_t{'T'}, uint256{3}));
-        BOOST_REQUIRE(db.Write(uint8_t{'V'}, uint32_t{2}));
+        BOOST_REQUIRE(db.Write(uint8_t{'V'}, uint32_t{1}));
         BOOST_CHECK(node::InspectNEVMRootSchema(db) == node::NEVMRootSchema::CURRENT);
     }
 }
@@ -93,8 +93,7 @@ BOOST_AUTO_TEST_CASE(schema_version_requires_exact_supported_encoding)
         BOOST_CHECK(node::InspectNEVMRootSchema(db) == node::NEVMRootSchema::CORRUPT);
     };
     check_value(uint32_t{0});
-    check_value(uint32_t{1});
-    check_value(uint32_t{3});
+    check_value(uint32_t{2});
     check_value(uint8_t{1});
     check_value(std::array<uint8_t, 0>{});
     check_value(std::pair{uint32_t{1}, uint8_t{0}});
