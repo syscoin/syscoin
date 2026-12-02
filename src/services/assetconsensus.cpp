@@ -136,10 +136,11 @@ static bool ReadABIUint64(
 static uint256 IndexedPaymentMintId(const uint256& transaction_hash, uint32_t log_index)
 {
     constexpr std::string_view domain{"SYS_P2MR_MINT_LOG_V1"};
-    std::array<unsigned char, domain.size() + 32 + sizeof(log_index)> input;
-    auto cursor = std::copy(domain.begin(), domain.end(), input.begin());
-    cursor = std::copy(transaction_hash.begin(), transaction_hash.end(), cursor);
-    WriteBE32(cursor, log_index);
+    constexpr size_t log_index_offset{domain.size() + uint256::size()};
+    std::array<unsigned char, log_index_offset + sizeof(log_index)> input;
+    std::copy(domain.begin(), domain.end(), input.begin());
+    std::copy(transaction_hash.begin(), transaction_hash.end(), input.begin() + domain.size());
+    WriteBE32(input.data() + log_index_offset, log_index);
     return uint256{dev::sha3(dev::bytesConstRef(input.data(), input.size())).asBytes()};
 }
 
