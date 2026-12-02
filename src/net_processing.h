@@ -1058,7 +1058,7 @@ public:
     virtual std::optional<uint256> GetRequestedPaymentAudit(
         NodeId nodeId) const = 0;
     virtual bool TakeCancelledChainLockResponse(
-        NodeId nodeId, const uint256& logical_id) = 0;
+        NodeId nodeId, const uint256& logical_id, bool compact) = 0;
     virtual bool TakeCancelledChainLockWitness(NodeId, const uint256&, const uint256&, bool) { return false; }
     virtual bool HasCancelledPaymentAuditResponse(NodeId nodeId) const = 0;
     virtual bool TakeCancelledPaymentAuditResponse(

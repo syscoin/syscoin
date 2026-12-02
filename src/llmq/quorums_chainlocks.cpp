@@ -19663,7 +19663,7 @@ void CChainLocksHandler::ProcessMessage(CNode* from,
             LOCK(cs_main);
             cancelled_response =
                 m_peerman.TakeCancelledChainLockResponse(
-                    node_id, prefix_logical_id);
+                    node_id, prefix_logical_id, compact_transport);
         }
         if (cancelled_response) return;
     }

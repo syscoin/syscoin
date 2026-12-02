@@ -722,6 +722,9 @@ void CheckPinnedRequestLifetime(const ChainLockRelayCache& cache, const ChainLoc
     BOOST_REQUIRE_EQUAL(expired.size(), 1U);
     BOOST_CHECK(!expired.front().relay_snapshot);
     BOOST_CHECK(pinned.expired());
+    BOOST_CHECK(!tracker.TakeCancelled(first, offer.logical_id, 200us, false));
+    BOOST_CHECK(tracker.TakeCancelled(first, offer.logical_id, 200us, true));
+    BOOST_CHECK(!tracker.TakeCancelled(first, offer.logical_id, 200us, true));
 
     // Promotion keeps the exact download, its request ID and its pinned decoder.
     snapshot = cache.Snapshot();

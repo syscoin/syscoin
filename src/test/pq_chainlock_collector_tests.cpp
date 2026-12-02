@@ -1316,6 +1316,12 @@ BOOST_AUTO_TEST_CASE(partial_download_attempt_fallback_and_cancellation)
         BOOST_CHECK(!live.HasCancelled(peer, 111us));
         BOOST_REQUIRE(live.Announce(peer, uint256{223}, priority, true, {}, 1));
         BOOST_REQUIRE(live.Announce(peer, id, priority, true, {}, 1, &offer));
+        if (repair) {
+            // Even after its expired whole reply is drained, the supplier's
+            // next request for this witness must stay on the full-repair path.
+            BOOST_CHECK(live.TakeCancelled(peer, id, 249us, false));
+            BOOST_CHECK(!live.TakeCancelled(peer, id, 249us, false));
+        }
         BOOST_REQUIRE(live.Request(peer, 250us, 350us));
         const auto again{live.PrepareDataRequest(peer, id, {}, plan)};
         BOOST_CHECK(again && again->encoding == ChainLockDataRequest::FULL);

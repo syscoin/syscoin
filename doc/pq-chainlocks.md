@@ -1199,7 +1199,10 @@ reconstructed witness ID and runs normal final certificate validation. When
 the bytes fail to rebuild the advertised witness, it can request the entire
 full certificate with a fresh attempt ID. Both replies share the existing
 two-upload limit. The receiver can select another announced source on timeout
-or disconnect.
+or disconnect. After a timeout, the receiver retains up to four retired request
+records per connection. A whole reply can fulfill a matching live request.
+Otherwise, a retained record allows one matching late reply to be discarded
+without penalizing the peer for sending unsolicited data.
 
 The receiver assigns each missing roster member to one supplier at a time.
 Up to 16 suppliers can each have one batch in flight. A disconnect releases

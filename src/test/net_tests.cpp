@@ -845,10 +845,21 @@ BOOST_AUTO_TEST_CASE(pq_chainlock_requests_keep_each_peers_witness_and_coverage)
     // The second source can legitimately have a different witness for the
     // same ChainLock. A timed-out first request must not dictate its format.
     BOOST_REQUIRE(tracker.Request(replacement, 201us, 300us));
+    BOOST_REQUIRE(tracker.PrepareDataRequest(replacement, second.logical_id, {}));
     const auto retry{tracker.GetRequest(replacement)};
     BOOST_REQUIRE(retry && retry->offer);
     BOOST_CHECK(*retry->offer == second);
     BOOST_CHECK(!retry->relay_snapshot);
+    // The expired supplier can still deliver its one outstanding whole body.
+    // Discarding that response must leave the replacement supplier's lease intact.
+    BOOST_CHECK(!tracker.TakeCancelled(replacement, first.logical_id, 202us, false));
+    BOOST_CHECK(!tracker.TakeCancelled(peer, uint256{99}, 202us, false));
+    BOOST_CHECK(!tracker.TakeCancelled(peer, first.logical_id, 202us));
+    BOOST_CHECK(!tracker.TakeCancelled(peer, first.logical_id, 202us, true));
+    BOOST_CHECK(!tracker.TakeCancelled(peer, first.logical_id, 202us, false, &second.witness_id));
+    BOOST_CHECK(tracker.TakeCancelled(peer, first.logical_id, 202us, false));
+    BOOST_CHECK(!tracker.TakeCancelled(peer, first.logical_id, 202us, false));
+    BOOST_CHECK(tracker.GetRequest(replacement) == retry);
 
     // A serving peer may replace W1 with W2 while the W1 request is in flight.
     // Its new offer cannot rewrite W1, and an exact miss permits one prompt retry.
@@ -1569,7 +1580,6 @@ BOOST_AUTO_TEST_CASE(pq_chainlock_positive_reply_then_duplicate_or_miss)
         BOOST_REQUIRE(tracker.Announce(peer, offer.logical_id, priority, true, {}, 1, &offer));
         if (reissue >= 200us) {
             BOOST_CHECK(!tracker.HasCancelled(peer, reissue));
-            BOOST_CHECK(!tracker.TakeCancelled(peer, offer.logical_id, reissue, false, &offer.witness_id));
         }
         BOOST_REQUIRE(tracker.Request(peer, reissue, 300us));
         const auto second{tracker.PrepareDataRequest(peer, offer.logical_id, {})};

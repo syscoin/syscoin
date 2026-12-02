@@ -797,8 +797,8 @@ void ChainLockRequestTracker::Expire(
             std::remove_if(
                 cancelled.begin(), cancelled.end(),
                 [&](const Cancelled& entry) {
-                    // Retain bounded metadata for an expired exact download.
-                    // Only an actual reissue can revive its payload allowance.
+                    // Keep exact download records to recognize one delayed reply.
+                    // Expire the generic requests that have no witness offer.
                     return entry.expiry <= now && entry.witness_id.IsNull();
                 }),
             cancelled.end());
@@ -1169,9 +1169,10 @@ bool ChainLockRequestTracker::ConsumeCancelled(
     const auto match{std::find_if(
         cancelled.begin(), cancelled.end(),
         [&](const Cancelled& entry) {
-            // Attempt-addressed partial replies and negative replies can consume
-            // their own metadata after expiry. Untagged payloads need a live allowance.
-            return (entry.expiry > now || attempt_id.has_value()) &&
+            // A whole reply has no attempt ID. Its wire encoding and logical ID
+            // identify one retained request on this connection for discard only.
+            const bool identified_reply{!entry.witness_id.IsNull() && (encoding || attempt_id)};
+            return (entry.expiry > now || identified_reply) &&
                    (entry.witness_id.IsNull() || entry.attempt_id != 0) &&
                    entry.logical_id == logical_id && (entry.encoding >= ChainLockDataRequest::PARTIAL_FULL) == partial &&
                    (!encoding || entry.encoding == *encoding) &&
@@ -2886,7 +2887,7 @@ public:
     bool TakeCancelledChainLockWitness(NodeId nodeId, const uint256& logical_id,
                                        const uint256& witness_id, bool compact) override EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
     bool TakeCancelledChainLockResponse(
-        NodeId nodeId, const uint256& logical_id) override
+        NodeId nodeId, const uint256& logical_id, bool compact) override
         EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
     bool HasCancelledPaymentAuditResponse(NodeId nodeId) const override
         EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
@@ -4042,11 +4043,11 @@ std::optional<uint256> PeerManagerImpl::GetRequestedPaymentAudit(
 }
 
 bool PeerManagerImpl::TakeCancelledChainLockResponse(
-    NodeId nodeId, const uint256& logical_id)
+    NodeId nodeId, const uint256& logical_id, bool compact)
 {
     AssertLockHeld(::cs_main);
     return m_clsig_requests.TakeCancelled(
-        nodeId, logical_id, GetTime<std::chrono::microseconds>());
+        nodeId, logical_id, GetTime<std::chrono::microseconds>(), compact);
 }
 
 bool PeerManagerImpl::TakeCancelledChainLockWitness(NodeId nodeId, const uint256& logical_id,

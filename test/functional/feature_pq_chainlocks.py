@@ -1884,14 +1884,24 @@ class PQChainLocksTest(SyscoinTestFramework):
         first.send_and_ping(msg_clnotfound(request.logical_id, request.witness_id, request.encoding,
                                            request.attempt_id, missing=request.missing))
         self.assert_no_chainlock_rpcs(node)
-        first.peer_disconnect()
-        first.wait_for_disconnect()
-        self.wait_until(lambda: all("pq-partial-retry" not in p["subver"] for p in node.getpeerinfo()))
+        # Keep the slow supplier connected. Wait for its full repair to expire
+        # before handing the partial download to a different supplier.
+        first_id = self.peer_id(node, "pq-partial-retry")
+        try:
+            with node.assert_debug_log([f"timeout of inflight PQ ChainLock {retry.logical_id:064x} from peer={first_id}"],
+                                       timeout=30):
+                node.setmocktime(int(time.time()) + 65)
+                first.sync_with_ping()
+            second, request = request_from("pq-partial-winner", 0xc602)
+            first.send_and_ping(msg_clsig(bundle["certificate"]))
+            assert first.is_connected
+            self.assert_no_chainlock_rpcs(node)
+        finally:
+            node.setmocktime(0)
 
         # The replacement supplier returns only the last 592-byte signature.
         # The authenticated local 800 and this reply must rebuild the exact
         # original certificate before durable publication.
-        second, request = request_from("pq-partial-winner", 0xc602)
         with node.assert_debug_log(["accepted PQ ChainLock"], timeout=1200):
             second.send_message(msg_partclsig(request.logical_id, request.witness_id, request.attempt_id, tail))
 
