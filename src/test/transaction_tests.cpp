@@ -2211,9 +2211,9 @@ BOOST_AUTO_TEST_CASE(pq_owner_data_relay_limits)
     constexpr size_t TWO_SIGNATURE_PAYLOAD_SIZE{2 + 2 * slhdsa::SIGNATURE_SIZE};
     constexpr size_t MAX_PQ_OWNER_SCRIPT_SIZE{2 * slhdsa::SIGNATURE_SIZE + 1024};
     constexpr size_t PUSHDATA2_FRAMING_SIZE{4}; // OP_RETURN, PUSHDATA2, uint16 length
-    const std::array<std::pair<int, unsigned char>, 2> formats{{
+    const std::array<std::pair<int, uint16_t>, 2> formats{{
         {SYSCOIN_TX_VERSION_MN_UPDATE_REGISTRAR, 3},
-        {SYSCOIN_TX_VERSION_PQ_GLOBAL_KEY, 2},
+        {SYSCOIN_TX_VERSION_PQ_GLOBAL_KEY, 0x0101}, // format 1, P2MR owner
     }};
     const auto check = [](const CMutableTransaction& tx, bool expected,
                           const std::string& expected_reason = {},
@@ -2222,9 +2222,9 @@ BOOST_AUTO_TEST_CASE(pq_owner_data_relay_limits)
         BOOST_CHECK_EQUAL(IsStandardTx(CTransaction{tx}, data_limit, g_bare_multi, g_dust, reason), expected);
         BOOST_CHECK_EQUAL(reason, expected_reason);
     };
-    const auto data_script = [](unsigned char version, size_t payload_size) {
+    const auto data_script = [](uint16_t header, size_t payload_size) {
         std::vector<unsigned char> payload(payload_size, 0);
-        payload[0] = version;
+        WriteLE16(payload.data(), header);
         return CScript{} << OP_RETURN << payload;
     };
 
@@ -2249,17 +2249,16 @@ BOOST_AUTO_TEST_CASE(pq_owner_data_relay_limits)
                 MAX_PQ_OWNER_SCRIPT_SIZE - PUSHDATA2_FRAMING_SIZE + 1);
             check(changed, false, "scriptpubkey");
 
-            // Neither another payload version nor a nonzero high version byte
+            // Neither another format nor a different signer discriminator
             // may inherit the expanded allowance.
             changed = tx;
             changed.vout[0].scriptPubKey = data_script(payload_version + 1, TWO_SIGNATURE_PAYLOAD_SIZE);
             check(changed, false, "scriptpubkey");
             std::vector<unsigned char> payload(TWO_SIGNATURE_PAYLOAD_SIZE, 0);
-            payload[0] = payload_version;
-            payload[1] = 1;
+            WriteLE16(payload.data(), payload_version ^ 0x0100);
             changed.vout[0].scriptPubKey = CScript{} << OP_RETURN << payload;
             check(changed, false, "scriptpubkey");
-            payload[1] = 0;
+            WriteLE16(payload.data(), payload_version);
 
             changed = tx;
             changed.vout[0].scriptPubKey << OP_0;

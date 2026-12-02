@@ -6,12 +6,15 @@
 // NOTE: This file is intended to be customised by the end user, and includes only local node policy logic
 
 #include <policy/policy.h>
+#include <evo/pq_providertx.h> // SYSCOIN
+#include <evo/providertx.h> // SYSCOIN
 #include <script/p2mr.h> // SYSCOIN
 
 #include <coins.h>
 #include <consensus/amount.h>
 #include <consensus/consensus.h>
 #include <consensus/validation.h>
+#include <crypto/common.h> // SYSCOIN
 #include <crypto/slhdsa/slhdsa.h>
 #include <policy/feerate.h>
 #include <primitives/transaction.h>
@@ -96,23 +99,27 @@ bool IsStandard(const CScript& scriptPubKey, const std::optional<unsigned>& max_
 
 // SYSCOIN: an owner-authorized PQ registrar or operator bootstrap can carry
 // two 7,856-byte SLH signatures. Permit that bounded, unspendable payload only
-// for the corresponding PQ wire versions; consensus still validates its full
+// for the PQ registrar or the P2MR-owner global key header; consensus still validates its full
 // encoding and signatures. Ordinary scripts and other special transactions
 // retain their existing limits.
 static bool IsPQOwnerDataOutput(const CTransaction& tx, const CTxOut& output)
 {
-    const unsigned payload_version{tx.nVersion == SYSCOIN_TX_VERSION_MN_UPDATE_REGISTRAR ? 3U :
-        tx.nVersion == SYSCOIN_TX_VERSION_PQ_GLOBAL_KEY ? 2U : 0U};
+    const bool registrar{tx.nVersion == SYSCOIN_TX_VERSION_MN_UPDATE_REGISTRAR};
     constexpr size_t MAX_PQ_OWNER_DATA_SIZE{2 * slhdsa::SIGNATURE_SIZE + 1024};
-    if (payload_version == 0 || output.nValue != 0 ||
+    if ((!registrar && tx.nVersion != SYSCOIN_TX_VERSION_PQ_GLOBAL_KEY) || output.nValue != 0 ||
         output.scriptPubKey.size() > MAX_PQ_OWNER_DATA_SIZE) return false;
     auto cursor{output.scriptPubKey.begin()};
     opcodetype opcode;
     std::vector<unsigned char> payload;
     if (!output.scriptPubKey.GetOp(cursor, opcode) || opcode != OP_RETURN ||
         !output.scriptPubKey.GetOp(cursor, opcode, payload) ||
-        cursor != output.scriptPubKey.end() || payload.size() < 2 ||
-        payload[0] != payload_version || payload[1] != 0) return false;
+        cursor != output.scriptPubKey.end() || payload.size() < 2) return false;
+    if (registrar) {
+        if (ReadLE16(payload.data()) != CProUpRegTx::PQ_VERSION) return false;
+    } else if (payload[0] != llmq::pq::PQ_GLOBAL_KEY_PAYLOAD_VERSION ||
+               payload[1] != static_cast<uint8_t>(llmq::pq::GlobalKeyOwner::P2MR)) {
+        return false;
+    }
     CScript canonical;
     canonical << OP_RETURN << payload;
     return canonical == output.scriptPubKey;

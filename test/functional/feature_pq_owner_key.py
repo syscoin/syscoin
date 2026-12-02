@@ -193,7 +193,9 @@ class PQOwnerKeyTest(PQOperatorLifecycleTest):
         after = self.state(mn)
         assert_equal(after["ownerAddress"], new_owner)
         assert_equal(after["pqOwnerCommitment"], root.hex())
-        assert_equal(self.nodes[0].decoderawtransaction(raw)["proUpRegTx"]["ownerAddress"], new_owner)
+        decoded = self.nodes[0].decoderawtransaction(raw)["proUpRegTx"]
+        assert_equal(decoded["ownerAddress"], new_owner)
+        assert "pqOwnerOpening" not in decoded and "pqOwnerLeafVersion" not in decoded
         assert_equal(after["pqOwnerKeyVersion"], 1)
         self.assert_key_association(self.customer, new_owner, "owner", mn, 1)
         if enroll_voting:
@@ -366,6 +368,7 @@ class PQOwnerKeyTest(PQOperatorLifecycleTest):
         # This payment predates the public registrar record that supplies the
         # successor nonce. An original-master rescan must also recover it.
         pending_owner_address = prepared["proUpRegTx"]["ownerAddress"]
+        assert_equal(prepared["proUpRegTx"]["pqOwnerLeafVersion"], 0xc2)
         early = self.controller.sendtoaddress(pending_owner_address, Decimal("0.5"))
         self.generate(node, 1)
         signed = self.controller.signrawtransactionwithwallet(partial)
@@ -427,7 +430,7 @@ class PQOwnerKeyTest(PQOperatorLifecycleTest):
         signed = restored_owner.protx_register_operator_sign(request, next_owner)
         # The provider cannot substitute its own successor in the returned authorization.
         response = bytearray.fromhex(signed)
-        response[32] ^= 1
+        response[1 + 32] ^= 1
         assert_raises_rpc_error(None, None, self.provider.protx_register_operator_submit, request, response.hex(), False)
         # Another sentry installs the announced successor before the hosted
         # approval is submitted. Each owner's signature binds its own sentry.
