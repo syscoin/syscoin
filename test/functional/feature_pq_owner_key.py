@@ -8,6 +8,7 @@ from io import BytesIO
 
 from feature_pq_operator_lifecycle import PQOperatorLifecycleTest
 from test_framework.messages import CTransaction, deser_string
+from test_framework.segwit_addr import encode_segwit_address
 from test_framework.util import (
     Decimal,
     assert_equal,
@@ -150,10 +151,11 @@ class PQOwnerKeyTest(PQOperatorLifecycleTest):
         return self.nodes[0].protx_info(mn["protx_hash"])["state"]
 
     def assert_key_association(self, wallet, public_key, role, mn, key_version):
-        keys = {entry["key_commitment"]: entry for entry in wallet.listpqkeys()}
+        keys = {entry["address"]: entry for entry in wallet.listpqkeys()}
         assert_equal(keys[public_key]["roles"], [role])
         assert_equal(keys[public_key]["associations"], [{
-            "proTxHash": mn["protx_hash"], "role": role, "key_version": key_version}])
+            "proTxHash": mn["protx_hash"], "role": role, "key_version": key_version,
+            "address": self.state(mn)[role + "Address"]}])
 
     def migrate(self, mn, *, enroll_voting=True):
         before = self.state(mn)
@@ -164,6 +166,12 @@ class PQOwnerKeyTest(PQOperatorLifecycleTest):
         assert_raises_rpc_error(
             -8, "voting commitment", self.customer.protx_update_owner,
             mn["protx_hash"], voting_only, fee_address)
+        assert_raises_rpc_error(-8, "voting address", self.customer.protx_update_owner,
+                                mn["protx_hash"], new_owner, fee_address, new_owner)
+        root = bytes.fromhex(self.customer.validateaddress(new_owner)["witness_program"])
+        for invalid in (encode_segwit_address("sys", 2, root), encode_segwit_address("bcrt", 2, root + b"Z"), root.hex()):
+            assert_raises_rpc_error(-8, "P2MR address", self.customer.protx_update_owner,
+                                    mn["protx_hash"], invalid, fee_address)
         enrollment = self.customer.protx_update_owner(
             mn["protx_hash"], new_owner, fee_address,
             voting_only if enroll_voting else "")
@@ -178,11 +186,13 @@ class PQOwnerKeyTest(PQOperatorLifecycleTest):
         self.generate(self.nodes[0], 1)
         migration_block = self.nodes[0].getbestblockhash()
         after = self.state(mn)
-        assert_equal(after["pqOwnerCommitment"], new_owner)
+        assert_equal(after["ownerAddress"], new_owner)
+        assert_equal(after["pqOwnerCommitment"], root.hex())
+        assert_equal(self.nodes[0].decoderawtransaction(raw)["proUpRegTx"]["ownerAddress"], new_owner)
         assert_equal(after["pqOwnerKeyVersion"], 1)
         self.assert_key_association(self.customer, new_owner, "owner", mn, 1)
         if enroll_voting:
-            assert_equal(after["pqVotingCommitment"], voting_only)
+            assert_equal(after["votingAddress"], voting_only)
             self.assert_key_association(self.customer, voting_only, "voting", mn, 1)
         preserved_fields = ["payoutAddress", "operatorPayoutAddress", "service"]
         if not enroll_voting:
@@ -220,7 +230,7 @@ class PQOwnerKeyTest(PQOperatorLifecycleTest):
 
         self.log.info("Importing a delegated voting key does not grant owner authority or alter registration")
         migrated_state = self.state(pq_mn)
-        delegated_key = migrated_state["pqVotingCommitment"]
+        delegated_key = migrated_state["votingAddress"]
         self.provider.importpqkey(self.customer.dumppqkey(delegated_key))
         self.assert_key_association(self.provider, delegated_key, "voting", pq_mn, 1)
         request = self.prepare(pq_mn)
@@ -233,7 +243,7 @@ class PQOwnerKeyTest(PQOperatorLifecycleTest):
         node.invalidateblock(migration_block)
         assert_equal(self.state(pq_mn).get("pqOwnerKeyVersion", 0), 0)
         node.reconsiderblock(migration_block)
-        assert_equal(self.state(pq_mn)["pqOwnerCommitment"], pq_owner)
+        assert_equal(self.state(pq_mn)["ownerAddress"], pq_owner)
         assert_equal(self.state(pq_mn), expected)
 
         self.log.info("A migrated owner authorizes the same hosted workflow with SLH")
@@ -243,14 +253,21 @@ class PQOwnerKeyTest(PQOperatorLifecycleTest):
         observer.importpqkey(owner_backup)
         self.handoff(pq_mn)
         assert_equal(self.state(pq_mn)["pqOwnerKeyVersion"], 2)
-        assert self.state(pq_mn)["pqOwnerCommitment"] != pq_owner
+        assert self.state(pq_mn)["ownerAddress"] != pq_owner
         assert int(self.state(pq_mn)["pqOwnerDerivationNonce"], 16) != 0
         # This wallet never signed the rotation. Lookup by the new active
         # commitment recovers the same portable master and saves its association.
-        assert_equal(observer.dumppqkey(self.state(pq_mn)["pqOwnerCommitment"]), owner_backup)
+        active_observer_backup = observer.dumppqkey(self.state(pq_mn)["ownerAddress"])
+        assert active_observer_backup != owner_backup
+        # An online wallet learned the old initial address was opened. The
+        # master bytes in a fresh export remain the same across that change.
+        observed_master = bytes.fromhex(observer.dumppqkey(pq_owner).split(":")[1])
+        original_master = bytes.fromhex(owner_backup.split(":")[1])
+        assert_equal(observed_master[7:103], original_master[7:103])
         self.assert_key_association(observer, pq_owner, "owner", pq_mn, 2)
-        assert_raises_rpc_error(-8, "exactly 32 bytes", observer.dumppqkey, "00")
-        assert_raises_rpc_error(-4, "Unknown PQ key commitment", observer.dumppqkey, "ee" * 32)
+        assert_raises_rpc_error(-8, "P2MR address", observer.dumppqkey, "00")
+        assert_raises_rpc_error(-4, "Unknown P2MR address", observer.dumppqkey,
+                                encode_segwit_address("bcrt", 2, bytes.fromhex("ee" * 32)))
         self.log.info("A split provider and owner rotate both the global operator and its ChainLock root")
         old_operator = node.protx_operator_key_info(pq_mn["protx_hash"])
         new_operator = self.provider.protx_generate_operator_keypair()
@@ -281,17 +298,17 @@ class PQOwnerKeyTest(PQOperatorLifecycleTest):
         assert_equal(node.masternode_current()["proTxHash"], pq_mn["protx_hash"])
 
         self.log.info("Late voting enrollment preserves the active operator and restores payment eligibility")
-        owner_before = self.state(legacy_mn)["pqOwnerCommitment"]
+        owner_before = self.state(legacy_mn)["ownerAddress"]
         fee_address = self.fund_customer()
         voting_public = self.customer.protx_generate_voting_key()
         self.customer.protx_update_owner(
             legacy_mn["protx_hash"], "", fee_address, voting_public)
         self.generate(node, 1)
         enrolled = self.state(legacy_mn)
-        assert enrolled["pqOwnerCommitment"] != owner_before
+        assert enrolled["ownerAddress"] != owner_before
         assert_equal(enrolled["pqOwnerKeyVersion"], 2)
         self.assert_key_association(self.customer, owner_before, "owner", legacy_mn, 2)
-        assert_equal(enrolled["pqVotingCommitment"], voting_public)
+        assert_equal(enrolled["votingAddress"], voting_public)
         assert_equal(node.masternode_current()["proTxHash"], legacy_mn["protx_hash"])
         self.log.info("An ordinary SLH registrar update rotates voting and payout independently")
         fee_address = self.fund_customer()
@@ -301,9 +318,9 @@ class PQOwnerKeyTest(PQOperatorLifecycleTest):
             legacy_mn["protx_hash"], "", voting_public, payout_address, fee_address)
         self.generate(node, 1)
         updated = self.state(legacy_mn)
-        assert updated["pqOwnerCommitment"] not in (owner_before, enrolled["pqOwnerCommitment"])
+        assert updated["ownerAddress"] not in (owner_before, enrolled["ownerAddress"])
         assert_equal(updated["pqOwnerKeyVersion"], 3)
-        assert_equal(updated["pqVotingCommitment"], voting_public)
+        assert_equal(updated["votingAddress"], voting_public)
         assert_equal(updated["payoutAddress"], payout_address)
         # Readback includes the tip used for its registry snapshot. Updating an
         # unrelated owner/voting field must not mutate the operator record.
@@ -313,7 +330,7 @@ class PQOwnerKeyTest(PQOperatorLifecycleTest):
             operator_after.pop(context_field, None)
         assert_equal(operator_after, operator_before)
         self.assert_key_association(self.customer, voting_public, "voting", legacy_mn, 2)
-        old_voting = {entry["key_commitment"]: entry for entry in self.customer.listpqkeys()}[enrolled["pqVotingCommitment"]]
+        old_voting = {entry["address"]: entry for entry in self.customer.listpqkeys()}[enrolled["votingAddress"]]
         assert_equal(old_voting["roles"], ["voting"])
         assert_equal(old_voting["associations"], [])
 
@@ -321,21 +338,30 @@ class PQOwnerKeyTest(PQOperatorLifecycleTest):
         node.createwallet("cold_collateral", descriptors=True)
         cold_wallet = node.get_wallet_rpc("cold_collateral")
         cold = cold_wallet.protx_generate_collateral_key()
-        cold_record = cold_wallet.dumppqkey(cold["key_commitment"])
+        cold_record = cold_wallet.dumppqkey(cold["address"])
         before = node.protx_info(pq_mn["protx_hash"])
         old = pq_mn["collateral"]
         principal = node.gettxout(old["txid"], old["vout"])["value"]
         fee_address = self.fund_customer()
-        rollover_args = (pq_mn["protx_hash"], "", fee_address, "", cold["key_commitment"], False)
+        rollover_args = (pq_mn["protx_hash"], "", fee_address, "", cold["address"], False)
         assert_raises_rpc_error(-8, "descriptor for the registered collateral",
-                                self.customer.protx_update_owner, *rollover_args, legacy_mn["collateral_descriptor"])
-        partial = self.customer.protx_update_owner(*rollover_args, pq_mn["collateral_descriptor"])
+                                self.customer.protx_update_owner, *rollover_args, legacy_mn["collateral_descriptor"], cold["key_commitment"])
+        assert_raises_rpc_error(-8, "Supply collateralKeyCommitment", self.customer.protx_update_owner,
+                                *rollover_args, pq_mn["collateral_descriptor"])
+        assert_raises_rpc_error(-8, "does not match", self.customer.protx_update_owner,
+                                *rollover_args, pq_mn["collateral_descriptor"], "a5" * 32)
+        partial = self.customer.protx_update_owner(*rollover_args, pq_mn["collateral_descriptor"], cold["key_commitment"])
         prepared = node.decoderawtransaction(partial)
         assert_equal(prepared["vout"][0]["scriptPubKey"]["address"], cold["address"])
         assert_equal(prepared["vout"][0]["value"], principal)
         assert len(prepared["vin"]) >= 2
         assert any((v["txid"], v["vout"]) == (old["txid"], old["vout"]) for v in prepared["vin"])
         assert not node.testmempoolaccept([partial])[0]["allowed"]
+        # This payment predates the public registrar record that supplies the
+        # successor nonce. An original-master rescan must also recover it.
+        pending_owner_address = prepared["proUpRegTx"]["ownerAddress"]
+        early = self.controller.sendtoaddress(pending_owner_address, Decimal("0.5"))
+        self.generate(node, 1)
         signed = self.controller.signrawtransactionwithwallet(partial)
         assert_equal(signed["complete"], True)
         rollover = node.sendrawtransaction(signed["hex"])
@@ -344,7 +370,7 @@ class PQOwnerKeyTest(PQOperatorLifecycleTest):
         assert_equal((after["collateralHash"], after["collateralIndex"]), (rollover, 0))
         assert_equal(after["state"]["registeredHeight"], before["state"]["registeredHeight"])
         assert_equal(after["state"]["collateralHeight"], before["state"]["collateralHeight"])
-        assert after["state"]["pqOwnerCommitment"] != before["state"]["pqOwnerCommitment"]
+        assert after["state"]["ownerAddress"] != before["state"]["ownerAddress"]
         assert_equal(after["state"]["pqOwnerKeyVersion"], 4)
         assert_equal(node.gettxout(old["txid"], old["vout"]), None)
         assert {"txid": rollover, "vout": 0} in cold_wallet.listlockunspent()
@@ -363,12 +389,35 @@ class PQOwnerKeyTest(PQOperatorLifecycleTest):
         active = self.state(pq_mn)
         self.assert_key_association(restored_owner, pq_owner, "owner", pq_mn, active["pqOwnerKeyVersion"])
         assert restored_owner.protx_info_wallet(pq_mn["protx_hash"])["wallet"]["hasOwnerKey"]
-        assert_equal(restored_owner.dumppqkey(active["pqOwnerCommitment"]), owner_backup)
+        derived_backup = restored_owner.dumppqkey(active["ownerAddress"])
+        assert derived_backup != owner_backup
+        assert_equal(restored_owner.dumppqkey(pq_owner), owner_backup)
         replacement = self.provider.protx_generate_operator_keypair()
         request = self.provider.protx_rotate_operator_prepare(
             pq_mn["protx_hash"], pq_mn["operator_key"], replacement["operatorKey"], pq_mn["fee_address"])["request"]
         assert_raises_rpc_error(None, None, self.provider.protx_register_operator_sign, request)
+        # Send ordinary SYS to the derived owner while it is active. Its
+        # portable restore and wallet database must both control those coins
+        # after the administrator transfers the masternode to another master.
+        derived_owner = active["ownerAddress"]
+        delegated_vote = active["votingAddress"]
+        receiver = self.controller.getnewaddress()
+        payment_txid = self.controller.sendmany("", {derived_owner: 2, delegated_vote: 3})
+        self.generate(node, 1)
+        payment = node.getrawtransaction(payment_txid, True)
+        payment_vout = {v["scriptPubKey"].get("address"): v["n"] for v in payment["vout"]}
+        owner_coin = {"txid": payment_txid, "vout": payment_vout[derived_owner]}
+        vote_coin = {"txid": payment_txid, "vout": payment_vout[delegated_vote]}
+        assert restored_owner.getaddressinfo(derived_owner)["ismine"]
+        assert not restored_owner.getaddressinfo(delegated_vote)["ismine"]
+        assert_equal(restored_owner.getreceivedbyaddress(derived_owner), 2)
+        # This blank wallet holds 2 SYS and has no normal inputs to finance a payment.
+        assert_raises_rpc_error(-4, "Insufficient funds", restored_owner.fundrawtransaction,
+                                node.createrawtransaction([], {receiver: 1}), {"changeAddress": receiver})
         next_owner = self.controller.protx_generate_owner_key()
+        for reused_address, reason in ((cold["address"], "collateral key"),
+                                       (delegated_vote, "bad-protx-pq-authority-reuse")):
+            assert_raises_rpc_error(-8, reason, restored_owner.protx_register_operator_sign, request, reused_address)
         signed = restored_owner.protx_register_operator_sign(request, next_owner)
         # The provider cannot substitute its own successor in the returned authorization.
         response = bytearray.fromhex(signed)
@@ -378,10 +427,76 @@ class PQOwnerKeyTest(PQOperatorLifecycleTest):
         self.provider.protx_register_operator_submit(request, signed)
         self.generate(node, 1)
         assert node.protx_operator_key_info(pq_mn["protx_hash"])["childKeyCommitment"] == previous_operator["childKeyCommitment"]
-        assert_equal(self.state(pq_mn)["pqOwnerCommitment"], next_owner)
+        assert_equal(self.state(pq_mn)["ownerAddress"], next_owner)
         assert_equal(int(self.state(pq_mn)["pqOwnerDerivationNonce"], 16), 0)
         assert_equal(self.state(pq_mn)["pqOwnerKeyVersion"], 5)
         self.assert_key_association(self.controller, next_owner, "owner", pq_mn, 5)
+        node.unloadwallet("restored_owner")
+        node.loadwallet("restored_owner")
+        restored_owner = node.get_wallet_rpc("restored_owner")
+        raw = node.createrawtransaction([owner_coin, vote_coin], {receiver: Decimal("4.9998")})
+        # Both selective backups work after this owner was replaced. The
+        # target-specific backup needs no registration history to sign B.
+        node.createwallet("retired_backup", blank=True, descriptors=True)
+        exact = node.get_wallet_rpc("retired_backup")
+        assert_equal(exact.importpqkey(derived_backup), {"address": derived_owner, "roles": ["owner"]})
+        single = node.createrawtransaction([owner_coin], {receiver: Decimal("1.9999")})
+        assert exact.signrawtransactionwithwallet(single)["complete"]
+        owner_prev = dict(owner_coin, scriptPubKey=node.validateaddress(derived_owner)["scriptPubKey"], amount=2)
+        assert exact.signrawtransactionwithwallet(single, [owner_prev])["complete"]
+        mismatch = "P2MR owner input details must match"
+        assert_raises_rpc_error(-8, mismatch, exact.signrawtransactionwithwallet, single, [dict(owner_prev, amount=1)])
+        # No parent exists for this initial owner address. An unsuccessful raw
+        # signing request must leave the durable opening journal untouched.
+        unopened = exact.protx_generate_owner_key()
+        unopened_backup = exact.dumppqkey(unopened)
+        unknown = {"txid": "fa" * 32, "vout": 0}
+        unknown_spend = node.createrawtransaction([unknown], {receiver: Decimal("0.9999")})
+        claimed = dict(unknown, scriptPubKey=node.validateaddress(unopened)["scriptPubKey"], amount=1)
+        assert_raises_rpc_error(-8, mismatch, exact.signrawtransactionwithwallet, unknown_spend, [claimed])
+        assert_equal(exact.dumppqkey(unopened), unopened_backup)
+        # The master exported before any rotations recovers historical B by
+        # rescanning confirmed registrar/global records, even with block filters.
+        node.createwallet("history_backup", blank=True, descriptors=True)
+        history = node.get_wallet_rpc("history_backup")
+        history.importpqkey(owner_backup)
+        assert not history.getaddressinfo(derived_owner)["ismine"]
+        history.rescanblockchain()
+        assert history.getaddressinfo(derived_owner)["ismine"]
+        assert_equal(pending_owner_address, derived_owner)
+        assert_equal(history.getreceivedbyaddress(derived_owner), Decimal("2.5"))
+        earlier = next(vout for vout in node.getrawtransaction(early, True)["vout"] if
+                       vout["scriptPubKey"].get("address") == derived_owner)
+        early_spend = node.createrawtransaction([{"txid": early, "vout": earlier["n"]}],
+                                               {receiver: Decimal("0.4999")})
+        assert history.signrawtransactionwithwallet(early_spend)["complete"]
+        # 'send' finalizes the same owned v2 input through the PSBT wallet path.
+        selected = [{"txid": early, "vout": earlier["n"]}]
+        sent = history.send({receiver: Decimal("0.4")}, options={
+            "inputs": selected, "add_inputs": False, "add_to_wallet": False, "change_address": receiver})
+        assert sent["complete"] and node.testmempoolaccept([sent["hex"]])[0]["allowed"]
+        partial = history.walletprocesspsbt(node.createpsbt(selected, {receiver: Decimal("0.4999")}),
+                                           True, "DEFAULT", False, False)
+        assert not partial["complete"]
+        finalized = node.finalizepsbt(partial["psbt"])
+        assert finalized["complete"] and node.testmempoolaccept([finalized["hex"]])[0]["allowed"]
+        assert history.signrawtransactionwithwallet(single)["complete"]
+        owner_only = restored_owner.signrawtransactionwithwallet(raw)
+        assert not owner_only["complete"]
+        signed_inputs = node.decoderawtransaction(owner_only["hex"])["vin"]
+        assert_equal(len(signed_inputs[0]["txinwitness"]), 4)
+        assert "txinwitness" not in signed_inputs[1] or not signed_inputs[1]["txinwitness"]
+        complete = self.provider.signrawtransactionwithwallet(owner_only["hex"])
+        assert complete["complete"]
+        assert node.testmempoolaccept([complete["hex"]])[0]["allowed"]
+        node.sendrawtransaction(complete["hex"])
+        self.generate(node, 1)
+        assert node.gettxout(owner_coin["txid"], owner_coin["vout"]) is None
+        assert node.gettxout(vote_coin["txid"], vote_coin["vout"]) is None
+        # The chain lookup now misses; the rescanned wallet still has the real
+        # parent to authenticate explicit input details during offline signing.
+        assert history.signrawtransactionwithwallet(single, [owner_prev])["complete"]
+        assert_raises_rpc_error(-8, mismatch, history.signrawtransactionwithwallet, single, [dict(owner_prev, amount=1)])
         final_operator = self.provider.protx_generate_operator_keypair()
         next_request = self.provider.protx_rotate_operator_prepare(
             pq_mn["protx_hash"], replacement["operatorKey"], final_operator["operatorKey"], pq_mn["fee_address"])["request"]

@@ -173,9 +173,9 @@ static const std::string& PQRecordType(PQKeyRole role, bool encrypted)
     assert(false);
 }
 
-bool WalletBatch::WriteOwnerSuccessor(const slhdsa::PublicKey& commitment, const slhdsa::PublicKey& master_public_key, bool opened)
+bool WalletBatch::WriteOwnerSuccessor(const slhdsa::PublicKey& commitment, const slhdsa::PublicKey& master_public_key, bool opened, const OwnerKeyDerivation& derivation)
 {
-    return WriteIC(std::make_pair(DBKeys::PQ_OWNER_SUCCESSOR, commitment), std::make_pair(master_public_key, opened), true);
+    return WriteIC(std::make_pair(DBKeys::PQ_OWNER_SUCCESSOR, commitment), std::make_pair(master_public_key, std::make_pair(opened, derivation)), true);
 }
 
 bool WalletBatch::WritePQKey(PQKeyRole role, const slhdsa::PublicKey& public_key, const CKeyingMaterial& secret)
@@ -1293,9 +1293,10 @@ DBErrors WalletBatch::LoadWallet(CWallet* pwallet)
             [](CWallet* wallet, DataStream& key, CDataStream& value, std::string& error) EXCLUSIVE_LOCKS_REQUIRED(wallet->cs_wallet) {
                 slhdsa::PublicKey commitment, master_public_key;
                 bool opened;
+                OwnerKeyDerivation derivation;
                 key >> commitment;
-                value >> master_public_key >> opened;
-                if (!key.empty() || !value.empty() || !wallet->LoadOwnerSuccessor(commitment, master_public_key, opened)) {
+                value >> master_public_key >> opened >> derivation;
+                if (!key.empty() || !value.empty() || !wallet->LoadOwnerSuccessor(commitment, master_public_key, opened, derivation)) {
                     error = "Invalid PQ owner successor index";
                     return DBErrors::CORRUPT;
                 }

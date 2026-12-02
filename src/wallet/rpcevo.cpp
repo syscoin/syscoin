@@ -416,27 +416,51 @@ static void ConfigureProviderRegistrationForNextBlock(
     }
 }
 
-static llmq::pq::GlobalPublicKey ParseAuthorityCommitment(const std::string& encoded,
-                                                        bool allow_revocation = false)
+static llmq::pq::GlobalPublicKey ParseAuthorityAddress(const std::string& address,
+                                                       bool allow_voting_revocation = false)
 {
-    llmq::pq::GlobalPublicKey public_key{};
-    if (encoded.size() != public_key.size() * 2 || !IsHex(encoded)) {
-        throw JSONRPCError(RPC_INVALID_PARAMETER,
-                           "Authority commitment must be exactly 32 bytes in hex");
+    if (allow_voting_revocation && (address == "revoke" || address == std::string(64, '0'))) return {};
+    const auto root{DecodeP2MRAddress(address)};
+    if (!root || root->IsNull()) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Expected a nonzero P2MR address for this network");
     }
-    const auto bytes{ParseHex(encoded)};
-    std::copy(bytes.begin(), bytes.end(), public_key.begin());
-    if (!allow_revocation && llmq::pq::IsNullVotingPublicKey(public_key)) {
-        throw JSONRPCError(RPC_INVALID_PARAMETER, "Authority commitment must not be zero");
+    llmq::pq::GlobalPublicKey commitment{};
+    std::copy(root->begin(), root->end(), commitment.begin());
+    return commitment;
+}
+
+static std::optional<uint256> LocalCollateralCommitment(const CWallet& wallet, const uint256& root)
+{
+    const auto& genesis{Params().GetConsensus().hashGenesisBlock};
+    for (const auto& key : wallet.ListPQKeys()) {
+        if (key.roles != static_cast<uint8_t>(PQKeyRole::COLLATERAL)) continue;
+        const auto commitment{p2mr::KeyCommitment(genesis, key.public_key)};
+        if (p2mr::CollateralRoot(genesis, commitment) == root) return commitment;
     }
-    return public_key;
+    return std::nullopt;
+}
+
+// SYSCOIN: a cold wallet can share its public policy opening while staying offline.
+static uint256 ResolveCollateralCommitment(const CWallet& wallet, const uint256& root,
+                                           const UniValue& supplied_commitment)
+{
+    const auto& genesis{Params().GetConsensus().hashGenesisBlock};
+    if (!supplied_commitment.isNull() && !supplied_commitment.get_str().empty()) {
+        const auto commitment{ParseHashV(supplied_commitment, "collateralKeyCommitment")};
+        if (commitment.IsNull() || p2mr::CollateralRoot(genesis, commitment) != root) {
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "Collateral key commitment does not match the collateral address");
+        }
+        return commitment;
+    }
+    if (auto commitment{LocalCollateralCommitment(wallet, root)}) return *commitment;
+    throw JSONRPCError(RPC_INVALID_PARAMETER, "Supply collateralKeyCommitment from the cold wallet for this collateral address");
 }
 
 static void ConfigureProviderVotingKey(CProRegTx& payload, const std::string& voting_key)
 {
     payload.keyIDVoting = payload.keyIDOwner;
     if (payload.nVersion == CProRegTx::PQ_VERSION) {
-        payload.pqVotingCommitment = ParseAuthorityCommitment(voting_key);
+        payload.pqVotingCommitment = ParseAuthorityAddress(voting_key);
     } else if (!voting_key.empty()) {
         payload.keyIDVoting = ParsePubKeyIDFromAddress(voting_key, "voting address");
     }
@@ -446,7 +470,7 @@ static void ConfigureProviderVotingKey(CProRegTx& payload, const std::string& vo
 static void ConfigureProviderOwnerKey(CProRegTx& payload, const std::string& owner)
 {
     if (payload.nVersion == CProRegTx::PQ_VERSION) {
-        payload.pqOwnerCommitment = ParseAuthorityCommitment(owner);
+        payload.pqOwnerCommitment = ParseAuthorityAddress(owner);
         payload.keyIDOwner = {};
     } else {
         payload.keyIDOwner = ParsePubKeyIDFromAddress(owner, "owner address");
@@ -457,17 +481,21 @@ static void CheckLocalOwnerCommitment(const CWallet& wallet, const slhdsa::Publi
 {
     if (llmq::pq::IsNullOwnerPublicKey(commitment)) return;
     if (wallet.HasIssuedOwnerCommitment(commitment)) {
-        throw JSONRPCError(RPC_INVALID_PARAMETER, "This owner commitment was already used. Supply a fresh commitment from protx_generate_owner_key.");
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "This owner commitment was already used. Supply a fresh P2MR address from protx_generate_owner_key.");
     }
     if (wallet.FindAuthorityOpening(PQKeyRole::VOTING, commitment)) {
-        throw JSONRPCError(RPC_INVALID_PARAMETER, "A voting commitment cannot serve as the owner commitment");
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "A voting commitment cannot serve as the owner address");
     }
-    const uint256 cold_id{uint256S(HexStr(commitment))};
-    for (const auto& key : wallet.ListPQKeys()) {
-        if (key.roles == static_cast<uint8_t>(PQKeyRole::COLLATERAL) &&
-            p2mr::KeyCommitment(Params().GetConsensus().hashGenesisBlock, key.public_key) == cold_id) {
-            throw JSONRPCError(RPC_INVALID_PARAMETER, "A collateral commitment cannot serve as the owner commitment");
-        }
+    if (LocalCollateralCommitment(wallet, uint256{commitment})) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "A collateral address cannot serve as the owner address");
+    }
+}
+
+static void CheckLocalVotingAddress(const CWallet& wallet, const slhdsa::PublicKey& commitment)
+{
+    if (llmq::pq::IsNullVotingPublicKey(commitment)) return;
+    if (wallet.KnownOwnerMaster(commitment) || LocalCollateralCommitment(wallet, uint256{commitment})) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Use a separate P2MR voting address from protx_generate_voting_key");
     }
 }
 
@@ -483,8 +511,24 @@ static void SelectOwnerSuccessor(const PreparedOwnerKey& signer, const slhdsa::P
     if (next == current) throw JSONRPCError(RPC_INVALID_PARAMETER, "The next owner commitment must be fresh");
 }
 
+// Use the same contextual checks as mempool admission before exposing a signing key.
+// The input signatures and final owner signature are verified on submission.
+static void CheckUnsignedRegistrar(const CWallet& wallet, const CMutableTransaction& tx,
+                                   const CProUpRegTx& payload)
+{
+    CMutableTransaction unsigned_tx{tx};
+    SetTxPayload(unsigned_tx, payload);
+    auto& chainman{*GetWalletNodeContext(wallet).chainman};
+    TxValidationState state;
+    LOCK(cs_main);
+    if (!CheckProUpRegTx(CTransaction{unsigned_tx}, chainman.ActiveTip(), state, chainman.ActiveChainstate().CoinsTip(),
+                         /*fJustCheck=*/true, /*check_sigs=*/false, SpecialTxValidationContext::MEMPOOL_PRECHECK)) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, state.ToString());
+    }
+}
+
 static void SignRegistrarOwner(CWallet& wallet, const CDeterministicMNState& state,
-                               CProUpRegTx& payload)
+                               const CMutableTransaction& tx, CProUpRegTx& payload)
 {
     payload.vchSig.clear();
     CheckLocalOwnerCommitment(wallet, payload.pqOwnerCommitment);
@@ -496,6 +540,10 @@ static void SignRegistrarOwner(CWallet& wallet, const CDeterministicMNState& sta
         }
         payload.pqOwnerOpening = signer.opening;
         SelectOwnerSuccessor(signer, state.pqOwnerKey.commitment, payload.pqOwnerCommitment, payload.pqOwnerDerivationNonce);
+        if (llmq::pq::VotingAuthorityCommitment(Params().GetConsensus().hashGenesisBlock, signer.opening) == state.pqVotingKey.commitment) {
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "Owner update would reveal the registered voting key");
+        }
+        CheckUnsignedRegistrar(wallet, tx, payload);
         slhdsa::Signature signature{};
         const auto digest{GetProUpRegOwnerAuthorizationHash(Params().GetConsensus().hashGenesisBlock, payload)};
         if (!wallet.SignPreparedOwner(signer, digest, llmq::pq::PQ_OWNER_UPDATE_CONTEXT, signature, error)) {
@@ -510,6 +558,7 @@ static void SignRegistrarOwner(CWallet& wallet, const CDeterministicMNState& sta
         if (!wallet.GetKey(state.keyIDOwner, key)) {
             throw JSONRPCError(RPC_WALLET_ERROR, "The masternode owner key is not in this wallet");
         }
+        CheckUnsignedRegistrar(wallet, tx, payload);
         // Legacy registrar signatures retain their historical hash unless
         // explicitly enrolling a new PQ owner in the domain-separated transcript.
         const uint256 legacy_digest{llmq::pq::IsNullOwnerPublicKey(payload.pqOwnerCommitment)
@@ -774,9 +823,30 @@ static void SignHiddenGlobalOwner(CWallet& wallet, const CDeterministicMN& dmn,
     }
     CheckLocalOwnerCommitment(wallet, explicit_successor);
     payload.owner_opening = signer.opening;
-    CheckWalletGlobalCollateral(wallet, dmn, payload);
     payload.next_owner_commitment = explicit_successor;
     SelectOwnerSuccessor(signer, state.pqOwnerKey.commitment, payload.next_owner_commitment, payload.next_owner_nonce);
+    CheckWalletGlobalCollateral(wallet, dmn, payload);
+    const auto& genesis{Params().GetConsensus().hashGenesisBlock};
+    if (const char* error{llmq::pq::GlobalAuthorityError(genesis, payload, state)}) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, error);
+    }
+    if (llmq::pq::VotingAuthorityCommitment(genesis, signer.opening) == state.pqVotingKey.commitment) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Operator registration would reveal the registered voting key");
+    }
+    {
+        auto& node{GetWalletNodeContext(wallet)};
+        LOCK(cs_main);
+        llmq::pq::PQRegistryReadView snapshot;
+        std::string registry_error;
+        const auto* tip{node.chainman->ActiveTip()};
+        if (!tip || !deterministicMNManager->GetPQRegistryReadView(tip, snapshot, registry_error)) {
+            throw JSONRPCError(RPC_INTERNAL_ERROR, "Unable to read active PQ operator registry: " + registry_error);
+        }
+        if (const auto* op{snapshot.FindOperator(payload.pro_tx_hash)};
+            op && op->has_global_key && llmq::pq::OwnerAuthorityCommitment(genesis, op->global_key.public_key) == payload.next_owner_commitment) {
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "The successor owner address uses the previous operator key");
+        }
+    }
     const auto digest{llmq::pq::GetGlobalOwnerRegistrationAuthorizationHash(Params().GetConsensus().hashGenesisBlock, payload)};
     if (!digest || !wallet.SignPreparedOwner(signer, *digest, llmq::pq::PQ_GLOBAL_OWNER_REGISTER_CONTEXT, payload.pq_owner_authorization, error)) {
         throw JSONRPCError(RPC_WALLET_ERROR, error.empty() ? "Invalid owner commitment transition" : error);
@@ -948,9 +1018,9 @@ static RPCHelpMan protx_register()
                     {"collateralIndex", RPCArg::Type::NUM, RPCArg::Optional::NO, "The collateral transaction output index."},
                     {"ipAndPort", RPCArg::Type::STR, RPCArg::Optional::NO, "IP and port in the form \"IP:PORT\".\n"
                                         "Must be unique on the network. Can be set to 0, which will require a ProUpServTx afterwards."},
-                    {"ownerAddress", RPCArg::Type::STR, RPCArg::Optional::NO, "Before activation, an unused ECDSA owner address distinct from collateral. After activation, the 32-byte owner commitment from protx_generate_owner_key in the owner's wallet."},
+                    {"ownerAddress", RPCArg::Type::STR, RPCArg::Optional::NO, "Before activation, an unused ECDSA owner address distinct from collateral. After activation, the P2MR owner address from protx_generate_owner_key in the owner's wallet."},
                     {"legacyOperatorPubKey", RPCArg::Type::STR, RPCArg::Optional::NO, "Legacy 48-byte operator public key before PQ activation; must be empty after activation. The global SLH-DSA key is registered separately."},
-                    {"votingAddress", RPCArg::Type::STR, RPCArg::Optional::NO, "After PQ activation, the nonzero 32-byte SLH voting commitment (64 hex characters) from protx_generate_voting_key.\n"
+                    {"votingAddress", RPCArg::Type::STR, RPCArg::Optional::NO, "After PQ activation, the P2MR voting address from protx_generate_voting_key.\n"
                                         "Before activation, a legacy voting address; an empty string uses ownerAddress.\n"},
                     {"operatorReward", RPCArg::Type::NUM, RPCArg::Optional::NO, "The fraction in %% to share with the operator. The value must be\n"
                                         "between 0.00 and 100.00."},
@@ -1015,6 +1085,7 @@ static RPCHelpMan protx_register()
             request.params[paramIdx + 2].get_str());
         ConfigureProviderOwnerKey(ptx, request.params[paramIdx + 1].get_str());
         ConfigureProviderVotingKey(ptx, request.params[paramIdx + 3].get_str());
+        CheckLocalVotingAddress(*pwallet, ptx.pqVotingCommitment);
         CheckLocalOwnerCommitment(*pwallet, ptx.pqOwnerCommitment);
 
         int64_t operatorReward;
@@ -1103,12 +1174,12 @@ static RPCHelpMan protx_register_fund()
                 "to the address specified by collateralAddress and will then function as the collateral of your\n"
                 "masternode.\n",
                 {
-                    {"collateralAddress", RPCArg::Type::STR, RPCArg::Optional::NO, "The Syscoin address to send the collateral to."},
+                    {"collateralAddress", RPCArg::Type::STR, RPCArg::Optional::NO, "The collateral address. Use protx_generate_collateral_key for a cold P2MR address."},
                     {"ipAndPort", RPCArg::Type::STR, RPCArg::Optional::NO, "IP and port in the form \"IP:PORT\".\n"
                                         "Must be unique on the network. Can be set to 0, which will require a ProUpServTx afterwards."},
-                    {"ownerAddress", RPCArg::Type::STR, RPCArg::Optional::NO, "Before activation, an unused ECDSA owner address distinct from collateral. After activation, the 32-byte owner commitment from protx_generate_owner_key in the owner's wallet."},
+                    {"ownerAddress", RPCArg::Type::STR, RPCArg::Optional::NO, "Before activation, an unused ECDSA owner address distinct from collateral. After activation, the P2MR owner address from protx_generate_owner_key in the owner's wallet."},
                     {"legacyOperatorPubKey", RPCArg::Type::STR, RPCArg::Optional::NO, "Legacy 48-byte operator public key before PQ activation; must be empty after activation. Register the global SLH-DSA key separately."},
-                    {"votingAddress", RPCArg::Type::STR, RPCArg::Optional::NO, "After PQ activation, the nonzero 32-byte SLH voting commitment (64 hex characters) from protx_generate_voting_key.\n"
+                    {"votingAddress", RPCArg::Type::STR, RPCArg::Optional::NO, "After PQ activation, the P2MR voting address from protx_generate_voting_key.\n"
                                         "Before activation, a legacy voting address; an empty string uses ownerAddress.\n"},
                     {"operatorReward", RPCArg::Type::NUM, RPCArg::Optional::NO, "The fraction in %% to share with the operator. The value must be\n"
                                         "between 0.00 and 100.00."},
@@ -1117,6 +1188,7 @@ static RPCHelpMan protx_register_fund()
                                         "If not specified, payoutAddress is the one that is going to be used.\n"
                                         "The private key belonging to this address must be known in your wallet."},
                     {"submit", RPCArg::Type::BOOL, RPCArg::Optional::OMITTED, "If true, the resulting transaction is sent to the network."},
+                    {"collateralKeyCommitment", RPCArg::Type::STR, RPCArg::Default{""}, "Optional public key_commitment from protx_generate_collateral_key to verify the dedicated cold P2MR policy before funding."},
                 },
                 RPCResult{RPCResult::Type::STR_HEX, "", "The transaction hash in hex"},
                 RPCExamples{
@@ -1148,9 +1220,17 @@ static RPCHelpMan protx_register_fund()
 
     CTxDestination collateralDest = DecodeDestination(request.params[paramIdx].get_str());
     if (!IsValidDestination(collateralDest)) {
-        throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, strprintf("invalid collaterall address: %s", request.params[paramIdx].get_str()));
+        throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, strprintf("invalid collateral address: %s", request.params[paramIdx].get_str()));
     }
     CScript collateralScript = GetScriptForDestination(collateralDest);
+
+    // Existing funded registrations identify the output by index. A custodian
+    // may additionally supply the public opening to verify its cold policy.
+    if (!request.params[9].isNull() && !request.params[9].get_str().empty()) {
+        const auto root{DecodeP2MRAddress(request.params[paramIdx].get_str())};
+        if (!root || root->IsNull()) throw JSONRPCError(RPC_INVALID_PARAMETER, "collateralKeyCommitment requires a P2MR collateral address");
+        ResolveCollateralCommitment(*pwallet, *root, request.params[9]);
+    }
 
     CTxOut collateralTxOut(nMNCollateralRequired, collateralScript);
     tx.vout.emplace_back(collateralTxOut);
@@ -1171,6 +1251,7 @@ static RPCHelpMan protx_register_fund()
         request.params[paramIdx + 2].get_str());
     ConfigureProviderOwnerKey(ptx, request.params[paramIdx + 1].get_str());
     ConfigureProviderVotingKey(ptx, request.params[paramIdx + 3].get_str());
+    CheckLocalVotingAddress(*pwallet, ptx.pqVotingCommitment);
     CheckLocalOwnerCommitment(*pwallet, ptx.pqOwnerCommitment);
 
     int64_t operatorReward;
@@ -1238,9 +1319,9 @@ static RPCHelpMan protx_register_prepare()
                 {"collateralIndex", RPCArg::Type::NUM, RPCArg::Optional::NO, "The collateral transaction output index."},
                 {"ipAndPort", RPCArg::Type::STR, RPCArg::Optional::NO, "IP and port in the form \"IP:PORT\".\n"
                                     "Must be unique on the network. Can be set to 0, which will require a ProUpServTx afterwards."},
-                {"ownerAddress", RPCArg::Type::STR, RPCArg::Optional::NO, "Before activation, an unused ECDSA owner address distinct from collateral. After activation, the 32-byte owner commitment from protx_generate_owner_key in the owner's wallet."},
+                {"ownerAddress", RPCArg::Type::STR, RPCArg::Optional::NO, "Before activation, an unused ECDSA owner address distinct from collateral. After activation, the P2MR owner address from protx_generate_owner_key in the owner's wallet."},
                 {"legacyOperatorPubKey", RPCArg::Type::STR, RPCArg::Optional::NO, "Legacy 48-byte operator public key before PQ activation; must be empty after activation. Register the global SLH-DSA key separately."},
-                {"votingAddress", RPCArg::Type::STR, RPCArg::Optional::NO, "After PQ activation, the nonzero 32-byte SLH voting commitment (64 hex characters) from protx_generate_voting_key.\n"
+                {"votingAddress", RPCArg::Type::STR, RPCArg::Optional::NO, "After PQ activation, the P2MR voting address from protx_generate_voting_key.\n"
                                     "Before activation, a legacy voting address; an empty string uses ownerAddress.\n"},
                 {"operatorReward", RPCArg::Type::NUM, RPCArg::Optional::NO, "The fraction in %% to share with the operator. The value must be\n"
                                     "between 0.00 and 100.00."},
@@ -1301,6 +1382,7 @@ static RPCHelpMan protx_register_prepare()
             request.params[paramIdx + 2].get_str());
         ConfigureProviderOwnerKey(ptx, request.params[paramIdx + 1].get_str());
         ConfigureProviderVotingKey(ptx, request.params[paramIdx + 3].get_str());
+        CheckLocalVotingAddress(*pwallet, ptx.pqVotingCommitment);
         CheckLocalOwnerCommitment(*pwallet, ptx.pqOwnerCommitment);
 
         int64_t operatorReward;
@@ -1598,8 +1680,7 @@ static UniValue DescribeOperatorRegistration(const CheckedOperatorRegistration& 
     result.pushKV("genesisHash", Params().GetConsensus().hashGenesisBlock.ToString());
     result.pushKV("ownerType", pq ? "slh-dsa" : "ecdsa");
     result.pushKV("ownerKeyVersion", state.pqOwnerKey.key_version);
-    if (pq) result.pushKV("ownerCommitment", HexStr(state.pqOwnerKey.commitment));
-    else result.pushKV("ownerAddress", EncodeDestination(WitnessV0KeyHash(state.keyIDOwner)));
+    result.pushKV("ownerAddress", state.GetOwnerAddress());
     result.pushKV("operation", payload.operation == llmq::pq::GlobalKeyOperation::ROTATE ? "rotate" : "register");
     result.pushKV("operatorPublicKey", HexStr(payload.candidate.public_key));
     result.pushKV("operatorKeyVersion", payload.candidate.key_version);
@@ -1631,7 +1712,7 @@ static RPCHelpMan protx_register_operator_sign()
     return RPCHelpMan{"protx_register_operator_sign",
         "\nAuthorizes a provider request with this wallet's current owner key. Does not sign fee inputs or broadcast. Inspect it first with protx_decode_operator_request.\n",
         {{"request", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Request hex from the provider."},
-         {"nextOwnerCommitment", RPCArg::Type::STR, RPCArg::Default{""}, "Optional owner-selected transfer commitment. Empty retains control using a new derived signing key."}},
+         {"nextOwnerAddress", RPCArg::Type::STR, RPCArg::Default{""}, "Optional owner-selected P2MR successor address. Empty retains control using a new derived signing key."}},
         RPCResult{RPCResult::Type::STR_HEX, "", "Owner authorization hex to return to the provider"},
         RPCExamples{HelpExampleCli("protx_register_operator_sign", "<request>")},
         [](const RPCHelpMan&, const node::JSONRPCRequest& request) -> UniValue {
@@ -1643,13 +1724,13 @@ static RPCHelpMan protx_register_operator_sign()
             const auto& state{*registration.dmn->pdmnState};
             if (state.pqOwnerKey.HasActiveKey()) {
                 llmq::pq::GlobalPublicKey successor{};
-                if (!request.params[1].isNull() && !request.params[1].get_str().empty()) successor = ParseAuthorityCommitment(request.params[1].get_str());
+                if (!request.params[1].isNull() && !request.params[1].get_str().empty()) successor = ParseAuthorityAddress(request.params[1].get_str());
                 SignHiddenGlobalOwner(*wallet, *registration.dmn, registration.payload, false, successor);
                 CDataStream response{SER_NETWORK, PROTOCOL_VERSION};
                 response << registration.payload.owner_opening << registration.payload.next_owner_commitment << registration.payload.next_owner_nonce << registration.payload.pq_owner_authorization;
                 return HexStr(response);
             }
-            if (!request.params[1].isNull() && !request.params[1].get_str().empty()) throw JSONRPCError(RPC_INVALID_PARAMETER, "Owner commitment requires an enrolled PQ owner");
+            if (!request.params[1].isNull() && !request.params[1].get_str().empty()) throw JSONRPCError(RPC_INVALID_PARAMETER, "A successor owner address requires an enrolled PQ owner");
             const auto digest{llmq::pq::GetGlobalOwnerRegistrationAuthorizationHash(Params().GetConsensus().hashGenesisBlock, registration.payload)};
             if (!digest) throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid owner authorization transcript");
             CKey key;
@@ -1886,8 +1967,8 @@ static RPCHelpMan protx_register_operator_prepare() { return MakeRegisterOperato
 static RPCHelpMan protx_generate_owner_key()
 {
     return RPCHelpMan{"protx_generate_owner_key",
-        "\nGenerates an independent SLH owner key in this wallet and returns its hidden initial signing key commitment. Back up the wallet after generation.\n",
-        {}, RPCResult{RPCResult::Type::STR_HEX, "", "32-byte hidden SLH owner commitment"},
+        "\nGenerates an independent SLH owner key in this wallet and returns its initial P2MR owner address. Back up the wallet after generation.\n",
+        {}, RPCResult{RPCResult::Type::STR, "", "P2MR owner address"},
         RPCExamples{HelpExampleCli("protx_generate_owner_key", "")},
         [](const RPCHelpMan&, const node::JSONRPCRequest& request) -> UniValue {
             auto wallet{GetWalletForJSONRPCRequest(request)};
@@ -1898,7 +1979,7 @@ static RPCHelpMan protx_generate_owner_key()
             if (!wallet->GenerateOwnerKey(public_key, error)) {
                 throw JSONRPCError(RPC_WALLET_ERROR, error);
             }
-            return HexStr(llmq::pq::OwnerAuthorityCommitment(Params().GetConsensus().hashGenesisBlock, public_key));
+            return EncodeP2MRAddress(llmq::pq::OwnerAuthorityCommitment(Params().GetConsensus().hashGenesisBlock, public_key));
         }};
 }
 
@@ -1907,7 +1988,7 @@ static RPCHelpMan protx_generate_collateral_key()
     return RPCHelpMan{"protx_generate_collateral_key",
         "Creates an independent SLH cold key in this wallet. Back up this wallet after generation. Only the commitment and its P2MR address are needed to roll collateral.\n",
         {}, RPCResult{RPCResult::Type::OBJ, "", "Cold collateral destination", {
-            {RPCResult::Type::STR_HEX, "key_commitment", "Supply this commitment to protx_update_owner"},
+            {RPCResult::Type::STR_HEX, "key_commitment", "Public policy opening for a separate wallet to verify this collateral address"},
             {RPCResult::Type::STR, "address", "Verify that the replacement collateral pays this address"},
         }},
         RPCExamples{HelpExampleCli("protx_generate_collateral_key", "")},
@@ -1934,16 +2015,17 @@ static RPCHelpMan protx_generate_collateral_key()
 static RPCHelpMan protx_update_owner()
 {
     return RPCHelpMan{"protx_update_owner",
-        "\nMigrates an existing ECDSA owner to SLH, or rotates its SLH owner key. Requires the current owner key. An explicit successor transfers control to the owner of that commitment. An empty successor derives a fresh signing key from the existing owner backup. Optionally enrolls the separate PQ voting key in the same transaction. Preserves payout and operator keys. Available from PQ preparation; active PQ owner and voting keys, plus the operator commitment, are required for rewards at activation. An optional collateral commitment rolls the whole registered principal into a separate P2MR output and preserves seniority.\n",
+        "\nMigrates an existing ECDSA owner to SLH, or rotates its SLH owner key. Requires the current owner key. An explicit successor transfers control to the holder of that P2MR owner address. An empty successor derives a fresh signing key from the existing owner backup. Optionally enrolls the separate PQ voting key in the same transaction. Preserves payout and operator keys. Available from PQ preparation; active PQ owner and voting keys, plus the operator commitment, are required for rewards at activation. An optional P2MR collateral address rolls the whole registered principal into a separate P2MR output and preserves seniority.\n",
         {{"proTxHash", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Masternode registration hash."},
-         {"ownerCommitment", RPCArg::Type::STR, RPCArg::Default{""}, "New role-specific commitment. Empty automatically rotates an enrolled owner and preserves wallet control."},
+         {"ownerAddress", RPCArg::Type::STR, RPCArg::Default{""}, "New P2MR owner address from protx_generate_owner_key. Empty automatically rotates an enrolled owner and preserves wallet control."},
          {"feeSourceAddress", RPCArg::Type::STR, RPCArg::Default{""}, "Fee source, or empty to use the existing payout address."},
-         {"votingCommitment", RPCArg::Type::STR, RPCArg::Default{""}, "Commitment from protx_generate_voting_key in the owner's or delegate's wallet. Empty preserves the current voting key. Before activation only initial voting enrollment is allowed."},
-         {"collateralKeyCommitment", RPCArg::Type::STR, RPCArg::Default{""}, "Commitment from protx_generate_collateral_key. Empty leaves collateral in place."},
+         {"votingAddress", RPCArg::Type::STR, RPCArg::Default{""}, "P2MR address from protx_generate_voting_key. Empty preserves the current key. After activation, revoke (or 64 zeroes) revokes it. Before activation only initial voting enrollment is allowed."},
+         {"collateralAddress", RPCArg::Type::STR, RPCArg::Default{""}, "Cold P2MR address from protx_generate_collateral_key. Empty leaves collateral in place."},
          {"submit", RPCArg::Type::BOOL, RPCArg::Default{true}, "Broadcast the signed transaction. False returns transaction hex so a separate collateral wallet can verify the destination and sign."},
-         {"collateralInputDescriptor", RPCArg::Type::STR, RPCArg::Default{""}, "Public input descriptor with checksum from the collateral custodian, for estimating fees on script-hash collateral."}},
+         {"collateralInputDescriptor", RPCArg::Type::STR, RPCArg::Default{""}, "Public input descriptor with checksum from the collateral custodian, for estimating fees on script-hash collateral."},
+         {"collateralKeyCommitment", RPCArg::Type::STR, RPCArg::Default{""}, "Public key_commitment from protx_generate_collateral_key. Required when the new collateral address belongs to another wallet."}},
         RPCResult{RPCResult::Type::STR_HEX, "", "Transaction hash, or signed transaction hex when submit is false"},
-        RPCExamples{HelpExampleCli("protx_update_owner", "<proTxHash> <ownerCommitment> <feeSourceAddress> <votingCommitment>")},
+        RPCExamples{HelpExampleCli("protx_update_owner", "<proTxHash> <ownerAddress> <feeSourceAddress> <votingAddress>")},
         [](const RPCHelpMan&, const node::JSONRPCRequest& request) -> UniValue {
             auto wallet{GetWalletForJSONRPCRequest(request)};
             if (!wallet) return NullUniValue;
@@ -1953,7 +2035,7 @@ static RPCHelpMan protx_update_owner()
             CProUpRegTx payload;
             payload.nVersion = CProUpRegTx::PQ_VERSION;
             payload.proTxHash = ParseHashV(request.params[0], "proTxHash");
-            if (!request.params[1].isNull() && !request.params[1].get_str().empty()) payload.pqOwnerCommitment = ParseAuthorityCommitment(request.params[1].get_str());
+            if (!request.params[1].isNull() && !request.params[1].get_str().empty()) payload.pqOwnerCommitment = ParseAuthorityAddress(request.params[1].get_str());
             CDeterministicMNCPtr dmn;
             bool preparation{false};
             {
@@ -1968,13 +2050,14 @@ static RPCHelpMan protx_update_owner()
             if (!dmn) throw JSONRPCError(RPC_INVALID_PARAMETER, "Masternode not found at active tip");
             const auto& state{*dmn->pdmnState};
             if (!state.pqOwnerKey.HasActiveKey() && llmq::pq::IsNullOwnerPublicKey(payload.pqOwnerCommitment)) {
-                throw JSONRPCError(RPC_INVALID_PARAMETER, "Initial owner enrollment needs a commitment from protx_generate_owner_key");
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Initial owner enrollment needs a P2MR address from protx_generate_owner_key");
             }
             payload.ownerKeyVersion = state.pqOwnerKey.key_version;
             payload.keyIDVoting = state.keyIDVoting;
             payload.pqVotingCommitment = state.pqVotingKey.commitment;
             if (!request.params[3].isNull() && !request.params[3].get_str().empty()) {
-                payload.pqVotingCommitment = ParseAuthorityCommitment(request.params[3].get_str());
+                payload.pqVotingCommitment = ParseAuthorityAddress(request.params[3].get_str(), /*allow_voting_revocation=*/!preparation);
+                CheckLocalVotingAddress(*wallet, payload.pqVotingCommitment);
                 if (preparation && state.pqVotingKey.key_version != 0 &&
                     payload.pqVotingCommitment != state.pqVotingKey.commitment) {
                     throw JSONRPCError(RPC_INVALID_PARAMETER, "Before activation only initial PQ voting enrollment is allowed");
@@ -1984,8 +2067,11 @@ static RPCHelpMan protx_update_owner()
             const bool submit{request.params[5].isNull() || request.params[5].get_bool()};
             if (rollover) {
                 payload.nMode = CProUpRegTx::COLLATERAL_ROLLOVER;
-                payload.collateralKeyCommitment = ParseHashV(request.params[4], "collateralKeyCommitment");
-                if (payload.collateralKeyCommitment.IsNull()) throw JSONRPCError(RPC_INVALID_PARAMETER, "Empty collateral key commitment");
+                const auto root{DecodeP2MRAddress(request.params[4].get_str())};
+                if (!root || root->IsNull()) throw JSONRPCError(RPC_INVALID_PARAMETER, "Expected a P2MR collateral address for this network");
+                payload.collateralKeyCommitment = ResolveCollateralCommitment(*wallet, *root, request.params[7]);
+            } else if (!request.params[7].isNull() && !request.params[7].get_str().empty()) {
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "collateralKeyCommitment requires a collateral address");
             }
             payload.scriptPayout = state.scriptPayout;
             payload.vchSig.resize(state.pqOwnerKey.HasActiveKey() ? slhdsa::SIGNATURE_SIZE : 65);
@@ -2018,7 +2104,7 @@ static RPCHelpMan protx_update_owner()
             FundSpecialTx(*wallet, tx, payload, fee_source, collateral,
                           request.params[6].isNull() ? "" : request.params[6].get_str());
             UpdateSpecialTxInputsHash(tx, payload);
-            SignRegistrarOwner(*wallet, state, payload);
+            SignRegistrarOwner(*wallet, state, tx, payload);
             SetTxPayload(tx, payload);
             return SignAndSendSpecialTx(request, *wallet, tx, submit, [&]() {
                 LOCK(cs_main);
@@ -2040,10 +2126,10 @@ static RPCHelpMan protx_generate_voting_key()
     return RPCHelpMan{
         "protx_generate_voting_key",
         "\nGenerates an independent reusable SLH-DSA proposal-funding voting key in this wallet.\n"
-        "Only its commitment is returned. Give it to the masternode owner for registration; the private key stays in the owner's or delegate's wallet.\n"
+        "Give the returned P2MR voting address to the masternode owner for registration. The voting key stays in this wallet.\n"
         "Back up the full wallet with backupwallet after generation. Descriptor exports and earlier backups cannot recover this independent key.\n",
         {},
-        RPCResult{RPCResult::Type::STR_HEX, "", "32-byte SLH-DSA-SHAKE-128s voting commitment"},
+        RPCResult{RPCResult::Type::STR, "", "P2MR voting address"},
         RPCExamples{HelpExampleCli("protx_generate_voting_key", "")},
         [&](const RPCHelpMan&, const node::JSONRPCRequest& request) -> UniValue {
             auto wallet{GetWalletForJSONRPCRequest(request)};
@@ -2054,7 +2140,7 @@ static RPCHelpMan protx_generate_voting_key()
             if (!wallet->GenerateVotingKey(public_key, error)) {
                 throw JSONRPCError(RPC_WALLET_ERROR, error);
             }
-            return HexStr(llmq::pq::VotingAuthorityCommitment(Params().GetConsensus().hashGenesisBlock, public_key));
+            return EncodeP2MRAddress(llmq::pq::VotingAuthorityCommitment(Params().GetConsensus().hashGenesisBlock, public_key));
         }};
 }
 
@@ -2523,7 +2609,7 @@ static RPCHelpMan protx_update_service()
                 {
                     {"proTxHash", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The hash of the initial ProRegTx."},
                     {"deprecatedOperatorPubKey", RPCArg::Type::STR, RPCArg::Optional::NO, "Must be empty. Global SLH-DSA key rotation uses the separate PQ global-key transaction."},
-                    {"votingAddress", RPCArg::Type::STR, RPCArg::Optional::NO, "A 32-byte SLH voting commitment (64 hex characters). An empty string preserves the current key; 64 zeroes revoke it. This RPC requires PQ activation at the next block height."},
+                    {"votingAddress", RPCArg::Type::STR, RPCArg::Optional::NO, "A P2MR voting address for this network. Empty preserves the current key. Use revoke (or 64 zeroes) to revoke it. This RPC requires PQ activation at the next block height."},
                     {"payoutAddress", RPCArg::Type::STR, RPCArg::Optional::NO, "The Syscoin address to use for masternode reward payments.\n"
                                     "If set to an empty string, the currently active payout address is reused."}, 
                     {"feeSourceAddress", RPCArg::Type::STR, RPCArg::Default{""}, "If specified wallet will only use coins from this address to fund ProTx.\n"
@@ -2568,7 +2654,8 @@ static RPCHelpMan protx_update_service()
                 "deprecatedOperatorPubKey must be empty; use a PQ global-key transaction for key rotation");
         }
         if (request.params[2].get_str() != "") {
-            ptx.pqVotingCommitment = ParseAuthorityCommitment(request.params[2].get_str(), /*allow_revocation=*/true);
+            ptx.pqVotingCommitment = ParseAuthorityAddress(request.params[2].get_str(), /*allow_voting_revocation=*/true);
+            CheckLocalVotingAddress(*pwallet, ptx.pqVotingCommitment);
         }
 
         CTxDestination payoutDest;
@@ -2598,7 +2685,7 @@ static RPCHelpMan protx_update_service()
         }
         FundSpecialTx(*pwallet, tx, ptx, feeSourceDest);
         UpdateSpecialTxInputsHash(tx, ptx);
-        SignRegistrarOwner(*pwallet, *dmn->pdmnState, ptx);
+        SignRegistrarOwner(*pwallet, *dmn->pdmnState, tx, ptx);
         SetTxPayload(tx, ptx);
 
         return SignAndSendSpecialTx(request, *pwallet, tx);
@@ -2761,11 +2848,13 @@ UniValue BuildDMNListEntry(CWallet* pwallet, const CDeterministicMN& dmn, int de
     }
     UniValue o(UniValue::VOBJ);
     if(detailed == 1) {
-        const CTxDestination &voteDest = WitnessV0KeyHash(dmn.pdmnState->keyIDVoting);
+        const auto& state{*dmn.pdmnState};
+        const auto voting_address{state.GetVotingAddress()};
         o.pushKV("collateralHash", dmn.collateralOutpoint.hash.ToString());
         o.pushKV("collateralIndex", (int)dmn.collateralOutpoint.n);
         o.pushKV("collateralHeight", dmn.pdmnState->nCollateralHeight);
-        o.pushKV("votingAddress", EncodeDestination(voteDest));
+        o.pushKV("votingAddress", voting_address);
+        o.pushKV("ownerAddress", state.GetOwnerAddress());
         o.pushKV("pqVotingCommitment", HexStr(dmn.pdmnState->pqVotingKey.commitment));
         o.pushKV("pqVotingKeyVersion", dmn.pdmnState->pqVotingKey.key_version);
         o.pushKV("hasVotingKey", WalletHasMasternodeVotingKey(pwallet, dmn, height));
@@ -2773,9 +2862,9 @@ UniValue BuildDMNListEntry(CWallet* pwallet, const CDeterministicMN& dmn, int de
         o.pushKV("pqOwnerKeyVersion", dmn.pdmnState->pqOwnerKey.key_version);
         o.pushKV("pqOwnerDerivationNonce", dmn.pdmnState->pqOwnerKey.derivation_nonce.GetHex());
         o.pushKV("hasOwnerKey", WalletHasMasternodeOwnerKey(pwallet, dmn));
-        if(pwallet) {
+        if (pwallet && !voting_address.empty()) {
             LOCK(pwallet->cs_wallet);
-            const auto* address_book_entry = pwallet->FindAddressBookEntry(voteDest);
+            const auto* address_book_entry = pwallet->FindAddressBookEntry(DecodeDestination(voting_address));
             if (address_book_entry) {
                 o.pushKV("label", address_book_entry->GetLabel());
             }

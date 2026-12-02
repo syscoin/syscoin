@@ -5,6 +5,7 @@
 #include <wallet/pqkey.h>
 
 #include <hash.h>
+#include <evo/pq_owner_key.h>
 #include <span.h>
 #include <util/strencodings.h>
 
@@ -41,14 +42,14 @@ PQKeyExport KnownKey()
     return result;
 }
 
-std::string ChangePayloadByte(size_t index, unsigned char value)
+std::string ChangePayloadByte(size_t index, unsigned char value, std::string_view source = KNOWN_RECORD)
 {
     constexpr std::string_view digits{"0123456789abcdef"};
-    std::string result{KNOWN_RECORD};
+    std::string result{source};
     const size_t offset{PREFIX.size() + 2 * index};
     result[offset] = digits[value >> 4];
     result[offset + 1] = digits[value & 15];
-    CKeyingMaterial payload(103, 0);
+    CKeyingMaterial payload((source.size() - PREFIX.size()) / 2 - 4, 0);
     for (size_t i{0}; i < payload.size(); ++i) {
         payload[i] = (HexDigit(result[PREFIX.size() + 2 * i]) << 4) |
             HexDigit(result[PREFIX.size() + 2 * i + 1]);
@@ -100,6 +101,48 @@ BOOST_AUTO_TEST_CASE(portable_key_known_encoding_and_all_roles)
     const auto encoded{EncodePQKey(*decoded, error)};
     BOOST_REQUIRE(encoded);
     BOOST_CHECK_EQUAL(*encoded, KNOWN_RECORD);
+}
+
+BOOST_AUTO_TEST_CASE(portable_record_binds_a_retired_owner_address_to_its_master)
+{
+    auto record{KnownKey()};
+    record.roles = static_cast<uint8_t>(PQKeyRole::OWNER);
+    const auto initial{DeriveOwnerSigningKey(record.secret)};
+    BOOST_REQUIRE(initial && initial->GetPublicKey(record.public_key));
+    const OwnerKeyDerivation path{uint256{3}, 7, uint256{8}};
+    const auto signer{DeriveOwnerSigningKey(record.secret, &path.pro_tx_hash, path.version, path.nonce)};
+    slhdsa::PublicKey public_key{};
+    BOOST_REQUIRE(signer && signer->GetPublicKey(public_key));
+    const auto root{llmq::pq::OwnerAuthorityCommitment(uint256{Span{record.secret}.subspan(32)}, public_key)};
+    record.derived_owner = DerivedOwnerAddress{root, path};
+
+    std::string error;
+    const auto encoded{EncodePQKey(record, error)};
+    BOOST_REQUIRE(encoded);
+    BOOST_CHECK_EQUAL(encoded->size(), PREFIX.size() + 414);
+    const auto decoded{DecodePQKey(*encoded, error)};
+    BOOST_REQUIRE(decoded && decoded->derived_owner);
+    BOOST_CHECK(decoded->derived_owner->root == root);
+    BOOST_CHECK(decoded->derived_owner->path.pro_tx_hash == path.pro_tx_hash);
+    BOOST_CHECK_EQUAL(decoded->derived_owner->path.version, path.version);
+    BOOST_CHECK(decoded->derived_owner->path.nonce == path.nonce);
+    record.initial_owner_opened = true;
+    const auto with_opening{EncodePQKey(record, error)};
+    BOOST_REQUIRE(with_opening);
+    const auto marked{DecodePQKey(*with_opening, error)};
+    BOOST_REQUIRE(marked && marked->initial_owner_opened && marked->derived_owner);
+    BOOST_CHECK(!DecodePQKey(ChangePayloadByte(203, 2, *with_opening), error));
+    record.derived_owner.reset();
+    const auto initial_record{EncodePQKey(record, error)};
+    BOOST_REQUIRE(initial_record);
+    const auto initial_marked{DecodePQKey(*initial_record, error)};
+    BOOST_REQUIRE(initial_marked && initial_marked->initial_owner_opened && !initial_marked->derived_owner);
+    // Even a recomputed checksum cannot substitute a role, root, provider, version or nonce.
+    BOOST_CHECK(!DecodePQKey(ChangePayloadByte(6, static_cast<uint8_t>(PQKeyRole::VOTING), *encoded), error));
+    BOOST_CHECK(!DecodePQKey(ChangePayloadByte(103, root.front() ^ 1, *encoded), error));
+    BOOST_CHECK(!DecodePQKey(ChangePayloadByte(135, 4, *encoded), error));
+    BOOST_CHECK(!DecodePQKey(ChangePayloadByte(167, 6, *encoded), error));
+    BOOST_CHECK(!DecodePQKey(ChangePayloadByte(171, 9, *encoded), error));
 }
 
 BOOST_AUTO_TEST_CASE(portable_key_rejects_malformed_text_and_checksum)

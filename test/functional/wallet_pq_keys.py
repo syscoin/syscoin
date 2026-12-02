@@ -4,6 +4,7 @@
 # file COPYING or http://www.opensource.org/licenses/mit-license.php.
 """Selective PQ key backup/import, public inventory, and role preservation."""
 
+from test_framework.segwit_addr import encode_segwit_address
 from test_framework.test_framework import SyscoinTestFramework
 from test_framework.util import assert_equal, assert_raises_rpc_error
 
@@ -23,12 +24,18 @@ class WalletPQKeysTest(SyscoinTestFramework):
     @staticmethod
     def inventory(wallet):
         result = wallet.listpqkeys()
-        public_keys = [entry["key_commitment"] for entry in result]
+        public_keys = [entry["address"] for entry in result]
         assert_equal(len(public_keys), len(set(public_keys)))
         for entry in result:
-            assert_equal(set(entry), {
-                "key_commitment", "algorithm", "roles", "has_private_key", "associations"})
-            assert_equal(len(entry["key_commitment"]), 64)
+            fields = {"address", "algorithm", "roles", "has_private_key", "associations"}
+            if entry["roles"] == ["collateral"]:
+                fields.add("key_commitment")
+            assert_equal(set(entry), fields)
+            info = wallet.validateaddress(entry["address"])
+            assert_equal(info["witness_version"], 2)
+            assert_equal(info["scriptPubKey"], "5220" + info["witness_program"])
+            assert_equal(len(info["witness_program"]), 64)
+            assert wallet.getaddressinfo(entry["address"])["ismine"]
             assert_equal(entry["algorithm"], "SLH-DSA-SHAKE-128s")
             assert_equal(entry["has_private_key"], True)
             assert set(entry["roles"]).issubset({"owner", "voting", "collateral"})
@@ -54,9 +61,14 @@ class WalletPQKeysTest(SyscoinTestFramework):
         ordinary_address = source.getnewaddress()
         cold = source.protx_generate_collateral_key()
         assert_equal(set(cold), {"key_commitment", "address"})
-        cold_id = cold["key_commitment"]
+        cold_id = cold["address"]
         assert source.getaddressinfo(cold["address"])["ismine"]
         assert_raises_rpc_error(-4, "cannot store private", watchonly.protx_generate_collateral_key)
+        for invalid in (encode_segwit_address("sys", 2, bytes(32)),
+                        encode_segwit_address("bcrt", 2, bytes(33)),
+                        encode_segwit_address("bcrt", 1, bytes(32)),
+                        source.validateaddress(owner_public)["witness_program"]):
+            assert_raises_rpc_error(-8, "P2MR address", source.dumppqkey, invalid)
         initial = self.inventory(source)
         assert_equal(set(initial), {owner_public, voting_public, extra_owner, cold_id})
         assert_equal(initial[owner_public]["roles"], ["owner"])
@@ -72,17 +84,17 @@ class WalletPQKeysTest(SyscoinTestFramework):
         assert voting_record.startswith("syspqkey1:")
         assert owner_record != voting_record
         assert_equal(selected.importpqkey(owner_record), {
-            "key_commitment": owner_public, "roles": ["owner"]})
+            "address": owner_public, "roles": ["owner"]})
         selected_inventory = self.inventory(selected)
         assert_equal(set(selected_inventory), {owner_public})
         assert_equal(selected_inventory[owner_public], initial[owner_public])
         assert_equal(selected.getaddressinfo(ordinary_address)["ismine"], False)
         assert_raises_rpc_error(None, None, selected.dumppqkey, voting_public)
         assert_equal(selected.importpqkey(voting_record), {
-            "key_commitment": voting_public, "roles": ["voting"]})
+            "address": voting_public, "roles": ["voting"]})
         # Repeated imports are idempotent and retain each independent role.
         assert_equal(selected.importpqkey(owner_record), {
-            "key_commitment": owner_public, "roles": ["owner"]})
+            "address": owner_public, "roles": ["owner"]})
         assert_equal(set(self.inventory(selected)), {owner_public, voting_public})
         assert_equal(selected.dumppqkey(owner_public), owner_record)
         assert_equal(selected.dumppqkey(voting_public), voting_record)
@@ -135,7 +147,7 @@ class WalletPQKeysTest(SyscoinTestFramework):
             cli = node.cli("-rpcwallet=selected")
             assert_equal(cli.dumppqkey(owner_public), owner_record)
             assert_equal(cli.importpqkey(voting_record), {
-                "key_commitment": voting_public, "roles": ["voting"]})
+                "address": voting_public, "roles": ["voting"]})
             assert_equal(cli.listpqkeys(), selected.listpqkeys())
 
         self.restart_node(0)
@@ -153,7 +165,7 @@ class WalletPQKeysTest(SyscoinTestFramework):
             node.loadwallet("encrypted")
         encrypted = node.get_wallet_rpc("encrypted")
         encrypted.walletpassphrase(passphrase, 120)
-        assert_equal(encrypted.importpqkey(cold_record), {"key_commitment": cold_id, "roles": ["collateral"]})
+        assert_equal(encrypted.importpqkey(cold_record), {**cold, "roles": ["collateral"]})
         assert encrypted.getaddressinfo(cold["address"])["ismine"]
         backup = node.datadir_path / "cold-pq-wallet.bak"
         source.backupwallet(backup)

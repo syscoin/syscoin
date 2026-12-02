@@ -27,6 +27,9 @@
 #include <kernel/mempool_removal_reason.h>
 #include <key.h>
 #include <evo/pq_owner_key.h>
+#include <evo/pq_providertx.h> // SYSCOIN
+#include <evo/providertx.h> // SYSCOIN
+#include <evo/specialtx_payload.h> // SYSCOIN
 #include <evo/pq_voting_key.h>
 #include <key_io.h>
 #include <logging.h>
@@ -119,10 +122,20 @@ uint64_t PQKeyWalletFlag(PQKeyRole role)
     return role == PQKeyRole::OWNER ? WALLET_FLAG_PQ_OWNER_KEYS : WALLET_FLAG_PQ_VOTING_KEYS;
 }
 
-CScript ColdCollateralScript(const slhdsa::PublicKey& public_key)
+p2mr::Role ScriptRole(PQKeyRole role)
+{
+    switch (role) {
+    case PQKeyRole::OWNER: return p2mr::Role::OWNER;
+    case PQKeyRole::VOTING: return p2mr::Role::VOTING;
+    case PQKeyRole::COLLATERAL: return p2mr::Role::COLLATERAL;
+    }
+    assert(false);
+}
+
+CScript PQScript(PQKeyRole role, const slhdsa::PublicKey& public_key)
 {
     const uint256& genesis{Params().GetConsensus().hashGenesisBlock};
-    return p2mr::CollateralScript(genesis, p2mr::KeyCommitment(genesis, public_key));
+    return p2mr::AuthorityScript(genesis, p2mr::KeyCommitment(genesis, public_key, ScriptRole(role)), ScriptRole(role));
 }
 
 bool PQKeyMatchesPublic(PQKeyRole role, const CKeyingMaterial& secret, const slhdsa::PublicKey& public_key)
@@ -212,42 +225,129 @@ bool CWallet::DiscoverOwnerAssociation(const slhdsa::PublicKey& master_public_ke
 {
     error.clear();
     if (!active.HasActiveKey() || active.derivation_nonce.IsNull()) return true;
+    return RecoverOwnerDerivation(master_public_key, active.commitment, {id, active.key_version, active.derivation_nonce}, error);
+}
+
+std::optional<OwnerKeyDerivation> CWallet::GetOwnerDerivation(const slhdsa::PublicKey& root) const
+{
+    LOCK(cs_wallet);
+    const auto script{CScript{} << OP_2 << ToByteVector(root)};
+    const auto key{m_pq_scripts.find(script)};
+    if (key == m_pq_scripts.end() || key->second.role != PQKeyRole::OWNER || key->second.derivation.nonce.IsNull()) return std::nullopt;
+    return key->second.derivation;
+}
+
+bool CWallet::RecoverOwnerDerivation(const slhdsa::PublicKey& master_public_key, const slhdsa::PublicKey& root,
+                                     const OwnerKeyDerivation& derivation, std::string& error)
+{
+    error.clear();
+    if (!derivation.IsValid() || derivation.nonce.IsNull()) {
+        error = "Invalid owner derivation";
+        return false;
+    }
     CKeyingMaterial master;
     {
         LOCK(cs_wallet);
-        if (m_owner_successors.contains(active.commitment)) return true;
+        if (m_owner_successors.contains(root)) return true;
         if (!ReadPQKey(PQKeyRole::OWNER, master_public_key, master, error)) return false;
     }
-    const auto signer{DeriveOwnerSigningKey(master, &id, active.key_version, active.derivation_nonce)};
-    slhdsa::PublicKey opening;
-    if (!signer || !signer->GetPublicKey(opening)) {
-        error = "Unable to derive the registered owner key";
-        return false;
-    }
-    if (llmq::pq::OwnerAuthorityCommitment(Params().GetConsensus().hashGenesisBlock, opening) != active.commitment) return true;
+    if (!MatchesOwnerDerivation(master, {root, derivation})) return true;
     LOCK(cs_wallet);
-    if (m_owner_successors.contains(active.commitment)) return true;
-    // Its past disclosure history is unavailable in a portable backup.
-    // Keeping this association as opened prevents reinstalling it later.
-    if (!WalletBatch(GetDatabase()).WriteOwnerSuccessor(active.commitment, master_public_key, true)) {
+    if (m_owner_successors.contains(root)) return true;
+    // Past disclosure history is unavailable in a portable backup.
+    if (!WalletBatch(GetDatabase()).WriteOwnerSuccessor(root, master_public_key, true, derivation)) {
         error = "Unable to save the recovered owner key association";
         return false;
     }
-    m_owner_successors.emplace(active.commitment, OwnerKeyAssociation{master_public_key, true});
+    m_owner_successors.emplace(root, OwnerKeyAssociation{master_public_key, true});
+    IndexOwnerScript(root, master_public_key, derivation);
     return true;
 }
 
-bool CWallet::LoadOwnerSuccessor(const slhdsa::PublicKey& commitment, const slhdsa::PublicKey& master_public_key, bool opened)
+bool CWallet::DiscoverConfirmedOwner(const CTransaction& tx, std::string& error)
 {
     AssertLockHeld(cs_wallet);
-    return !llmq::pq::IsNullOwnerPublicKey(commitment) && HasOwnerKey(master_public_key) &&
-           m_owner_successors.emplace(commitment, OwnerKeyAssociation{master_public_key, opened}).second;
+    if (!IsWalletFlagSet(WALLET_FLAG_PQ_OWNER_KEYS)) return true;
+    // An older backup may observe another copy of this wallet spend a locally
+    // recorded output. A confirmed matching opening also retires that root locally.
+    for (const auto& input : tx.vin) {
+        const auto& stack{input.scriptWitness.stack};
+        if (stack.size() != 4 || stack[1].size() != slhdsa::PUBLIC_KEY_SIZE) continue;
+        const auto* prev_tx{GetWalletTx(input.prevout.hash)};
+        if (!prev_tx || input.prevout.n >= prev_tx->tx->vout.size()) continue;
+        const auto& script{prev_tx->tx->vout[input.prevout.n].scriptPubKey};
+        const auto key{m_pq_scripts.find(script)};
+        if (key == m_pq_scripts.end() || key->second.role != PQKeyRole::OWNER) continue;
+        slhdsa::PublicKey opening;
+        std::copy(stack[1].begin(), stack[1].end(), opening.begin());
+        if (script == PQScript(PQKeyRole::OWNER, opening) && !MarkOwnerSpendOpening(script, error)) return false;
+    }
+    slhdsa::PublicKey previous_opening, next_root;
+    OwnerKeyDerivation path;
+    if (tx.nVersion == SYSCOIN_TX_VERSION_MN_UPDATE_REGISTRAR) {
+        CProUpRegTx payload;
+        if (!GetTxPayload(tx, payload) || payload.nVersion != CProUpRegTx::PQ_VERSION || payload.ownerKeyVersion == 0) return true;
+        previous_opening = payload.pqOwnerOpening;
+        next_root = payload.pqOwnerCommitment;
+        path = {payload.proTxHash, payload.ownerKeyVersion + 1, payload.pqOwnerDerivationNonce};
+    } else if (tx.nVersion == SYSCOIN_TX_VERSION_PQ_GLOBAL_KEY) {
+        llmq::pq::GlobalKeyTxPayload payload;
+        if (!GetTxPayload(tx, payload) || payload.owner_key_version == 0) return true;
+        previous_opening = payload.owner_opening;
+        next_root = payload.next_owner_commitment;
+        path = {payload.pro_tx_hash, payload.owner_key_version + 1, payload.next_owner_nonce};
+    } else {
+        return true;
+    }
+    // The signed opening identifies the previous script directly. Only try the
+    // locally recognized master and confirm the new root before indexing money.
+    const auto script{PQScript(PQKeyRole::OWNER, previous_opening)};
+    const auto key{m_pq_scripts.find(script)};
+    if (key == m_pq_scripts.end() || key->second.role != PQKeyRole::OWNER) return true;
+    if (!MarkOwnerSpendOpening(script, error)) return false;
+    return path.nonce.IsNull() || m_owner_successors.contains(next_root) || IsLocked() ||
+           RecoverOwnerDerivation(key->second.public_key, next_root, path, error);
+}
+
+void CWallet::IndexOwnerScript(const slhdsa::PublicKey& root, const slhdsa::PublicKey& master, const OwnerKeyDerivation& derivation)
+{
+    AssertLockHeld(cs_wallet);
+    m_pq_scripts.insert_or_assign(CScript{} << OP_2 << ToByteVector(root), PQScriptKey{PQKeyRole::OWNER, master, derivation});
+}
+
+bool CWallet::LoadOwnerSuccessor(const slhdsa::PublicKey& commitment, const slhdsa::PublicKey& master_public_key, bool opened, const OwnerKeyDerivation& derivation)
+{
+    AssertLockHeld(cs_wallet);
+    if (llmq::pq::IsNullOwnerPublicKey(commitment) || !HasOwnerKey(master_public_key) || !derivation.IsValid() ||
+        !m_owner_successors.emplace(commitment, OwnerKeyAssociation{master_public_key, opened}).second) return false;
+    IndexOwnerScript(commitment, master_public_key, derivation);
+    return true;
 }
 
 bool CWallet::HasIssuedOwnerCommitment(const slhdsa::PublicKey& commitment) const
 {
     LOCK(cs_wallet);
     return m_owner_successors.contains(commitment);
+}
+
+bool CWallet::MarkOwnerSpendOpening(const CScript& prevout_script, std::string& error) const
+{
+    LOCK(cs_wallet);
+    const auto key{m_pq_scripts.find(prevout_script)};
+    if (key == m_pq_scripts.end() || key->second.role != PQKeyRole::OWNER || !p2mr::IsOutput(prevout_script)) {
+        error = "Unknown owner P2MR script";
+        return false;
+    }
+    slhdsa::PublicKey root{};
+    std::copy(prevout_script.begin() + 2, prevout_script.end(), root.begin());
+    const auto existing{m_owner_successors.find(root)};
+    if (existing != m_owner_successors.end() && existing->second.opened) return true;
+    if (!WalletBatch(GetDatabase()).WriteOwnerSuccessor(root, key->second.public_key, true, key->second.derivation)) {
+        error = "Unable to record the owner spend opening";
+        return false;
+    }
+    m_owner_successors.insert_or_assign(root, OwnerKeyAssociation{key->second.public_key, true});
+    return true;
 }
 
 bool CWallet::RecordOwnerAuthorization(const slhdsa::PublicKey& current, const slhdsa::PublicKey& next,
@@ -276,13 +376,19 @@ bool CWallet::RecordOwnerAuthorization(const slhdsa::PublicKey& current, const s
     WalletBatch batch(GetDatabase());
     error = "Unable to save owner key association";
     if (!batch.TxnBegin()) return false;
-    if ((mark_opened && !batch.WriteOwnerSuccessor(current, signer.master_public_key, true)) ||
-        (add_successor && !batch.WriteOwnerSuccessor(next, signer.master_public_key, false)) || !batch.TxnCommit()) {
+    if ((mark_opened && !batch.WriteOwnerSuccessor(current, signer.master_public_key, true, signer.current_derivation)) ||
+        (add_successor && !batch.WriteOwnerSuccessor(next, signer.master_public_key, false, signer.next_derivation)) || !batch.TxnCommit()) {
         batch.TxnAbort();
         return false;
     }
-    if (mark_opened) m_owner_successors[current] = {signer.master_public_key, true};
-    if (add_successor) m_owner_successors[next] = {signer.master_public_key, false};
+    if (mark_opened) {
+        m_owner_successors[current] = {signer.master_public_key, true};
+        IndexOwnerScript(current, signer.master_public_key, signer.current_derivation);
+    }
+    if (add_successor) {
+        m_owner_successors[next] = {signer.master_public_key, false};
+        IndexOwnerScript(next, signer.master_public_key, signer.next_derivation);
+    }
     error.clear();
     return true;
 }
@@ -324,6 +430,8 @@ bool CWallet::PrepareOwnerKey(const slhdsa::PublicKey& commitment, const uint256
         result.opening = opening;
         result.successor_commitment = llmq::pq::OwnerAuthorityCommitment(genesis, next_pub);
         result.successor_nonce = nonce;
+        if (!active_nonce.IsNull()) result.current_derivation = {id, version, active_nonce};
+        result.next_derivation = {id, version + 1, nonce};
         result.signing_key = std::move(signer);
         error.clear();
         return true;
@@ -384,9 +492,7 @@ bool CWallet::LoadPQKey(PQKeyRole role, const slhdsa::PublicKey& public_key, con
     if (!IsWalletFlagSet(PQKeyWalletFlag(role)) || IsCrypted() ||
         IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS | WALLET_FLAG_EXTERNAL_SIGNER) ||
         HasVotingKey(public_key) || HasOwnerKey(public_key) || HasPQKey(PQKeyRole::COLLATERAL, public_key) || !PQKeyMatchesPublic(role, secret, public_key)) return false;
-    if (role == PQKeyRole::COLLATERAL) {
-        if (!m_collateral_scripts.emplace(ColdCollateralScript(public_key), public_key).second) return false;
-    }
+    if (!m_pq_scripts.emplace(PQScript(role, public_key), PQScriptKey{role, public_key}).second) return false;
     return PQPlainKeys(role).emplace(public_key, secret).second;
 }
 
@@ -398,9 +504,7 @@ bool CWallet::LoadCryptedPQKey(PQKeyRole role, const slhdsa::PublicKey& public_k
         IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS | WALLET_FLAG_EXTERNAL_SIGNER) ||
         HasVotingKey(public_key) || HasOwnerKey(public_key) || HasPQKey(PQKeyRole::COLLATERAL, public_key) || secret.size() != slhdsa::SECRET_KEY_SIZE + WALLET_CRYPTO_IV_SIZE ||
         std::all_of(public_key.begin(), public_key.end(), [](uint8_t byte) { return byte == 0; })) return false;
-    if (role == PQKeyRole::COLLATERAL) {
-        if (!m_collateral_scripts.emplace(ColdCollateralScript(public_key), public_key).second) return false;
-    }
+    if (!m_pq_scripts.emplace(PQScript(role, public_key), PQScriptKey{role, public_key}).second) return false;
     return PQCryptedKeys(role).emplace(public_key, secret).second;
 }
 
@@ -601,7 +705,11 @@ bool CWallet::ImportPQKey(const PQKeyExport& key, std::string& error)
     if (key.roles & static_cast<uint8_t>(PQKeyRole::COLLATERAL)) collateral.emplace(key.public_key, key.secret);
     if (key.roles & static_cast<uint8_t>(PQKeyRole::VOTING)) voters.emplace(key.public_key, key.secret);
     if (key.roles & static_cast<uint8_t>(PQKeyRole::OWNER)) owners.emplace(key.public_key, key.secret);
-    return ImportPQKeys(voters, owners, error, collateral);
+    std::set<slhdsa::PublicKey> opened_owners;
+    std::vector<OwnerDumpPath> owner_paths;
+    if (key.initial_owner_opened) opened_owners.insert(key.public_key);
+    if (key.derived_owner) owner_paths.push_back({key.public_key, *key.derived_owner});
+    return ImportPQKeys(voters, owners, error, collateral, opened_owners, owner_paths);
 }
 
 bool CWallet::ImportVotingKeys(const PQPlainKeyMap& keys, std::string& error)
@@ -614,10 +722,12 @@ bool CWallet::ImportOwnerKeys(const PQPlainKeyMap& keys, std::string& error)
     return ImportPQKeys({}, keys, error);
 }
 
-bool CWallet::ImportPQKeys(const PQPlainKeyMap& voting_keys, const PQPlainKeyMap& owner_keys, std::string& error, const PQPlainKeyMap& collateral_keys)
+bool CWallet::ImportPQKeys(const PQPlainKeyMap& voting_keys, const PQPlainKeyMap& owner_keys, std::string& error,
+                           const PQPlainKeyMap& collateral_keys, const std::set<slhdsa::PublicKey>& opened_owners,
+                           const std::vector<OwnerDumpPath>& owner_paths)
 {
     LOCK(cs_wallet);
-    if (voting_keys.empty() && owner_keys.empty() && collateral_keys.empty()) {
+    if (voting_keys.empty() && owner_keys.empty() && collateral_keys.empty() && opened_owners.empty() && owner_paths.empty()) {
         error.clear();
         return true;
     }
@@ -677,7 +787,31 @@ bool CWallet::ImportPQKeys(const PQPlainKeyMap& voting_keys, const PQPlainKeyMap
             }
         }
     }
-    if (std::all_of(plain_keys.begin(), plain_keys.end(), [](const auto& keys) { return keys.empty(); }) &&
+    // An imported owner must never become available for a fresh enrollment
+    // between restoring its master and recording its previous disclosures.
+    std::map<slhdsa::PublicKey, PQScriptKey> openings;
+    for (const auto& master : opened_owners) {
+        if (!owner_keys.contains(master)) {
+            error = "Opened owner record has no backed-up master";
+            return false;
+        }
+        const auto root{llmq::pq::OwnerAuthorityCommitment(Params().GetConsensus().hashGenesisBlock, master)};
+        openings.emplace(root, PQScriptKey{PQKeyRole::OWNER, master});
+    }
+    for (const auto& [master, derived] : owner_paths) {
+        const auto it{owner_keys.find(master)};
+        if (it == owner_keys.end() || !MatchesOwnerDerivation(it->second, derived)) {
+            error = "Owner derivation does not match its backed-up master and address";
+            return false;
+        }
+        openings.emplace(derived.root, PQScriptKey{PQKeyRole::OWNER, master, derived.path});
+    }
+    std::erase_if(openings, [&](const auto& item) {
+        const auto existing{m_owner_successors.find(item.first)};
+        return existing != m_owner_successors.end() && existing->second.opened;
+    });
+    if (openings.empty() &&
+        std::all_of(plain_keys.begin(), plain_keys.end(), [](const auto& keys) { return keys.empty(); }) &&
         std::all_of(encrypted_keys.begin(), encrypted_keys.end(), [](const auto& keys) { return keys.empty(); })) {
         error.clear();
         return true;
@@ -706,15 +840,25 @@ bool CWallet::ImportPQKeys(const PQPlainKeyMap& voting_keys, const PQPlainKeyMap
             if (!batch.WriteCryptedPQKey(role, public_key, encrypted)) return abort();
         }
     }
+    for (const auto& [root, key] : openings) {
+        if (!batch.WriteOwnerSuccessor(root, key.public_key, true, key.derivation)) return abort();
+    }
     if (!batch.TxnCommit()) return abort();
     m_wallet_flags = flags;
     for (size_t i = 0; i < PQ_KEY_ROLES.size(); ++i) {
         PQPlainKeys(PQ_KEY_ROLES[i]).merge(plain_keys[i]);
         PQCryptedKeys(PQ_KEY_ROLES[i]).merge(encrypted_keys[i]);
     }
-    if (!collateral_keys.empty()) m_birth_time = 1; // SYSCOIN: selective key backups have no birthday.
-    for (const auto& [public_key, secret] : collateral_keys) {
-        m_collateral_scripts.emplace(ColdCollateralScript(public_key), public_key);
+    m_birth_time = 1; // SYSCOIN: selective key backups have no birthday.
+    for (size_t i = 0; i < inputs.size(); ++i) {
+        const auto role{PQ_KEY_ROLES[i]};
+        for (const auto& [public_key, secret] : *inputs[i]) {
+            m_pq_scripts.emplace(PQScript(role, public_key), PQScriptKey{role, public_key});
+        }
+    }
+    for (const auto& [root, key] : openings) {
+        m_owner_successors.insert_or_assign(root, OwnerKeyAssociation{key.public_key, true});
+        IndexOwnerScript(root, key.public_key, key.derivation);
     }
     error.clear();
     return true;
@@ -991,7 +1135,7 @@ public:
         // fast rescanning via block filters is only supported by descriptor wallets right now
         assert(!m_wallet.IsLegacy());
 
-        AddCollateralScripts();
+        AddPQScripts();
         // create initial filter with scripts from all ScriptPubKeyMans
         for (auto spkm : m_wallet.GetAllScriptPubKeyMans()) {
             auto desc_spkm{dynamic_cast<DescriptorScriptPubKeyMan*>(spkm)};
@@ -1006,7 +1150,7 @@ public:
 
     void UpdateIfNeeded()
     {
-        AddCollateralScripts();
+        AddPQScripts();
         // repopulate filter with new scripts if top-up has happened since last iteration
         for (const auto& [desc_spkm_id, last_range_end] : m_last_range_ends) {
             auto desc_spkm{dynamic_cast<DescriptorScriptPubKeyMan*>(m_wallet.GetScriptPubKeyMan(desc_spkm_id))};
@@ -1034,17 +1178,17 @@ private:
       */
     std::map<uint256, int32_t> m_last_range_ends;
     GCSFilter::ElementSet m_filter_set;
-    size_t m_collateral_script_count{0};
+    size_t m_pq_script_count{0};
 
-    // SYSCOIN: imports append to the cold key store independently of descriptor top-ups.
-    void AddCollateralScripts()
+    // SYSCOIN: imports and owner rotations append to the P2MR script index independently of descriptor top-ups.
+    void AddPQScripts()
     {
         LOCK(m_wallet.cs_wallet);
-        if (m_collateral_script_count == m_wallet.m_collateral_scripts.size()) return;
-        for (const auto& [script, key] : m_wallet.m_collateral_scripts) {
+        if (m_pq_script_count == m_wallet.m_pq_scripts.size()) return;
+        for (const auto& [script, key] : m_wallet.m_pq_scripts) {
             m_filter_set.emplace(script.begin(), script.end());
         }
-        m_collateral_script_count = m_wallet.m_collateral_scripts.size();
+        m_pq_script_count = m_wallet.m_pq_scripts.size();
     }
 
     void AddScriptPubKeys(const DescriptorScriptPubKeyMan* desc_spkm, int32_t last_range_end = 0)
@@ -1963,6 +2107,9 @@ bool CWallet::AddToWalletIfInvolvingMe(const CTransactionRef& ptx, const SyncTxS
         AssertLockHeld(cs_wallet);
 
         if (auto* conf = std::get_if<TxStateConfirmed>(&state)) {
+            // SYSCOIN: observe owner handoffs even when another wallet paid the fees.
+            std::string error;
+            if (!DiscoverConfirmedOwner(tx, error)) throw std::runtime_error(error);
             for (const CTxIn& txin : tx.vin) {
                 std::pair<TxSpends::const_iterator, TxSpends::const_iterator> range = mapTxSpends.equal_range(txin.prevout);
                 while (range.first != range.second) {
@@ -2318,13 +2465,29 @@ isminetype CWallet::IsMine(const CTxDestination& dest) const
 isminetype CWallet::IsMine(const CScript& script) const
 {
     AssertLockHeld(cs_wallet);
-    // SYSCOIN: the cold collateral policy is owned independently of descriptor keys.
-    if (p2mr::IsOutput(script) && m_collateral_scripts.contains(script)) return ISMINE_SPENDABLE;
+    // SYSCOIN: P2MR authority scripts are owned independently of descriptor keys.
+    if (p2mr::IsOutput(script) && m_pq_scripts.contains(script)) return ISMINE_SPENDABLE;
     isminetype result = ISMINE_NO;
     for (const auto& spk_man_pair : m_spk_managers) {
         result = std::max(result, spk_man_pair.second->IsMine(script));
     }
     return result;
+}
+
+std::optional<int64_t> CWallet::PQInputWeight(const CScript& script) const
+{
+    LOCK(cs_wallet);
+    const auto key{m_pq_scripts.find(script)};
+    if (key == m_pq_scripts.end()) return std::nullopt;
+    return key->second.role == PQKeyRole::COLLATERAL ? p2mr::COLLATERAL_INPUT_WEIGHT : p2mr::AUTHORITY_INPUT_WEIGHT;
+}
+
+bool CWallet::IsOwnerP2MRScript(const CScript& script) const
+{
+    AssertLockHeld(cs_wallet);
+    if (!p2mr::IsOutput(script)) return false;
+    const auto key{m_pq_scripts.find(script)};
+    return key != m_pq_scripts.end() && key->second.role == PQKeyRole::OWNER;
 }
 
 bool CWallet::IsMine(const CTransaction& tx) const
@@ -2563,7 +2726,7 @@ int64_t CWallet::RescanFromTime(int64_t startTime, const WalletRescanReserver& r
  * the main chain after to the addition of any new keys you want to detect
  * transactions for.
  */
-CWallet::ScanResult CWallet::ScanForWalletTransactions(const uint256& start_block, int start_height, std::optional<int> max_height, const WalletRescanReserver& reserver, bool fUpdate, const bool save_progress)
+CWallet::ScanResult CWallet::ScanForWalletTransactions(const uint256& start_block, int start_height, std::optional<int> max_height, const WalletRescanReserver& reserver, bool fUpdate, const bool save_progress, bool discover_owner_history)
 {
     constexpr auto INTERVAL_TIME{60s};
     auto current_time{reserver.now()};
@@ -2573,6 +2736,10 @@ CWallet::ScanResult CWallet::ScanForWalletTransactions(const uint256& start_bloc
 
     uint256 block_hash = start_block;
     ScanResult result;
+    // SYSCOIN: basic filters exclude registrar payloads. An unlocked owner
+    // master can discover historical scripts even after the active owner changes.
+    const bool scan_owner_records{discover_owner_history && IsWalletFlagSet(WALLET_FLAG_PQ_OWNER_KEYS) && !IsLocked()};
+    const size_t start_script_count{WITH_LOCK(cs_wallet, return m_pq_scripts.size())};
 
     std::unique_ptr<FastWalletRescanFilter> fast_rescan_filter;
     if (!IsLegacy() && chain().hasBlockFilterIndex(BlockFilterType::BASIC_FILTER)) fast_rescan_filter = std::make_unique<FastWalletRescanFilter>(*this);
@@ -2606,7 +2773,13 @@ CWallet::ScanResult CWallet::ScanForWalletTransactions(const uint256& start_bloc
         }
 
         bool fetch_block{true};
-        if (fast_rescan_filter) {
+        const bool owner_block{scan_owner_records && p2mr::IsActive(Params().GetConsensus().nPQPreparationHeight, block_height)};
+        if (owner_block && IsLocked()) {
+            result.last_failed_block = block_hash;
+            result.status = ScanResult::FAILURE;
+            break;
+        }
+        if (fast_rescan_filter && !owner_block) {
             fast_rescan_filter->UpdateIfNeeded();
             auto matches_block{fast_rescan_filter->MatchesBlock(block_hash)};
             if (matches_block.has_value()) {
@@ -2702,6 +2875,12 @@ CWallet::ScanResult CWallet::ScanForWalletTransactions(const uint256& start_bloc
         result.status = ScanResult::USER_ABORT;
     } else {
         WalletLogPrintf("Rescan completed in %15dms\n", Ticks<std::chrono::milliseconds>(reserver.now() - start_time));
+    }
+    // A newly discovered script may already have received money before the
+    // handoff was confirmed. Revisit the selected range once with all openings.
+    if (scan_owner_records && result.status == ScanResult::SUCCESS &&
+        WITH_LOCK(cs_wallet, return m_pq_scripts.size() > start_script_count)) {
+        return ScanForWalletTransactions(start_block, start_height, max_height, reserver, fUpdate, save_progress, false);
     }
     return result;
 }
@@ -2860,36 +3039,57 @@ bool CWallet::SignTransaction(CMutableTransaction& tx) const
     return SignTransaction(tx, coins, SIGHASH_DEFAULT, input_errors);
 }
 
+bool CWallet::SignP2MRInput(const CMutableTransaction& tx, uint32_t index, const PrecomputedTransactionData& txdata,
+                            const PQScriptKey& key, CScriptWitness& witness, std::string& error) const
+{
+    AssertLockHeld(cs_wallet);
+    CKeyingMaterial bytes;
+    if (!ReadPQKey(key.role, key.public_key, bytes, error)) return false;
+    const auto& path{key.derivation};
+    const auto secret{key.role == PQKeyRole::OWNER
+        ? DeriveOwnerSigningKey(bytes, path.nonce.IsNull() ? nullptr : &path.pro_tx_hash, path.version, path.nonce)
+        : slhdsa::ImportSecretKey(bytes)};
+    CScriptWitness signed_witness;
+    if (!secret || !p2mr::SignSpend(Params().GetConsensus().hashGenesisBlock, *secret, tx, index, txdata,
+                                    signed_witness, ScriptRole(key.role))) {
+        error = "Could not sign the P2MR input";
+        return false;
+    }
+    if (key.role == PQKeyRole::OWNER && !MarkOwnerSpendOpening(txdata.m_spent_outputs[index].scriptPubKey, error)) return false;
+    witness = std::move(signed_witness);
+    return true;
+}
+
 bool CWallet::SignTransaction(CMutableTransaction& tx, const std::map<COutPoint, Coin>& coins, int sighash, std::map<int, bilingual_str>& input_errors) const
 {
-    // SYSCOIN: fill cold SLH witnesses before ordinary wallet signing and validation.
+    // SYSCOIN: fill typed P2MR SLH witnesses before ordinary wallet signing and validation.
     {
         LOCK(cs_wallet);
         std::vector<CTxOut> spent_outputs;
-        std::vector<std::pair<uint32_t, slhdsa::PublicKey>> cold_inputs;
-        for (uint32_t i = 0; !m_collateral_scripts.empty() && i < tx.vin.size(); ++i) {
+        std::vector<std::pair<uint32_t, PQScriptKey>> pq_inputs;
+        for (uint32_t i = 0; !m_pq_scripts.empty() && i < tx.vin.size(); ++i) {
             const auto it{coins.find(tx.vin[i].prevout)};
             if (it == coins.end() || it->second.IsSpent() || it->second.out.nValue == MAX_MONEY) break;
             spent_outputs.push_back(it->second.out);
-            const auto key{m_collateral_scripts.find(it->second.out.scriptPubKey)};
-            if (key != m_collateral_scripts.end() && tx.vin[i].scriptWitness.IsNull()) cold_inputs.emplace_back(i, key->second);
+            const auto key{m_pq_scripts.find(it->second.out.scriptPubKey)};
+            if (key != m_pq_scripts.end() && tx.vin[i].scriptWitness.IsNull()) pq_inputs.emplace_back(i, key->second);
         }
-        if (!cold_inputs.empty() && spent_outputs.size() == tx.vin.size() && sighash == SIGHASH_DEFAULT) {
+        if (!pq_inputs.empty() && spent_outputs.size() == tx.vin.size() && sighash == SIGHASH_DEFAULT) {
             PrecomputedTransactionData txdata;
             txdata.Init(tx, std::move(spent_outputs), true);
-            for (const auto& [i, public_key] : cold_inputs) {
-                CKeyingMaterial bytes;
+            for (const auto& [i, key] : pq_inputs) {
                 std::string error;
-                if (!ReadPQKey(PQKeyRole::COLLATERAL, public_key, bytes, error)) continue;
-                auto secret{slhdsa::ImportSecretKey(bytes)};
-                if (secret) p2mr::SignSpend(Params().GetConsensus().hashGenesisBlock, *secret, tx, i, txdata, tx.vin[i].scriptWitness);
+                if (!SignP2MRInput(tx, i, txdata, key, tx.vin[i].scriptWitness, error)) {
+                    input_errors[i] = Untranslated(error);
+                    return false;
+                }
             }
         }
     }
     // Try to sign with all ScriptPubKeyMans
     const auto managers{GetAllScriptPubKeyMans()};
     if (managers.empty()) {
-        // SYSCOIN: a blank descriptor wallet can own a restored cold key exclusively.
+        // SYSCOIN: a blank descriptor wallet can own restored P2MR keys exclusively.
         return ::SignTransaction(tx, &DUMMY_SIGNING_PROVIDER, coins, sighash, input_errors);
     }
     for (ScriptPubKeyMan* spk_man : managers) {
@@ -2933,6 +3133,60 @@ TransactionError CWallet::FillPSBT(PartiallySignedTransaction& psbtx, bool& comp
     }
 
     const PrecomputedTransactionData txdata = PrecomputePSBTData(psbtx);
+
+    // SYSCOIN: validate the prevout claims before producing any new P2MR opening.
+    // Signing discloses a hidden owner key. For that role require the matching full
+    // funding transaction from the wallet or the caller's offline signing package.
+    std::vector<unsigned int> pq_inputs;
+    for (unsigned int i = 0; i < psbtx.inputs.size(); ++i) {
+        auto& input{psbtx.inputs[i]};
+        if (m_pq_scripts.empty() && !input.HasP2MRPartialWitness()) continue;
+        CTxOut utxo;
+        const bool found{psbtx.GetInputUTXO(utxo, i)};
+        const bool owned{found && m_pq_scripts.contains(utxo.scriptPubKey)};
+        if (input.HasP2MRPartialWitness() && found && p2mr::IsOutput(utxo.scriptPubKey)) {
+            if (!SignPSBTInput(DUMMY_SIGNING_PROVIDER, psbtx, i, &txdata, sighash_type, nullptr, finalize)) return TransactionError::INVALID_PSBT;
+            continue;
+        }
+        if (!owned && (input.witness_utxo.IsNull() || !m_pq_scripts.contains(input.witness_utxo.scriptPubKey))) continue;
+        if (!found || (!input.witness_utxo.IsNull() && input.witness_utxo != utxo)) return TransactionError::INVALID_PSBT;
+        if (PSBTInputSigned(input)) {
+            if (!PSBTInputSignedAndVerified(psbtx, i, &txdata)) return TransactionError::INVALID_PSBT;
+            continue;
+        }
+        if (!sign) {
+            if (n_signed) ++*n_signed;
+            continue;
+        }
+        if (sighash_type != SIGHASH_DEFAULT || input.sighash_type.value_or(SIGHASH_DEFAULT) != SIGHASH_DEFAULT) {
+            return TransactionError::SIGHASH_MISMATCH;
+        }
+        if (!txdata.m_spent_outputs_ready ||
+            (m_pq_scripts.at(utxo.scriptPubKey).role == PQKeyRole::OWNER && !input.non_witness_utxo)) {
+            return TransactionError::MISSING_INPUTS;
+        }
+        pq_inputs.push_back(i);
+    }
+    if (!pq_inputs.empty()) {
+        for (unsigned int i = 0; i < psbtx.inputs.size(); ++i) {
+            const auto& claimed{psbtx.inputs[i].witness_utxo};
+            if (!claimed.IsNull() && claimed != txdata.m_spent_outputs[i]) return TransactionError::INVALID_PSBT;
+        }
+        for (const auto i : pq_inputs) {
+            auto& input{psbtx.inputs[i]};
+            const auto& coin{txdata.m_spent_outputs[i]};
+            CScriptWitness witness;
+            std::string error;
+            if (!SignP2MRInput(*psbtx.tx, i, txdata, m_pq_scripts.at(coin.scriptPubKey), witness, error)) {
+                WalletLogPrintf("P2MR PSBT signing failed: %s\n", error);
+                return TransactionError::INVALID_PSBT;
+            }
+            input.witness_utxo = coin;
+            if (finalize) input.final_script_witness = std::move(witness);
+            else input.SetP2MRPartialWitness(witness);
+            if (n_signed) ++*n_signed;
+        }
+    }
 
     // Fill in information from ScriptPubKeyMans
     for (ScriptPubKeyMan* spk_man : GetAllScriptPubKeyMans()) {
@@ -3921,7 +4175,7 @@ std::shared_ptr<CWallet> CWallet::Create(WalletContext& context, const std::stri
         int64_t time = spk_man->GetTimeFirstKey();
         if (!time_first_key || time < *time_first_key) time_first_key = time;
     }
-    if (walletInstance->IsWalletFlagSet(WALLET_FLAG_PQ_COLLATERAL_KEYS)) time_first_key = 1; // SYSCOIN: cold key records have no birthday.
+    if (walletInstance->IsWalletFlagSet(WALLET_FLAG_PQ_COLLATERAL_KEYS | WALLET_FLAG_PQ_OWNER_KEYS | WALLET_FLAG_PQ_VOTING_KEYS)) time_first_key = 1; // SYSCOIN: PQ key records have no birthday.
     if (time_first_key) walletInstance->m_birth_time = *time_first_key;
 
     if (chain && !AttachChain(walletInstance, *chain, rescan_required, error, warnings)) {

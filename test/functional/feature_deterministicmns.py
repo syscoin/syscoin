@@ -140,7 +140,7 @@ class DIP3Test(AuxPoWMiningMixin, SyscoinTestFramework):
         self.sync_blocks(self.nodes, timeout=120)
 
         self.configure_pq_preparation()
-        self.register_mn(self.nodes[0], before_dip3_mn)
+        self.register_mn(self.nodes[0], before_dip3_mn, operator_reward=25)
         self.activate_payment_mn(self.nodes[0], before_dip3_mn)
         self.activate_pq_profile()
         self.nodes[0].protx_update_service(
@@ -285,7 +285,7 @@ class DIP3Test(AuxPoWMiningMixin, SyscoinTestFramework):
         old_dmnState = mn.node.masternode_status()["dmnState"]
         # The payment MN was registered during legacy preparation, so it has
         # no PQ voting key until the first registrar update below.
-        old_voting_key = old_dmnState.get("pqVotingCommitment", "0" * 64)
+        old_voting_key = old_dmnState["votingAddress"]
         new_voting_key = node.protx_generate_voting_key()
         assert old_voting_key != new_voting_key
         # also check if funds from payout address are used when no fee source address is specified
@@ -294,11 +294,44 @@ class DIP3Test(AuxPoWMiningMixin, SyscoinTestFramework):
         node.protx_update_registrar(mn.protx_hash, "", new_voting_key, "")
         self.generate(node, 1)
         new_dmnState = mn.node.masternode_status()["dmnState"]
-        assert_equal(new_dmnState["pqVotingCommitment"], new_voting_key)
+        assert_equal(new_dmnState["votingAddress"], new_voting_key)
         assert_equal(new_dmnState["pqVotingKeyVersion"], old_dmnState.get("pqVotingKeyVersion", 0) + 1)
         # SYSCOIN END: Bound payout-input selection after PQ test acceleration.
         # make sure payoutAddress is the same as before
         assert old_dmnState["payoutAddress"] == new_dmnState["payoutAddress"]
+
+        self.test_p2mr_payouts(payment_mn)
+
+    def test_p2mr_payouts(self, mn):
+        self.log.info("Checking separate P2MR masternode and operator rewards in the mined coinbase")
+        node = self.nodes[0]
+        payout = node.protx_generate_collateral_key()["address"]
+        operator_payout = node.protx_generate_collateral_key()["address"]
+        assert payout != operator_payout
+        self.update_mn_payee(mn, payout)
+        node.sendtoaddress(mn.fundsAddr, Decimal("0.01"))
+        node.protx_update_service(mn.protx_hash, "127.0.0.1:%d" % mn.p2p_port,
+                                  mn.operatorKey, "", operator_payout, mn.fundsAddr)
+        self.generate(node, 1)
+        state = node.protx_info(mn.protx_hash)
+        assert_equal(state["operatorReward"], 25)
+        assert_equal(state["state"]["payoutAddress"], payout)
+        assert_equal(state["state"]["operatorPayoutAddress"], operator_payout)
+
+        self.mine_scheduled_candidate()
+        outputs = node.getblocktemplate({"rules": ["segwit"]})["masternode"]
+        expected = {entry["payee"]: (entry["script"], entry["amount"]) for entry in outputs}
+        assert_equal(set(expected), {payout, operator_payout})
+        total = sum(amount for _, amount in expected.values())
+        assert_equal(expected[operator_payout][1], total * 25 // 100)
+        assert expected[operator_payout][1] > 0
+        for address, (script, _) in expected.items():
+            assert_equal(script, node.getaddressinfo(address)["scriptPubKey"])
+        block_hash = self.generate(node, 1)[0]
+        coinbase = node.getblock(block_hash, 2)["tx"][0]
+        actual = {out["scriptPubKey"].get("address"): (out["scriptPubKey"]["hex"], int(out["value"] * COIN))
+                  for out in coinbase["vout"] if out["scriptPubKey"].get("address") in expected}
+        assert_equal(actual, expected)
 
     def prepare_mn(self, node, idx, alias):
         mn = Masternode()
@@ -355,11 +388,11 @@ class DIP3Test(AuxPoWMiningMixin, SyscoinTestFramework):
         assert mn.collateral_vout != -1
 
     # create a protx MN which refers to an existing collateral
-    def register_mn(self, node, mn):
+    def register_mn(self, node, mn, operator_reward=0):
         node.sendtoaddress(mn.fundsAddr, 0.001)
         mn.rewards_address = node.getnewaddress()
 
-        mn.protx_hash = node.protx_register(mn.collateral_txid, mn.collateral_vout, '127.0.0.1:%d' % mn.p2p_port, mn.ownerAddr, "", mn.votingCredential, 0, mn.rewards_address, mn.fundsAddr)  # SYSCOIN: legacy address or PQ voting key.
+        mn.protx_hash = node.protx_register(mn.collateral_txid, mn.collateral_vout, '127.0.0.1:%d' % mn.p2p_port, mn.ownerAddr, "", mn.votingCredential, operator_reward, mn.rewards_address, mn.fundsAddr)  # SYSCOIN: legacy address or PQ voting key.
 
     # SYSCOIN BEGIN: Register one real root and activate the PQ test profile.
     def activate_payment_mn(self, node, mn):

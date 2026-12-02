@@ -337,7 +337,7 @@ static RPCHelpMan gobject_prepare()
 static RPCHelpMan gobject_vote_many()
 {
     return RPCHelpMan{"gobject_vote_many",
-        "\nVote on proposal funding with all masternode voting keys present in this wallet. After PQ activation these must be delegated SLH voting keys.\n",
+        "\nVote on proposal funding with all masternode voting keys present in this wallet. After PQ activation the wallet must hold the key for each registered P2MR voting address.\n",
         {      
             {"governanceHash", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Hash of the governance object."},
             {"vote", RPCArg::Type::STR, RPCArg::Optional::NO, "Vote, possible values: [funding|valid|delete|endorsed]."},   
@@ -407,7 +407,7 @@ static RPCHelpMan gobject_vote_many()
 static RPCHelpMan gobject_vote_alias()
 {
     return RPCHelpMan{"gobject_vote_alias",
-        "\nVote on proposal funding with a masternode voting key in this wallet. After PQ activation this must be its delegated SLH voting key.\n",
+        "\nVote on proposal funding with a masternode voting key in this wallet. After PQ activation the wallet must hold the key for its registered P2MR voting address.\n",
         {      
             {"governanceHash", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Hash of the governance object."},
             {"vote", RPCArg::Type::STR, RPCArg::Optional::NO, "Vote, possible values: [funding|valid|delete|endorsed]."},   

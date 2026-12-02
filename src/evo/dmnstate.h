@@ -191,6 +191,8 @@ public:
     }
 
 public:
+    std::string GetOwnerAddress() const;
+    std::string GetVotingAddress() const;
     std::string ToString() const;
     void ToJson(UniValue& obj) const;
 };

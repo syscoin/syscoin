@@ -3,6 +3,8 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <evo/pq_providertx.h>
+#include <evo/dmnstate.h>
+#include <evo/pq_voting_key.h>
 #include <crypto/slhdsa/slhdsa.h>
 
 #include <llmq/pq_global_auth.h>
@@ -188,6 +190,30 @@ bool VerifyGlobalOwnerRegistrationAuthorization(
                          PQ_GLOBAL_OWNER_REGISTER_CONTEXT.size()}, payload.pq_owner_authorization);
 }
 
+bool OperatorOpensAuthority(const uint256& genesis, const GlobalPublicKey& operator_key,
+                            const GlobalPublicKey& owner_root, const GlobalPublicKey& voting_root)
+{
+    if (IsNullOwnerPublicKey(operator_key)) return false;
+    return OwnerAuthorityCommitment(genesis, operator_key) == owner_root ||
+           VotingAuthorityCommitment(genesis, operator_key) == voting_root;
+}
+
+const char* GlobalAuthorityError(const uint256& genesis, const GlobalKeyTxPayload& payload,
+                                 const CDeterministicMNState& member)
+{
+    const bool rotates_owner{payload.version == PQ_GLOBAL_KEY_PQ_OWNER_PAYLOAD_VERSION};
+    const auto& owner{rotates_owner ? payload.next_owner_commitment : member.pqOwnerKey.commitment};
+    const auto& voter{member.pqVotingKey.commitment};
+    if (rotates_owner && owner == voter) return "bad-protx-pq-authority-reuse";
+    if (p2mr::MatchesRoot(member.scriptPayout, owner) || p2mr::MatchesRoot(member.scriptOperatorPayout, owner)) {
+        return "bad-protx-payee-reuse";
+    }
+    if (OperatorOpensAuthority(genesis, payload.candidate.public_key, owner, voter)) {
+        return "bad-protx-pq-operator-reuse";
+    }
+    return nullptr;
+}
+
 bool GlobalKeyExposesCollateral(const uint256& genesis, const GlobalKeyTxPayload& payload,
                                 const CScript& collateral_script)
 {
@@ -196,7 +222,8 @@ bool GlobalKeyExposesCollateral(const uint256& genesis, const GlobalKeyTxPayload
         return p2mr::CollateralScript(genesis, p2mr::KeyCommitment(genesis, key)) == collateral_script;
     };
     return opens_collateral(payload.candidate.public_key) ||
-           (payload.version == PQ_GLOBAL_KEY_PQ_OWNER_PAYLOAD_VERSION && opens_collateral(payload.owner_opening));
+           (payload.version == PQ_GLOBAL_KEY_PQ_OWNER_PAYLOAD_VERSION &&
+            (opens_collateral(payload.owner_opening) || p2mr::MatchesRoot(collateral_script, payload.next_owner_commitment)));
 }
 
 bool DecodeGlobalKeyTxPayload(const std::vector<unsigned char>& encoded,

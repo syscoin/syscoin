@@ -114,11 +114,14 @@ public:
         obj.pushKV("collateralHash", collateralOutpoint.hash.ToString());
         obj.pushKV("collateralIndex", (int)collateralOutpoint.n);
         obj.pushKV("service", addr.ToStringAddr());
-        if (!keyIDOwner.IsNull()) obj.pushKV("ownerAddress", EncodeDestination(WitnessV0KeyHash(keyIDOwner)));
-        obj.pushKV("votingAddress", EncodeDestination(WitnessV0KeyHash(keyIDVoting)));
         if (nVersion == PQ_VERSION) {
+            obj.pushKV("ownerAddress", EncodeP2MRAddress(pqOwnerCommitment));
+            obj.pushKV("votingAddress", EncodeP2MRAddress(pqVotingCommitment));
             obj.pushKV("pqVotingCommitment", HexStr(pqVotingCommitment));
             obj.pushKV("pqOwnerCommitment", HexStr(pqOwnerCommitment));
+        } else {
+            if (!keyIDOwner.IsNull()) obj.pushKV("ownerAddress", EncodeDestination(WitnessV0KeyHash(keyIDOwner)));
+            obj.pushKV("votingAddress", EncodeDestination(WitnessV0KeyHash(keyIDVoting)));
         }
 
         CTxDestination dest;
@@ -290,17 +293,20 @@ public:
         obj.setObject();
         obj.pushKV("version", nVersion);
         obj.pushKV("proTxHash", proTxHash.ToString());
-        obj.pushKV("votingAddress", EncodeDestination(WitnessV0KeyHash(keyIDVoting)));
         if (IsCollateralRollover()) {
             obj.pushKV("collateralOutputIndex", collateralOutputIndex);
             obj.pushKV("collateralKeyCommitment", collateralKeyCommitment.ToString());
         }
         if (nVersion == PQ_VERSION) {
+            if (!llmq::pq::IsNullOwnerPublicKey(pqOwnerCommitment)) obj.pushKV("ownerAddress", EncodeP2MRAddress(pqOwnerCommitment));
+            obj.pushKV("votingAddress", llmq::pq::IsNullVotingPublicKey(pqVotingCommitment) ? std::string{} : EncodeP2MRAddress(pqVotingCommitment));
             obj.pushKV("pqVotingCommitment", HexStr(pqVotingCommitment));
             obj.pushKV("pqOwnerCommitment", HexStr(pqOwnerCommitment));
             if (ownerKeyVersion != 0) obj.pushKV("pqOwnerOpening", HexStr(pqOwnerOpening));
             obj.pushKV("ownerKeyVersion", ownerKeyVersion);
             if (ownerKeyVersion != 0) obj.pushKV("pqOwnerDerivationNonce", pqOwnerDerivationNonce.GetHex());
+        } else {
+            obj.pushKV("votingAddress", EncodeDestination(WitnessV0KeyHash(keyIDVoting)));
         }
         CTxDestination dest;
         if (ExtractDestination(scriptPayout, dest)) {

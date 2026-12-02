@@ -5,6 +5,7 @@
 #include <consensus/amount.h>
 #include <consensus/consensus.h>
 #include <wallet/receive.h>
+#include <script/p2mr.h> // SYSCOIN
 #include <wallet/transaction.h>
 #include <wallet/wallet.h>
 
@@ -50,6 +51,8 @@ CAmount TxGetCredit(const CWallet& wallet, const CTransaction& tx, const isminef
 
 bool ScriptIsChange(const CWallet& wallet, const CScript& script)
 {
+    // SYSCOIN: automatic wallet change never uses a dedicated P2MR authority.
+    if (p2mr::IsOutput(script)) return false;
     // TODO: fix handling of 'change' outputs. The assumption is that any
     // payment to a script that is ours, but is not in the address book
     // is change. That assumption is likely to break when we implement multisignature

@@ -95,11 +95,10 @@ int CalculateMaximumSignedInputSize(const CTxOut& txout, const COutPoint outpoin
 
 int CalculateMaximumSignedInputSize(const CTxOut& txout, const CWallet* wallet, const CCoinControl* coin_control)
 {
-    // SYSCOIN: a cold collateral opening has one fixed witness size.
+    // SYSCOIN: each typed P2MR opening has a fixed witness size.
     if (p2mr::IsOutput(txout.scriptPubKey)) {
-        LOCK(wallet->cs_wallet);
-        if (wallet->IsMine(txout.scriptPubKey) & ISMINE_SPENDABLE) {
-            return static_cast<int>(GetVirtualTransactionSize(p2mr::COLLATERAL_INPUT_WEIGHT, 0, 0));
+        if (const auto weight{wallet->PQInputWeight(txout.scriptPubKey)}) {
+            return static_cast<int>(GetVirtualTransactionSize(*weight, 0, 0));
         }
     }
     const std::unique_ptr<SigningProvider> provider = wallet->GetSolvingProvider(txout.scriptPubKey);
@@ -130,10 +129,9 @@ static std::optional<int64_t> GetSignedTxinWeight(const CWallet* wallet, const C
         return coin_control->GetInputWeight(txin.prevout);
     }
 
-    // SYSCOIN: the dedicated SLH key store signs a fixed collateral policy.
+    // SYSCOIN: the dedicated SLH key store signs role-specific P2MR policies.
     if (p2mr::IsOutput(txo.scriptPubKey)) {
-        LOCK(wallet->cs_wallet);
-        if (wallet->IsMine(txo.scriptPubKey) & ISMINE_SPENDABLE) return p2mr::COLLATERAL_INPUT_WEIGHT;
+        if (const auto weight{wallet->PQInputWeight(txo.scriptPubKey)}) return *weight;
     }
     // Otherwise, use the maximum satisfaction size provided by the descriptor.
     std::unique_ptr<Descriptor> desc{GetDescriptor(wallet, coin_control, txo.scriptPubKey)};
@@ -406,7 +404,7 @@ CoinsResult AvailableCoins(const CWallet& wallet,
             const CTxOut& output = wtx.tx->vout[i];
             const COutPoint outpoint(wtxid, i);
 
-            // SYSCOIN: cold collateral requires explicit selection, even before registration.
+            // SYSCOIN: collateral and administrative funds require explicit selection, even before registration.
             if (feerate.has_value() && p2mr::IsOutput(output.scriptPubKey)) continue;
             // SYSCOIN: Asset inputs need explicit selection and matching outputs.
             if (!params.include_assets && !output.assetInfo.IsNull())
@@ -437,8 +435,8 @@ CoinsResult AvailableCoins(const CWallet& wallet,
 
             std::unique_ptr<SigningProvider> provider = wallet.GetSolvingProvider(output.scriptPubKey);
 
-            int input_bytes = p2mr::IsOutput(output.scriptPubKey) && (mine & ISMINE_SPENDABLE) ?
-                GetVirtualTransactionSize(p2mr::COLLATERAL_INPUT_WEIGHT, 0, 0) :
+            const auto pq_weight{p2mr::IsOutput(output.scriptPubKey) ? wallet.PQInputWeight(output.scriptPubKey) : std::nullopt}; // SYSCOIN
+            int input_bytes = pq_weight ? GetVirtualTransactionSize(*pq_weight, 0, 0) :
                 CalculateMaximumSignedInputSize(output, COutPoint(), provider.get(), can_grind_r, coinControl);
             // Because CalculateMaximumSignedInputSize infers a solvable descriptor to get the satisfaction size,
             // it is safe to assume that this input is solvable if input_bytes is greater than -1.
@@ -1117,9 +1115,9 @@ static util::Result<CreatedTransactionResult> CreateTransactionInternal(
     {
         // SYSCOIN
         const auto &destination = GetScriptForDestination(recipient.dest);
-        // SYSCOIN: pre-activation witness v2 outputs have no enforceable collateral rule.
+        // SYSCOIN: pre-activation witness v2 outputs have no enforceable P2MR rule.
         if (p2mr::IsOutput(destination) && !p2mr::IsActive(Params().GetConsensus().nPQPreparationHeight, wallet.GetLastBlockHeight() + 1)) {
-            return util::Error{_("P2MR collateral is not active at the next block height")};
+            return util::Error{_("P2MR is not active at the next block height")};
         }
         CTxOut txout(recipient.nAmount, destination);
         // add poda data to opreturn output

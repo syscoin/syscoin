@@ -865,7 +865,9 @@ RPCHelpMan signrawtransactionwithwallet()
     return RPCHelpMan{"signrawtransactionwithwallet",
                 "\nSign inputs for raw transaction (serialized, hex-encoded).\n"
                 "The second optional argument (may be null) is an array of previous transaction outputs that\n"
-                "this transaction depends on but may not yet be in the block chain." +
+                "this transaction depends on but may not yet be in the block chain.\n"
+                "For a P2MR owner input, supplied details must match a chain coin or funding transaction in this wallet.\n"
+                "An offline owner can sign a PSBT containing the full funding transaction." +
         HELP_REQUIRING_PASSPHRASE,
                 {
                     {"hexstring", RPCArg::Type::STR, RPCArg::Optional::NO, "The transaction hex string"},
@@ -939,8 +941,33 @@ RPCHelpMan signrawtransactionwithwallet()
     }
     pwallet->chain().findCoins(coins);
 
-    // Parse the prevtxs array
+    // SYSCOIN: ParsePrevouts may replace a chain coin with caller-supplied metadata.
+    // Retain trusted owner outputs before parsing: a signature opens the hidden owner key.
+    const bool check_owner_claims{!request.params[1].isNull() && pwallet->IsWalletFlagSet(WALLET_FLAG_PQ_OWNER_KEYS)};
+    std::map<COutPoint, CTxOut> chain_owner_outputs;
+    if (check_owner_claims) {
+        for (const auto& [prevout, coin] : coins) {
+            if (!coin.IsSpent() && pwallet->IsOwnerP2MRScript(coin.out.scriptPubKey)) {
+                chain_owner_outputs.emplace(prevout, coin.out);
+            }
+        }
+    }
     ParsePrevouts(request.params[1], nullptr, coins);
+    if (check_owner_claims) {
+        for (const auto& input : mtx.vin) {
+            const auto& coin{coins.at(input.prevout)};
+            if (coin.IsSpent() || !input.scriptWitness.IsNull() || !pwallet->IsOwnerP2MRScript(coin.out.scriptPubKey)) continue;
+            const CTxOut* funded{nullptr};
+            if (const auto it{chain_owner_outputs.find(input.prevout)}; it != chain_owner_outputs.end()) {
+                funded = &it->second;
+            } else if (const auto* parent{pwallet->GetWalletTx(input.prevout.hash)}; parent && input.prevout.n < parent->tx->vout.size()) {
+                funded = &parent->tx->vout[input.prevout.n];
+            }
+            if (!funded || *funded != coin.out) {
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "P2MR owner input details must match a chain coin or a funding transaction in this wallet");
+            }
+        }
+    }
 
     int nHashType = ParseSighashString(request.params[2]);
 

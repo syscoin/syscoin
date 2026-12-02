@@ -22,6 +22,8 @@
 #include <string_view>
 #include <vector>
 
+class CDeterministicMNState;
+
 namespace llmq::pq {
 
 inline constexpr int32_t PQ_GLOBAL_KEY_TX_VERSION{SYSCOIN_TX_VERSION_PQ_GLOBAL_KEY};
@@ -150,6 +152,14 @@ struct RecoveryReadinessTxPayload {
 };
 
 static_assert(RecoveryReadinessTxPayload::WIRE_SIZE == 7'966);
+
+/** Public operator keys cannot serve as an owner's or a delegate's secret. */
+[[nodiscard]] bool OperatorOpensAuthority(const uint256& genesis, const GlobalPublicKey& operator_key,
+                                          const GlobalPublicKey& owner_root, const GlobalPublicKey& voting_root);
+
+/** Check a proposed global key and its owner successor against the sentry's other registered roles. */
+[[nodiscard]] const char* GlobalAuthorityError(const uint256& genesis, const GlobalKeyTxPayload& payload,
+                                               const CDeterministicMNState& member);
 
 /** Does either public authority in this update open the sentry's cold collateral? */
 [[nodiscard]] bool GlobalKeyExposesCollateral(const uint256& genesis, const GlobalKeyTxPayload& payload,

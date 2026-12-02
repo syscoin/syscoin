@@ -679,8 +679,8 @@ RPCHelpMan masternodelist()
                            dmnToStatus(dmn) << " " <<
                            dmnToLastPaidTime(dmn) << " " <<
                            dmn.pdmnState->nLastPaidHeight << " " <<
-                           EncodeDestination(WitnessV0KeyHash(dmn.pdmnState->keyIDOwner)) << " " <<
-                           EncodeDestination(WitnessV0KeyHash(dmn.pdmnState->keyIDVoting)) << " " <<
+                           dmn.pdmnState->GetOwnerAddress() << " " <<
+                           dmn.pdmnState->GetVotingAddress() << " " <<
                            collateralAddressStr << " " <<
                            dmn.pdmnState->pubKeyOperator.ToString();
             std::string strInfo = streamInfo.str();
@@ -695,8 +695,8 @@ RPCHelpMan masternodelist()
             objMN.pushKV("registeredheight", dmn.pdmnState->nRegisteredHeight);
             objMN.pushKV("lastpaidtime", dmnToLastPaidTime(dmn));
             objMN.pushKV("lastpaidblock", dmn.pdmnState->nLastPaidHeight);
-            objMN.pushKV("owneraddress", EncodeDestination(WitnessV0KeyHash(dmn.pdmnState->keyIDOwner)));
-            objMN.pushKV("votingaddress", EncodeDestination(WitnessV0KeyHash(dmn.pdmnState->keyIDVoting)));
+            objMN.pushKV("owneraddress", dmn.pdmnState->GetOwnerAddress());
+            objMN.pushKV("votingaddress", dmn.pdmnState->GetVotingAddress());
             objMN.pushKV("nevmaddress", dmn.pdmnState->vchNEVMAddress.empty()? "" : "0x" + HexStr(dmn.pdmnState->vchNEVMAddress));
             objMN.pushKV("collateraladdress", collateralAddressStr);
             objMN.pushKV("pubkeyoperator", dmn.pdmnState->pubKeyOperator.ToString());
@@ -713,7 +713,7 @@ RPCHelpMan masternodelist()
             obj.pushKV(strOutpoint, payeeStr);
         } else if (strMode == "owneraddress") {
             if (strFilter !="" && strOutpoint.find(strFilter) == std::string::npos) return;
-            obj.pushKV(strOutpoint, EncodeDestination(WitnessV0KeyHash(dmn.pdmnState->keyIDOwner)));
+            obj.pushKV(strOutpoint, dmn.pdmnState->GetOwnerAddress());
         } else if (strMode == "pubkeyoperator") {
             if (strFilter !="" && strOutpoint.find(strFilter) == std::string::npos) return;
             obj.pushKV(strOutpoint, dmn.pdmnState->pubKeyOperator.ToString());
@@ -724,7 +724,7 @@ RPCHelpMan masternodelist()
             obj.pushKV(strOutpoint, strStatus);
         } else if (strMode == "votingaddress") {
             if (strFilter !="" && strOutpoint.find(strFilter) == std::string::npos) return;
-            obj.pushKV(strOutpoint, EncodeDestination(WitnessV0KeyHash(dmn.pdmnState->keyIDVoting)));
+            obj.pushKV(strOutpoint, dmn.pdmnState->GetVotingAddress());
         } else if (strMode == "nevmaddress") {
             if (strFilter !="" && strOutpoint.find(strFilter) == std::string::npos) return;
             obj.pushKV(strOutpoint, dmn.pdmnState->vchNEVMAddress.empty()? "": "0x" + HexStr(dmn.pdmnState->vchNEVMAddress));

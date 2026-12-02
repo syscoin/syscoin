@@ -29,6 +29,7 @@ namespace Governance
 
 namespace wallet {
 enum class PQKeyRole : uint8_t;
+struct OwnerKeyDerivation;
 class CKeyPool;
 class CMasterKey;
 class CWallet;
@@ -311,7 +312,7 @@ public:
     // SYSCOIN
     //! Write a CGovernanceObject to the database
     bool WriteGovernanceObject(const Governance::Object& obj);
-    bool WriteOwnerSuccessor(const slhdsa::PublicKey& commitment, const slhdsa::PublicKey& master_public_key, bool opened);
+    bool WriteOwnerSuccessor(const slhdsa::PublicKey& commitment, const slhdsa::PublicKey& master_public_key, bool opened, const OwnerKeyDerivation& derivation);
     bool WritePQKey(PQKeyRole role, const slhdsa::PublicKey& public_key, const CKeyingMaterial& secret);
     bool WriteCryptedPQKey(PQKeyRole role, const slhdsa::PublicKey& public_key,
                            const std::vector<unsigned char>& secret, bool erase_plaintext = false);

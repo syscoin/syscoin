@@ -215,6 +215,9 @@ struct PSBTInput
     std::set<PSBTProprietary> m_proprietary;
     std::optional<int> sighash_type;
 
+    // SYSCOIN: a non-finalized fixed-policy SLH opening has no BIP371 signature encoding.
+    bool HasP2MRPartialWitness() const;
+    void SetP2MRPartialWitness(const CScriptWitness& witness);
     bool IsNull() const;
     void FillSignatureData(SignatureData& sigdata) const;
     void FromSignatureData(const SignatureData& sigdata);
@@ -1222,7 +1225,7 @@ PrecomputedTransactionData PrecomputePSBTData(const PartiallySignedTransaction& 
 bool PSBTInputSigned(const PSBTInput& input);
 
 /** Checks whether a PSBTInput is already signed by doing script verification using final fields. */
-bool PSBTInputSignedAndVerified(const PartiallySignedTransaction psbt, unsigned int input_index, const PrecomputedTransactionData* txdata);
+bool PSBTInputSignedAndVerified(const PartiallySignedTransaction& psbt, unsigned int input_index, const PrecomputedTransactionData* txdata);
 
 /** Signs a PSBTInput, verifying that all provided data matches what is being signed.
  *

@@ -6,6 +6,7 @@
 #define SYSCOIN_EVO_PQ_VOTING_KEY_H
 
 #include <llmq/pq_chainlock_types.h>
+#include <script/p2mr.h>
 #include <span.h>
 
 #include <algorithm>
@@ -27,8 +28,8 @@ namespace llmq::pq {
                                                                const GlobalPublicKey& public_key)
 {
     if (genesis.IsNull() || IsNullVotingPublicKey(public_key)) return {};
-    const uint256 digest{TaggedHash("SYS_PQ_VOTING_AUTHORITY_V1", genesis,
-                                    GLOBAL_SLH_DSA_SHAKE_128S_V1, public_key)};
+    constexpr auto role{p2mr::Role::VOTING};
+    const uint256 digest{p2mr::AuthorityRoot(genesis, p2mr::KeyCommitment(genesis, public_key, role), role)};
     GlobalPublicKey commitment{};
     std::copy(digest.begin(), digest.end(), commitment.begin());
     return commitment;

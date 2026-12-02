@@ -158,13 +158,13 @@ static std::vector<RPCResult> DecodeTxDoc(const std::string& txid_field_doc)
             {RPCResult::Type::STR_HEX, "collateralHash", "Collateral Hash"},
             {RPCResult::Type::NUM, "collateralIndex", "Collateral Index"},
             {RPCResult::Type::STR, "service", "Service IP"},
-            {RPCResult::Type::STR, "ownerAddress", /*optional=*/true, "Legacy owner address; absent for a PQ-only owner"},
+            {RPCResult::Type::STR, "ownerAddress", /*optional=*/true, "Sentry owner address, P2MR for PQ registrations"},
             {RPCResult::Type::STR, "votingAddress", "Voting Address"},
             {RPCResult::Type::STR, "payoutAddress", /*optional=*/true, "Payout Address"},
             // SYSCOIN BEGIN: Provider JSON separates historical and PQ keys.
             {RPCResult::Type::STR_HEX, "legacyPubKeyOperator", /*optional=*/true, "Historical operator public key"},
-            {RPCResult::Type::STR_HEX, "pqVotingCommitment", /*optional=*/true, "PQ proposal-funding voting key commitment"},
-            {RPCResult::Type::STR_HEX, "pqOwnerCommitment", /*optional=*/true, "PQ owner key commitment"},
+            {RPCResult::Type::STR_HEX, "pqVotingCommitment", /*optional=*/true, "Raw P2MR voting address witness program"},
+            {RPCResult::Type::STR_HEX, "pqOwnerCommitment", /*optional=*/true, "Raw P2MR owner address witness program"},
             // SYSCOIN END: Provider JSON separates historical and PQ keys.
             {RPCResult::Type::NUM, "operatorReward", "Operator reward"},
             {RPCResult::Type::STR_HEX, "inputsHash", "Inputs Hash"}
@@ -186,10 +186,11 @@ static std::vector<RPCResult> DecodeTxDoc(const std::string& txid_field_doc)
             {RPCResult::Type::STR_HEX, "proTxHash", "proTxHash"},
             {RPCResult::Type::STR, "votingAddress", "Voting Address"},
             // SYSCOIN BEGIN: Registrar JSON has voting keys, not an NEVM address.
+            {RPCResult::Type::STR, "ownerAddress", /*optional=*/true, "Successor P2MR owner address"},
             {RPCResult::Type::STR, "payoutAddress", /*optional=*/true, "Payout Address"},
             {RPCResult::Type::STR_HEX, "legacyPubKeyOperator", /*optional=*/true, "Historical operator public key"},
-            {RPCResult::Type::STR_HEX, "pqVotingCommitment", /*optional=*/true, "PQ proposal-funding voting key commitment"},
-            {RPCResult::Type::STR_HEX, "pqOwnerCommitment", /*optional=*/true, "Next PQ owner key commitment"},
+            {RPCResult::Type::STR_HEX, "pqVotingCommitment", /*optional=*/true, "Raw P2MR voting address witness program, or zero when unset"},
+            {RPCResult::Type::STR_HEX, "pqOwnerCommitment", /*optional=*/true, "Raw successor P2MR owner address witness program, or zero when unset"},
             {RPCResult::Type::STR_HEX, "pqOwnerDerivationNonce", /*optional=*/true, "Public derivation nonce for the successor owner, or zero for a transfer"},
             {RPCResult::Type::STR_HEX, "pqOwnerOpening", /*optional=*/true, "Incumbent PQ owner public key authorizing the update"},
             {RPCResult::Type::NUM, "ownerKeyVersion", /*optional=*/true, "Authorizing PQ owner key version, or zero for the legacy owner"},

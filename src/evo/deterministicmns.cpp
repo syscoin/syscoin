@@ -305,7 +305,7 @@ llmq::pq::PQRegistryCallbacks MakePQRegistryCallbacks(
             const auto actual_authorization_hash =
                 llmq::pq::GetGlobalOwnerRegistrationAuthorizationHash(
                     genesis_hash, payload);
-            return dmn != nullptr && actual_authorization_hash &&
+            return dmn != nullptr && actual_authorization_hash && !llmq::pq::GlobalAuthorityError(genesis_hash, payload, *dmn->pdmnState) &&
                    (payload.version != llmq::pq::PQ_GLOBAL_KEY_PQ_OWNER_PAYLOAD_VERSION ||
                     (!before.HasUniqueProperty(payload.next_owner_commitment) &&
                      llmq::pq::VotingAuthorityCommitment(genesis_hash, payload.owner_opening) != dmn->pdmnState->pqVotingKey.commitment)) &&
@@ -3317,6 +3317,7 @@ bool CDeterministicMNManager::BuildNewListFromBlock(const CBlock& block, const C
     const bool owner_preparation_active = preparation_height != std::numeric_limits<int>::max() && nHeight >= preparation_height;
     std::unordered_map<uint256, size_t, StaticSaltedHasher> owner_consumer_counts;
     std::unordered_set<uint256, StaticSaltedHasher> owner_transitions;
+    std::unordered_map<uint256, llmq::pq::GlobalPublicKey, StaticSaltedHasher> new_operator_keys;
     for (const auto& transaction : block.vtx) {
         if (!transaction) continue;
         if (transaction->nVersion == SYSCOIN_TX_VERSION_MN_UPDATE_REGISTRAR) {
@@ -3328,6 +3329,7 @@ bool CDeterministicMNManager::BuildNewListFromBlock(const CBlock& block, const C
         } else if (owner_preparation_active && transaction->nVersion == SYSCOIN_TX_VERSION_PQ_GLOBAL_KEY) {
             llmq::pq::GlobalKeyTxPayload payload;
             if (!GetTxPayload(*transaction, payload)) continue;
+            new_operator_keys.emplace(payload.pro_tx_hash, payload.candidate.public_key);
             // Enrollment also closes the legacy operator-only rotation path.
             ++owner_consumer_counts[payload.pro_tx_hash];
             if (payload.version == llmq::pq::PQ_GLOBAL_KEY_PQ_OWNER_PAYLOAD_VERSION) owner_transitions.insert(payload.pro_tx_hash);
@@ -3433,6 +3435,9 @@ bool CDeterministicMNManager::BuildNewListFromBlock(const CBlock& block, const C
                 }
                 auto newState = std::make_shared<CDeterministicMNState>(*dmn->pdmnState);
                 newState->addr = proTx.addr;
+                if (p2mr::MatchesAuthority(proTx.scriptOperatorPayout, newState->pqOwnerKey.commitment, newState->pqVotingKey.commitment)) {
+                    return _state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-protx-payee-reuse");
+                }
                 newState->scriptOperatorPayout = proTx.scriptOperatorPayout;
                 // Validate NEVM address only if non-empty
                 if (!proTx.vchNEVMAddress.empty()) {
@@ -3517,6 +3522,18 @@ bool CDeterministicMNManager::BuildNewListFromBlock(const CBlock& block, const C
                     newState->pubKeyOperator = proTx.pubKeyOperator;
                 }
                 if (proTx.nVersion == CProUpRegTx::PQ_VERSION) {
+                    if ((!llmq::pq::IsNullOwnerPublicKey(proTx.pqOwnerCommitment) && proTx.pqOwnerCommitment == proTx.pqVotingCommitment) ||
+                        p2mr::MatchesAuthority(newState->scriptOperatorPayout, proTx.pqOwnerCommitment, proTx.pqVotingCommitment)) {
+                        return _state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-protx-pq-authority-reuse");
+                    }
+                    // An unprotected registrar can update its voting delegate in the same
+                    // block as a legacy operator rotation. Check the new public operator
+                    // key in both transaction orders.
+                    const auto op{new_operator_keys.find(proTx.proTxHash)};
+                    if (op != new_operator_keys.end() && llmq::pq::OperatorOpensAuthority(
+                            Params().GetConsensus().hashGenesisBlock, op->second, proTx.pqOwnerCommitment, proTx.pqVotingCommitment)) {
+                        return _state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-protx-pq-operator-reuse");
+                    }
                     // Preparation owner enrollment must not rewrite the
                     // legacy BLS scheme/version or reset operator service.
                     if (nHeight >= Params().GetConsensus().nPQActivationHeight) newState->nVersion = proTx.nVersion;
@@ -3559,6 +3576,9 @@ bool CDeterministicMNManager::BuildNewListFromBlock(const CBlock& block, const C
                     return _state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-protx-pq-owner-version");
                 }
                 if (const auto* error = GlobalCollateralError(view, old_dmn->collateralOutpoint, payload, validation_context)) {
+                    return _state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, error);
+                }
+                if (const auto* error = llmq::pq::GlobalAuthorityError(Params().GetConsensus().hashGenesisBlock, payload, *dmn->pdmnState)) {
                     return _state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, error);
                 }
                 if (!owner.HasActiveKey()) break;
@@ -3751,6 +3771,9 @@ bool CDeterministicMNManager::CheckPQTransaction(
         if (!GetTxPayload(tx, payload)) return FormatSyscoinErrorMessage(state, "bad-protx-payload", fJustCheck);
         const auto member{parent_list.GetMN(payload.pro_tx_hash)};
         if (!member) return FormatSyscoinErrorMessage(state, "bad-protx-hash", fJustCheck);
+        if (const auto* error = llmq::pq::GlobalAuthorityError(Params().GetConsensus().hashGenesisBlock, payload, *member->pdmnState)) {
+            return FormatSyscoinErrorMessage(state, error, fJustCheck);
+        }
         if (const auto* error = GlobalCollateralError(view, member->collateralOutpoint, payload, validation_context)) {
             return FormatSyscoinErrorMessage(state, error, fJustCheck);
         }

@@ -5,6 +5,8 @@
 #include <wallet/pqkey.h>
 
 #include <hash.h>
+#include <evo/pq_owner_key.h>
+#include <streams.h>
 #include <crypto/common.h>
 #include <crypto/hmac_sha512.h>
 #include <support/cleanse.h>
@@ -37,6 +39,16 @@ std::optional<slhdsa::SecretKey> DeriveOwnerSigningKey(
     return slhdsa::GenerateSecretKey(std::span{seed.data(), slhdsa::KEY_GENERATION_SEED_SIZE});
 }
 
+bool MatchesOwnerDerivation(const CKeyingMaterial& master, const DerivedOwnerAddress& address)
+{
+    if (master.size() != 64 || !address.path.IsValid() || address.path.nonce.IsNull()) return false;
+    const auto signer{DeriveOwnerSigningKey(master, &address.path.pro_tx_hash, address.path.version, address.path.nonce)};
+    slhdsa::PublicKey opening{};
+    const uint256 genesis{Span{master}.subspan(32)};
+    return signer && signer->GetPublicKey(opening) && !genesis.IsNull() &&
+           llmq::pq::OwnerAuthorityCommitment(genesis, opening) == address.root;
+}
+
 namespace {
 
 constexpr std::string_view PREFIX{"syspqkey1:"};
@@ -50,16 +62,18 @@ constexpr uint8_t VALID_ROLES{static_cast<uint8_t>(PQKeyRole::VOTING) |
 constexpr size_t HEADER_SIZE{MAGIC.size() + 3};
 constexpr size_t PAYLOAD_SIZE{HEADER_SIZE + slhdsa::PUBLIC_KEY_SIZE + slhdsa::SECRET_KEY_SIZE};
 constexpr size_t CHECKED_SIZE{PAYLOAD_SIZE + 4};
-constexpr size_t ENCODED_SIZE{PREFIX.size() + CHECKED_SIZE * 2};
+constexpr size_t DERIVED_OWNER_SIZE{slhdsa::PUBLIC_KEY_SIZE + 2 * uint256::size() + sizeof(uint32_t)};
 
 bool IsValidRecord(const PQKeyExport& record)
 {
     if (record.roles == 0 || (record.roles & ~VALID_ROLES) != 0 ||
         (record.roles & (record.roles - 1)) ||
-        record.secret.size() != slhdsa::SECRET_KEY_SIZE) return false;
+        record.secret.size() != slhdsa::SECRET_KEY_SIZE ||
+        (record.initial_owner_opened && record.roles != static_cast<uint8_t>(PQKeyRole::OWNER))) return false;
     const auto key{record.roles == static_cast<uint8_t>(PQKeyRole::OWNER) ? DeriveOwnerSigningKey(record.secret) : slhdsa::ImportSecretKey(record.secret)};
     slhdsa::PublicKey derived{};
-    return key && key->GetPublicKey(derived) && derived == record.public_key;
+    return key && key->GetPublicKey(derived) && derived == record.public_key &&
+        (!record.derived_owner || (record.roles == static_cast<uint8_t>(PQKeyRole::OWNER) && MatchesOwnerDerivation(record.secret, *record.derived_owner)));
 }
 
 } // namespace
@@ -71,20 +85,27 @@ std::optional<std::string> EncodePQKey(const PQKeyExport& record, std::string& e
         return std::nullopt;
     }
     CKeyingMaterial payload;
-    payload.reserve(CHECKED_SIZE);
+    payload.reserve(CHECKED_SIZE + (record.derived_owner ? DERIVED_OWNER_SIZE : 0) + record.initial_owner_opened);
     payload.insert(payload.end(), MAGIC.begin(), MAGIC.end());
     payload.push_back(FORMAT_VERSION);
     payload.push_back(ALGORITHM_SLH_DSA_SHAKE_128S);
     payload.push_back(record.roles);
     payload.insert(payload.end(), record.public_key.begin(), record.public_key.end());
     payload.insert(payload.end(), record.secret.begin(), record.secret.end());
+    if (record.derived_owner) {
+        CDataStream path{SER_NETWORK, 0};
+        path << *record.derived_owner;
+        const auto bytes{MakeUCharSpan(path)};
+        payload.insert(payload.end(), bytes.begin(), bytes.end());
+    }
+    if (record.initial_owner_opened) payload.push_back(1);
     const uint256 checksum{Hash(Span{payload})};
     // The secure buffer also owns the checksum suffix. No ordinary temporary
     // vector contains secret bytes; only the explicit export string is public
     // memory, as required for returning it over RPC.
     payload.insert(payload.end(), checksum.begin(), checksum.begin() + 4);
     std::string encoded;
-    encoded.reserve(ENCODED_SIZE);
+    encoded.reserve(PREFIX.size() + payload.size() * 2);
     encoded.append(PREFIX);
     for (const unsigned char byte : payload) {
         encoded.push_back(HEX_DIGITS[byte >> 4]);
@@ -99,17 +120,21 @@ std::optional<PQKeyExport> DecodePQKey(std::string_view encoded, std::string& er
     error = "Invalid PQ key encoding";
     // Reject unbounded input and foreign formats before allocating. Decode
     // directly into locked, cleansing storage instead of a ParseHex vector.
-    if (!encoded.starts_with(PREFIX) || encoded.size() != ENCODED_SIZE) return std::nullopt;
+    if (!encoded.starts_with(PREFIX)) return std::nullopt;
     encoded.remove_prefix(PREFIX.size());
-    CKeyingMaterial checked(CHECKED_SIZE, 0);
-    for (size_t i{0}; i < CHECKED_SIZE; ++i) {
+    const bool opened{encoded.size() == 2 * (CHECKED_SIZE + 1) || encoded.size() == 2 * (CHECKED_SIZE + DERIVED_OWNER_SIZE + 1)};
+    const bool has_path{encoded.size() == 2 * (CHECKED_SIZE + DERIVED_OWNER_SIZE) || encoded.size() == 2 * (CHECKED_SIZE + DERIVED_OWNER_SIZE + 1)};
+    if (encoded.size() != 2 * CHECKED_SIZE && !opened && !has_path) return std::nullopt;
+    CKeyingMaterial checked(encoded.size() / 2, 0);
+    const size_t payload_size{checked.size() - 4};
+    for (size_t i{0}; i < checked.size(); ++i) {
         const int high{HexDigit(encoded[2 * i])};
         const int low{HexDigit(encoded[2 * i + 1])};
         if (high < 0 || low < 0) return std::nullopt;
         checked[i] = (high << 4) | low;
     }
-    const uint256 checksum{Hash(Span{checked}.first(PAYLOAD_SIZE))};
-    if (!std::equal(checksum.begin(), checksum.begin() + 4, checked.begin() + PAYLOAD_SIZE) ||
+    const uint256 checksum{Hash(Span{checked}.first(payload_size))};
+    if (!std::equal(checksum.begin(), checksum.begin() + 4, checked.begin() + payload_size) ||
         !std::equal(MAGIC.begin(), MAGIC.end(), checked.begin()) ||
         checked[MAGIC.size()] != FORMAT_VERSION ||
         checked[MAGIC.size() + 1] != ALGORITHM_SLH_DSA_SHAKE_128S) return std::nullopt;
@@ -119,6 +144,15 @@ std::optional<PQKeyExport> DecodePQKey(std::string_view encoded, std::string& er
     std::copy_n(checked.begin() + HEADER_SIZE, record.public_key.size(), record.public_key.begin());
     record.secret.assign(checked.begin() + HEADER_SIZE + record.public_key.size(),
                          checked.begin() + PAYLOAD_SIZE);
+    if (opened) {
+        if (checked[payload_size - 1] != 1) return std::nullopt;
+        record.initial_owner_opened = true;
+    }
+    if (has_path) {
+        if (record.roles != static_cast<uint8_t>(PQKeyRole::OWNER)) return std::nullopt;
+        CDataStream path{Span{checked}.subspan(PAYLOAD_SIZE, DERIVED_OWNER_SIZE), SER_NETWORK, 0};
+        path >> record.derived_owner.emplace();
+    }
     if (!IsValidRecord(record)) return std::nullopt;
     error.clear();
     return record;

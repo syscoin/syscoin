@@ -79,7 +79,7 @@ bool GetParentOperatorKey(const CBlockIndex* pindex_prev,
                           const llmq::pq::OperatorKeyState*& operator_state,
                           llmq::pq::PQRegistryReadView& snapshot,
                           TxValidationState& state,
-                          bool fJustCheck)
+                          bool fJustCheck, bool require_active = true)
 {
     if (pindex_prev == nullptr || deterministicMNManager == nullptr) {
         return state.Error("failed-protx-pq-registry");
@@ -99,8 +99,11 @@ bool GetParentOperatorKey(const CBlockIndex* pindex_prev,
                   __func__, exception.what());
         return state.Error("failed-protx-pq-registry");
     }
-    if (operator_state == nullptr || !operator_state->HasActiveGlobalKey() ||
-        !operator_state->global_key.IsStructurallyValid()) {
+    if (operator_state == nullptr || !operator_state->has_global_key) {
+        operator_state = nullptr;
+        return !require_active || FormatSyscoinErrorMessage(state, "bad-protx-pq-key", fJustCheck);
+    }
+    if ((require_active && !operator_state->HasActiveGlobalKey()) || !operator_state->global_key.IsStructurallyValid()) {
         return FormatSyscoinErrorMessage(state, "bad-protx-pq-key", fJustCheck);
     }
     return true;
@@ -252,6 +255,12 @@ bool CProRegTx::IsTriviallyValid(TxValidationState& state, bool) const
         llmq::pq::IsNullOwnerPublicKey(pqOwnerCommitment)) {
         return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-pq-owner-key");
     }
+    if (nVersion == PQ_VERSION && pqOwnerCommitment == pqVotingCommitment) {
+        return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-pq-authority-reuse");
+    }
+    if (nVersion == PQ_VERSION && p2mr::MatchesAuthority(scriptPayout, pqOwnerCommitment, pqVotingCommitment)) {
+        return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-payee-reuse");
+    }
     CTxDestination payoutDest;
     if (!ExtractDestination(scriptPayout, payoutDest)) {
         // should not happen as we checked script types before
@@ -400,7 +409,13 @@ bool CheckProRegTx(const CTransaction& tx, const CBlockIndex* pindexPrev, TxVali
 
     // don't allow reuse of collateral key for other keys (don't allow people to put the collateral key onto an online server)
     // this check applies to internal and external collateral, but internal collaterals are not necessarily a P2PKH
-    if (collateralTxDest == CTxDestination(WitnessV0KeyHash(ptx.keyIDOwner)) || collateralTxDest == CTxDestination(WitnessV0KeyHash(ptx.keyIDVoting))) {
+    if (ptx.nVersion == CProRegTx::PQ_VERSION && ptx.collateralOutpoint.hash.IsNull() &&
+        p2mr::IsOutput(ptx.scriptPayout) && tx.vout[ptx.collateralOutpoint.n].scriptPubKey == ptx.scriptPayout) {
+        return FormatSyscoinErrorMessage(state, "bad-protx-collateral-reuse", fJustCheck);
+    }
+    if ((ptx.nVersion == CProRegTx::PQ_VERSION &&
+         p2mr::MatchesAuthority(GetScriptForDestination(collateralTxDest), ptx.pqOwnerCommitment, ptx.pqVotingCommitment)) ||
+        collateralTxDest == CTxDestination(WitnessV0KeyHash(ptx.keyIDOwner)) || collateralTxDest == CTxDestination(WitnessV0KeyHash(ptx.keyIDVoting))) {
         return FormatSyscoinErrorMessage(state, "bad-protx-collateral-reuse", fJustCheck);
     }
 
@@ -503,6 +518,10 @@ bool CheckProUpServTx(const CTransaction& tx, const CBlockIndex* pindexPrev, TxV
         }
         
         if (ptx.scriptOperatorPayout != CScript()) {
+            if (p2mr::MatchesAuthority(ptx.scriptOperatorPayout, mn->pdmnState->pqOwnerKey.commitment,
+                                       mn->pdmnState->pqVotingKey.commitment)) {
+                return FormatSyscoinErrorMessage(state, "bad-protx-payee-reuse", fJustCheck);
+            }
             if (p2mr::IsActive(Params().GetConsensus().nPQPreparationHeight, pindexPrev->nHeight + 1) &&
                 p2mr::IsOutput(ptx.scriptOperatorPayout)) {
                 const auto& collateral{view.AccessCoin(mn->collateralOutpoint)};
@@ -646,6 +665,9 @@ bool CheckProUpRegTx(const CTransaction& tx, const CBlockIndex* pindexPrev, TxVa
         }
 
         if (ptx.nVersion == CProUpRegTx::PQ_VERSION) {
+            if (p2mr::MatchesAuthority(dmn->pdmnState->scriptOperatorPayout, ptx.pqOwnerCommitment, ptx.pqVotingCommitment)) {
+                return FormatSyscoinErrorMessage(state, "bad-protx-payee-reuse", fJustCheck);
+            }
             auto voting_key = dmn->pdmnState->pqVotingKey;
             if (!voting_key.UpdateCommitment(ptx.pqVotingCommitment, pindexPrev->nHeight + 1)) {
                 return FormatSyscoinErrorMessage(state, "bad-protx-pq-voting-key", fJustCheck);
@@ -692,7 +714,8 @@ bool CheckProUpRegTx(const CTransaction& tx, const CBlockIndex* pindexPrev, TxVa
                 return !llmq::pq::IsNullOwnerPublicKey(key) &&
                     p2mr::KeyCommitment(consensus.hashGenesisBlock, key) == ptx.collateralKeyCommitment;
             };
-            if (replacement.scriptPubKey == coin.out.scriptPubKey ||
+            if (p2mr::MatchesAuthority(replacement.scriptPubKey, ptx.pqOwnerCommitment, ptx.pqVotingCommitment) ||
+                replacement.scriptPubKey == coin.out.scriptPubKey ||
                 replacement.scriptPubKey == ptx.scriptPayout ||
                 replacement.scriptPubKey == dmn->pdmnState->scriptOperatorPayout ||
                 reuses_key(ptx.pqOwnerOpening)) {
@@ -707,7 +730,8 @@ bool CheckProUpRegTx(const CTransaction& tx, const CBlockIndex* pindexPrev, TxVa
                 return !llmq::pq::IsNullOwnerPublicKey(key) &&
                     coin.out.scriptPubKey == p2mr::CollateralScript(genesis, p2mr::KeyCommitment(genesis, key));
             };
-            if (ptx.scriptPayout == coin.out.scriptPubKey || names_cold_key(ptx.pqOwnerOpening)) {
+            if (p2mr::MatchesAuthority(coin.out.scriptPubKey, ptx.pqOwnerCommitment, ptx.pqVotingCommitment) ||
+                ptx.scriptPayout == coin.out.scriptPubKey || names_cold_key(ptx.pqOwnerOpening)) {
                 return FormatSyscoinErrorMessage(state, "bad-protx-collateral-reuse", fJustCheck);
             }
         }
@@ -766,6 +790,16 @@ bool CheckProUpRegTx(const CTransaction& tx, const CBlockIndex* pindexPrev, TxVa
                 }
                 if (mnList.HasUniqueProperty(ptx.pqOwnerCommitment)) {
                     return FormatSyscoinErrorMessage(state, "bad-protx-dup-owner-key", fJustCheck);
+                }
+            }
+            if ((enrolls_owner || !llmq::pq::IsNullVotingPublicKey(ptx.pqVotingCommitment)) &&
+                p2mr::IsActive(Params().GetConsensus().nPQPreparationHeight, pindexPrev->nHeight)) {
+                llmq::pq::PQRegistryReadView registry;
+                const llmq::pq::OperatorKeyState* op{nullptr};
+                if (!GetParentOperatorKey(pindexPrev, ptx.proTxHash, op, registry, state, fJustCheck, /*require_active=*/false)) return false;
+                if (op && (llmq::pq::OperatorOpensAuthority(genesis, op->global_key.public_key, ptx.pqOwnerCommitment, ptx.pqVotingCommitment) ||
+                           (ptx.IsCollateralRollover() && p2mr::KeyCommitment(genesis, op->global_key.public_key) == ptx.collateralKeyCommitment))) {
+                    return FormatSyscoinErrorMessage(state, "bad-protx-pq-operator-reuse", fJustCheck);
                 }
             }
             const auto digest = GetProUpRegOwnerAuthorizationHash(genesis, ptx);
@@ -875,8 +909,8 @@ std::string CProRegTx::MakeSignString() const
 
     s += strPayout + "|";
     s += strprintf("%d", nOperatorReward) + "|";
-    s += EncodeDestination(WitnessV0KeyHash(keyIDOwner)) + "|";
-    s += EncodeDestination(WitnessV0KeyHash(keyIDVoting)) + "|";
+    s += (nVersion == PQ_VERSION ? EncodeP2MRAddress(pqOwnerCommitment) : EncodeDestination(WitnessV0KeyHash(keyIDOwner))) + "|";
+    s += (nVersion == PQ_VERSION ? EncodeP2MRAddress(pqVotingCommitment) : EncodeDestination(WitnessV0KeyHash(keyIDVoting))) + "|";
 
     // ... and also the full hash of the payload as a protection against malleability and replays
     s += ::SerializeHash(*this).ToString();
@@ -893,7 +927,9 @@ std::string CProRegTx::ToString() const
     }
 
     return strprintf("CProRegTx(nVersion=%d, collateralOutpoint=%s, addr=%s, nOperatorReward=%f, ownerAddress=%s, pubKeyOperator=%s, votingAddress=%s, scriptPayout=%s)",
-    nVersion, collateralOutpoint.ToStringShort(), addr.ToStringAddr(), (double)nOperatorReward / 100, EncodeDestination(WitnessV0KeyHash(keyIDOwner)), pubKeyOperator.ToString(), EncodeDestination(WitnessV0KeyHash(keyIDVoting)), payee);
+        nVersion, collateralOutpoint.ToStringShort(), addr.ToStringAddr(), (double)nOperatorReward / 100,
+        nVersion == PQ_VERSION ? EncodeP2MRAddress(pqOwnerCommitment) : EncodeDestination(WitnessV0KeyHash(keyIDOwner)),
+        pubKeyOperator.ToString(), nVersion == PQ_VERSION ? EncodeP2MRAddress(pqVotingCommitment) : EncodeDestination(WitnessV0KeyHash(keyIDVoting)), payee);
 }
 
 bool CProUpServTx::IsTriviallyValid(TxValidationState& state, bool) const
@@ -938,6 +974,12 @@ bool CProUpRegTx::IsTriviallyValid(TxValidationState& state, bool) const
     if ((nVersion != PQ_VERSION || ownerKeyVersion == 0) && !pqOwnerDerivationNonce.IsNull()) {
         return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-pq-owner-nonce");
     }
+    if (nVersion == PQ_VERSION && !llmq::pq::IsNullOwnerPublicKey(pqOwnerCommitment) && pqOwnerCommitment == pqVotingCommitment) {
+        return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-pq-authority-reuse");
+    }
+    if (nVersion == PQ_VERSION && p2mr::MatchesAuthority(scriptPayout, pqOwnerCommitment, pqVotingCommitment)) {
+        return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-payee-reuse");
+    }
     if (nVersion == PQ_VERSION && ((ownerKeyVersion == 0) != llmq::pq::IsNullOwnerPublicKey(pqOwnerOpening))) {
         return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-pq-owner-opening");
     }
@@ -952,6 +994,11 @@ std::string CProUpRegTx::ToString() const
         payee = EncodeDestination(dest);
     }
 
+    if (nVersion == PQ_VERSION) {
+        return strprintf("CProUpRegTx(nVersion=%d, proTxHash=%s, nextOwnerAddress=%s, votingAddress=%s, payoutAddress=%s)",
+            nVersion, proTxHash.ToString(), llmq::pq::IsNullOwnerPublicKey(pqOwnerCommitment) ? "none" : EncodeP2MRAddress(pqOwnerCommitment),
+            llmq::pq::IsNullVotingPublicKey(pqVotingCommitment) ? "none" : EncodeP2MRAddress(pqVotingCommitment), payee);
+    }
     return strprintf("CProUpRegTx(nVersion=%d, proTxHash=%s, pubKeyOperator=%s, votingAddress=%s, payoutAddress=%s)",
         nVersion, proTxHash.ToString(), pubKeyOperator.ToString(), EncodeDestination(WitnessV0KeyHash(keyIDVoting)), payee);
 }

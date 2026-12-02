@@ -61,7 +61,7 @@ class PQVotingKeyTest(DashTestFramework):
             assert_equal(original["bip125-replaceable"], "yes")
             decoded = owner.decoderawtransaction(original["hex"])
             assert_equal(decoded["version"], 82)
-            assert_equal(decoded["proUpRegTx"]["pqVotingCommitment"], self.mn.pqVotingPublicKey)
+            assert_equal(decoded["proUpRegTx"]["votingAddress"], self.mn.pqVotingPublicKey)
             assert_equal(owner.getrawtransaction(txid, True)["proUpRegTx"], decoded["proUpRegTx"])
             mempool = set(owner.getrawmempool())
             for rpc in (owner.bumpfee, owner.psbtbumpfee):
@@ -96,12 +96,14 @@ class PQVotingKeyTest(DashTestFramework):
             operator.createwallet("voting-delegate", descriptors=True)
         self.mn = self.mninfo[0]
         commitment_a = self.mn.pqVotingPublicKey
-        assert_equal(len(commitment_a), 64)
-        assert_equal(self.state()["pqVotingCommitment"], commitment_a)
+        program = owner.validateaddress(commitment_a)["scriptPubKey"]
+        assert_equal(program, "5220" + self.state()["pqVotingCommitment"])
+        assert_equal(len(program), 68)
+        assert_equal(self.state()["votingAddress"], commitment_a)
         assert_equal(self.state()["pqVotingKeyVersion"], 1)
         details = owner.protx_list_wallet(1)
         assert_equal(len(details), 1)
-        assert_equal(details[0]["pqVotingCommitment"], commitment_a)
+        assert_equal(details[0]["votingAddress"], commitment_a)
         assert_equal(details[0]["hasVotingKey"], True)
         assert "votingKey" not in details[0]
         initial_key_height = self.state()["pqVotingKeyActivationHeight"]
@@ -201,13 +203,13 @@ class PQVotingKeyTest(DashTestFramework):
         for node in self.nodes:
             node.invalidateblock(rotation_block)
         self.sync_blocks()
-        assert_equal(self.state()["pqVotingCommitment"], commitment_a)
+        assert_equal(self.state()["votingAddress"], commitment_a)
         assert_equal(self.state()["pqVotingKeyVersion"], 1)
         self.assert_tally(1, 0)
         for node in self.nodes:
             node.reconsiderblock(rotation_block)
         self.sync_blocks()
-        assert_equal(self.state()["pqVotingCommitment"], commitment_b)
+        assert_equal(self.state()["votingAddress"], commitment_b)
         assert_equal(self.state()["pqVotingKeyVersion"], 2)
         self.assert_tally(0, 1)
 
@@ -221,9 +223,9 @@ class PQVotingKeyTest(DashTestFramework):
         self.vote(owner, "yes")
         self.assert_tally(1, 0)
 
-        self.rotate("00" * 32)
+        self.rotate("revoke")
         assert_equal(self.state()["pqVotingKeyVersion"], 4)
-        assert_equal(self.state()["pqVotingCommitment"], "00" * 32)
+        assert_equal(self.state()["votingAddress"], "")
         self.assert_tally(0, 0)
         assert_raises_rpc_error(
             -8, "Masternode has no active SLH voting key",

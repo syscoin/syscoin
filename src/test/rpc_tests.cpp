@@ -243,16 +243,22 @@ BOOST_AUTO_TEST_CASE(rpc_provider_payload_documentation)
         registration.nVersion = version;
         registration.pqVotingCommitment.fill(0x51);
         registration.pqOwnerCommitment.fill(0x52);
-        // Historical registrations carry an ECDSA owner; PQ registrations
-        // expose their public key without inventing a legacy owner address.
+        // Each era exposes the address that actually controls the sentry.
         if (version <= CProRegTx::BASIC_BLS_VERSION) registration.keyIDOwner.begin()[0] = 1;
         const auto decoded{check(registration, "proRegTx")};
-        BOOST_CHECK_EQUAL(decoded.exists("ownerAddress"), version <= CProRegTx::BASIC_BLS_VERSION);
+        BOOST_REQUIRE(decoded.exists("ownerAddress"));
+        if (version == CProRegTx::PQ_VERSION) {
+            BOOST_CHECK(DecodeP2MRAddress(decoded["ownerAddress"].get_str()) == uint256{registration.pqOwnerCommitment});
+            BOOST_CHECK(DecodeP2MRAddress(decoded["votingAddress"].get_str()) == uint256{registration.pqVotingCommitment});
+        }
         BOOST_CHECK_EQUAL(decoded.exists("pqOwnerCommitment"), version == CProRegTx::PQ_VERSION);
         CProUpRegTx registrar;
         registrar.nVersion = version;
         registrar.pqVotingCommitment.fill(0x61);
-        check(registrar, "proUpRegTx");
+        const auto update{check(registrar, "proUpRegTx")};
+        if (version == CProUpRegTx::PQ_VERSION) {
+            BOOST_CHECK(DecodeP2MRAddress(update["votingAddress"].get_str()) == uint256{registrar.pqVotingCommitment});
+        }
     }
     for (uint16_t version : {1, 2, 3, 4}) {
         CProUpServTx service;

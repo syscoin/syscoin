@@ -27,19 +27,49 @@ struct PQKeyInfo {
     uint8_t roles{0};
 };
 
-/** Selective plaintext export. Roles describe wallet use, not on-chain authority. */
-struct PQKeyExport {
-    slhdsa::PublicKey public_key{};
-    CKeyingMaterial secret;
-    uint8_t roles{0};
-};
-
 /** An owner backup stores the 32-byte master seed and its genesis hash.
  * Initial and successor signing keys have independent derivation domains. */
 [[nodiscard]] std::optional<slhdsa::SecretKey> DeriveOwnerSigningKey(
     const CKeyingMaterial& master, const uint256* pro_tx_hash = nullptr, uint32_t version = 0, const uint256& nonce = {});
 
+/** Public coordinates needed to spend a derived owner output after that authority rotates away. */
+struct OwnerKeyDerivation {
+    uint256 pro_tx_hash;
+    uint32_t version{0};
+    uint256 nonce;
+    bool IsValid() const {
+        return nonce.IsNull() ? pro_tx_hash.IsNull() && version == 0 : !pro_tx_hash.IsNull() && version > 1;
+    }
+    SERIALIZE_METHODS(OwnerKeyDerivation, obj) { READWRITE(obj.pro_tx_hash, obj.version, obj.nonce); }
+};
+
+struct DerivedOwnerAddress {
+    slhdsa::PublicKey root{};
+    OwnerKeyDerivation path;
+    SERIALIZE_METHODS(DerivedOwnerAddress, obj) { READWRITE(obj.root, obj.path); }
+};
+
+struct OwnerDumpPath {
+    slhdsa::PublicKey master;
+    DerivedOwnerAddress derived;
+    SERIALIZE_METHODS(OwnerDumpPath, obj) { READWRITE(obj.master, obj.derived); }
+};
+
+/** Validate the public address and derivation coordinates against the backed-up owner master. */
+[[nodiscard]] bool MatchesOwnerDerivation(const CKeyingMaterial& master, const DerivedOwnerAddress& address);
+
+/** Selective plaintext export. Roles describe wallet use, not on-chain authority. */
+struct PQKeyExport {
+    slhdsa::PublicKey public_key{};
+    CKeyingMaterial secret;
+    uint8_t roles{0};
+    std::optional<DerivedOwnerAddress> derived_owner{};
+    bool initial_owner_opened{false};
+};
+
 struct PreparedOwnerKey {
+    OwnerKeyDerivation current_derivation;
+    OwnerKeyDerivation next_derivation;
     slhdsa::PublicKey master_public_key{};
     slhdsa::PublicKey opening{};
     slhdsa::PublicKey successor_commitment{};

@@ -13,6 +13,8 @@
 #include <vector>
 
 #include <addresstype.h>
+#include <script/p2mr.h> // SYSCOIN
+#include <psbt.h> // SYSCOIN: role witnesses finalize without the signing wallet.
 #include <evo/pq_owner_key.h> // SYSCOIN: opening and reorg tests.
 #include <interfaces/chain.h>
 #include <key_io.h>
@@ -32,6 +34,10 @@
 #include <wallet/receive.h>
 #ifdef USE_BDB
 #include <wallet/salvage.h>
+#endif
+#ifdef USE_SQLITE
+#include <wallet/sqlite.h> // SYSCOIN: transactional PQ import regression.
+#include <sqlite3.h>
 #endif
 #include <wallet/spend.h>
 #include <wallet/test/util.h>
@@ -53,6 +59,84 @@ static_assert(DEFAULT_TRANSACTION_MINFEE >= DEFAULT_MIN_RELAY_TX_FEE, "wallet mi
 static_assert(WALLET_INCREMENTAL_RELAY_FEE >= DEFAULT_INCREMENTAL_RELAY_FEE, "wallet incremental fee is smaller than default incremental relay fee");
 
 BOOST_FIXTURE_TEST_SUITE(wallet_tests, WalletTestingSetup)
+
+BOOST_AUTO_TEST_CASE(p2mr_owner_and_voting_psbt)
+{
+    const auto& genesis{Params().GetConsensus().hashGenesisBlock};
+    slhdsa::PublicKey owner, voter;
+    std::string error;
+    BOOST_REQUIRE(m_wallet.GenerateOwnerKey(owner, error));
+    BOOST_REQUIRE(m_wallet.GenerateVotingKey(voter, error));
+    CMutableTransaction funding;
+    funding.vin.emplace_back(uint256::ONEV, 8);
+    funding.vout.emplace_back(COIN, p2mr::AuthorityScript(genesis, p2mr::KeyCommitment(genesis, owner, p2mr::Role::OWNER), p2mr::Role::OWNER));
+    funding.vout.emplace_back(COIN, p2mr::AuthorityScript(genesis, p2mr::KeyCommitment(genesis, voter, p2mr::Role::VOTING), p2mr::Role::VOTING));
+    const auto prior{MakeTransactionRef(funding)};
+    CMutableTransaction tx;
+    tx.vin.emplace_back(prior->GetHash(), 0);
+    tx.vin.emplace_back(prior->GetHash(), 1);
+    tx.vout.emplace_back(COIN, CScript{} << OP_TRUE);
+    PartiallySignedTransaction proposal{tx};
+    for (auto& input : proposal.inputs) input.non_witness_utxo = prior;
+    bool complete{false};
+    const auto process = [&](PartiallySignedTransaction& psbt, bool sign, bool finalize, int mode = SIGHASH_DEFAULT) {
+        return m_wallet.FillPSBT(psbt, complete, mode, sign, false, nullptr, finalize);
+    };
+    auto unsigned_psbt{proposal};
+    for (size_t i = 0; i < unsigned_psbt.inputs.size(); ++i) unsigned_psbt.inputs[i].witness_utxo = funding.vout[i];
+    BOOST_CHECK(process(unsigned_psbt, false, false) == TransactionError::OK);
+    BOOST_CHECK(!complete && !unsigned_psbt.inputs[0].HasP2MRPartialWitness());
+    BOOST_CHECK(unsigned_psbt.inputs[0].non_witness_utxo);
+    const auto root{llmq::pq::OwnerAuthorityCommitment(genesis, owner)};
+    BOOST_CHECK(!m_wallet.HasIssuedOwnerCommitment(root));
+    auto wrong{proposal};
+    wrong.inputs[1].sighash_type = SIGHASH_ALL;
+    BOOST_CHECK(process(wrong, true, true) == TransactionError::SIGHASH_MISMATCH);
+    BOOST_CHECK(process(proposal, true, true, SIGHASH_ALL) == TransactionError::SIGHASH_MISMATCH);
+    wrong = proposal;
+    wrong.inputs[1].witness_utxo = funding.vout[1];
+    ++wrong.inputs[1].witness_utxo.nValue;
+    BOOST_CHECK(process(wrong, true, true) == TransactionError::INVALID_PSBT);
+    wrong = proposal;
+    wrong.inputs[0].non_witness_utxo.reset();
+    wrong.inputs[0].witness_utxo = funding.vout[0];
+    BOOST_CHECK(process(wrong, true, true) == TransactionError::MISSING_INPUTS);
+    BOOST_CHECK(!m_wallet.HasIssuedOwnerCommitment(root));
+
+    auto partial{proposal};
+    BOOST_REQUIRE(process(partial, true, false) == TransactionError::OK);
+    BOOST_CHECK(!complete && m_wallet.HasIssuedOwnerCommitment(root));
+    for (const auto& input : partial.inputs) {
+        BOOST_CHECK(input.HasP2MRPartialWitness());
+        BOOST_CHECK(input.final_script_witness.IsNull());
+    }
+    CDataStream wire{SER_NETWORK, PROTOCOL_VERSION};
+    wire << partial;
+    PartiallySignedTransaction decoded;
+    wire >> decoded;
+    PartiallySignedTransaction combined{proposal};
+    BOOST_REQUIRE(combined.Merge(decoded));
+    auto corrupt{combined};
+    auto& records{corrupt.inputs[0].m_proprietary};
+    BOOST_REQUIRE_EQUAL(records.size(), 1U);
+    auto changed{*records.begin()};
+    changed.value[0] ^= 1;
+    records.clear();
+    records.insert(changed);
+    CMutableTransaction extracted;
+    BOOST_CHECK(!FinalizeAndExtractPSBT(corrupt, extracted));
+    BOOST_CHECK(corrupt.inputs[0].final_script_witness.IsNull());
+    BOOST_REQUIRE(FinalizeAndExtractPSBT(combined, extracted));
+    for (const auto& input : combined.inputs) {
+        BOOST_CHECK(!input.HasP2MRPartialWitness());
+        BOOST_CHECK(!input.final_script_witness.IsNull());
+    }
+    BOOST_REQUIRE(process(decoded, false, true) == TransactionError::OK);
+    BOOST_CHECK(complete);
+    BOOST_REQUIRE(process(proposal, true, true) == TransactionError::OK);
+    BOOST_CHECK(complete);
+    BOOST_REQUIRE(FinalizeAndExtractPSBT(proposal, extracted));
+}
 
 BOOST_AUTO_TEST_CASE(pq_voting_keys_generation_and_domain)
 {
@@ -230,6 +314,102 @@ BOOST_AUTO_TEST_CASE(pq_voting_keys_import_validation)
 // SYSCOIN END: Independent PQ voting-key import validation and persistence.
 
 // SYSCOIN: Owner keys use a separate store, compatibility flag and signing domains.
+#ifdef USE_SQLITE
+BOOST_AUTO_TEST_CASE(owner_import_rolls_back_key_and_openings_together)
+{
+    std::string error;
+    slhdsa::PublicKey master;
+    BOOST_REQUIRE(m_wallet.GenerateOwnerKey(master, error));
+    PQKeyExport portable;
+    BOOST_REQUIRE(m_wallet.ExportPQKey(master, portable, error));
+    const auto initial{llmq::pq::OwnerAuthorityCommitment(Params().GetConsensus().hashGenesisBlock, master)};
+    PreparedOwnerKey successor;
+    BOOST_REQUIRE(m_wallet.PrepareOwnerKey(initial, GetRandHash(), 1, {}, successor, error));
+    const DerivedOwnerAddress derived{successor.successor_commitment, successor.next_derivation};
+    portable.initial_owner_opened = true;
+    portable.derived_owner = derived;
+
+    DatabaseOptions options;
+    DatabaseStatus status;
+    bilingual_str database_error;
+    const auto db_path{m_path_root / "pq-owner-import"};
+    auto db{MakeSQLiteDatabase(db_path, options, status, database_error)};
+    BOOST_REQUIRE_MESSAGE(db, database_error.original);
+    auto* conn{db->m_db};
+    const auto fail_opening = [&](const slhdsa::PublicKey& root) {
+        CDataStream key{SER_DISK, CLIENT_VERSION};
+        key << std::make_pair(DBKeys::PQ_OWNER_SUCCESSOR, root);
+        const auto sql{"CREATE TEMP TRIGGER refuse_opening BEFORE INSERT ON main WHEN NEW.key=X'" +
+                       HexStr(MakeUCharSpan(key)) + "' BEGIN SELECT RAISE(ABORT, 'refused owner disclosure'); END"};
+        BOOST_REQUIRE_EQUAL(sqlite3_exec(conn, sql.c_str(), nullptr, nullptr, nullptr), SQLITE_OK);
+    };
+    {
+        CWallet imported(m_node.chain.get(), "", std::move(db));
+        fail_opening(initial);
+        BOOST_CHECK(!imported.ImportPQKey(portable, error));
+        BOOST_CHECK(!imported.HasOwnerKey(master));
+        BOOST_CHECK(!imported.IsWalletFlagSet(WALLET_FLAG_PQ_OWNER_KEYS));
+        BOOST_CHECK(!imported.HasIssuedOwnerCommitment(initial));
+        BOOST_CHECK(!imported.GetOwnerDerivation(derived.root));
+        const auto persisted{imported.GetDatabase().MakeBatch()};
+        BOOST_CHECK(!persisted->Exists(std::make_pair(DBKeys::PQ_OWNER_KEY, master)));
+        BOOST_CHECK(!persisted->Exists(std::make_pair(DBKeys::PQ_OWNER_SUCCESSOR, initial)));
+        BOOST_CHECK(!persisted->Exists(std::make_pair(DBKeys::PQ_OWNER_SUCCESSOR, derived.root)));
+        BOOST_CHECK(!persisted->Exists(DBKeys::FLAGS));
+        BOOST_REQUIRE_EQUAL(sqlite3_exec(conn, "DROP TRIGGER refuse_opening", nullptr, nullptr, nullptr), SQLITE_OK);
+
+        // An existing master still needs an atomic update of all new markers.
+        BOOST_REQUIRE(imported.ImportOwnerKeys({{master, portable.secret}}, error));
+        // The rows are written in root order. Fail the second so the first
+        // opening has actually been written and must be rolled back.
+        fail_opening(std::max(initial, derived.root));
+        BOOST_CHECK(!imported.ImportPQKeys({}, {{master, portable.secret}}, error, {}, {master}, {{master, derived}}));
+        BOOST_CHECK(imported.HasOwnerKey(master));
+        BOOST_CHECK(!imported.HasIssuedOwnerCommitment(initial));
+        BOOST_CHECK(!persisted->Exists(std::make_pair(DBKeys::PQ_OWNER_SUCCESSOR, initial)));
+        BOOST_CHECK(!persisted->Exists(std::make_pair(DBKeys::PQ_OWNER_SUCCESSOR, derived.root)));
+        BOOST_REQUIRE_EQUAL(sqlite3_exec(conn, "DROP TRIGGER refuse_opening", nullptr, nullptr, nullptr), SQLITE_OK);
+        BOOST_REQUIRE(imported.ImportPQKey(portable, error));
+        BOOST_REQUIRE(imported.ImportPQKey(portable, error));
+    }
+    CWallet reopened(m_node.chain.get(), "", MakeSQLiteDatabase(db_path, options, status, database_error));
+    BOOST_REQUIRE_EQUAL(reopened.LoadWallet(), DBErrors::LOAD_OK);
+    BOOST_CHECK(reopened.HasOwnerKey(master));
+    BOOST_CHECK(reopened.HasIssuedOwnerCommitment(initial));
+    BOOST_CHECK(reopened.GetOwnerDerivation(derived.root).has_value());
+}
+#endif
+
+BOOST_AUTO_TEST_CASE(offline_owner_output_signature_is_journaled_before_release)
+{
+    slhdsa::PublicKey owner;
+    std::string error;
+    BOOST_REQUIRE(m_wallet.GenerateOwnerKey(owner, error));
+    const auto& genesis{Params().GetConsensus().hashGenesisBlock};
+    const auto root{llmq::pq::OwnerAuthorityCommitment(genesis, owner)};
+    const auto script{p2mr::AuthorityScript(genesis, p2mr::KeyCommitment(genesis, owner, p2mr::Role::OWNER), p2mr::Role::OWNER)};
+    BOOST_REQUIRE(!m_wallet.HasIssuedOwnerCommitment(root));
+    const COutPoint prevout{GetRandHash(), 0};
+    CMutableTransaction tx;
+    tx.vin.emplace_back(prevout);
+    tx.vout.emplace_back(0, CScript{} << OP_RETURN);
+    const std::map<COutPoint, Coin> coins{{prevout, Coin{CTxOut{COIN, script}, 1, false}}};
+    std::map<int, bilingual_str> input_errors;
+    auto& db{GetMockableDatabase(m_wallet)};
+    db.m_pass = false;
+    BOOST_CHECK(!m_wallet.SignTransaction(tx, coins, SIGHASH_DEFAULT, input_errors));
+    BOOST_CHECK(tx.vin.front().scriptWitness.IsNull());
+    BOOST_CHECK(!m_wallet.HasIssuedOwnerCommitment(root));
+    db.m_pass = true;
+    input_errors.clear();
+    BOOST_REQUIRE(m_wallet.SignTransaction(tx, coins, SIGHASH_DEFAULT, input_errors));
+    BOOST_REQUIRE(!tx.vin.front().scriptWitness.IsNull());
+    BOOST_CHECK(m_wallet.HasIssuedOwnerCommitment(root));
+    CWallet restored(m_node.chain.get(), "", DuplicateMockDatabase(m_wallet.GetDatabase()));
+    BOOST_REQUIRE_EQUAL(restored.LoadWallet(), DBErrors::LOAD_OK);
+    BOOST_CHECK(restored.HasIssuedOwnerCommitment(root));
+}
+
 BOOST_AUTO_TEST_CASE(pq_owner_keys_roles_and_domains)
 {
     slhdsa::PublicKey owner, voting, replacement;
@@ -961,6 +1141,11 @@ BOOST_FIXTURE_TEST_CASE(pq_voting_keys_dumpwallet_roundtrip, TestChain100Setup)
         BOOST_REQUIRE(source->SignOwnerAuthorization(public_key, digest, owner_context,
             original_signatures[public_key], error));
     }
+    const auto& genesis{Params().GetConsensus().hashGenesisBlock};
+    const auto initial_owner_root{llmq::pq::OwnerAuthorityCommitment(genesis, first_owner)};
+    PreparedOwnerKey rotated;
+    BOOST_REQUIRE(source->PrepareOwnerKey(initial_owner_root, uint256{9}, 1, {}, rotated, error));
+    BOOST_REQUIRE(source->RecordOwnerAuthorization(initial_owner_root, rotated.successor_commitment, rotated, error));
     const auto dump_result{call_rpc(source, wallet::dumpwallet(), backup_file)};
     BOOST_REQUIRE_EQUAL(dump_result["filename"].get_str(), backup_file);
 
@@ -976,6 +1161,12 @@ BOOST_FIXTURE_TEST_CASE(pq_voting_keys_dumpwallet_roundtrip, TestChain100Setup)
             BOOST_REQUIRE(restored->Unlock(passphrase));
         }
         call_rpc(restored, wallet::importwallet(), backup_file);
+        BOOST_CHECK(restored->HasIssuedOwnerCommitment(initial_owner_root));
+        const auto path{restored->GetOwnerDerivation(rotated.successor_commitment)};
+        BOOST_REQUIRE(path);
+        BOOST_CHECK(path->pro_tx_hash == uint256{9});
+        BOOST_CHECK_EQUAL(path->version, 2U);
+        BOOST_CHECK(path->nonce == rotated.successor_nonce);
         // Importing an existing key again must neither fail nor alter its secret.
         call_rpc(restored, wallet::importwallet(), backup_file);
         std::map<slhdsa::PublicKey, CKeyingMaterial> restored_votes, restored_owners;
@@ -1077,6 +1268,9 @@ BOOST_FIXTURE_TEST_CASE(pq_voting_keys_dumpwallet_roundtrip, TestChain100Setup)
         "pqvotingkey=00 " + HexStr(first),
         "pqvotingkey=" + HexStr(secret) + " " + HexStr(second),
         "pqvotingkey=" + HexStr(secret) + " " + HexStr(first) + " unexpected",
+        "pqowneropened=00",
+        "pqowneropened=" + std::string(64, '0'),
+        "pqownerpath=" + std::string(264, '0'),
         "pqownerkey=",
         "pqownerkey=00 " + HexStr(first_owner),
         "pqownerkey=" + HexStr(exported_owners.at(first_owner)) + " " + HexStr(second_owner),

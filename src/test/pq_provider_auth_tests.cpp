@@ -645,6 +645,7 @@ BOOST_AUTO_TEST_CASE(registry_database_exceptions_preserve_validation_state)
 BOOST_AUTO_TEST_CASE(provider_parent_snapshot_failures_are_local_errors)
 {
     LOCK(cs_main);
+    LoadEmptyParentRegistry();
     auto& db{*deterministicMNManager->m_evoDb};
     const auto parent_list{deterministicMNManager->GetListForBlock(&parent_index)};
     enum class Failure { MISSING, HEIGHT, HASH, DATABASE };
@@ -703,6 +704,7 @@ BOOST_AUTO_TEST_CASE(provider_parent_snapshot_failures_are_local_errors)
 BOOST_AUTO_TEST_CASE(provider_parent_lookup_preserves_consensus_checks)
 {
     LOCK(cs_main);
+    LoadEmptyParentRegistry();
     auto& db{*deterministicMNManager->m_evoDb};
     const auto parent_list{deterministicMNManager->GetListForBlock(&parent_index)};
     for (const bool legacy : {false, true}) {
@@ -857,6 +859,7 @@ BOOST_AUTO_TEST_CASE(pq_collateral_rollover_authenticates_and_rebinds_exact_outp
     LOCK(cs_main);
     auto& consensus = const_cast<Consensus::Params&>(Params().GetConsensus());
     consensus.nPQActivationHeight = parent_index.nHeight + 2;
+    LoadEmptyParentRegistry();
     const auto& genesis = consensus.hashGenesisBlock;
     auto parent = deterministicMNManager->GetListForBlock(&parent_index);
     const auto member = parent.GetMN(pro_tx_hash);
@@ -967,6 +970,10 @@ BOOST_AUTO_TEST_CASE(pq_collateral_rollover_authenticates_and_rebinds_exact_outp
     changed.collateralKeyCommitment = p2mr::KeyCommitment(genesis, owner_public);
     replacement.vout[1].scriptPubKey = p2mr::CollateralScript(genesis, changed.collateralKeyCommitment);
     check(replacement, changed, "bad-protx-collateral-reuse");
+    changed = payload;
+    const auto replacement_root{p2mr::CollateralRoot(genesis, payload.collateralKeyCommitment)};
+    std::copy(replacement_root.begin(), replacement_root.end(), changed.pqOwnerCommitment.begin());
+    check(tx, changed, "bad-protx-collateral-reuse");
     consensus.nPQPreparationHeight += 2;
     check(tx, payload, "bad-protx-version");
     consensus.nPQPreparationHeight -= 2;
@@ -1056,6 +1063,7 @@ BOOST_AUTO_TEST_CASE(pq_collateral_rollover_authenticates_and_rebinds_exact_outp
 BOOST_AUTO_TEST_CASE(pq_owner_migration_and_rotation_require_current_authority)
 {
     LOCK(cs_main);
+    LoadEmptyParentRegistry();
     CKey legacy_owner;
     legacy_owner.MakeNewKey(true);
     slhdsa::KeyGenerationSeed seed{};
@@ -1190,6 +1198,12 @@ BOOST_AUTO_TEST_CASE(pq_owner_migration_and_rotation_require_current_authority)
     changed.pqOwnerOpening = successor_public;
     check(changed, false, "bad-protx-pq-owner-opening");
     changed = payload;
+    changed.pqVotingCommitment = changed.pqOwnerCommitment;
+    check(changed, false, "bad-protx-pq-authority-reuse");
+    changed = payload;
+    changed.scriptPayout = p2mr::AuthorityScript(genesis, p2mr::KeyCommitment(genesis, successor_public, p2mr::Role::OWNER), p2mr::Role::OWNER);
+    check(changed, false, "bad-protx-payee-reuse");
+    changed = payload;
     changed.pqVotingCommitment = llmq::pq::VotingAuthorityCommitment(genesis, owner_public);
     check(changed, false, "bad-protx-pq-voting-reuse");
 
@@ -1318,6 +1332,64 @@ BOOST_AUTO_TEST_CASE(global_and_registrar_cannot_consume_the_same_owner_in_one_b
     BOOST_CHECK_EQUAL(reused_voter.GetRejectReason(), "bad-protx-pq-voting-reuse");
 }
 
+BOOST_AUTO_TEST_CASE(same_block_legacy_operator_and_voter_cannot_share_a_key)
+{
+    LOCK(cs_main);
+    using namespace llmq::pq;
+    // Exercise the first active payment epoch with a real preparation and cutoff block.
+    auto parent{deterministicMNManager->GetListForBlock(&parent_index)};
+    auto& consensus{const_cast<Consensus::Params&>(Params().GetConsensus())};
+    consensus.nPQActivationHeight = consensus.nPQChainLockEpochOrigin;
+    consensus.nPQRegistrationCutoffBlocks = 1;
+    consensus.nPQPreparationHeight = consensus.nPQActivationHeight - 2;
+    consensus.DIP0003Height = consensus.nPQPreparationHeight - 1;
+    previous_index.nHeight = consensus.DIP0003Height;
+    parent_index.nHeight = consensus.nPQPreparationHeight;
+    parent.SetHeight(parent_index.nHeight);
+    deterministicMNManager->m_evoDb->WriteCache(parent_hash, parent);
+    LoadEmptyParentRegistry();
+    CBlock cutoff;
+    cutoff.hashPrevBlock = parent_hash;
+    cutoff.nNonce = parent_index.nHeight + 1;
+    cutoff.vtx = {MakeTransactionRef(CMutableTransaction{})};
+    const uint256 cutoff_hash{cutoff.GetHash()};
+    CBlockIndex cutoff_index;
+    cutoff_index.pprev = &parent_index;
+    cutoff_index.phashBlock = &cutoff_hash;
+    cutoff_index.nHeight = parent_index.nHeight + 1;
+    CCoinsView base;
+    CCoinsViewCache view{&base};
+    CDeterministicMNListNEVMAddressDiff diff;
+    BlockValidationState checked;
+    BOOST_REQUIRE_MESSAGE(deterministicMNManager->ProcessBlock(cutoff, &cutoff_index, checked, view,
+        llmq::CFinalCommitmentTxPayload{}, diff, false, true), checked.ToString());
+    const auto& genesis{consensus.hashGenesisBlock};
+    const auto member{deterministicMNManager->GetListForBlock(&cutoff_index).GetMN(pro_tx_hash)};
+    BOOST_REQUIRE(member);
+    const auto op_tx{MakeTransactionRef(RegistryTransactions().front())};
+    GlobalKeyTxPayload global;
+    BOOST_REQUIRE(GetTxPayload(*op_tx, global));
+    CMutableTransaction update{RegistrarMutation(false)};
+    CProUpRegTx registrar;
+    BOOST_REQUIRE(GetTxPayload(CTransaction{update}, registrar));
+    const auto independent_voter{registrar.pqVotingCommitment};
+    view.AddCoin(member->collateralOutpoint, Coin{CTxOut{nMNCollateralRequired, CScript{} << OP_TRUE}, 1, false}, false);
+    for (const bool shared : {false, true}) {
+        registrar.pqVotingCommitment = shared ? VotingAuthorityCommitment(genesis, global.candidate.public_key) : independent_voter;
+        SetTxPayload(update, registrar);
+        CBlock block;
+        block.vtx = {MakeTransactionRef(CMutableTransaction{}), op_tx, MakeTransactionRef(update)};
+        for (int order = 0; order < 2; ++order) {
+            CDeterministicMNList next, old;
+            BlockValidationState result;
+            BOOST_CHECK_MESSAGE(deterministicMNManager->BuildNewListFromBlock(block, &cutoff_index, result, view,
+                next, old, llmq::CFinalCommitmentTxPayload{}) == !shared, result.ToString());
+            if (shared) BOOST_CHECK_EQUAL(result.GetRejectReason(), "bad-protx-pq-operator-reuse");
+            std::swap(block.vtx[1], block.vtx[2]);
+        }
+    }
+}
+
 BOOST_AUTO_TEST_CASE(global_update_rejects_publishing_the_collateral_key)
 {
     LOCK(cs_main);
@@ -1344,7 +1416,8 @@ BOOST_AUTO_TEST_CASE(global_update_rejects_publishing_the_collateral_key)
     BOOST_REQUIRE(enrolled->pqOwnerKey.UpdateCommitment(OwnerAuthorityCommitment(genesis, payload.owner_opening), parent_index.nHeight));
     parent.UpdateMN(pro_tx_hash, enrolled);
     deterministicMNManager->m_evoDb->WriteCache(parent_hash, parent);
-    const auto check = [&](const GlobalKeyTxPayload& candidate, const GlobalPublicKey& cold, bool expected) {
+    const auto check = [&](const GlobalKeyTxPayload& candidate, const GlobalPublicKey& cold, bool expected,
+                           const char* reason = "bad-protx-collateral-reuse") {
         LOCK(cs_main);
         CCoinsView base_view;
         CCoinsViewCache view{&base_view};
@@ -1361,8 +1434,8 @@ BOOST_AUTO_TEST_CASE(global_update_rejects_publishing_the_collateral_key)
         BOOST_CHECK_MESSAGE(deterministicMNManager->BuildNewListFromBlock(block, &parent_index, connection, view,
             next, previous, llmq::CFinalCommitmentTxPayload{}) == expected, connection.ToString());
         if (!expected) {
-            BOOST_CHECK_EQUAL(admission.GetRejectReason(), "bad-protx-collateral-reuse");
-            BOOST_CHECK_EQUAL(connection.GetRejectReason(), "bad-protx-collateral-reuse");
+            BOOST_CHECK_EQUAL(admission.GetRejectReason(), reason);
+            BOOST_CHECK_EQUAL(connection.GetRejectReason(), reason);
         }
     };
     GlobalPublicKey independent{};
@@ -1370,6 +1443,17 @@ BOOST_AUTO_TEST_CASE(global_update_rejects_publishing_the_collateral_key)
     check(payload, independent, true);
     check(payload, payload.owner_opening, false);
     check(payload, payload.candidate.public_key, false);
+    auto displaced{payload};
+    const auto cold_root{p2mr::CollateralRoot(genesis, p2mr::KeyCommitment(genesis, independent))};
+    std::copy(cold_root.begin(), cold_root.end(), displaced.next_owner_commitment.begin());
+    check(displaced, independent, false);
+    auto reused_voter{std::make_shared<CDeterministicMNState>(*enrolled)};
+    BOOST_REQUIRE(reused_voter->pqVotingKey.UpdateCommitment(VotingAuthorityCommitment(genesis, payload.candidate.public_key), parent_index.nHeight));
+    parent.UpdateMN(pro_tx_hash, reused_voter);
+    deterministicMNManager->m_evoDb->WriteCache(parent_hash, parent);
+    check(payload, independent, false, "bad-protx-pq-operator-reuse");
+    displaced.next_owner_commitment = reused_voter->pqVotingKey.commitment;
+    check(displaced, independent, false, "bad-protx-pq-authority-reuse");
     parent.UpdateMN(pro_tx_hash, member->pdmnState);
     deterministicMNManager->m_evoDb->WriteCache(parent_hash, parent);
     check(legacy_payload, independent, true);
@@ -1474,6 +1558,44 @@ BOOST_AUTO_TEST_CASE(verified_global_update_replays_after_a_later_collateral_spe
     BOOST_CHECK(dispatch(SpecialTxValidationContext::ALREADY_VALIDATED_ROLLFORWARD, false));
 }
 
+BOOST_AUTO_TEST_CASE(external_collateral_signs_the_registered_authority_addresses)
+{
+    LOCK(cs_main);
+    CKey cold;
+    cold.MakeNewKey(true);
+    const COutPoint outpoint{NonNullHash(192), 0};
+    CCoinsView base;
+    CCoinsViewCache view{&base};
+    view.AddCoin(outpoint, Coin{CTxOut{nMNCollateralRequired, GetScriptForDestination(WitnessV0KeyHash{cold.GetPubKey().GetID()})}, 1, false}, false);
+    for (const bool legacy : {false, true}) {
+        if (legacy) UseDisabledPQActivation();
+        CMutableTransaction tx{Registration(legacy)};
+        CProRegTx registration;
+        BOOST_REQUIRE(GetTxPayload(CTransaction{tx}, registration));
+        registration.collateralOutpoint = outpoint;
+        CTxDestination payout;
+        BOOST_REQUIRE(ExtractDestination(registration.scriptPayout, payout));
+        const auto owner{legacy ? EncodeDestination(WitnessV0KeyHash(registration.keyIDOwner)) : EncodeP2MRAddress(registration.pqOwnerCommitment)};
+        const auto voter{legacy ? EncodeDestination(WitnessV0KeyHash(registration.keyIDVoting)) : EncodeP2MRAddress(registration.pqVotingCommitment)};
+        const auto expected{EncodeDestination(payout) + "|" + std::to_string(registration.nOperatorReward) + "|" +
+                            owner + "|" + voter + "|" + ::SerializeHash(registration).ToString()};
+        BOOST_CHECK_EQUAL(registration.MakeSignString(), expected);
+        BOOST_CHECK(registration.ToString().find(owner) != std::string::npos);
+        BOOST_CHECK(registration.ToString().find(voter) != std::string::npos);
+        BOOST_REQUIRE(CMessageSigner::SignMessage(expected, registration.vchSig, cold));
+        SetTxPayload(tx, registration);
+        TxValidationState valid;
+        BOOST_REQUIRE_MESSAGE(CheckProRegTx(CTransaction{tx}, &parent_index, valid, view, false, true), valid.ToString());
+        if (!legacy) {
+            std::swap(registration.pqOwnerCommitment, registration.pqVotingCommitment);
+            SetTxPayload(tx, registration);
+            TxValidationState changed;
+            BOOST_CHECK(!CheckProRegTx(CTransaction{tx}, &parent_index, changed, view, false, true));
+            BOOST_CHECK_EQUAL(changed.GetRejectReason(), "bad-protx-message-sig");
+        }
+    }
+}
+
 BOOST_AUTO_TEST_CASE(new_pq_registration_keeps_the_owner_unopened_and_requires_a_commitment)
 {
     LOCK(cs_main);
@@ -1492,6 +1614,30 @@ BOOST_AUTO_TEST_CASE(new_pq_registration_keeps_the_owner_unopened_and_requires_a
     TxValidationState valid;
     BOOST_REQUIRE_MESSAGE(CheckProvider(CTransaction{transaction}, &parent_index,
         valid, false, false, SpecialTxValidationContext::NORMAL), valid.ToString());
+    const auto valid_payload{payload};
+    const auto valid_output{transaction.vout[0]};
+    const CScript owner_output{p2mr::AuthorityScript(Params().GetConsensus().hashGenesisBlock,
+        p2mr::KeyCommitment(Params().GetConsensus().hashGenesisBlock, opening, p2mr::Role::OWNER), p2mr::Role::OWNER)};
+    const auto reject = [&](const char* reason) EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
+        SetTxPayload(transaction, payload);
+        TxValidationState state;
+        BOOST_CHECK(!CheckProvider(CTransaction{transaction}, &parent_index, state, false, false, SpecialTxValidationContext::NORMAL));
+        BOOST_CHECK_EQUAL(state.GetRejectReason(), reason);
+    };
+    payload.pqVotingCommitment = payload.pqOwnerCommitment;
+    reject("bad-protx-pq-authority-reuse");
+    payload = valid_payload;
+    payload.scriptPayout = owner_output;
+    reject("bad-protx-payee-reuse");
+    payload = valid_payload;
+    transaction.vout[0].scriptPubKey = owner_output;
+    reject("bad-protx-collateral-reuse");
+    const auto& genesis{Params().GetConsensus().hashGenesisBlock};
+    payload.scriptPayout = p2mr::CollateralScript(genesis, NonNullHash(85));
+    transaction.vout[0].scriptPubKey = payload.scriptPayout;
+    reject("bad-protx-collateral-reuse");
+    payload = valid_payload;
+    transaction.vout[0] = valid_output;
     payload.pqOwnerCommitment = {};
     SetTxPayload(transaction, payload);
     TxValidationState invalid;

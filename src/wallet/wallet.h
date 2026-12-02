@@ -324,15 +324,27 @@ private:
         slhdsa::PublicKey master_public_key{};
         bool opened{false};
     };
-    std::map<slhdsa::PublicKey, OwnerKeyAssociation> m_owner_successors GUARDED_BY(cs_wallet);
+    // Signing updates the durable exposure journal before releasing a witness.
+    mutable std::map<slhdsa::PublicKey, OwnerKeyAssociation> m_owner_successors GUARDED_BY(cs_wallet);
     std::map<slhdsa::PublicKey, CKeyingMaterial> m_owner_keys GUARDED_BY(cs_wallet);
     std::map<slhdsa::PublicKey, std::vector<unsigned char>> m_crypted_owner_keys GUARDED_BY(cs_wallet);
     using PQPlainKeyMap = std::map<slhdsa::PublicKey, CKeyingMaterial>;
     using PQCryptedKeyMap = std::map<slhdsa::PublicKey, std::vector<unsigned char>>;
     PQPlainKeyMap m_collateral_keys GUARDED_BY(cs_wallet);
     PQCryptedKeyMap m_crypted_collateral_keys GUARDED_BY(cs_wallet);
-    friend class FastWalletRescanFilter; // SYSCOIN: include cold collateral scripts.
-    std::map<CScript, slhdsa::PublicKey> m_collateral_scripts GUARDED_BY(cs_wallet);
+    friend class FastWalletRescanFilter; // SYSCOIN: include all dedicated P2MR scripts.
+    struct PQScriptKey {
+        PQKeyRole role;
+        slhdsa::PublicKey public_key; // For owners, the stored master.
+        OwnerKeyDerivation derivation{};
+    };
+    std::map<CScript, PQScriptKey> m_pq_scripts GUARDED_BY(cs_wallet);
+    bool SignP2MRInput(const CMutableTransaction& tx, uint32_t index, const PrecomputedTransactionData& txdata,
+                       const PQScriptKey& key, CScriptWitness& witness, std::string& error) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    bool RecoverOwnerDerivation(const slhdsa::PublicKey& master_public_key, const slhdsa::PublicKey& root, const OwnerKeyDerivation& derivation, std::string& error);
+    bool DiscoverConfirmedOwner(const CTransaction& tx, std::string& error) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    void IndexOwnerScript(const slhdsa::PublicKey& root, const slhdsa::PublicKey& master, const OwnerKeyDerivation& derivation)
+        EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     PQPlainKeyMap& PQPlainKeys(PQKeyRole role) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     const PQPlainKeyMap& PQPlainKeys(PQKeyRole role) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     PQCryptedKeyMap& PQCryptedKeys(PQKeyRole role) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
@@ -665,7 +677,7 @@ public:
         //! USER_ABORT.
         uint256 last_failed_block;
     };
-    ScanResult ScanForWalletTransactions(const uint256& start_block, int start_height, std::optional<int> max_height, const WalletRescanReserver& reserver, bool fUpdate, const bool save_progress);
+    ScanResult ScanForWalletTransactions(const uint256& start_block, int start_height, std::optional<int> max_height, const WalletRescanReserver& reserver, bool fUpdate, const bool save_progress, bool discover_owner_history = true);
     void transactionRemovedFromMempool(const CTransactionRef& tx, MemPoolRemovalReason reason) override;
     /** Set the next time this wallet should resend transactions to 12-36 hours from now, ~1 day on average. */
     void SetNextResend() { m_next_resend = GetDefaultNextResend(); }
@@ -943,9 +955,13 @@ public:
     /** Discover a confirmed successor after importing a portable owner master. */
     bool DiscoverOwnerAssociation(const slhdsa::PublicKey& master_public_key, const uint256& pro_tx_hash,
                                   const llmq::pq::OwnerKeyRecord& active, std::string& error);
-    bool LoadOwnerSuccessor(const slhdsa::PublicKey& commitment, const slhdsa::PublicKey& master_public_key, bool opened)
+    std::optional<int64_t> PQInputWeight(const CScript& script) const;
+    bool IsOwnerP2MRScript(const CScript& script) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    std::optional<OwnerKeyDerivation> GetOwnerDerivation(const slhdsa::PublicKey& root) const;
+    bool LoadOwnerSuccessor(const slhdsa::PublicKey& commitment, const slhdsa::PublicKey& master_public_key, bool opened, const OwnerKeyDerivation& derivation)
         EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     bool HasIssuedOwnerCommitment(const slhdsa::PublicKey& commitment) const;
+    bool MarkOwnerSpendOpening(const CScript& prevout_script, std::string& error) const;
     bool RecordOwnerAuthorization(const slhdsa::PublicKey& current, const slhdsa::PublicKey& next,
                                  const PreparedOwnerKey& signer, std::string& error);
     bool PrepareOwnerKey(const slhdsa::PublicKey& commitment, const uint256& pro_tx_hash,
@@ -968,10 +984,12 @@ public:
     bool HasOwnerKey(const slhdsa::PublicKey& public_key) const;
     bool ExportOwnerKeys(std::map<slhdsa::PublicKey, CKeyingMaterial>& keys, std::string& error) const;
     bool ImportOwnerKeys(const std::map<slhdsa::PublicKey, CKeyingMaterial>& keys, std::string& error);
-    /** Import both roles atomically after validating the entire PQ dump. */
+    /** Persist the imported PQ keys and known owner openings in one transaction. */
     bool ImportPQKeys(const std::map<slhdsa::PublicKey, CKeyingMaterial>& voting_keys,
                       const std::map<slhdsa::PublicKey, CKeyingMaterial>& owner_keys, std::string& error,
-                      const std::map<slhdsa::PublicKey, CKeyingMaterial>& collateral_keys = {});
+                      const std::map<slhdsa::PublicKey, CKeyingMaterial>& collateral_keys = {},
+                      const std::set<slhdsa::PublicKey>& opened_owners = {},
+                      const std::vector<OwnerDumpPath>& owner_paths = {});
     /** All locally stored public keys, including unregistered keys; safe while locked. */
     std::vector<PQKeyInfo> ListPQKeys() const;
     /** Export one key and its roles, or clear the output on failure. Requires unlock. */

@@ -14,9 +14,11 @@
 namespace p2mr {
 namespace {
 
-CScript SpendLeaf(const uint256& genesis, const uint256& key_commitment)
+CScript SpendLeaf(const uint256& genesis, const uint256& key_commitment, Role role)
 {
     CScript script;
+    if (role == Role::OWNER) script << OP_1;
+    if (role == Role::VOTING) script << OP_2;
     script << ToByteVector(genesis) << ToByteVector(key_commitment) << OP_CHECKSIG;
     return script;
 }
@@ -34,50 +36,81 @@ bool IsOutput(const CScript& script)
     return script.size() == 34 && script[0] == OP_2 && script[1] == 32;
 }
 
-uint256 KeyCommitment(const uint256& genesis, const slhdsa::PublicKey& key)
+uint256 KeyCommitment(const uint256& genesis, const slhdsa::PublicKey& key, Role role)
 {
-    static const HashWriter hasher{TaggedHash("Syscoin/P2MR/SLH128s/CollateralKey/v1")};
-    return (HashWriter{hasher} << genesis << Span{key}).GetSHA256();
+    static const HashWriter owner{TaggedHash("Syscoin/P2MR/SLH128s/OwnerKey/v1")};
+    static const HashWriter voter{TaggedHash("Syscoin/P2MR/SLH128s/VotingKey/v1")};
+    static const HashWriter collateral{TaggedHash("Syscoin/P2MR/SLH128s/CollateralKey/v1")};
+    return (HashWriter{role == Role::OWNER ? owner : role == Role::VOTING ? voter : collateral} << genesis << Span{key}).GetSHA256();
+}
+
+uint256 AuthorityRoot(const uint256& genesis, const uint256& key_commitment, Role role)
+{
+    return ComputeTapbranchHash(ComputeTapleafHash(SLH_LEAF_VERSION, SpendLeaf(genesis, key_commitment, role)), Sibling());
+}
+
+CScript AuthorityScript(const uint256& genesis, const uint256& key_commitment, Role role)
+{
+    CScript script;
+    script << OP_2 << ToByteVector(AuthorityRoot(genesis, key_commitment, role));
+    return script;
 }
 
 uint256 CollateralRoot(const uint256& genesis, const uint256& key_commitment)
 {
-    return ComputeTapbranchHash(ComputeTapleafHash(SLH_LEAF_VERSION, SpendLeaf(genesis, key_commitment)), Sibling());
+    return AuthorityRoot(genesis, key_commitment, Role::COLLATERAL);
 }
 
 CScript CollateralScript(const uint256& genesis, const uint256& key_commitment)
 {
-    CScript script;
-    script << OP_2 << ToByteVector(CollateralRoot(genesis, key_commitment));
-    return script;
+    return AuthorityScript(genesis, key_commitment, Role::COLLATERAL);
+}
+
+bool MatchesRoot(const CScript& output, const slhdsa::PublicKey& root)
+{
+    return IsOutput(output) && std::equal(root.begin(), root.end(), output.begin() + 2) &&
+           std::any_of(root.begin(), root.end(), [](unsigned char b) { return b != 0; });
+}
+
+bool MatchesAuthority(const CScript& output, const slhdsa::PublicKey& owner_root,
+                      const slhdsa::PublicKey& voting_root)
+{
+    return MatchesRoot(output, owner_root) || MatchesRoot(output, voting_root);
 }
 
 bool CheckSpendLeaf(Span<const unsigned char> script, Span<const unsigned char> control,
                     Span<const unsigned char> public_key)
 {
     if (public_key.size() != slhdsa::PUBLIC_KEY_SIZE || control.size() != CONTROL_BASE_SIZE + uint256::size() ||
-        control[0] != (SLH_LEAF_VERSION | 1) || !std::equal(Sibling().begin(), Sibling().end(), control.begin() + 1) ||
-        script.size() != 67 || script[0] != 32 || script[33] != 32 || script[66] != OP_CHECKSIG) return false;
+        control[0] != (SLH_LEAF_VERSION | 1) || !std::equal(Sibling().begin(), Sibling().end(), control.begin() + 1)) return false;
+    Role role{Role::COLLATERAL};
+    if (script.size() == 68) {
+        if (script.front() == OP_1) role = Role::OWNER;
+        else if (script.front() == OP_2) role = Role::VOTING;
+        else return false;
+        script = script.subspan(1);
+    }
+    if (script.size() != 67 || script[0] != 32 || script[33] != 32 || script[66] != OP_CHECKSIG) return false;
 
     slhdsa::PublicKey key;
     std::copy(public_key.begin(), public_key.end(), key.begin());
     const uint256 genesis{script.subspan(1, 32)};
-    return uint256{script.subspan(34, 32)} == KeyCommitment(genesis, key);
+    return uint256{script.subspan(34, 32)} == KeyCommitment(genesis, key, role);
 }
 
 bool SignSpend(const uint256& genesis, const slhdsa::SecretKey& secret,
                const CMutableTransaction& tx, uint32_t input_index,
-               const PrecomputedTransactionData& txdata, CScriptWitness& witness)
+               const PrecomputedTransactionData& txdata, CScriptWitness& witness, Role role)
 {
     if (input_index >= tx.vin.size() || !txdata.m_bip341_taproot_ready ||
         !txdata.m_spent_outputs_ready || txdata.m_spent_outputs.size() != tx.vin.size()) return false;
 
     slhdsa::PublicKey key;
     if (!secret.GetPublicKey(key)) return false;
-    const uint256 commitment{KeyCommitment(genesis, key)};
-    if (txdata.m_spent_outputs[input_index].scriptPubKey != CollateralScript(genesis, commitment)) return false;
+    const uint256 commitment{KeyCommitment(genesis, key, role)};
+    if (txdata.m_spent_outputs[input_index].scriptPubKey != AuthorityScript(genesis, commitment, role)) return false;
 
-    const CScript leaf{SpendLeaf(genesis, commitment)};
+    const CScript leaf{SpendLeaf(genesis, commitment, role)};
     ScriptExecutionData execdata;
     execdata.m_tapleaf_hash = ComputeTapleafHash(SLH_LEAF_VERSION, leaf);
     execdata.m_tapleaf_hash_init = true;

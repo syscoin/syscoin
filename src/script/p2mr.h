@@ -22,6 +22,9 @@ inline constexpr size_t CONTROL_BASE_SIZE{1};
 // 41 non-witness bytes plus count, CompactSizes and the four witness items.
 inline constexpr int64_t COLLATERAL_INPUT_WEIGHT{41 * 4 + 1 + 3 + slhdsa::SIGNATURE_SIZE +
                                                   1 + slhdsa::PUBLIC_KEY_SIZE + 1 + 67 + 1 + 33};
+inline constexpr int64_t AUTHORITY_INPUT_WEIGHT{COLLATERAL_INPUT_WEIGHT + 1};
+enum class Role { COLLATERAL, OWNER, VOTING };
+
 inline constexpr unsigned char SPEND_CONTEXT[]{"SYS_P2MR_SLH128S_SPEND_V1"};
 
 inline bool IsActive(int preparation_height, int height)
@@ -30,7 +33,12 @@ inline bool IsActive(int preparation_height, int height)
 }
 
 bool IsOutput(const CScript& script);
-uint256 KeyCommitment(const uint256& genesis, const slhdsa::PublicKey& key);
+uint256 KeyCommitment(const uint256& genesis, const slhdsa::PublicKey& key, Role role = Role::COLLATERAL);
+uint256 AuthorityRoot(const uint256& genesis, const uint256& key_commitment, Role role);
+CScript AuthorityScript(const uint256& genesis, const uint256& key_commitment, Role role);
+bool MatchesRoot(const CScript& output, const slhdsa::PublicKey& root);
+bool MatchesAuthority(const CScript& output, const slhdsa::PublicKey& owner_root,
+                      const slhdsa::PublicKey& voting_root);
 uint256 CollateralRoot(const uint256& genesis, const uint256& key_commitment);
 CScript CollateralScript(const uint256& genesis, const uint256& key_commitment);
 
@@ -42,7 +50,7 @@ bool CheckSpendLeaf(Span<const unsigned char> script, Span<const unsigned char> 
 /** Sign SIGHASH_DEFAULT using all input prevouts in txdata.Init(..., true). */
 bool SignSpend(const uint256& genesis, const slhdsa::SecretKey& secret,
                const CMutableTransaction& tx, uint32_t input_index,
-               const PrecomputedTransactionData& txdata, CScriptWitness& witness);
+               const PrecomputedTransactionData& txdata, CScriptWitness& witness, Role role = Role::COLLATERAL);
 
 } // namespace p2mr
 

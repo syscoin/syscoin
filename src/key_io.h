@@ -10,7 +10,9 @@
 #include <chainparams.h>
 #include <key.h>
 #include <pubkey.h>
+#include <span.h>
 
+#include <optional>
 #include <string>
 
 CKey DecodeSecret(const std::string& str);
@@ -24,6 +26,9 @@ std::string EncodeExtPubKey(const CExtPubKey& extpubkey);
 std::string EncodeDestination(const CTxDestination& dest);
 CTxDestination DecodeDestination(const std::string& str);
 CTxDestination DecodeDestination(const std::string& str, std::string& error_msg, std::vector<int>* error_locations = nullptr);
+// SYSCOIN: Native P2MR addresses encode the 32 root bytes in witness-program order.
+std::string EncodeP2MRAddress(Span<const unsigned char> root);
+std::optional<uint256> DecodeP2MRAddress(const std::string& address);
 bool IsValidDestinationString(const std::string& str);
 bool IsValidDestinationString(const std::string& str, const CChainParams& params);
 

@@ -183,23 +183,49 @@ existing spending rules. The legacy voting identifier remains serialized for
 historical replay, but is not accepted as proposal funding authority after
 activation.
 
-At preparation height `P`, an existing sentry can enroll a 32-byte owner
-commitment using its current ECDSA owner authorization. At activation `A`,
-new registrations install a hidden owner commitment through the authorized
-registration transaction. Rewards require an enrolled owner, voting delegate
-and eligible operator. The commitment hashes the network genesis, the SLH
-profile and the public key under a role-specific domain. Enrollment publishes
-the commitment alone. The wallet generates independent collateral, owner and
-voting secrets.
+The wallet generates separate collateral, owner and voting keys. All three
+addresses use the network's Bech32m encoding of a 32-byte witness-v2 P2MR root.
+Each root commits to an SLH-DSA-SHAKE-128s spending leaf for its role and the
+fixed `OP_RETURN` sibling. The owner and voting leaves have distinct role
+markers. Inside the leaf, a network- and role-specific hash hides the SLH
+public key until use. A custodian generating the addresses independently
+must use a different key for each role. Distinct address strings alone do
+not establish that the underlying secrets are independent.
+
+Use a separate address for payments. Spending an output sent to a role
+address reveals that role's public key. The wallet requires explicit input
+selection to spend such an output.
+
+Both the sentry reward and operator reward accept P2MR payout addresses.
+Use fresh keys reserved for these payouts. Provider RPCs skip P2MR outputs
+when funding fees, so specify a separately funded fee address. To register
+with P2MR collateral, create it in the registration with `protx_register_fund`.
+An existing sentry can use the registrar rollover. External registration
+of an already-funded outpoint requires the legacy collateral message signature.
+
+For an explicitly selected P2MR input, `send` and `walletprocesspsbt` use
+`SIGHASH_DEFAULT` and commit to every prevout. The wallet obtains the full
+previous transaction for an owner input from wallet history or the offline
+signing package. With `finalize=false`, the signer saves a BIP174 proprietary
+input record with identifier `syscoin`, subtype 1 and no key data. Its value
+concatenates the fixed-length SLH signature, public key, policy leaf and control
+block in witness order. `combinepsbt` carries this record. `finalizepsbt`
+verifies it against the P2MR root, transaction and prevouts before installing
+the final witness. An unsigned PSBT exposes no new key.
+
+At preparation height `P`, an existing sentry can enroll its P2MR owner address
+using its current ECDSA owner authorization. At activation `A`, the authorized
+registration transaction installs the new sentry's owner and voting roots.
+Rewards require an enrolled owner, voting delegate and eligible operator.
 
 ```text
 protx_generate_owner_key
 protx_generate_voting_key
-protx_update_owner "proTxHash" "ownerCommitment" "feeSourceAddress" "votingCommitment"
+protx_update_owner "proTxHash" "ownerAddress" "feeSourceAddress" "votingAddress"
 ```
 
 Every action by an enrolled owner supplies the current SLH public key. Nodes
-check its commitment against the parent record and verify the signature over
+reconstruct the owner P2MR root, compare it with the parent record, and verify the signature over
 the action, the sentry, the current version and the successor commitment. The
 same state transition installs the successor and increments the owner version.
 This applies to registrar updates, collateral rollover, and installation,
@@ -238,8 +264,14 @@ and create its full replacement in the same transaction. The current owner
 authorizes the input set, output index and network-specific cold key commitment.
 The previous collateral spending policy independently authorizes the input.
 The replacement uses a dedicated P2MR key. Consensus preserves the proTxHash,
-internal ID, registration and collateral ages, and PoSe state. A spend of the
-replacement output removes the sentry, including a spend later in the same block.
+internal ID, registration and collateral ages, and PoSe state. An ordinary
+withdrawal of the replacement output removes the sentry, including a withdrawal
+later in the same block. The owner and custodian can roll it again in a later block.
+An already-enrolled PQ owner moving existing P2MR collateral supplies two
+7,856-byte signatures, one for the owner action and one for the old input.
+The replacement custodian supplies its collateral address and, for a remote
+rollover, the public `key_commitment` from `protx_generate_collateral_key`.
+The submitting wallet checks that this value reconstructs the address before signing.
 
 A rollover is the sole service, registrar or revocation update for its sentry
 in that block. Later provider updates use the new binding. Governance votes
@@ -257,20 +289,23 @@ wallets:
 
 ```text
 listpqkeys
-dumppqkey "keyCommitment"
+dumppqkey "address"
 importpqkey "syspqkey1:..."
 ```
 
-`listpqkeys` lists the wallet’s authority commitments, role and algorithm, including collateral. It includes generated but unregistered keys and old
-rotated keys. `associations` describes only the current chain's masternode
-registrations using that key, with the role and key version. An empty
+`listpqkeys` lists each key's P2MR address, role and algorithm, including collateral.
+An owner entry identifies its backed-up master by its initial address. The list includes
+generated but unregistered keys and old rotated keys. `associations` describes the current chain's masternode
+registrations using that key, with the active address, role and key version. An empty
 association list does not mean the secret is missing. This public inventory
 works while the wallet is locked and does not reveal private material.
 
-`dumppqkey` exports exactly the selected key as a versioned, checksummed
-`syspqkey1:` record containing its private material and roles. Treat the entire
-record as a private key; it is unencrypted. `importpqkey` validates the complete
-record before changing the wallet and restores its encoded roles. Importing a
+`dumppqkey` exports the selected role in a versioned, checksummed
+`syspqkey1:` record. An export for a derived owner address includes the
+owner master and the coordinates needed to reproduce that address after
+rotation. The master also controls other addresses derived from it. Keep the
+entire unencrypted record private. `importpqkey` validates the address
+against the master before restoring the key. Importing a
 voting-only record does not add a local owner role or import unrelated wallet
 keys. Both commands require an encrypted wallet to be unlocked, and importing
 private material is unavailable to wallets with private keys disabled or
@@ -280,6 +315,10 @@ Selective import only changes local key storage. It does not broadcast a
 registration, migrate ownership, update a voting delegate, or restore ordinary
 coin keys. Use the relevant provider transaction to enroll a new commitment on
 chain. Continue using a full wallet backup to preserve all wallet information.
+To find payments to retired owner addresses from an original master backup,
+unlock the wallet and rescan from before the owner rotations. This requires
+access to those blocks. Exporting the specific derived address preserves its
+coordinates even when those rotation blocks are unavailable.
 
 In the legacy protocol, `ProRegTx.pubKeyOperator` stored the BLS operator
 public key and an owner-signed `ProUpRegTx` could replace it. After the PQ
@@ -366,6 +405,13 @@ public key bytes  = 32
 signature bytes   = 7,856
 ```
 
+Operator registration publishes this SLH public key, including its 16-byte
+root. That root is a standing target for the lifetime of the operator key.
+A generic quantum search against a fixed 128-bit target has a scale of
+about 2^64 candidate checks. This estimate excludes the cost of each check.
+The separate 32-byte commitments for unopened WOTS slots protect the scheduled
+shares and do not extend the hiding period of the global operator key.
+
 It is used for:
 
 - authorization of the fixed-depth child-key commitment;
@@ -394,9 +440,8 @@ remain operator-authorized. The parent object's type determines the signing
 role; a trigger's `FUNDING` signal does not select the owner's key.
 
 `protx_generate_voting_key` creates an independent key in the selected wallet
-and returns its network-specific 32-byte voting commitment as hexadecimal. It does not derive the
-secret from an ECDSA key, operator key, or ChainLock seed. The wallet stores and
-encrypts this secret with its other private material. Back up the wallet after
+and returns its P2MR voting address. The wallet stores and encrypts the voting
+secret with its other private material. Back up the wallet after
 key creation; `backupwallet` preserves the full database for `restorewallet`.
 An older backup or a descriptor-only export cannot recover the new key.
 A wallet containing these records requires a compatible
@@ -412,18 +457,18 @@ the complete PQ key batch before adding any keys, preserves existing voting
 keys, and encrypts imported secrets when the destination wallet is encrypted.
 Both dump and import require an encrypted wallet to be unlocked.
 
-PQ3 registration and registrar payloads carry the 32-byte voting commitment
-in the owner-authorized transcript. The existing voting argument accepts the
-commitment hex in PQ mode. An empty registrar argument
-preserves the key; 64 zeroes explicitly revoke it. Changing or revoking the key
+PQ3 registration and registrar payloads carry the raw 32-byte voting P2MR root
+in the owner-authorized transcript. The voting argument takes a P2MR address
+on the current network. An empty registrar argument preserves the key. After
+activation, `revoke` or 64 zeroes explicitly revokes it. Changing or revoking the key
 increments its branch-local version and records the activation height. Repeating
 the same key is a no-op. Operator service changes, rotation, and revocation do
 not erase or replace this independent owner authority.
 
 A funding vote carries the delegate's 32-byte public key in its version 2
 authorization envelope (7,962 bytes). At admission and revalidation a node
-recomputes the registered commitment from the genesis hash, SLH profile and
-supplied key under the voting role domain. Admission also verifies the SLH
+reconstructs the voting-role P2MR policy from the genesis hash and supplied key,
+checks its root against the registration, and verifies the SLH
 signature. That first funding vote publicly exposes the delegate key for the
 rest of its registration. Trigger and other operator-authorized messages keep
 the 7,930-byte version 1 envelope.

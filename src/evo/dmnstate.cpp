@@ -12,6 +12,19 @@
 #include <univalue.h>
 #include <messagesigner.h>
 
+std::string CDeterministicMNState::GetOwnerAddress() const
+{
+    if (pqOwnerKey.HasActiveKey()) return EncodeP2MRAddress(pqOwnerKey.commitment);
+    return keyIDOwner.IsNull() ? std::string{} : EncodeDestination(WitnessV0KeyHash(keyIDOwner));
+}
+
+std::string CDeterministicMNState::GetVotingAddress() const
+{
+    if (pqVotingKey.HasActiveKey()) return EncodeP2MRAddress(pqVotingKey.commitment);
+    if (pqVotingKey.key_version != 0 || keyIDVoting.IsNull()) return {};
+    return EncodeDestination(WitnessV0KeyHash(keyIDVoting));
+}
+
 std::string CDeterministicMNState::ToString() const
 {
     CTxDestination dest;
@@ -27,7 +40,7 @@ std::string CDeterministicMNState::ToString() const
     return strprintf("CDeterministicMNState(nVersion=%d, nRegisteredHeight=%d, nLastPaidHeight=%d, nPoSePenalty=%d, nPoSeRevivedHeight=%d, nPoSeBanHeight=%d, nRevocationReason=%d, "
                      "ownerAddress=%s, pubKeyOperator=%s, votingAddress=%s, addr=%s, payoutAddress=%s, operatorPayoutAddress=%s, nevmAddress=%s)",
                      nVersion, nRegisteredHeight, nLastPaidHeight, nPoSePenalty, nPoSeRevivedHeight, nPoSeBanHeight, nRevocationReason,
-                     EncodeDestination(WitnessV0KeyHash(keyIDOwner)), pubKeyOperator.ToString(), EncodeDestination(WitnessV0KeyHash(keyIDVoting)), addr.ToStringAddrPort(), payoutAddress, operatorPayoutAddress, vchNEVMAddress.empty()? "" : "0x"+HexStr(vchNEVMAddress));
+                     GetOwnerAddress(), pubKeyOperator.ToString(), GetVotingAddress(), addr.ToStringAddrPort(), payoutAddress, operatorPayoutAddress, vchNEVMAddress.empty()? "" : "0x"+HexStr(vchNEVMAddress));
 }
 
 void CDeterministicMNState::ToJson(UniValue& obj) const
@@ -44,8 +57,8 @@ void CDeterministicMNState::ToJson(UniValue& obj) const
     obj.pushKV("PoSeRevivedHeight", nPoSeRevivedHeight);
     obj.pushKV("PoSeBanHeight", nPoSeBanHeight);
     obj.pushKV("revocationReason", nRevocationReason);
-    if (!keyIDOwner.IsNull()) obj.pushKV("ownerAddress", EncodeDestination(WitnessV0KeyHash(keyIDOwner)));
-    obj.pushKV("votingAddress", EncodeDestination(WitnessV0KeyHash(keyIDVoting)));
+    obj.pushKV("ownerAddress", GetOwnerAddress());
+    obj.pushKV("votingAddress", GetVotingAddress());
     obj.pushKV("ownerKeyType", pqOwnerKey.HasActiveKey() ? "slh-dsa" : "ecdsa");
     if (pqOwnerKey.HasActiveKey()) {
         obj.pushKV("pqOwnerCommitment", HexStr(pqOwnerKey.commitment));
@@ -104,11 +117,11 @@ UniValue CDeterministicMNStateDiff::ToJson() const
     if (fields & Field_nRevocationReason) {
         obj.pushKV("revocationReason", state.nRevocationReason);
     }
-    if (fields & Field_keyIDOwner) {
-        obj.pushKV("ownerAddress", EncodeDestination(WitnessV0KeyHash(state.keyIDOwner)));
+    if (fields & (Field_keyIDOwner | Field_pqOwnerKey)) {
+        obj.pushKV("ownerAddress", state.GetOwnerAddress());
     }
-    if (fields & Field_keyIDVoting) {
-        obj.pushKV("votingAddress", EncodeDestination(WitnessV0KeyHash(state.keyIDVoting)));
+    if (fields & (Field_keyIDVoting | Field_pqVotingKey)) {
+        obj.pushKV("votingAddress", state.GetVotingAddress());
     }
     if (fields & Field_pqOwnerKey) {
         obj.pushKV("pqOwnerCommitment", HexStr(state.pqOwnerKey.commitment));

@@ -300,6 +300,24 @@ CTxDestination DecodeDestination(const std::string& str)
     return DecodeDestination(str, error_msg);
 }
 
+// SYSCOIN BEGIN: Use the normal network and Bech32m checks for P2MR authorities.
+std::string EncodeP2MRAddress(Span<const unsigned char> root)
+{
+    if (root.size() != uint256::size()) return {};
+    return EncodeDestination(WitnessUnknown{2, {root.begin(), root.end()}});
+}
+
+std::optional<uint256> DecodeP2MRAddress(const std::string& address)
+{
+    const auto destination{DecodeDestination(address)};
+    const auto* witness{std::get_if<WitnessUnknown>(&destination)};
+    if (!witness || witness->GetWitnessVersion() != 2 || witness->GetWitnessProgram().size() != uint256::size()) {
+        return std::nullopt;
+    }
+    return uint256{witness->GetWitnessProgram()};
+}
+// SYSCOIN END
+
 bool IsValidDestinationString(const std::string& str, const CChainParams& params)
 {
     std::string error_msg;
