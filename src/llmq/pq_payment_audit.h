@@ -352,7 +352,7 @@ struct PaymentAuditCommitment {
         });
     }
 
-    [[nodiscard]] bool IsStructurallyValid() const noexcept;
+    [[nodiscard]] bool IsStructurallyValid(uint16_t expected_child_profile = CHILD_SCHEDULED_WOTS_SHAKE_128_V1) const noexcept;
     friend bool operator==(const PaymentAuditCommitment&,
                            const PaymentAuditCommitment&) = default;
 };
@@ -379,7 +379,7 @@ struct PaymentAuditStatement {
         });
     }
 
-    [[nodiscard]] bool IsStructurallyValid() const noexcept;
+    [[nodiscard]] bool IsStructurallyValid(uint16_t expected_child_profile = CHILD_SCHEDULED_WOTS_SHAKE_128_V1) const noexcept;
     friend bool operator==(const PaymentAuditStatement&,
                            const PaymentAuditStatement&) = default;
 };
@@ -409,7 +409,7 @@ struct PaymentAuditShareTranscript {
         });
     }
 
-    [[nodiscard]] bool IsStructurallyValid() const noexcept;
+    [[nodiscard]] bool IsStructurallyValid(uint16_t expected_child_profile = CHILD_SCHEDULED_WOTS_SHAKE_128_V1) const noexcept;
     friend bool operator==(const PaymentAuditShareTranscript&,
                            const PaymentAuditShareTranscript&) = default;
 };

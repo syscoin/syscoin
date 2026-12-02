@@ -13,8 +13,8 @@ namespace llmq::pq::hidden_slot {
 /** Build a complete public hidden-slot registration tree from the master seed.
  * Cancellation is checked between epoch derivations and internal nodes. Depth
  * 16 covers the production schedule; smaller depths allow deterministic tests.
- * GetProof returns an epoch path. The live profile's v1 disk cache format is
- * unavailable for these trees. */
+ * GetProof returns an epoch path. Save and Load authenticate the tree against
+ * the registered root and the expected profile. */
 [[nodiscard]] std::optional<ChildKeyTree> BuildRegistrationTree(
     const scheduled_wots::hidden::Hash& master, const uint256& operator_id,
     const ChildKeyTreeConfig& config, std::size_t worker_count = 1,

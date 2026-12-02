@@ -248,7 +248,7 @@ BOOST_AUTO_TEST_CASE(canonical_padding_and_pair_vectors)
                       "1ad623324977304620425e643f74e071e0291efbf8a62e5ccf526ce803cd1afc");
 }
 
-BOOST_AUTO_TEST_CASE(registration_tree_derives_each_epoch_and_authenticates_its_profile)
+BOOST_FIXTURE_TEST_CASE(registration_tree_derives_each_epoch_and_authenticates_its_profile, BasicTestingSetup)
 {
     const uint256 genesis{12}, operator_id{35};
     ChildKeyTreeConfig cfg{genesis, GetChildKeyTreeId(genesis, operator_id, 1, 19).value(),
@@ -260,12 +260,20 @@ BOOST_AUTO_TEST_CASE(registration_tree_derives_each_epoch_and_authenticates_its_
     auto legacy_cfg{cfg};
     legacy_cfg.profile = CHILD_SCHEDULED_WOTS_SHAKE_128_V1;
     BOOST_CHECK(!profile::BuildRegistrationTree(master, operator_id, legacy_cfg));
+    const auto cache_path{m_path_root / "hidden-slot-tree.dat"};
+    BOOST_REQUIRE(registered->Save(cache_path));
+    const auto restored{ChildKeyTree::Load(cache_path, cfg, registered->GetRoot())};
+    BOOST_REQUIRE(restored);
+    BOOST_CHECK(!ChildKeyTree::Load(cache_path, legacy_cfg, registered->GetRoot()));
     for (uint32_t offset{0}; offset < cfg.LeafCount(); ++offset) {
         const uint32_t epoch{cfg.first_epoch + offset};
         const crypto::Context context{Bytes(genesis), Bytes(operator_id), Bytes(cfg.tree_id), cfg.generation, epoch};
         const auto inner{crypto::EpochTree::Build(master, context).value()};
         const auto proof{registered->GetProof(inner.Root(), epoch)};
         BOOST_REQUIRE(proof);
+        const auto restored_proof{restored->GetProof(inner.Root(), epoch)};
+        BOOST_REQUIRE(restored_proof);
+        BOOST_CHECK(restored_proof->siblings == proof->siblings);
         BOOST_CHECK(VerifyChildKeyTreeProof(cfg, registered->GetRoot(), epoch, *proof));
         BOOST_CHECK(!VerifyChildKeyTreeProof(legacy_cfg, registered->GetRoot(), epoch, *proof));
         BOOST_CHECK(!registered->GetProof(inner.Root(), cfg.first_epoch + ((offset + 1) % cfg.LeafCount())));
@@ -577,6 +585,30 @@ BOOST_FIXTURE_TEST_CASE(journal_preserves_physical_slot_across_roots_and_restart
     const auto changed{profile::SignChainLock(journal, fixture.master, fixture.authority,
         fixture.chain, conflicting_vote, path, fixture.outer, expected)};
     BOOST_CHECK(changed.outcome == Outcome::BRANCH_CONFLICT && !changed.body);
+}
+
+BOOST_FIXTURE_TEST_CASE(reserved_hidden_slot_remains_consumed_after_restart, BasicTestingSetup)
+{
+    using Outcome = llmq::PQSignerJournalOutcome;
+    Fixture fixture;
+    const auto vote{fixture.ChainVote(230)};
+    const auto binding{profile::MakeBinding(fixture.authority, fixture.chain, vote).value()};
+    const auto key{profile::JournalKey(fixture.authority, binding.Slot(), vote.statement.height)};
+    const auto replay_hash{TaggedHash("SYS_PQ_HIDDEN_SLOT_REPLAY_V1", key.genesis_hash, key,
+                                      fixture.authority.outer_root, binding.Message())};
+    const llmq::PQSignerBranchLock branch{vote.statement.height, vote.statement.block_hash,
+        GetLogicalChainLockId(key.genesis_hash, vote.statement)};
+    const auto db{m_path_root / "hidden_interrupted_signing"};
+    {
+        llmq::CPQSignerJournal journal{db, 1 << 20, {}, crypto::PROFILE_ID};
+        BOOST_REQUIRE(journal.Reserve(key, replay_hash, branch, std::nullopt).outcome == Outcome::RESERVED);
+        // Reopen at the exact durable boundary before the signed row exists.
+    }
+    llmq::CPQSignerJournal reopened{db, 1 << 20, {}, crypto::PROFILE_ID};
+    const auto result{profile::SignChainLock(reopened, fixture.master, fixture.authority, fixture.chain,
+        vote, fixture.tree->Path(binding.Slot()).value(), fixture.outer, branch)};
+    BOOST_CHECK(result.outcome == Outcome::CONSUMED);
+    BOOST_CHECK(!result.body);
 }
 
 BOOST_FIXTURE_TEST_CASE(journal_pins_audit_seal_and_observed_members, BasicTestingSetup)

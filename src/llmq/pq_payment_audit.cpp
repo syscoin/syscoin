@@ -464,10 +464,10 @@ std::optional<PaymentAuditRound> SelectPaymentAuditRound(
         schedule.carrier_end_height_exclusive};
 }
 
-bool PaymentAuditCommitment::IsStructurallyValid() const noexcept
+bool PaymentAuditCommitment::IsStructurallyValid(uint16_t expected_child_profile) const noexcept
 {
     if (version != PAYMENT_AUDIT_VERSION ||
-        child_profile != CHILD_SCHEDULED_WOTS_SHAKE_128_V1 ||
+        child_profile != expected_child_profile ||
         !seed.IsStructurallyValid() ||
         selected_row >= PAYMENT_AUDIT_ROW_COUNT || response_height < 0 ||
         deadline_height < 0 ||
@@ -491,22 +491,22 @@ bool PaymentAuditCommitment::IsStructurallyValid() const noexcept
     return true;
 }
 
-bool PaymentAuditStatement::IsStructurallyValid() const noexcept
+bool PaymentAuditStatement::IsStructurallyValid(uint16_t expected_child_profile) const noexcept
 {
     const RosterBeaconSeed* subject_beacon{FindRosterBeaconSeed(
         seal_statement.roster_beacons.active,
         commitment.subject_epoch)};
-    return commitment.IsStructurallyValid() &&
-           seal_statement.IsStructurallyValid() && subject_beacon != nullptr &&
+    return commitment.IsStructurallyValid(expected_child_profile) &&
+           seal_statement.IsStructurallyValid(expected_child_profile) && subject_beacon != nullptr &&
            subject_beacon->anchor_kind == RosterBeaconAnchorKind::NORMAL &&
            seal_statement.height == commitment.seal_height &&
            seal_statement.payment_probation_state_hash ==
                commitment.previous_probation_state_hash;
 }
 
-bool PaymentAuditShareTranscript::IsStructurallyValid() const noexcept
+bool PaymentAuditShareTranscript::IsStructurallyValid(uint16_t expected_child_profile) const noexcept
 {
-    return statement.IsStructurallyValid() && !quorum_base_hash.IsNull() &&
+    return statement.IsStructurallyValid(expected_child_profile) && !quorum_base_hash.IsNull() &&
            member_index < QUORUM_SIZE && !member_pro_tx_hash.IsNull() &&
            IsQuorumBitmapSubset(
                reporter_observed_members,

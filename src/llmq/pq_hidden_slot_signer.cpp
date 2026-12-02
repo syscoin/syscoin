@@ -12,8 +12,7 @@ using Outcome = PQSignerJournalOutcome;
 
 SignResult SignBoundShare(CPQSignerJournal& journal, const crypto::Hash& master,
     const ShareBinding& binding, const crypto::InnerPath& inner, const OuterPath& outer,
-    const PQSignerBranchLock& branch, const std::optional<PQSignerBranchLock>& expected_vote,
-    PQSignerPurpose purpose)
+    const PQSignerBranchLock& branch, const std::optional<PQSignerBranchLock>& expected_vote)
 {
     const auto& authority{binding.Authority()};
     const auto& context{binding.SigningContext()};
@@ -29,19 +28,10 @@ SignResult SignBoundShare(CPQSignerJournal& journal, const crypto::Hash& master,
     // A changed outer root changes what was signed, but must never create a
     // second reservation for the same physical slot. Tree ID is derived from
     // the same network, operator and schedule used for secret generation.
-    const PQSignerJournalKey key{
-        .genesis_hash = authority.tree.genesis_hash,
-        .child_profile = crypto::PROFILE_ID,
-        .pro_tx_hash = authority.operator_id,
-        .quorum_epoch = authority.epoch,
-        .child_key_hash = authority.tree.tree_id,
-        .leaf_index = slot,
-        .purpose = purpose,
-        .absolute_height = branch.height,
-    };
+    const auto key{JournalKey(authority, slot, branch.height)};
     const uint256 replay_hash{TaggedHash("SYS_PQ_HIDDEN_SLOT_REPLAY_V1", key.genesis_hash,
         key, authority.outer_root, binding.Message())};
-    const auto reservation{purpose == PQSignerPurpose::CHAINLOCK
+    const auto reservation{key.purpose == PQSignerPurpose::CHAINLOCK
         ? journal.Reserve(key, replay_hash, branch, expected_vote)
         : journal.ReservePaymentAudit(key, replay_hash, branch)};
 
@@ -75,6 +65,20 @@ PQSignerBranchLock StatementLock(const uint256& genesis, const ChainLockStatemen
 }
 } // namespace
 
+PQSignerJournalKey JournalKey(const FrozenAuthority& authority, uint8_t slot, int32_t height)
+{
+    return {
+        .genesis_hash = authority.tree.genesis_hash,
+        .child_profile = crypto::PROFILE_ID,
+        .pro_tx_hash = authority.operator_id,
+        .quorum_epoch = authority.epoch,
+        .child_key_hash = authority.tree.tree_id,
+        .leaf_index = slot,
+        .purpose = slot < crypto::CHAINLOCK_SLOTS ? PQSignerPurpose::CHAINLOCK : PQSignerPurpose::PAYMENT_AUDIT,
+        .absolute_height = height,
+    };
+}
+
 SignResult SignChainLock(CPQSignerJournal& journal, const crypto::Hash& master,
     const FrozenAuthority& authority, const ChainLockScheduleConfig& schedule,
     const ChainLockShareTranscript& transcript, const crypto::InnerPath& inner, const OuterPath& outer,
@@ -83,7 +87,7 @@ SignResult SignChainLock(CPQSignerJournal& journal, const crypto::Hash& master,
     const auto binding{MakeBinding(authority, schedule, transcript)};
     if (!binding) return {Outcome::INVALID_ARGUMENT, std::nullopt};
     return SignBoundShare(journal, master, *binding, inner, outer,
-        StatementLock(authority.tree.genesis_hash, transcript.statement), expected_vote, PQSignerPurpose::CHAINLOCK);
+        StatementLock(authority.tree.genesis_hash, transcript.statement), expected_vote);
 }
 
 SignResult SignPaymentAudit(CPQSignerJournal& journal, const crypto::Hash& master,
@@ -93,7 +97,6 @@ SignResult SignPaymentAudit(CPQSignerJournal& journal, const crypto::Hash& maste
     const auto binding{MakeBinding(authority, schedule, transcript)};
     if (!binding) return {Outcome::INVALID_ARGUMENT, std::nullopt};
     return SignBoundShare(journal, master, *binding, inner, outer,
-        StatementLock(authority.tree.genesis_hash, transcript.statement.seal_statement), std::nullopt,
-        PQSignerPurpose::PAYMENT_AUDIT);
+        StatementLock(authority.tree.genesis_hash, transcript.statement.seal_statement), std::nullopt);
 }
 } // namespace llmq::pq::hidden_slot

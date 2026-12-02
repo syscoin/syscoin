@@ -5,6 +5,7 @@
 #include <llmq/quorums_chainlocks.h>
 #include <llmq/btc_header_policy.h>
 #include <llmq/pq_btcc.h>
+#include <llmq/pq_hidden_slot_signer.h>
 #include <llmq/pq_quorum_overlay.h>
 
 #include <chain.h>
@@ -3826,9 +3827,16 @@ bool CChainLocksHandler::ConsumeStartupChainLockSlots(
             context.Schedule(), roster.descriptor.epoch,
             statement.height)};
         if (!leaf_index) return false;
-        for (const auto& member : roster.members) {
+        for (size_t member_index{0}; member_index < roster.members.size(); ++member_index) {
+            const auto& member{roster.members[member_index]};
             if (member.pro_tx_hash != local_pro_tx_hash || !member.eligible ||
                 !member.child_root) {
+                continue;
+            }
+            if (roster.descriptor.profile == scheduled_wots::hidden::PROFILE_ID) {
+                const auto authority{pq::hidden_slot::FrozenAuthority::FromRoster(m_genesis_hash, roster, member_index)};
+                if (!authority) return false;
+                keys.push_back(pq::hidden_slot::JournalKey(*authority, *leaf_index, statement.height));
                 continue;
             }
             auto signing_material{GetActiveMasternodeChildSigningMaterial(
@@ -3891,9 +3899,16 @@ bool CChainLocksHandler::ConsumeStartupPaymentAuditSlots(
         const auto& roster{rosters[slot]};
         const auto leaf_index{context.LeafIndex(slot)};
         if (!leaf_index) return false;
-        for (const auto& member : roster.members) {
+        for (size_t member_index{0}; member_index < roster.members.size(); ++member_index) {
+            const auto& member{roster.members[member_index]};
             if (member.pro_tx_hash != local_pro_tx_hash || !member.eligible ||
                 !member.child_root) {
+                continue;
+            }
+            if (roster.descriptor.profile == scheduled_wots::hidden::PROFILE_ID) {
+                const auto authority{pq::hidden_slot::FrozenAuthority::FromRoster(m_genesis_hash, roster, member_index)};
+                if (!authority) return false;
+                keys.push_back(pq::hidden_slot::JournalKey(*authority, *leaf_index, statement.commitment.seal_height));
                 continue;
             }
             auto signing_material{GetActiveMasternodeChildSigningMaterial(

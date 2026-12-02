@@ -122,7 +122,7 @@ uint256 GetCacheChecksum(const ChildKeyTreeConfig& config,
     WriteDomain(writer, CHILD_KEY_TREE_CACHE_DOMAIN);
     writer << CHILD_KEY_TREE_CACHE_VERSION << config.genesis_hash
            << config.tree_id << config.generation << config.first_epoch
-           << config.depth << root
+           << config.depth << config.profile << root
            << static_cast<uint32_t>(nodes.size());
     for (const auto& node : nodes) writer << node;
     return writer.GetHash();
@@ -360,7 +360,7 @@ std::optional<ChildKeyProof> ChildKeyTree::GetConsensusProof(
 
 bool ChildKeyTree::Save(const fs::path& path) const noexcept
 {
-    if (m_config.profile != CHILD_SCHEDULED_WOTS_SHAKE_128_V1 || !m_config.IsValid() ||
+    if (!m_config.IsValid() ||
         m_nodes.size() != 2 * m_config.LeafCount() - 1 ||
         m_nodes.front().IsNull()) {
         return false;
@@ -375,7 +375,7 @@ bool ChildKeyTree::Save(const fs::path& path) const noexcept
             GetCacheChecksum(m_config, m_nodes.front(), m_nodes)};
         file << CHILD_KEY_TREE_CACHE_VERSION << m_config.genesis_hash
              << m_config.tree_id << m_config.generation
-             << m_config.first_epoch << m_config.depth << m_nodes.front()
+             << m_config.first_epoch << m_config.depth << m_config.profile << m_nodes.front()
              << node_count;
         for (const auto& node : m_nodes) file << node;
         file << checksum;
@@ -404,8 +404,7 @@ std::optional<ChildKeyTree> ChildKeyTree::Load(
     const ChildKeyTreeConfig& expected_config,
     const uint256& expected_root) noexcept
 {
-    if (expected_config.profile != CHILD_SCHEDULED_WOTS_SHAKE_128_V1 ||
-        !expected_config.IsValid() || expected_root.IsNull()) {
+    if (!expected_config.IsValid() || expected_root.IsNull()) {
         return std::nullopt;
     }
     try {
@@ -416,7 +415,7 @@ std::optional<ChildKeyTree> ChildKeyTree::Load(
         uint256 root;
         uint32_t node_count{0};
         file >> version >> config.genesis_hash >> config.tree_id
-             >> config.generation >> config.first_epoch >> config.depth
+             >> config.generation >> config.first_epoch >> config.depth >> config.profile
              >> root >> node_count;
         const std::size_t expected_node_count{
             2 * expected_config.LeafCount() - 1};

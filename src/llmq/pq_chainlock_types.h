@@ -636,7 +636,7 @@ struct QuorumDescriptor {
                   obj.valid_count);
     }
 
-    [[nodiscard]] bool IsStructurallyValid() const;
+    [[nodiscard]] bool IsStructurallyValid(uint16_t expected_child_profile = CHILD_SCHEDULED_WOTS_SHAKE_128_V1) const;
     friend bool operator==(const QuorumDescriptor&, const QuorumDescriptor&) = default;
 };
 
@@ -709,7 +709,7 @@ struct ChainLockShareTranscript {
                   obj.member_index, obj.member_pro_tx_hash);
     }
 
-    [[nodiscard]] bool IsStructurallyValid() const;
+    [[nodiscard]] bool IsStructurallyValid(uint16_t expected_child_profile = CHILD_SCHEDULED_WOTS_SHAKE_128_V1) const;
     friend bool operator==(const ChainLockShareTranscript&, const ChainLockShareTranscript&) = default;
 };
 

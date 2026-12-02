@@ -14,6 +14,10 @@ struct SignResult {
     std::optional<crypto::Body> body;
 };
 
+/** Identity used by both live signing and startup quarantine. The tree ID
+ * identifies the derivation. A replacement outer root cannot free a used slot. */
+[[nodiscard]] PQSignerJournalKey JournalKey(const FrozenAuthority& authority, uint8_t slot, int32_t height);
+
 /** Candidates and frozen authority come from semantic validation. Only a durable
  * reservation permits signing. Only a durable signed row permits returning a body. */
 [[nodiscard]] SignResult SignChainLock(CPQSignerJournal& journal, const crypto::Hash& master,

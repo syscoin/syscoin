@@ -3397,11 +3397,11 @@ void PrepareCatchupOperator(
     CHashWriter checksum{SER_GETHASH, 0};
     WriteDomain(checksum, "SYS_PQ_CHILD_TREE_CACHE_V1");
     checksum << cache_version << config.genesis_hash << config.tree_id
-             << config.generation << config.first_epoch << config.depth
+             << config.generation << config.first_epoch << config.depth << config.profile
              << commitment.root << static_cast<uint32_t>(nodes.size());
     DataStream cache;
     cache << cache_version << config.genesis_hash << config.tree_id
-          << config.generation << config.first_epoch << config.depth
+          << config.generation << config.first_epoch << config.depth << config.profile
           << commitment.root << static_cast<uint32_t>(nodes.size());
     for (const auto& node : nodes) {
         checksum << node;

@@ -62,7 +62,7 @@ uint256 CacheChecksum(const ChildKeyTreeConfig& config,
     writer.write(AsBytes(Span{TEST_CACHE_DOMAIN.data(),
                               TEST_CACHE_DOMAIN.size()}));
     writer << TEST_CACHE_VERSION << config.genesis_hash << config.tree_id
-           << config.generation << config.first_epoch << config.depth << root
+           << config.generation << config.first_epoch << config.depth << config.profile << root
            << static_cast<uint32_t>(nodes.size());
     for (const auto& node : nodes) writer << node;
     return writer.GetHash();
@@ -77,7 +77,7 @@ bool RewriteCacheWithValidChecksum(const fs::path& path,
         CAutoFile file{fsbridge::fopen(path, "wb"), CLIENT_VERSION};
         if (file.IsNull()) return false;
         file << TEST_CACHE_VERSION << config.genesis_hash << config.tree_id
-             << config.generation << config.first_epoch << config.depth << root
+             << config.generation << config.first_epoch << config.depth << config.profile << root
              << static_cast<uint32_t>(nodes.size());
         for (const auto& node : nodes) file << node;
         file << CacheChecksum(config, root, nodes);
@@ -98,7 +98,7 @@ std::optional<std::vector<uint256>> ReadCacheNodes(const fs::path& path)
         uint256 root;
         uint32_t node_count{0};
         file >> version >> config.genesis_hash >> config.tree_id
-             >> config.generation >> config.first_epoch >> config.depth
+             >> config.generation >> config.first_epoch >> config.depth >> config.profile
              >> root >> node_count;
         if (version != TEST_CACHE_VERSION || node_count == 0 ||
             node_count > 2 * (std::size_t{1} << CHILD_KEY_TREE_MAX_DEPTH) - 1) {

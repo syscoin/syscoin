@@ -94,8 +94,7 @@ public:
         const ChildPublicKey& public_key,
         uint32_t epoch) const;
 
-    /** Atomic, checksummed live-profile cache. Its v1 format has an implicit
-     * profile and cannot store or load experimental-profile trees. */
+    /** Atomic public cache. The profile is part of the file header and checksum. */
     [[nodiscard]] bool Save(const fs::path& path) const noexcept;
     [[nodiscard]] static std::optional<ChildKeyTree> Load(
         const fs::path& path,

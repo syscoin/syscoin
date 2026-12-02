@@ -328,12 +328,12 @@ std::size_t CountSet(const QuorumBitmap& bitmap)
     return count;
 }
 
-bool QuorumDescriptor::IsStructurallyValid() const
+bool QuorumDescriptor::IsStructurallyValid(uint16_t expected_child_profile) const
 {
     return version == QUORUM_DESCRIPTOR_VERSION && base_height >= 0 &&
            snapshot_height >= 0 && snapshot_height < base_height && !base_hash.IsNull() &&
            !snapshot_hash.IsNull() && !roster_beacon_hash.IsNull() &&
-           profile == CHILD_SCHEDULED_WOTS_SHAKE_128_V1 &&
+           profile == expected_child_profile &&
            usage_cap == SCHEDULED_WOTS_USAGE_CAP && valid_count == CountSet(valid_members) &&
            valid_count >= QUORUM_MIN_VALID && valid_count <= QUORUM_SIZE &&
            !member_root.IsNull() && !child_key_root.IsNull();
@@ -350,9 +350,9 @@ bool RosterAuthorizationBaseIdentity::IsStructurallyValid() const noexcept
            (height >= 0 && !block_hash.IsNull() && !logical_id.IsNull());
 }
 
-bool ChainLockShareTranscript::IsStructurallyValid() const
+bool ChainLockShareTranscript::IsStructurallyValid(uint16_t expected_child_profile) const
 {
-    return statement.IsStructurallyValid() && !quorum_base_hash.IsNull() &&
+    return statement.IsStructurallyValid(expected_child_profile) && !quorum_base_hash.IsNull() &&
            member_index < QUORUM_SIZE && !member_pro_tx_hash.IsNull();
 }
 

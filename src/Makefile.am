@@ -545,6 +545,14 @@ libsyscoin_node_a_SOURCES = \
   llmq/pq_chainlock_store.cpp \
   llmq/pq_chainlock_store.h \
   llmq/pq_child_key_derivation.h \
+  llmq/pq_hidden_slot_tree.cpp \
+  llmq/pq_hidden_slot_tree.h \
+  llmq/pq_hidden_slot_signer.cpp \
+  llmq/pq_hidden_slot_signer.h \
+  llmq/pq_hidden_slot_proof.cpp \
+  llmq/pq_hidden_slot_proof.h \
+  llmq/pq_hidden_slot_certificate.cpp \
+  llmq/pq_hidden_slot_certificate.h \
   llmq/pq_child_key_tree.cpp \
   llmq/pq_child_key_tree.h \
   llmq/pq_chainlock_signer.cpp \
@@ -820,6 +828,8 @@ crypto_libsyscoin_crypto_base_la_SOURCES = \
   crypto/slhdsa/vendor/slh_sys.h \
   crypto/slhdsa/vendor/slh_var.h \
   crypto/slhdsa/vendor/slh_wots_internal.h \
+  crypto/scheduled_wots/hidden_slots.cpp \
+  crypto/scheduled_wots/hidden_slots.h \
   crypto/scheduled_wots/scheduled_wots.cpp \
   crypto/scheduled_wots/scheduled_wots.h \
   crypto/scheduled_wots/wots_simd.cpp \

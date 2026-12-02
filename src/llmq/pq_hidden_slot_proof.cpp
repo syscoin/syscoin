@@ -73,11 +73,8 @@ std::optional<FrozenAuthority> FrozenAuthority::FromRoster(const uint256& genesi
     const FrozenQuorumRoster& roster, std::size_t member_index)
 {
     const auto& descriptor{roster.descriptor};
-    if (member_index >= roster.members.size() || descriptor.profile != crypto::PROFILE_ID ||
+    if (member_index >= roster.members.size() || !descriptor.IsStructurallyValid(crypto::PROFILE_ID) ||
         !IsQuorumMemberSet(descriptor.valid_members, member_index)) return std::nullopt;
-    auto shape{descriptor};
-    shape.profile = CHILD_SCHEDULED_WOTS_SHAKE_128_V1;
-    if (!shape.IsStructurallyValid()) return std::nullopt;
     const auto& member{roster.members[member_index]};
     if (!member.eligible || !member.child_root) return std::nullopt;
     const auto& record{*member.child_root};
@@ -114,12 +111,7 @@ std::optional<ShareBinding> MakeBinding(const FrozenAuthority& authority,
     const ChainLockScheduleConfig& schedule, const ChainLockShareTranscript& transcript)
 {
     if (!ValidAuthority(authority) || !MatchesMember(authority, transcript) ||
-        transcript.statement.child_profile != crypto::PROFILE_ID) return std::nullopt;
-    // The live application validators pin profile 1. Reuse their other shape
-    // checks on a copy, but hash the original bytes with the new profile ID.
-    auto shape{transcript};
-    shape.statement.child_profile = CHILD_SCHEDULED_WOTS_SHAKE_128_V1;
-    if (!shape.IsStructurallyValid()) return std::nullopt;
+        !transcript.IsStructurallyValid(crypto::PROFILE_ID)) return std::nullopt;
     const auto slot{ChainLockLeafIndex(schedule, authority.epoch, transcript.statement.height)};
     if (!slot) return std::nullopt;
     return ShareBinding{authority, *slot, GetChainLockShareHash(authority.tree.genesis_hash, transcript)};
@@ -130,12 +122,7 @@ std::optional<ShareBinding> MakeBinding(const FrozenAuthority& authority,
 {
     const auto& statement{transcript.statement};
     if (!ValidAuthority(authority) || !MatchesMember(authority, transcript) ||
-        statement.commitment.child_profile != crypto::PROFILE_ID ||
-        statement.seal_statement.child_profile != crypto::PROFILE_ID) return std::nullopt;
-    auto shape{transcript};
-    shape.statement.commitment.child_profile = CHILD_SCHEDULED_WOTS_SHAKE_128_V1;
-    shape.statement.seal_statement.child_profile = CHILD_SCHEDULED_WOTS_SHAKE_128_V1;
-    if (!shape.IsStructurallyValid()) return std::nullopt;
+        !transcript.IsStructurallyValid(crypto::PROFILE_ID)) return std::nullopt;
     const auto slot{PaymentAuditLeafIndex(schedule, statement.commitment.subject_epoch,
                                          statement.commitment.seal_height, authority.epoch)};
     if (!slot) return std::nullopt;

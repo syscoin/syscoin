@@ -280,14 +280,7 @@ endif # ENABLE_WALLET
 
 test_test_syscoin_SOURCES = $(SYSCOIN_TEST_SUITE) $(SYSCOIN_TESTS) $(JSON_TEST_FILES) $(RAW_TEST_FILES)
 
-# SYSCOIN: Exercise the proposed hidden-slot profile without enabling it on the network.
-test_test_syscoin_SOURCES += \
-  crypto/scheduled_wots/hidden_slots.cpp crypto/scheduled_wots/hidden_slots.h \
-  llmq/pq_hidden_slot_certificate.cpp llmq/pq_hidden_slot_certificate.h \
-  llmq/pq_hidden_slot_proof.cpp llmq/pq_hidden_slot_proof.h \
-  llmq/pq_hidden_slot_tree.cpp llmq/pq_hidden_slot_tree.h \
-  llmq/pq_hidden_slot_signer.cpp llmq/pq_hidden_slot_signer.h \
-  test/pq_hidden_slot_tests.cpp
+test_test_syscoin_SOURCES += test/pq_hidden_slot_tests.cpp
 test_test_syscoin_CPPFLAGS = $(AM_CPPFLAGS) $(SYSCOIN_INCLUDES) $(TESTDEFS) $(BOOST_CPPFLAGS) $(EVENT_CFLAGS)
 test_test_syscoin_LDADD = $(LIBTEST_UTIL)
 if ENABLE_WALLET
