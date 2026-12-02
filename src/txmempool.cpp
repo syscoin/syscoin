@@ -107,13 +107,6 @@ bool IsStandalonePQRegistryTx(const CTransaction& tx)
            tx.nVersion == SYSCOIN_TX_VERSION_PQ_RECOVERY_READINESS;
 }
 
-std::optional<uint256> GetProviderMutation(const CTransaction& tx)
-{
-    const auto mutation{DecodeProviderMutationIdentity(tx)};
-    return mutation ? std::optional<uint256>{mutation->pro_tx_hash}
-                    : std::nullopt;
-}
-
 std::optional<CProUpRegTx> GetRegistrarPayload(const CTransaction& tx)
 {
     if (tx.nVersion != SYSCOIN_TX_VERSION_MN_UPDATE_REGISTRAR) return std::nullopt;
@@ -688,7 +681,7 @@ bool CTxMemPool::addUnchecked(
                                                *pq_operator_collateral);
         }
         if (tx.nVersion == SYSCOIN_TX_VERSION_MN_UPDATE_REVOKE) {
-            mapPQRevocations.emplace(*pq_operator_hash, tx_hash);
+            mapExclusiveProviderUpdates.emplace(*pq_operator_hash, tx_hash);
         }
         if (IsStandalonePQRegistryTx(tx)) {
             mapProTxRefs.emplace(*pq_operator_hash, tx_hash);
@@ -696,6 +689,7 @@ bool CTxMemPool::addUnchecked(
     }
     if (const auto owner_key{GetPQOwnerPublicKey(tx)}) mapPQOwnerKeys.emplace(*owner_key, tx_hash);
     if (const auto registrar{GetRegistrarPayload(tx)}) {
+        if (registrar->IsCollateralRollover()) mapExclusiveProviderUpdates.emplace(registrar->proTxHash, tx_hash);
         mapProTxRegistrarRefs.emplace(registrar->proTxHash, tx_hash);
         if (GetPQOwnerPublicKey(tx)) mapPQOwnerTransitions.emplace(registrar->proTxHash, tx_hash);
     }
@@ -843,6 +837,7 @@ void CTxMemPool::removeUnchecked(txiter it, MemPoolRemovalReason reason)
     const uint256 tx_hash{it->GetTx().GetHash()};
     if (const auto owner_key{GetPQOwnerPublicKey(it->GetTx())}) eraseExact(mapPQOwnerKeys, *owner_key, tx_hash);
     if (const auto registrar{GetRegistrarPayload(it->GetTx())}) {
+        if (registrar->IsCollateralRollover()) eraseExact(mapExclusiveProviderUpdates, registrar->proTxHash, tx_hash);
         eraseExact(mapPQOwnerTransitions, registrar->proTxHash, tx_hash);
         const auto range{mapProTxRegistrarRefs.equal_range(registrar->proTxHash)};
         for (auto ref = range.first; ref != range.second;) {
@@ -878,9 +873,9 @@ void CTxMemPool::removeUnchecked(txiter it, MemPoolRemovalReason reason)
             mapPQUpdateCollateralByTx.erase(reverse);
         }
         if (it->GetTx().nVersion == SYSCOIN_TX_VERSION_MN_UPDATE_REVOKE) {
-            const auto revoke{mapPQRevocations.find(*operator_hash)};
-            if (revoke != mapPQRevocations.end() && revoke->second == tx_hash) {
-                mapPQRevocations.erase(revoke);
+            const auto revoke{mapExclusiveProviderUpdates.find(*operator_hash)};
+            if (revoke != mapExclusiveProviderUpdates.end() && revoke->second == tx_hash) {
+                mapExclusiveProviderUpdates.erase(revoke);
             }
         }
         if (IsStandalonePQRegistryTx(it->GetTx())) {
@@ -1380,7 +1375,7 @@ void CTxMemPool::removeProTxConflicts(
     }
     const auto global_payload{GetPQGlobalKeyPayload(tx)};
     const auto pq_operator_update{GetPQOperatorUpdate(tx)};
-    const auto provider_mutation{GetProviderMutation(tx)};
+    const auto provider_mutation{DecodeProviderMutationIdentity(tx)};
     if (global_payload) {
         const auto key{
             mapPQGlobalKeys.find(global_payload->candidate.public_key)};
@@ -1409,16 +1404,13 @@ void CTxMemPool::removeProTxConflicts(
         }
     }
     if (provider_mutation) {
-        const auto revoke{mapPQRevocations.find(*provider_mutation)};
-        if (revoke != mapPQRevocations.end() && revoke->second != tx_hash) {
+        const auto revoke{mapExclusiveProviderUpdates.find(provider_mutation->pro_tx_hash)};
+        if (revoke != mapExclusiveProviderUpdates.end() && revoke->second != tx_hash) {
             pq_conflicts.emplace(revoke->second);
         }
     }
-    const bool is_pq_revoke =
-        tx.nVersion == SYSCOIN_TX_VERSION_MN_UPDATE_REVOKE &&
-        pq_operator_update.has_value();
-    if (is_pq_revoke) {
-        const auto refs{mapProTxRefs.equal_range(*pq_operator_update)};
+    if (provider_mutation && provider_mutation->RequiresExclusiveBlockUpdate()) {
+        const auto refs{mapProTxRefs.equal_range(provider_mutation->pro_tx_hash)};
         for (auto ref = refs.first; ref != refs.second; ++ref) {
             if (ref->second != tx_hash) pq_conflicts.emplace(ref->second);
         }
@@ -1562,7 +1554,7 @@ std::optional<size_t> CTxMemPool::FindPackageProviderTxConflict(
             for (size_t index{0}; index < package.size(); ++index) {
                 if (package[index] &&
                     (GetPQOperatorUpdate(*package[index]) ||
-                     GetProviderMutation(*package[index]) ||
+                     DecodeProviderMutationIdentity(*package[index]) ||
                      package[index]->nVersion ==
                          SYSCOIN_TX_VERSION_MN_REGISTER)) {
                     return index;
@@ -1597,7 +1589,7 @@ std::optional<size_t> CTxMemPool::FindPackageProviderTxConflict(
     std::set<uint256> package_provider_references;
     std::map<uint256, std::set<uint256>>
         package_provider_reference_txids;
-    std::set<uint256> package_pq_revocations;
+    std::set<uint256> package_exclusive_provider_updates;
     std::set<std::array<uint8_t, 32>> package_global_keys;
     std::set<CService> package_provider_addresses;
     std::set<std::vector<unsigned char>> package_provider_nevm_addresses;
@@ -1617,9 +1609,9 @@ std::optional<size_t> CTxMemPool::FindPackageProviderTxConflict(
         return package_provider_references.count(pro_tx_hash) != 0 ||
                mapProTxRefs.count(pro_tx_hash) != 0;
     };
-    const auto has_pq_revocation = [&](const uint256& pro_tx_hash) {
-        return package_pq_revocations.count(pro_tx_hash) != 0 ||
-               mapPQRevocations.count(pro_tx_hash) != 0;
+    const auto has_exclusive_provider_update = [&](const uint256& pro_tx_hash) {
+        return package_exclusive_provider_updates.count(pro_tx_hash) != 0 ||
+               mapExclusiveProviderUpdates.count(pro_tx_hash) != 0;
     };
     const auto has_provider_collateral = [&](const COutPoint& collateral) {
         return package_provider_collaterals.count(collateral) != 0 ||
@@ -1715,10 +1707,8 @@ std::optional<size_t> CTxMemPool::FindPackageProviderTxConflict(
             !pq_operator_update) {
             return index;
         }
-        const auto provider_mutation{GetProviderMutation(tx)};
-        const bool is_pq_revoke{
-            tx.nVersion == SYSCOIN_TX_VERSION_MN_UPDATE_REVOKE &&
-            pq_operator_update.has_value()};
+        const auto provider_mutation{DecodeProviderMutationIdentity(tx)};
+        const bool exclusive_update = provider_mutation && provider_mutation->RequiresExclusiveBlockUpdate();
 
         // Registry updates require the target DMN to survive the complete
         // block. Ordinary provider mutations may precede a collateral spend,
@@ -1740,7 +1730,7 @@ std::optional<size_t> CTxMemPool::FindPackageProviderTxConflict(
             }
         }
         if (provider_mutation) {
-            const auto dmn{mn_list.GetMN(*provider_mutation)};
+            const auto dmn{mn_list.GetMN(provider_mutation->pro_tx_hash)};
             if (dmn &&
                 has_provider_collateral(dmn->collateralOutpoint)) {
                 // An ordinary mutation followed by the replacement can be
@@ -1759,11 +1749,11 @@ std::optional<size_t> CTxMemPool::FindPackageProviderTxConflict(
             package_pq_operator_updates.insert(*pq_operator_update);
         }
         if (provider_mutation &&
-            has_pq_revocation(*provider_mutation)) {
+            has_exclusive_provider_update(provider_mutation->pro_tx_hash)) {
             return index;
         }
-        if (is_pq_revoke &&
-            has_provider_reference(*pq_operator_update)) {
+        if (exclusive_update &&
+            has_provider_reference(provider_mutation->pro_tx_hash)) {
             return index;
         }
 
@@ -1854,16 +1844,16 @@ std::optional<size_t> CTxMemPool::FindPackageProviderTxConflict(
         }
 
         if (provider_mutation) {
-            package_provider_references.insert(*provider_mutation);
-            package_provider_reference_txids[*provider_mutation].insert(
+            package_provider_references.insert(provider_mutation->pro_tx_hash);
+            package_provider_reference_txids[provider_mutation->pro_tx_hash].insert(
                 tx.GetHash());
         } else if (global) {
             package_provider_references.insert(global->pro_tx_hash);
             package_provider_reference_txids[global->pro_tx_hash].insert(
                 tx.GetHash());
         }
-        if (is_pq_revoke) {
-            package_pq_revocations.insert(*pq_operator_update);
+        if (exclusive_update) {
+            package_exclusive_provider_updates.insert(provider_mutation->pro_tx_hash);
         }
         for (const auto& input : tx.vin) {
             spent_inputs.insert(input.prevout);
@@ -2440,15 +2430,12 @@ bool CTxMemPool::existsProviderTxConflict(
         !pq_operator_update) {
         return true;
     }
-    const auto provider_mutation{GetProviderMutation(tx)};
+    const auto provider_mutation{DecodeProviderMutationIdentity(tx)};
     const auto owner_key{GetPQOwnerPublicKey(tx)};
     if (owner_key && mapPQOwnerKeys.count(*owner_key)) return true;
     if (const auto registrar{GetRegistrarPayload(tx)};
         registrar && (mapPQOwnerTransitions.count(registrar->proTxHash) ||
                       (owner_key && mapProTxRegistrarRefs.count(registrar->proTxHash)))) return true;
-    const bool is_pq_revoke{
-        tx.nVersion == SYSCOIN_TX_VERSION_MN_UPDATE_REVOKE &&
-        pq_operator_update.has_value()};
 
     // Resolve conflicts that depend only on exact mempool reservations before
     // loading branch state. Apart from avoiding unnecessary snapshot work,
@@ -2459,10 +2446,11 @@ bool CTxMemPool::existsProviderTxConflict(
         return true;
     }
     if (provider_mutation &&
-        mapPQRevocations.count(*provider_mutation) != 0) {
+        mapExclusiveProviderUpdates.count(provider_mutation->pro_tx_hash) != 0) {
         return true;
     }
-    if (is_pq_revoke && mapProTxRefs.count(*pq_operator_update) != 0) {
+    if (provider_mutation && provider_mutation->RequiresExclusiveBlockUpdate() &&
+        mapProTxRefs.count(provider_mutation->pro_tx_hash) != 0) {
         return true;
     }
     if (global &&
@@ -2516,7 +2504,7 @@ bool CTxMemPool::existsProviderTxConflict(
         }
     }
     if (provider_mutation) {
-        const auto dmn{mn_list.GetMN(*provider_mutation)};
+        const auto dmn{mn_list.GetMN(provider_mutation->pro_tx_hash)};
         if (dmn &&
             mapProTxCollaterals.count(dmn->collateralOutpoint) != 0) {
             return true;
@@ -2765,7 +2753,7 @@ size_t CTxMemPool::DynamicMemoryUsage() const {
            memusage::DynamicUsage(mapPQOperatorUpdates) +
            memusage::DynamicUsage(mapPQUpdateCollaterals) +
            memusage::DynamicUsage(mapPQUpdateCollateralByTx) +
-           memusage::DynamicUsage(mapPQRevocations) +
+           memusage::DynamicUsage(mapExclusiveProviderUpdates) +
            memusage::DynamicUsage(mapPQGlobalKeys) +
            memusage::DynamicUsage(mapPQGlobalReservations) +
            memusage::DynamicUsage(mapProTxAddresses) +

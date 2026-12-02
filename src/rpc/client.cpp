@@ -326,6 +326,7 @@ static const CRPCConvertParam vRPCConvertParams[] =
     { "protx_register_fund", 8, "submit" },
     { "protx_register_prepare", 1, "collateralIndex" },
     { "protx_register_prepare", 6, "operatorReward" },
+    { "protx_update_owner", 5, "submit" }, // SYSCOIN: permit a separate collateral signer.
     { "protx_register_operator_key", 4, "submit" }, // SYSCOIN: Parse PQ operator-key submission control as a boolean.
     { "protx_operator_key_info", 1, "includeInactive" },
     { "protx_register_operator_submit", 2, "submit" }, // SYSCOIN: Complete the provider/owner signing handoff.

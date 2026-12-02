@@ -10,6 +10,7 @@
 #include <core_io.h>
 #include <consensus/pq_migration_config.h>
 #include <hash.h>
+#include <script/p2mr.h>
 #include <script/script.h>
 #include <streams.h> // SYSCOIN: canonical DMN commitment elements.
 #include <node/interface_ui.h>
@@ -600,15 +601,17 @@ bool CDeterministicMNListInverse::IsStructurallyValid() const
         }
     }
     // SYSCOIN: Old inverse entries retain their original field vocabulary;
-    // V2 explicitly adds owner enrollment/rotation to reversible history.
+    // The PQ format also journals ownership changes and collateral rollovers.
     const uint32_t inverse_state_diff_fields{
         (static_cast<uint32_t>(version == LEGACY_VERSION
              ? CDeterministicMNStateDiff::Field_pqVotingKey
-             : CDeterministicMNStateDiff::Field_pqOwnerKey) << 1) - 1};
+             : CDeterministicMNStateDiff::Field_collateralOutpoint) << 1) - 1};
     for (const auto& [internal_id, state_diff] : inverse_diff.updatedMNs) {
         if (internal_id >= parent_total_registered_count ||
             state_diff.fields == 0 ||
             (state_diff.fields & ~inverse_state_diff_fields) != 0 ||
+            ((state_diff.fields & CDeterministicMNStateDiff::Field_collateralOutpoint) &&
+             state_diff.collateralOutpoint.IsNull()) ||
             !changed_ids.emplace(internal_id).second) {
             return false;
         }
@@ -2266,6 +2269,7 @@ void CDeterministicMNList::BuildDiff(const CDeterministicMNList& to, CDeterminis
         } else if (fromPtr != toPtr || fromPtr->pdmnState != toPtr->pdmnState) {
             // MN exists in both lists but has been updated.
             CDeterministicMNStateDiff stateDiff(*fromPtr->pdmnState, *toPtr->pdmnState);
+            stateDiff.SetCollateralChange(fromPtr->collateralOutpoint, toPtr->collateralOutpoint);
             if(stateDiff.fields) {
                 if (stateDiff.fields & CDeterministicMNStateDiff::Field_vchNEVMAddress) {
                     NEVMDiffEntry entry;
@@ -2368,13 +2372,13 @@ void CDeterministicMNList::BuildTrackedInverseDiff(
             continue;
         }
         if (child_dmn->GetInternalId() != parent_dmn->GetInternalId() ||
-            child_dmn->collateralOutpoint != parent_dmn->collateralOutpoint ||
             child_dmn->nOperatorReward != parent_dmn->nOperatorReward) {
             throw std::runtime_error(
                 "unsupported in-place deterministic masternode identity change");
         }
         CDeterministicMNStateDiff state_diff{
             *child_dmn->pdmnState, *parent_dmn->pdmnState};
+        state_diff.SetCollateralChange(child_dmn->collateralOutpoint, parent_dmn->collateralOutpoint);
         if (state_diff.fields != 0) {
             inverse.updatedMNs.emplace(child_dmn->GetInternalId(),
                                        std::move(state_diff));
@@ -2433,7 +2437,11 @@ CDeterministicMNList CDeterministicMNList::ApplyDiff(
         auto target{std::make_shared<CDeterministicMN>(*current)};
         auto target_state{
             std::make_shared<CDeterministicMNState>(*current->pdmnState)};
-        diff.updatedMNs.at(internal_id).ApplyToState(*target_state);
+        const auto& update = diff.updatedMNs.at(internal_id);
+        update.ApplyToState(*target_state);
+        if (update.fields & CDeterministicMNStateDiff::Field_collateralOutpoint) {
+            target->collateralOutpoint = update.collateralOutpoint;
+        }
         target->pdmnState = std::move(target_state);
         updated_mns.emplace_back(std::move(target));
     }
@@ -2557,7 +2565,8 @@ void CDeterministicMNList::UpdateMN(const CDeterministicMN& oldDmn, const std::s
     UpdateMN(proTxHash, pdmnState);
 }
 
-void CDeterministicMNList::UpdateMN(const uint256& proTxHash, const std::shared_ptr<const CDeterministicMNState>& pdmnState)
+void CDeterministicMNList::UpdateMN(const uint256& proTxHash, const std::shared_ptr<const CDeterministicMNState>& pdmnState,
+                                    std::optional<COutPoint> collateral)
 {
     const uint256 entryProTxHash{proTxHash};
     const auto oldDmn{GetMN(entryProTxHash)};
@@ -2568,9 +2577,11 @@ void CDeterministicMNList::UpdateMN(const uint256& proTxHash, const std::shared_
     auto dmn = std::make_shared<CDeterministicMN>(*oldDmn);
     auto oldState = dmn->pdmnState;
     dmn->pdmnState = pdmnState;
+    if (collateral) dmn->collateralOutpoint = *collateral;
     const DataStream old_content{SerializePQLegacyStateElement(*oldDmn)};
     const DataStream new_content{SerializePQLegacyStateElement(*dmn)};
     const bool governance_authority_changed{
+        oldDmn->collateralOutpoint != dmn->collateralOutpoint ||
         oldDmn->pdmnState->keyIDVoting != pdmnState->keyIDVoting ||
         oldDmn->pdmnState->pqVotingKey != pdmnState->pqVotingKey ||
         IsMNValid(*oldDmn) != IsMNValid(*dmn)};
@@ -2585,6 +2596,11 @@ void CDeterministicMNList::UpdateMN(const uint256& proTxHash, const std::shared_
     // Using this temporary map as a checkpoint to rollback to in case of any issues.
     decltype(mnUniquePropertyMap) mnUniquePropertyMapSaved = mnUniquePropertyMap;
 
+    if (collateral && (collateral->IsNull() ||
+        !UpdateUniqueProperty(*dmn, oldDmn->collateralOutpoint, *collateral))) {
+        mnUniquePropertyMap = mnUniquePropertyMapSaved;
+        throw std::runtime_error("invalid or duplicate replacement collateral");
+    }
     if (!UpdateUniqueProperty(*dmn, oldState->addr, pdmnState->addr)) {
         mnUniquePropertyMap = mnUniquePropertyMapSaved;
         throw(std::runtime_error(strprintf("%s: Can't update a masternode %s with a duplicate address=%s", __func__,
@@ -2645,7 +2661,9 @@ void CDeterministicMNList::UpdateMN(const CDeterministicMN& oldDmn, const CDeter
     }
     auto newState = std::make_shared<CDeterministicMNState>(*currentDmn->pdmnState);
     stateDiff.ApplyToState(*newState);
-    UpdateMN(currentDmn->proTxHash, newState);
+    UpdateMN(currentDmn->proTxHash, newState,
+        stateDiff.fields & CDeterministicMNStateDiff::Field_collateralOutpoint
+            ? std::optional{stateDiff.collateralOutpoint} : std::nullopt);
 }
 // SYSCOIN END: Current-entry-safe deterministic-state mutation and commitment.
 
@@ -3249,11 +3267,13 @@ bool CDeterministicMNManager::BuildNewListFromBlock(const CBlock& block, const C
     std::unordered_map<uint256, std::size_t, StaticSaltedHasher>
         provider_mutation_counts;
     std::unordered_set<uint256, StaticSaltedHasher> pq_revocations;
+    std::unordered_set<uint256, StaticSaltedHasher> collateral_rollovers;
     for (const auto& transaction : block.vtx) {
         if (!transaction) continue;
         const auto mutation = DecodeProviderMutationIdentity(*transaction);
         if (!mutation) continue;
         ++provider_mutation_counts[mutation->pro_tx_hash];
+        if (mutation->is_collateral_rollover) collateral_rollovers.emplace(mutation->pro_tx_hash);
         if (mutation->is_pq_revocation) {
             pq_revocations.emplace(mutation->pro_tx_hash);
         }
@@ -3263,6 +3283,14 @@ bool CDeterministicMNManager::BuildNewListFromBlock(const CBlock& block, const C
         if (count == provider_mutation_counts.end() || count->second != 1) {
             return _state.Invalid(BlockValidationResult::BLOCK_CONSENSUS,
                                   "bad-protx-pq-revoke-conflict");
+        }
+    }
+
+    // Parent-based service and registrar checks cannot see this block's new
+    // collateral policy. Recheck subsequent mutations against it next block.
+    for (const auto& pro_tx_hash : collateral_rollovers) {
+        if (provider_mutation_counts.at(pro_tx_hash) != 1) {
+            return _state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-protx-collateral-update-conflict");
         }
     }
 
@@ -3482,7 +3510,10 @@ bool CDeterministicMNManager::BuildNewListFromBlock(const CBlock& block, const C
 
                 newState->keyIDVoting = proTx.keyIDVoting;
                 newState->scriptPayout = proTx.scriptPayout;
-                newList.UpdateMN(proTx.proTxHash, newState);
+                // The ordinary spent-collateral pass now sees the replacement
+                // binding. Spending that output, even in this block, removes the MN.
+                newList.UpdateMN(proTx.proTxHash, newState, proTx.IsCollateralRollover()
+                    ? std::optional{COutPoint{tx.GetHash(), proTx.collateralOutputIndex}} : std::nullopt);
 
                 LogPrint(BCLog::MNLIST, "CDeterministicMNManager::%s -- MN %s updated at height %d: %s\n",
                          __func__, proTx.proTxHash.ToString(), nHeight, proTx.ToString());
@@ -4032,24 +4063,18 @@ bool CDeterministicMNManager::UpdatedBlockTipForStartup(
 
 bool CDeterministicMNManager::IsProTxWithCollateral(const CTransactionRef& tx, uint32_t n)
 {
-    if (tx->nVersion != SYSCOIN_TX_VERSION_MN_REGISTER) {
-        return false;
+    if (n >= tx->vout.size() || tx->vout[n].nValue != nMNCollateralRequired) return false;
+    if (tx->nVersion == SYSCOIN_TX_VERSION_MN_UPDATE_REGISTRAR) {
+        CProUpRegTx update;
+        return GetTxPayload(*tx, update) && update.IsCollateralRollover() &&
+               update.collateralOutputIndex == n && !update.collateralKeyCommitment.IsNull() &&
+               tx->vout[n].scriptPubKey == p2mr::CollateralScript(Params().GetConsensus().hashGenesisBlock,
+                                                                  update.collateralKeyCommitment);
     }
-    CProRegTx proTx;
-    if (!GetTxPayload(*tx, proTx)) {
-        return false;
-    }
-
-    if (!proTx.collateralOutpoint.hash.IsNull()) {
-        return false;
-    }
-    if (proTx.collateralOutpoint.n >= tx->vout.size() || proTx.collateralOutpoint.n != n) {
-        return false;
-    }
-    if (tx->vout[n].nValue != nMNCollateralRequired) {
-        return false;
-    }
-    return true;
+    if (tx->nVersion != SYSCOIN_TX_VERSION_MN_REGISTER) return false;
+    CProRegTx registration;
+    return GetTxPayload(*tx, registration) && registration.collateralOutpoint.hash.IsNull() &&
+           registration.collateralOutpoint.n == n;
 }
 
 bool CDeterministicMNManager::IsDIP3Enforced(int nHeight)

@@ -467,6 +467,25 @@ BOOST_FIXTURE_TEST_CASE(
         genesis, operator_key, authorization, GovernanceAuthPurpose::PROPOSAL_FUNDING_VOTE,
         vote.GetSignatureHash()));
 
+    // A retained provider and voting key can cast a fresh vote after a
+    // rollover. Their old outpoint and signature cannot occupy another slot.
+    const COutPoint replacement{uint256{97}, 1};
+    const auto rebound = CurrentMNList(branch.back(), pro_tx_hash, replacement, voting_key);
+    BOOST_CHECK(!verify(branch.back(), rebound, snapshot));
+    CGovernanceVote moved_vote{replacement, vote.GetParentHash(), VOTE_SIGNAL_FUNDING, VOTE_OUTCOME_YES};
+    moved_vote.SetTime(vote.GetTimestamp());
+    std::string error;
+    BOOST_CHECK(!VerifyGovernanceAuthorizationForBranch(branch.back(), rebound, snapshot, replacement,
+        GovernanceAuthPurpose::PROPOSAL_FUNDING_VOTE, moved_vote.GetSignatureHash(), encoded, error));
+    auto moved_auth = authorization;
+    const auto moved_digest = GetGovernanceFundingAuthorizationHash(genesis, voting_key, moved_auth, moved_vote.GetSignatureHash());
+    BOOST_REQUIRE(moved_digest);
+    moved_auth.signature = SignGovernance(voting_secret, GlobalAuthPurpose::GOVERNANCE_PROPOSAL_FUNDING_VOTE, *moved_digest);
+    std::vector<unsigned char> moved_encoding;
+    BOOST_REQUIRE(EncodeGovernanceAuthorization(moved_auth, moved_encoding));
+    BOOST_CHECK(VerifyGovernanceAuthorizationForBranch(branch.back(), rebound, snapshot, replacement,
+        GovernanceAuthPurpose::PROPOSAL_FUNDING_VOTE, moved_vote.GetSignatureHash(), moved_encoding, error));
+
     // A live funding delegation survives both operator rotation and revocation.
     auto rotated_operator_key{operator_key};
     ++rotated_operator_key.key_version;

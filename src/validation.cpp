@@ -47,6 +47,7 @@
 #include <primitives/transaction.h>
 #include <random.h>
 #include <reverse_iterator.h>
+#include <script/p2mr.h> // SYSCOIN
 #include <script/script.h>
 #include <script/sigcache.h>
 #include <signet.h>
@@ -471,6 +472,21 @@ void Chainstate::MaybeUpdateMempoolForReorg(
         AssertLockHeld(m_mempool->cs);
         AssertLockHeld(::cs_main);
         const CTransaction& tx = it->GetTx();
+
+        // SYSCOIN: A reorg below preparation must not leave a protected output
+        // queued for an earlier block where its locking rule is unenforced.
+        // Only entries admitted under the active rules need the prevout scan.
+        const int preparation{m_chainman.GetConsensus().nPQPreparationHeight};
+        if (!p2mr::IsActive(preparation, m_chain.Height() + 1) &&
+            p2mr::IsActive(preparation, static_cast<int>(it->GetHeight()) + 1)) {
+            if (m_mempool->m_require_standard && std::any_of(tx.vout.begin(), tx.vout.end(),
+                [](const CTxOut& out) { return p2mr::IsOutput(out.scriptPubKey); })) return true;
+            CCoinsViewMemPool inputs{&CoinsTip(), *m_mempool};
+            for (const CTxIn& input : tx.vin) {
+                Coin coin;
+                if (inputs.GetCoin(input.prevout, coin) && p2mr::IsOutput(coin.out.scriptPubKey)) return true;
+            }
+        }
 
         // The transaction must be final.
         if (!CheckFinalTxAtTip(*Assert(m_chain.Tip()), tx)) return true;
@@ -932,9 +948,12 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws, NEVMMintTxSet& mint
     }
     // SYSCOIN END: Public PQ activation provider-mempool gate.
 
+    // SYSCOIN: Check the spending rules for the block this transaction can enter.
+    const bool p2mr_active{p2mr::IsActive(m_active_chainstate.m_chainman.GetConsensus().nPQPreparationHeight,
+                                           m_active_chainstate.m_chain.Height() + 1)};
     // Rather not work on nonstandard transactions (unless -testnet/-regtest)
     std::string reason;
-    if (m_pool.m_require_standard && !IsStandardTx(tx, m_pool.m_max_datacarrier_bytes, m_pool.m_permit_bare_multisig, m_pool.m_dust_relay_feerate, reason)) {
+    if (m_pool.m_require_standard && !IsStandardTx(tx, m_pool.m_max_datacarrier_bytes, m_pool.m_permit_bare_multisig, m_pool.m_dust_relay_feerate, reason, p2mr_active)) {
         return state.Invalid(TxValidationResult::TX_NOT_STANDARD, reason);
     }
 
@@ -1090,7 +1109,7 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws, NEVMMintTxSet& mint
         }
     }
 
-    if (m_pool.m_require_standard && !AreInputsStandard(tx, m_view)) {
+    if (m_pool.m_require_standard && !AreInputsStandard(tx, m_view, p2mr_active)) {
         return state.Invalid(TxValidationResult::TX_INPUTS_NOT_STANDARD, "bad-txns-nonstandard-inputs");
     }
 
@@ -1332,7 +1351,12 @@ bool MemPoolAccept::PolicyScriptChecks(const ATMPArgs& args, Workspace& ws)
     const CTransaction& tx = *ws.m_ptx;
     TxValidationState& state = ws.m_state;
 
-    constexpr unsigned int scriptVerifyFlags = STANDARD_SCRIPT_VERIFY_FLAGS;
+    // SYSCOIN: Apply witness v2 semantics beginning with the preparation block.
+    unsigned int scriptVerifyFlags = STANDARD_SCRIPT_VERIFY_FLAGS;
+    if (!p2mr::IsActive(m_active_chainstate.m_chainman.GetConsensus().nPQPreparationHeight,
+                         m_active_chainstate.m_chain.Height() + 1)) {
+        scriptVerifyFlags &= ~SCRIPT_VERIFY_P2MR;
+    }
 
     // SYSCOIN: Screen input scripts before any expensive special-transaction
     // authorization to limit CPU exhaustion denial-of-service attacks.
@@ -1380,6 +1404,9 @@ bool MemPoolAccept::ConsensusScriptChecks(const ATMPArgs& args, Workspace& ws)
     // invalid blocks (using TestBlockValidity), however allowing such
     // transactions into the mempool can be exploited as a DoS attack.
     unsigned int currentBlockScriptVerifyFlags{GetBlockScriptFlags(*m_active_chainstate.m_chain.Tip(), m_active_chainstate.m_chainman)};
+    // SYSCOIN: Include the boundary at which the next block first enforces P2MR.
+    if (p2mr::IsActive(m_active_chainstate.m_chainman.GetConsensus().nPQPreparationHeight,
+                        m_active_chainstate.m_chain.Height() + 1)) currentBlockScriptVerifyFlags |= SCRIPT_VERIFY_P2MR;
     if (!CheckInputsFromMempoolAndCache(tx, state, m_view, m_pool, currentBlockScriptVerifyFlags,
                                         ws.m_precomputed_txdata, m_active_chainstate.CoinsTip())) {
         LogPrintf("BUG! PLEASE REPORT THIS! CheckInputScripts failed against latest-block but not STANDARD flags %s, %s\n", hash.ToString(), state.ToString());
@@ -6271,6 +6298,9 @@ static unsigned int GetBlockScriptFlags(const CBlockIndex& block_index, const Ch
     if (it != consensusparams.script_flag_exceptions.end()) {
         flags = it->second;
     }
+
+    // SYSCOIN: Native P2MR rules must protect every migrated collateral output from its first block.
+    if (p2mr::IsActive(consensusparams.nPQPreparationHeight, block_index.nHeight)) flags |= SCRIPT_VERIFY_P2MR;
 
     // Enforce the DERSIG (BIP66) rule
     if (DeploymentActiveAt(block_index, chainman, Consensus::DEPLOYMENT_DERSIG)) {

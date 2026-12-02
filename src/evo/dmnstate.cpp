@@ -84,6 +84,10 @@ UniValue CDeterministicMNStateDiff::ToJson() const
     if (fields & Field_nLastPaidHeight) {
         obj.pushKV("lastPaidHeight", state.nLastPaidHeight);
     }
+    if (fields & Field_collateralOutpoint) {
+        obj.pushKV("collateralHash", collateralOutpoint.hash.ToString());
+        obj.pushKV("collateralIndex", collateralOutpoint.n);
+    }
     if (fields & Field_nCollateralHeight) {
         obj.pushKV("collateralHight", state.nCollateralHeight);
     }

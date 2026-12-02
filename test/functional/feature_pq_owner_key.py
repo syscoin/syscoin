@@ -176,6 +176,7 @@ class PQOwnerKeyTest(PQOperatorLifecycleTest):
         return migration_block, new_owner
 
     def run_test(self):
+        self.extra_args.append("-blockfilterindex=1")
         node = self.nodes[0]
         node.createwallet(self.default_wallet_name, descriptors=True)
         while node.getbalance() < Decimal("210"):
@@ -269,6 +270,46 @@ class PQOwnerKeyTest(PQOperatorLifecycleTest):
         assert_equal(old_voting["roles"], ["voting"])
         assert_equal(old_voting["associations"], [])
 
+        self.log.info("Owner and collateral custodian roll the existing outpoint into a cold P2MR policy")
+        node.createwallet("cold_collateral", descriptors=True)
+        cold_wallet = node.get_wallet_rpc("cold_collateral")
+        cold = cold_wallet.protx_generate_collateral_key()
+        cold_record = cold_wallet.dumppqkey(cold["key_commitment"])
+        before = node.protx_info(pq_mn["protx_hash"])
+        old = pq_mn["collateral"]
+        principal = node.gettxout(old["txid"], old["vout"])["value"]
+        fee_address = self.fund_customer()
+        partial = self.customer.protx_update_owner(
+            pq_mn["protx_hash"], before["state"]["pqOwnerPublicKey"], fee_address,
+            "", cold["key_commitment"], False)
+        prepared = node.decoderawtransaction(partial)
+        assert_equal(prepared["vout"][0]["scriptPubKey"]["address"], cold["address"])
+        assert_equal(prepared["vout"][0]["value"], principal)
+        assert len(prepared["vin"]) >= 2
+        assert any((v["txid"], v["vout"]) == (old["txid"], old["vout"]) for v in prepared["vin"])
+        assert not node.testmempoolaccept([partial])[0]["allowed"]
+        signed = self.controller.signrawtransactionwithwallet(partial)
+        assert_equal(signed["complete"], True)
+        rollover = node.sendrawtransaction(signed["hex"])
+        self.generate(node, 1)
+        after = node.protx_info(pq_mn["protx_hash"])
+        assert_equal((after["collateralHash"], after["collateralIndex"]), (rollover, 0))
+        assert_equal(after["state"]["registeredHeight"], before["state"]["registeredHeight"])
+        assert_equal(after["state"]["collateralHeight"], before["state"]["collateralHeight"])
+        assert_equal(after["state"]["pqOwnerPublicKey"], before["state"]["pqOwnerPublicKey"])
+        assert_equal(node.gettxout(old["txid"], old["vout"]), None)
+        assert {"txid": rollover, "vout": 0} in cold_wallet.listlockunspent()
+        node.createwallet("restored_collateral", descriptors=True)
+        restored = node.get_wallet_rpc("restored_collateral")
+        restored.importpqkey(cold_record)
+        restored.rescanblockchain(after["state"]["registeredHeight"])
+        assert {"txid": rollover, "vout": 0} in restored.listlockunspent()
+        spend = node.createrawtransaction([{"txid": rollover, "vout": 0}],
+                                          {self.controller.getnewaddress(): principal - Decimal("0.0001")})
+        assert not self.customer.signrawtransactionwithwallet(spend)["complete"]
+        signed_spend = restored.signrawtransactionwithwallet(spend)
+        assert signed_spend["complete"]
+        assert node.testmempoolaccept([signed_spend["hex"]])[0]["allowed"]
         expected_operator = node.protx_operator_key_info(pq_mn["protx_hash"])
         self.check_restart_and_fresh_replay(
             pq_mn, self.consensus_protx_info(node.protx_info(pq_mn["protx_hash"])),

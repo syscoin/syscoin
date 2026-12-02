@@ -28,9 +28,10 @@ namespace {
 class CSignatureCache
 {
 private:
-     //! Entries are SHA256(nonce || 'E' or 'S' || 31 zero bytes || signature hash || public key || signature):
+    //! Entries bind the algorithm, digest, public key and full signature to the random cache nonce.
     CSHA256 m_salted_hasher_ecdsa;
     CSHA256 m_salted_hasher_schnorr;
+    CSHA256 m_salted_hasher_p2mr; // SYSCOIN
     typedef CuckooCache::cache<uint256, SignatureCacheHasher> map_type;
     map_type setValid;
     std::shared_mutex cs_sigcache;
@@ -49,6 +50,8 @@ public:
         m_salted_hasher_ecdsa.Write(PADDING_ECDSA, 32);
         m_salted_hasher_schnorr.Write(nonce.begin(), 32);
         m_salted_hasher_schnorr.Write(PADDING_SCHNORR, 32);
+        static constexpr unsigned char PADDING_P2MR[32] = {'P'};
+        m_salted_hasher_p2mr.Write(nonce.begin(), 32).Write(PADDING_P2MR, 32);
     }
 
     void
@@ -63,6 +66,15 @@ public:
     {
         CSHA256 hasher = m_salted_hasher_schnorr;
         hasher.Write(hash.begin(), 32).Write(pubkey.data(), pubkey.size()).Write(sig.data(), sig.size()).Finalize(entry.begin());
+    }
+
+    // SYSCOIN: Cache only a successful signature under the exact P2MR context.
+    uint256 P2MREntry(const uint256& digest, Span<const unsigned char> sig, Span<const unsigned char> pubkey) const
+    {
+        uint256 entry;
+        CSHA256{m_salted_hasher_p2mr}.Write(digest.begin(), digest.size()).Write(pubkey.data(), pubkey.size())
+            .Write(sig.data(), sig.size()).Finalize(entry.begin());
+        return entry;
     }
 
     bool
@@ -124,6 +136,18 @@ bool CachingTransactionSignatureChecker::VerifySchnorrSignature(Span<const unsig
     signatureCache.ComputeEntrySchnorr(entry, sighash, sig, pubkey);
     if (signatureCache.Get(entry, !store)) return true;
     if (!TransactionSignatureChecker::VerifySchnorrSignature(sig, pubkey, sighash)) return false;
+    if (store) signatureCache.Set(entry);
+    return true;
+}
+
+
+// SYSCOIN: Preserve the same cache lifecycle as ECDSA and Schnorr.
+bool CachingTransactionSignatureChecker::VerifyP2MRSignature(Span<const unsigned char> sig, Span<const unsigned char> pubkey,
+                                                             const uint256& digest) const
+{
+    const uint256 entry{signatureCache.P2MREntry(digest, sig, pubkey)};
+    if (signatureCache.Get(entry, !store)) return true;
+    if (!TransactionSignatureChecker::VerifyP2MRSignature(sig, pubkey, digest)) return false;
     if (store) signatureCache.Set(entry);
     return true;
 }

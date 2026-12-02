@@ -903,6 +903,8 @@ libsyscoin_consensus_a_SOURCES = \
   script/syscoinconsensus.cpp \
   script/interpreter.cpp \
   script/interpreter.h \
+  script/p2mr.cpp \
+  script/p2mr.h \
   script/script.cpp \
   script/script.h \
   script/script_error.cpp \
@@ -1159,9 +1161,8 @@ if BUILD_SYSCOIN_LIBS
 lib_LTLIBRARIES += $(LIBSYSCOINCONSENSUS)
 
 include_HEADERS = script/syscoinconsensus.h
-# SYSCOIN: The public script-verification library has no PQ API. Keep its
-# crypto closure explicit so node-only algorithms cannot become exported
-# dependencies merely by being added to libsyscoin_crypto_base.
+# SYSCOIN: Keep the public script-verification library crypto closure explicit.
+# Witness v2 requires the SLH verifier but no quorum or transport algorithms.
 libsyscoinconsensus_la_SOURCES = \
   support/cleanse.cpp \
   crypto/hmac_sha512.cpp \
@@ -1169,6 +1170,12 @@ libsyscoinconsensus_la_SOURCES = \
   crypto/sha1.cpp \
   crypto/sha256.cpp \
   crypto/sha512.cpp \
+  crypto/slhdsa/slhdsa.cpp \
+  crypto/slhdsa/secure.cpp \
+  crypto/slhdsa/vendor/slh_dsa.c \
+  crypto/slhdsa/vendor/slh_shake.c \
+  crypto/slhdsa/vendor/sha3_api.c \
+  crypto/slhdsa/vendor/sha3_f1600.c \
   $(libsyscoin_consensus_a_SOURCES)
 
 if USE_ASM
@@ -1176,7 +1183,7 @@ libsyscoinconsensus_la_SOURCES += crypto/sha256_sse4.cpp
 endif
 
 
-libsyscoinconsensus_la_LDFLAGS = $(AM_LDFLAGS) -no-undefined $(RELDFLAGS)
+libsyscoinconsensus_la_LDFLAGS = $(AM_LDFLAGS) -no-undefined -export-symbols-regex '^_?syscoinconsensus_' $(RELDFLAGS)
 libsyscoinconsensus_la_LIBADD = $(LIBSECP256K1)
 libsyscoinconsensus_la_CPPFLAGS = $(AM_CPPFLAGS) -I$(builddir)/obj -I$(srcdir)/secp256k1/include -DBUILD_SYSCOIN_INTERNAL
 libsyscoinconsensus_la_CPPFLAGS += -I$(srcdir)/immer

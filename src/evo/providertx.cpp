@@ -18,6 +18,7 @@
 #include <coins.h>
 #include <hash.h>
 #include <messagesigner.h>
+#include <script/p2mr.h>
 #include <script/script.h>
 #include <validation.h>
 #include <common/args.h>
@@ -211,7 +212,7 @@ DecodeProviderMutationIdentity(const CTransaction& tx) noexcept
                 payload.proTxHash.IsNull()) {
                 return std::nullopt;
             }
-            return ProviderMutationIdentity{payload.proTxHash, false};
+            return ProviderMutationIdentity{payload.proTxHash, false, payload.IsCollateralRollover()};
         }
         case SYSCOIN_TX_VERSION_MN_UPDATE_REVOKE: {
             CProUpRevTx payload;
@@ -458,7 +459,7 @@ bool CheckProRegTx(const CTransaction& tx, const CBlockIndex* pindexPrev, TxVali
     return true;
 }
 
-bool CheckProUpServTx(const CTransaction& tx, const CBlockIndex* pindexPrev, TxValidationState& state, bool fJustCheck, bool check_sigs, SpecialTxValidationContext validation_context)
+bool CheckProUpServTx(const CTransaction& tx, const CBlockIndex* pindexPrev, TxValidationState& state, const CCoinsViewCache& view, bool fJustCheck, bool check_sigs, SpecialTxValidationContext validation_context)
 {
     if (tx.nVersion != SYSCOIN_TX_VERSION_MN_UPDATE_SERVICE) {
         return FormatSyscoinErrorMessage(state, "bad-protx-type", fJustCheck);
@@ -517,6 +518,14 @@ bool CheckProUpServTx(const CTransaction& tx, const CBlockIndex* pindexPrev, TxV
         }
         
         if (ptx.scriptOperatorPayout != CScript()) {
+            if (p2mr::IsActive(Params().GetConsensus().nPQPreparationHeight, pindexPrev->nHeight + 1) &&
+                p2mr::IsOutput(ptx.scriptOperatorPayout)) {
+                Coin collateral;
+                if (!view.GetCoin(mn->collateralOutpoint, collateral) ||
+                    collateral.out.scriptPubKey == ptx.scriptOperatorPayout) {
+                    return FormatSyscoinErrorMessage(state, "bad-protx-collateral-reuse", fJustCheck);
+                }
+            }
             if (mn->nOperatorReward == 0) {
                 // don't allow to set operator reward payee in case no operatorReward was set
                 return FormatSyscoinErrorMessage(state, "bad-protx-operator-payee", fJustCheck);
@@ -637,8 +646,10 @@ bool CheckProUpRegTx(const CTransaction& tx, const CBlockIndex* pindexPrev, TxVa
             return FormatSyscoinErrorMessage(state, "bad-protx-hash", fJustCheck);
         }
 
+        const bool enrolls_owner = !llmq::pq::IsNullOwnerPublicKey(ptx.pqOwnerPublicKey);
+        const bool has_pq_owner = dmn->pdmnState->pqOwnerKey.HasActiveKey();
         if (owner_preparation_update &&
-            (llmq::pq::IsNullOwnerPublicKey(ptx.pqOwnerPublicKey) ||
+            ((!enrolls_owner && !(ptx.IsCollateralRollover() && has_pq_owner)) ||
              ptx.keyIDVoting != dmn->pdmnState->keyIDVoting ||
              (dmn->pdmnState->pqVotingKey.key_version != 0 &&
               ptx.pqVotingPublicKey != dmn->pdmnState->pqVotingKey.public_key) ||
@@ -665,6 +676,55 @@ bool CheckProUpRegTx(const CTransaction& tx, const CBlockIndex* pindexPrev, TxVa
         if (!view.GetCoin(dmn->collateralOutpoint, coin) || coin.IsSpent()) {
             // this should never happen (there would be no dmn otherwise)
             return FormatSyscoinErrorMessage(state, "bad-protx-collateral", fJustCheck);
+        }
+
+        // SYSCOIN: The collateral input is authenticated by ordinary script
+        // consensus. The registrar signature independently binds the complete
+        // input set, replacement key commitment and exact output index.
+        if (ptx.IsCollateralRollover()) {
+            const auto& consensus = Params().GetConsensus();
+            if (!p2mr::IsActive(consensus.nPQPreparationHeight, pindexPrev->nHeight + 1) ||
+                (!has_pq_owner && !enrolls_owner)) {
+                return FormatSyscoinErrorMessage(state, "bad-protx-collateral-upgrade", fJustCheck);
+            }
+            if (coin.out.nValue != nMNCollateralRequired ||
+                std::none_of(tx.vin.begin(), tx.vin.end(), [&](const CTxIn& in) {
+                    return in.prevout == dmn->collateralOutpoint;
+                })) {
+                return FormatSyscoinErrorMessage(state, "bad-protx-collateral-input", fJustCheck);
+            }
+            if (ptx.collateralOutputIndex >= tx.vout.size()) {
+                return FormatSyscoinErrorMessage(state, "bad-protx-collateral-index", fJustCheck);
+            }
+            const auto& replacement = tx.vout[ptx.collateralOutputIndex];
+            if (replacement.nValue != nMNCollateralRequired ||
+                replacement.scriptPubKey != p2mr::CollateralScript(consensus.hashGenesisBlock, ptx.collateralKeyCommitment)) {
+                return FormatSyscoinErrorMessage(state, "bad-protx-collateral-output", fJustCheck);
+            }
+            const auto reuses_key = [&](const llmq::pq::GlobalPublicKey& key) {
+                return !llmq::pq::IsNullOwnerPublicKey(key) &&
+                    p2mr::KeyCommitment(consensus.hashGenesisBlock, key) == ptx.collateralKeyCommitment;
+            };
+            if (replacement.scriptPubKey == coin.out.scriptPubKey ||
+                replacement.scriptPubKey == ptx.scriptPayout ||
+                replacement.scriptPubKey == dmn->pdmnState->scriptOperatorPayout ||
+                reuses_key(dmn->pdmnState->pqOwnerKey.public_key) || reuses_key(ptx.pqOwnerPublicKey) ||
+                reuses_key(dmn->pdmnState->pqVotingKey.public_key) || reuses_key(ptx.pqVotingPublicKey)) {
+                return FormatSyscoinErrorMessage(state, "bad-protx-collateral-reuse", fJustCheck);
+            }
+        }
+
+        if (p2mr::IsActive(Params().GetConsensus().nPQPreparationHeight, pindexPrev->nHeight + 1) &&
+            p2mr::IsOutput(coin.out.scriptPubKey)) {
+            const auto& genesis = Params().GetConsensus().hashGenesisBlock;
+            const auto names_cold_key = [&](const llmq::pq::GlobalPublicKey& key) {
+                return !llmq::pq::IsNullOwnerPublicKey(key) &&
+                    coin.out.scriptPubKey == p2mr::CollateralScript(genesis, p2mr::KeyCommitment(genesis, key));
+            };
+            if (ptx.scriptPayout == coin.out.scriptPubKey || names_cold_key(ptx.pqOwnerPublicKey) ||
+                names_cold_key(ptx.pqVotingPublicKey)) {
+                return FormatSyscoinErrorMessage(state, "bad-protx-collateral-reuse", fJustCheck);
+            }
         }
 
         // don't allow reuse of collateral key for other keys (don't allow people to put the collateral key onto an online server)
@@ -870,7 +930,8 @@ bool CProUpRegTx::IsTriviallyValid(TxValidationState& state, bool) const
     if (nVersion == 0 || nVersion > PQ_VERSION) {
         return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-version");
     }
-    if (nMode != 0) {
+    if ((nMode != 0 && !IsCollateralRollover()) ||
+        (IsCollateralRollover() && collateralKeyCommitment.IsNull())) {
         return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-mode");
     }
 

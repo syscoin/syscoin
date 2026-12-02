@@ -234,6 +234,19 @@ require the active SLH owner key and version. A wallet holding only a separate
 voting key cannot exercise these permissions. Collateral spending and re-registration remain
 outside this owner-key protection until collateral itself is migrated.
 
+From preparation onward the PQ registrar can also spend the existing collateral
+and create its full replacement in the same transaction. The current owner
+authorizes the input set, output index and network-specific cold key commitment.
+The previous collateral spending policy independently authorizes the input.
+The replacement uses a dedicated P2MR key. Consensus preserves the proTxHash,
+internal ID, registration and collateral ages, and PoSe state. A spend of the
+replacement output removes the sentry, including a spend later in the same block.
+
+A rollover is the sole service, registrar or revocation update for its sentry
+in that block. Later provider updates use the new binding. Governance votes
+bind the collateral outpoint. After rollover, recast outstanding votes with
+the replacement outpoint. A rollback restores the previous binding.
+
 The wallet encrypts owner secrets with its other private material and preserves
 them in `backupwallet`/`restorewallet`. Legacy `dumpwallet`/`importwallet` use a
 separate `pqownerkey=` record, so importing a voting key does not add a local

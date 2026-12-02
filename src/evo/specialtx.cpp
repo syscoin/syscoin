@@ -28,7 +28,7 @@ bool CheckSpecialTx(node::BlockManager &blockman, const CTransaction& tx, const 
         case SYSCOIN_TX_VERSION_MN_REGISTER:
             return CheckProRegTx(tx, pindexPrev, state, view, fJustCheck, check_sigs, validation_context);
         case SYSCOIN_TX_VERSION_MN_UPDATE_SERVICE:
-            return CheckProUpServTx(tx, pindexPrev, state, fJustCheck,
+            return CheckProUpServTx(tx, pindexPrev, state, view, fJustCheck,
                                     check_sigs, validation_context);
         case SYSCOIN_TX_VERSION_MN_UPDATE_REGISTRAR:
             return CheckProUpRegTx(tx, pindexPrev, state, view, fJustCheck, check_sigs, validation_context);

@@ -192,6 +192,8 @@ static std::vector<RPCResult> DecodeTxDoc(const std::string& txid_field_doc)
             {RPCResult::Type::STR_HEX, "pqOwnerPublicKey", /*optional=*/true, "Replacement PQ owner public key, or zero to preserve ownership"},
             {RPCResult::Type::NUM, "ownerKeyVersion", /*optional=*/true, "Authorizing PQ owner key version, or zero for the legacy owner"},
             // SYSCOIN END: Registrar JSON has voting keys, not an NEVM address.
+            {RPCResult::Type::NUM, "collateralOutputIndex", /*optional=*/true, "SYSCOIN replacement collateral output index"},
+            {RPCResult::Type::STR_HEX, "collateralKeyCommitment", /*optional=*/true, "Dedicated cold collateral SLH key commitment"},
             {RPCResult::Type::STR_HEX, "inputsHash", "Inputs Hash"}
         }},
         {RPCResult::Type::OBJ, "proUpRevTx", /*optional=*/true, "",

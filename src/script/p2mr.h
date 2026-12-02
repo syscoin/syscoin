@@ -1,0 +1,49 @@
+// Copyright (c) 2026 The Syscoin developers
+// Distributed under the MIT software license, see the accompanying
+// file COPYING or http://www.opensource.org/licenses/mit-license.php.
+
+#ifndef SYSCOIN_SCRIPT_P2MR_H
+#define SYSCOIN_SCRIPT_P2MR_H
+
+#include <crypto/slhdsa/slhdsa.h>
+#include <script/script.h>
+#include <uint256.h>
+
+#include <limits>
+
+struct CMutableTransaction;
+struct PrecomputedTransactionData;
+
+namespace p2mr {
+
+// BIP 360 native witness v2, with a Syscoin-specific SLH-DSA leaf version.
+inline constexpr uint8_t SLH_LEAF_VERSION{0xc2};
+inline constexpr size_t CONTROL_BASE_SIZE{1};
+// 41 non-witness bytes plus count, CompactSizes and the four witness items.
+inline constexpr int64_t COLLATERAL_INPUT_WEIGHT{41 * 4 + 1 + 3 + slhdsa::SIGNATURE_SIZE +
+                                                  1 + slhdsa::PUBLIC_KEY_SIZE + 1 + 67 + 1 + 33};
+inline constexpr unsigned char SPEND_CONTEXT[]{"SYS_P2MR_SLH128S_SPEND_V1"};
+
+inline bool IsActive(int preparation_height, int height)
+{
+    return preparation_height != std::numeric_limits<int>::max() && height >= preparation_height;
+}
+
+bool IsOutput(const CScript& script);
+uint256 KeyCommitment(const uint256& genesis, const slhdsa::PublicKey& key);
+uint256 CollateralRoot(const uint256& genesis, const uint256& key_commitment);
+CScript CollateralScript(const uint256& genesis, const uint256& key_commitment);
+
+/** Check the unique depth-one SLH policy opening. The interpreter separately
+ *  verifies that the Merkle root matches the prevout and checks the signature. */
+bool CheckSpendLeaf(Span<const unsigned char> script, Span<const unsigned char> control,
+                    Span<const unsigned char> public_key);
+
+/** Sign SIGHASH_DEFAULT using all input prevouts in txdata.Init(..., true). */
+bool SignSpend(const uint256& genesis, const slhdsa::SecretKey& secret,
+               const CMutableTransaction& tx, uint32_t input_index,
+               const PrecomputedTransactionData& txdata, CScriptWitness& witness);
+
+} // namespace p2mr
+
+#endif // SYSCOIN_SCRIPT_P2MR_H

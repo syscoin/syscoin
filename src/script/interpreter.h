@@ -141,6 +141,9 @@ enum : uint32_t {
     // Making unknown public key versions (in BIP 342 scripts) non-standard
     SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_PUBKEYTYPE = (1U << 20),
 
+    // SYSCOIN: Native witness v2 P2MR activates at PQ preparation.
+    SCRIPT_VERIFY_P2MR = (1U << 21),
+
     // Constants to point to the highest flag in use. Add new flags above this line.
     //
     SCRIPT_VERIFY_END_MARKER
@@ -271,6 +274,10 @@ public:
         return false;
     }
 
+    // SYSCOIN: A transaction context is required for an SLH collateral spend.
+    virtual bool CheckP2MRSignature(Span<const unsigned char> sig, Span<const unsigned char> pubkey,
+                                    ScriptExecutionData& execdata) const { return false; }
+
     virtual bool CheckLockTime(const CScriptNum& nLockTime) const
     {
          return false;
@@ -310,12 +317,16 @@ private:
 protected:
     virtual bool VerifyECDSASignature(const std::vector<unsigned char>& vchSig, const CPubKey& vchPubKey, const uint256& sighash) const;
     virtual bool VerifySchnorrSignature(Span<const unsigned char> sig, const XOnlyPubKey& pubkey, const uint256& sighash) const;
+    // SYSCOIN: Allow the node's signature cache to reuse this expensive SLH check.
+    virtual bool VerifyP2MRSignature(Span<const unsigned char> sig, Span<const unsigned char> pubkey, const uint256& digest) const;
 
 public:
     GenericTransactionSignatureChecker(const T* txToIn, unsigned int nInIn, const CAmount& amountIn, MissingDataBehavior mdb) : txTo(txToIn), m_mdb(mdb), nIn(nInIn), amount(amountIn), txdata(nullptr) {}
     GenericTransactionSignatureChecker(const T* txToIn, unsigned int nInIn, const CAmount& amountIn, const PrecomputedTransactionData& txdataIn, MissingDataBehavior mdb) : txTo(txToIn), m_mdb(mdb), nIn(nInIn), amount(amountIn), txdata(&txdataIn) {}
     bool CheckECDSASignature(const std::vector<unsigned char>& scriptSig, const std::vector<unsigned char>& vchPubKey, const CScript& scriptCode, SigVersion sigversion) const override;
     bool CheckSchnorrSignature(Span<const unsigned char> sig, Span<const unsigned char> pubkey, SigVersion sigversion, ScriptExecutionData& execdata, ScriptError* serror = nullptr) const override;
+    bool CheckP2MRSignature(Span<const unsigned char> sig, Span<const unsigned char> pubkey,
+                            ScriptExecutionData& execdata) const override;
     bool CheckLockTime(const CScriptNum& nLockTime) const override;
     bool CheckSequence(const CScriptNum& nSequence) const override;
 };
@@ -339,6 +350,12 @@ public:
     bool CheckSchnorrSignature(Span<const unsigned char> sig, Span<const unsigned char> pubkey, SigVersion sigversion, ScriptExecutionData& execdata, ScriptError* serror = nullptr) const override
     {
         return m_checker.CheckSchnorrSignature(sig, pubkey, sigversion, execdata, serror);
+    }
+
+    bool CheckP2MRSignature(Span<const unsigned char> sig, Span<const unsigned char> pubkey,
+                            ScriptExecutionData& execdata) const override
+    {
+        return m_checker.CheckP2MRSignature(sig, pubkey, execdata);
     }
 
     bool CheckLockTime(const CScriptNum& nLockTime) const override

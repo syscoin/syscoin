@@ -1105,6 +1105,38 @@ BOOST_AUTO_TEST_CASE(PQOwnerConfirmationEvictsOnlyStaleOwnerAuthority)
     BOOST_CHECK_EQUAL(pool.size(), 3U);
 }
 
+BOOST_AUTO_TEST_CASE(PQCollateralRolloverReservesProviderAcrossPackageAndMempool)
+{
+    CTxMemPool& pool{*Assert(m_node.mempool)};
+    LOCK2(cs_main, pool.cs);
+    const auto* tip = m_node.chainman->ActiveTip();
+    const auto provider = PQMempoolHash(818);
+    const COutPoint collateral{PQMempoolHash(819), 0};
+    auto rollover = PQRegistrarTransaction(provider);
+    CProUpRegTx payload;
+    BOOST_REQUIRE(GetTxPayload(CTransaction{rollover}, payload));
+    payload.nVersion = CProUpRegTx::PQ_VERSION;
+    payload.nMode = CProUpRegTx::COLLATERAL_ROLLOVER;
+    payload.collateralKeyCommitment = PQMempoolHash(820);
+    rollover.vin[0].prevout = collateral;
+    SetTxPayload(rollover, payload);
+    const auto service = PQServiceTransaction(provider);
+    const auto mn_list = PQMempoolMNList(provider, collateral);
+    for (bool rollover_first : {false, true}) {
+        const auto& first = rollover_first ? rollover : service;
+        const auto& second = rollover_first ? service : rollover;
+        const auto conflict = PQMempoolTestAccess::FindPackageProviderTxConflict(pool,
+            {MakeTransactionRef(first), MakeTransactionRef(second)}, mn_list, {});
+        BOOST_REQUIRE(conflict);
+        BOOST_CHECK_EQUAL(*conflict, 1U);
+        TestMemPoolEntryHelper entry;
+        BOOST_REQUIRE(pool.addUnchecked(entry.FromTx(first)));
+        BOOST_CHECK(pool.existsProviderTxConflict(CTransaction{second}, tip));
+        pool.removeRecursive(CTransaction{first}, REMOVAL_REASON_DUMMY);
+        BOOST_CHECK(!pool.existsProviderTxConflict(CTransaction{second}, tip));
+    }
+}
+
 BOOST_AUTO_TEST_CASE(PQReadinessConflictsAreIndexedWithoutNewKeyReservations)
 {
     CTxMemPool& pool{*Assert(m_node.mempool)};

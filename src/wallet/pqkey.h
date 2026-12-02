@@ -18,6 +18,7 @@ namespace wallet {
 enum class PQKeyRole : uint8_t {
     VOTING = 1,
     OWNER = 2,
+    COLLATERAL = 4,
 };
 
 struct PQKeyInfo {

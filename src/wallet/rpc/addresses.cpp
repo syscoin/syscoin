@@ -6,6 +6,7 @@
 #include <key_io.h>
 #include <rpc/util.h>
 #include <script/script.h>
+#include <script/p2mr.h> // SYSCOIN: dedicated collateral key store
 #include <script/solver.h>
 #include <util/bip32.h>
 #include <util/translation.h>
@@ -575,7 +576,9 @@ RPCHelpMan getaddressinfo()
     isminetype mine = pwallet->IsMine(dest);
     ret.pushKV("ismine", bool(mine & ISMINE_SPENDABLE));
 
-    if (provider) {
+    if (p2mr::IsOutput(scriptPubKey) && (mine & ISMINE_SPENDABLE)) {
+        ret.pushKV("solvable", true);
+    } else if (provider) {
         auto inferred = InferDescriptor(scriptPubKey, *provider);
         bool solvable = inferred->IsSolvable();
         ret.pushKV("solvable", solvable);

@@ -82,6 +82,8 @@ enum WalletFlags : uint64_t {
     // SYSCOIN END: Require compatibility with independent PQ voting secrets.
     //! SYSCOIN: Older PQ wallets must not ignore independent owner secrets.
     WALLET_FLAG_PQ_OWNER_KEYS = (1ULL << 37),
+    //! SYSCOIN: Dedicated cold collateral secrets must survive encryption and backup.
+    WALLET_FLAG_PQ_COLLATERAL_KEYS = (1ULL << 38),
 };
 
 //! Get the path of the wallet directory.

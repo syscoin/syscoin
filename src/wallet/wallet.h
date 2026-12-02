@@ -163,7 +163,8 @@ static constexpr uint64_t KNOWN_WALLET_FLAGS =
     |   WALLET_FLAG_DESCRIPTORS
     |   WALLET_FLAG_EXTERNAL_SIGNER
     |   WALLET_FLAG_PQ_VOTING_KEYS
-    |   WALLET_FLAG_PQ_OWNER_KEYS;
+    |   WALLET_FLAG_PQ_OWNER_KEYS
+    |   WALLET_FLAG_PQ_COLLATERAL_KEYS;
 
 static constexpr uint64_t MUTABLE_WALLET_FLAGS =
         WALLET_FLAG_AVOID_REUSE;
@@ -177,7 +178,8 @@ static const std::map<std::string,WalletFlags> WALLET_FLAG_MAP{
     {"descriptor_wallet", WALLET_FLAG_DESCRIPTORS},
     {"external_signer", WALLET_FLAG_EXTERNAL_SIGNER},
     {"pq_voting_keys", WALLET_FLAG_PQ_VOTING_KEYS},
-    {"pq_owner_keys", WALLET_FLAG_PQ_OWNER_KEYS}
+    {"pq_owner_keys", WALLET_FLAG_PQ_OWNER_KEYS},
+    {"pq_collateral_keys", WALLET_FLAG_PQ_COLLATERAL_KEYS}
 };
 
 /** A wrapper to reserve an address from a wallet
@@ -321,6 +323,10 @@ private:
     std::map<slhdsa::PublicKey, std::vector<unsigned char>> m_crypted_owner_keys GUARDED_BY(cs_wallet);
     using PQPlainKeyMap = std::map<slhdsa::PublicKey, CKeyingMaterial>;
     using PQCryptedKeyMap = std::map<slhdsa::PublicKey, std::vector<unsigned char>>;
+    PQPlainKeyMap m_collateral_keys GUARDED_BY(cs_wallet);
+    PQCryptedKeyMap m_crypted_collateral_keys GUARDED_BY(cs_wallet);
+    friend class FastWalletRescanFilter; // SYSCOIN: include cold collateral scripts.
+    std::map<CScript, slhdsa::PublicKey> m_collateral_scripts GUARDED_BY(cs_wallet);
     PQPlainKeyMap& PQPlainKeys(PQKeyRole role) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     const PQPlainKeyMap& PQPlainKeys(PQKeyRole role) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     PQCryptedKeyMap& PQCryptedKeys(PQKeyRole role) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
@@ -328,10 +334,6 @@ private:
     bool HasPQKey(PQKeyRole role, const slhdsa::PublicKey& public_key) const;
     bool ReadPQKey(PQKeyRole role, const slhdsa::PublicKey& public_key, CKeyingMaterial& secret,
                    std::string& error) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
-    bool LoadPQKey(PQKeyRole role, const slhdsa::PublicKey& public_key,
-                   const CKeyingMaterial& secret) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
-    bool LoadCryptedPQKey(PQKeyRole role, const slhdsa::PublicKey& public_key,
-                          const std::vector<unsigned char>& secret) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     bool CheckPQDecryptionKey(const CKeyingMaterial& master_key) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     bool GeneratePQKey(PQKeyRole role, slhdsa::PublicKey& public_key, std::string& error);
     bool SignPQAuthorization(PQKeyRole role, const slhdsa::PublicKey& public_key,
@@ -925,6 +927,10 @@ public:
     /** Returns a vector containing pointers to the governance objects in m_gobjects */
     std::vector<const Governance::Object*> GetGovernanceObjects() EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     /** Independent of spending/operator keys; back up the full wallet after generation. */
+    bool LoadPQKey(PQKeyRole role, const slhdsa::PublicKey& public_key,
+                   const CKeyingMaterial& secret) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    bool LoadCryptedPQKey(PQKeyRole role, const slhdsa::PublicKey& public_key,
+                          const std::vector<unsigned char>& secret) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     bool GenerateVotingKey(slhdsa::PublicKey& public_key, std::string& error);
     bool HasVotingKey(const slhdsa::PublicKey& public_key) const;
     // SYSCOIN BEGIN: Preserve independent PQ keys in legacy wallet dumps.
@@ -935,16 +941,16 @@ public:
     /** The only signing domain exposed for these reusable keys is proposal funding. */
     bool SignVotingAuthorization(const slhdsa::PublicKey& public_key, const uint256& authorization_hash,
                                  slhdsa::Signature& signature, std::string& error) const;
-    bool LoadVotingKey(const slhdsa::PublicKey& public_key, const CKeyingMaterial& secret) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
-    bool LoadCryptedVotingKey(const slhdsa::PublicKey& public_key, const std::vector<unsigned char>& secret) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     /** Independent owner authority; never derived from a voting or spending key. */
+    bool GenerateCollateralKey(slhdsa::PublicKey& public_key, std::string& error);
     bool GenerateOwnerKey(slhdsa::PublicKey& public_key, std::string& error);
     bool HasOwnerKey(const slhdsa::PublicKey& public_key) const;
     bool ExportOwnerKeys(std::map<slhdsa::PublicKey, CKeyingMaterial>& keys, std::string& error) const;
     bool ImportOwnerKeys(const std::map<slhdsa::PublicKey, CKeyingMaterial>& keys, std::string& error);
     /** Import both roles atomically after validating the entire PQ dump. */
     bool ImportPQKeys(const std::map<slhdsa::PublicKey, CKeyingMaterial>& voting_keys,
-                      const std::map<slhdsa::PublicKey, CKeyingMaterial>& owner_keys, std::string& error);
+                      const std::map<slhdsa::PublicKey, CKeyingMaterial>& owner_keys, std::string& error,
+                      const std::map<slhdsa::PublicKey, CKeyingMaterial>& collateral_keys = {});
     /** All locally stored public keys, including unregistered keys; safe while locked. */
     std::vector<PQKeyInfo> ListPQKeys() const;
     /** Export one key and its roles, or clear the output on failure. Requires unlock. */
@@ -953,12 +959,11 @@ public:
     bool ImportPQKey(const PQKeyExport& key, std::string& error);
     /** Export both role maps from one wallet snapshot, publishing neither on failure. */
     bool ExportPQKeys(std::map<slhdsa::PublicKey, CKeyingMaterial>& voting_keys,
-                      std::map<slhdsa::PublicKey, CKeyingMaterial>& owner_keys, std::string& error) const;
+                      std::map<slhdsa::PublicKey, CKeyingMaterial>& owner_keys, std::string& error,
+                      std::map<slhdsa::PublicKey, CKeyingMaterial>* collateral_keys = nullptr) const;
     /** Only the three consensus owner-signing contexts are accepted. */
     bool SignOwnerAuthorization(const slhdsa::PublicKey& public_key, const uint256& authorization_hash,
                                 std::string_view context, slhdsa::Signature& signature, std::string& error) const;
-    bool LoadOwnerKey(const slhdsa::PublicKey& public_key, const CKeyingMaterial& secret) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
-    bool LoadCryptedOwnerKey(const slhdsa::PublicKey& public_key, const std::vector<unsigned char>& secret) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     /**
      * Blocks until the wallet state is up-to-date to /at least/ the current
      * chain at the time this function is entered

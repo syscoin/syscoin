@@ -6,6 +6,7 @@
 // NOTE: This file is intended to be customised by the end user, and includes only local node policy logic
 
 #include <policy/policy.h>
+#include <script/p2mr.h> // SYSCOIN
 
 #include <coins.h>
 #include <consensus/amount.h>
@@ -117,7 +118,7 @@ static bool IsPQOwnerDataOutput(const CTransaction& tx, const CTxOut& output)
     return canonical == output.scriptPubKey;
 }
 
-bool IsStandardTx(const CTransaction& tx, const std::optional<unsigned>& max_datacarrier_bytes, bool permit_bare_multisig, const CFeeRate& dust_relay_fee, std::string& reason)
+bool IsStandardTx(const CTransaction& tx, const std::optional<unsigned>& max_datacarrier_bytes, bool permit_bare_multisig, const CFeeRate& dust_relay_fee, std::string& reason, bool p2mr_active)
 {
     // SYSCOIN
     const bool isSysTx = tx.HasAssets();
@@ -168,6 +169,11 @@ bool IsStandardTx(const CTransaction& tx, const std::optional<unsigned>& max_dat
     TxoutType whichType;
     for (const CTxOut& txout : tx.vout) {
         // SYSCOIN
+        // Do not relay funding to a v2 root before its spending rules apply.
+        if (!p2mr_active && p2mr::IsOutput(txout.scriptPubKey)) {
+            reason = "premature-p2mr";
+            return false;
+        }
         // Original Syscoin call: IsStandard(txout.scriptPubKey,
         //     max_datacarrier_bytes, whichType, isSysTx || IsMnTx).
         const bool pq_owner_data{max_datacarrier_bytes && IsPQOwnerDataOutput(tx, txout)};
@@ -218,7 +224,7 @@ bool IsStandardTx(const CTransaction& tx, const std::optional<unsigned>& max_dat
  *
  * Note that only the non-witness portion of the transaction is checked here.
  */
-bool AreInputsStandard(const CTransaction& tx, const CCoinsViewCache& mapInputs)
+bool AreInputsStandard(const CTransaction& tx, const CCoinsViewCache& mapInputs, bool p2mr_active)
 {
     if (tx.IsCoinBase()) {
         return true; // Coinbases don't use vin normally
@@ -229,7 +235,8 @@ bool AreInputsStandard(const CTransaction& tx, const CCoinsViewCache& mapInputs)
 
         std::vector<std::vector<unsigned char> > vSolutions;
         TxoutType whichType = Solver(prev.scriptPubKey, vSolutions);
-        if (whichType == TxoutType::NONSTANDARD || whichType == TxoutType::WITNESS_UNKNOWN) {
+        if (whichType == TxoutType::NONSTANDARD || (whichType == TxoutType::WITNESS_UNKNOWN &&
+            !(p2mr_active && p2mr::IsOutput(prev.scriptPubKey)))) { // SYSCOIN
             // WITNESS_UNKNOWN failures are typically also caught with a policy
             // flag in the script interpreter, but it can be helpful to catch
             // this type of NONSTANDARD transaction earlier in transaction
@@ -305,7 +312,8 @@ bool IsWitnessStandard(const CTransaction& tx, const CCoinsViewCache& mapInputs)
         // Check policy limits for Taproot spends:
         // - MAX_STANDARD_TAPSCRIPT_STACK_ITEM_SIZE limit for stack item size
         // - No annexes
-        if (witnessversion == 1 && witnessprogram.size() == WITNESS_V1_TAPROOT_SIZE && !p2sh) {
+        if ((witnessversion == 1 || witnessversion == 2) && witnessprogram.size() == WITNESS_V1_TAPROOT_SIZE && !p2sh) {
+            // SYSCOIN: BIP360 tapscript leaves have the same relay limits.
             // Taproot spend (non-P2SH-wrapped, version 1, witness program size 32; see BIP 341)
             Span stack{tx.vin[i].scriptWitness.stack};
             if (stack.size() >= 2 && !stack.back().empty() && stack.back()[0] == ANNEX_TAG) {

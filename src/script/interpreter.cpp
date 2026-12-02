@@ -10,6 +10,7 @@
 #include <crypto/sha256.h>
 #include <pubkey.h>
 #include <script/script.h>
+#include <script/p2mr.h> // SYSCOIN
 #include <uint256.h>
 
 
@@ -1409,7 +1410,8 @@ void PrecomputedTransactionData::Init(const T& txTo, std::vector<CTxOut>&& spent
     for (size_t inpos = 0; inpos < txTo.vin.size() && !(uses_bip143_segwit && uses_bip341_taproot); ++inpos) {
         if (!txTo.vin[inpos].scriptWitness.IsNull()) {
             if (m_spent_outputs_ready && m_spent_outputs[inpos].scriptPubKey.size() == 2 + WITNESS_V1_TAPROOT_SIZE &&
-                m_spent_outputs[inpos].scriptPubKey[0] == OP_1) {
+                (m_spent_outputs[inpos].scriptPubKey[0] == OP_1 || p2mr::IsOutput(m_spent_outputs[inpos].scriptPubKey))) {
+                // SYSCOIN: P2MR uses the same BIP341 transaction midstates.
                 // Treat every witness-bearing spend with 34-byte scriptPubKey that starts with OP_1 as a Taproot
                 // spend. This only works if spent_outputs was provided as well, but if it wasn't, actual validation
                 // will fail anyway. Note that this branch may trigger for scriptPubKeys that aren't actually segwit
@@ -1710,6 +1712,27 @@ bool GenericTransactionSignatureChecker<T>::CheckSchnorrSignature(Span<const uns
     return true;
 }
 
+// SYSCOIN: The typed SLH leaf fixes SIGHASH_ALL, without ANYONECANPAY or a
+// caller-selected hash type. The leaf commits to its network and key role.
+template <class T>
+bool GenericTransactionSignatureChecker<T>::CheckP2MRSignature(Span<const unsigned char> sig,
+                                                             Span<const unsigned char> pubkey,
+                                                             ScriptExecutionData& execdata) const
+{
+    uint256 digest;
+    if (!txdata || !SignatureHashSchnorr(digest, execdata, *txTo, nIn, SIGHASH_DEFAULT, SigVersion::TAPSCRIPT,
+                                         *txdata, m_mdb)) return false;
+    return VerifyP2MRSignature(sig, pubkey, digest);
+}
+
+template <class T>
+bool GenericTransactionSignatureChecker<T>::VerifyP2MRSignature(Span<const unsigned char> sig,
+                                                               Span<const unsigned char> pubkey, const uint256& digest) const
+{
+    return slhdsa::Verify({pubkey.data(), pubkey.size()}, {digest.begin(), digest.size()},
+                          {p2mr::SPEND_CONTEXT, sizeof(p2mr::SPEND_CONTEXT) - 1}, {sig.data(), sig.size()});
+}
+
 template <class T>
 bool GenericTransactionSignatureChecker<T>::CheckLockTime(const CScriptNum& nLockTime) const
 {
@@ -1889,6 +1912,8 @@ static bool VerifyWitnessProgram(const CScriptWitness& witness, int witversion, 
     Span stack{witness.stack};
     ScriptExecutionData execdata;
 
+    // SYSCOIN: Only native 32-byte v2 programs receive BIP360 semantics.
+    const bool is_p2mr{witversion == 2 && program.size() == uint256::size() && !is_p2sh && (flags & SCRIPT_VERIFY_P2MR)};
     if (witversion == 0) {
         if (program.size() == WITNESS_V0_SCRIPTHASH_SIZE) {
             // BIP141 P2WSH: 32-byte witness v0 program (which encodes SHA256(script))
@@ -1913,9 +1938,9 @@ static bool VerifyWitnessProgram(const CScriptWitness& witness, int witversion, 
         } else {
             return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_WRONG_LENGTH);
         }
-    } else if (witversion == 1 && program.size() == WITNESS_V1_TAPROOT_SIZE && !is_p2sh) {
+    } else if ((witversion == 1 && program.size() == WITNESS_V1_TAPROOT_SIZE && !is_p2sh) || is_p2mr) {
         // BIP341 Taproot: 32-byte non-P2SH witness v1 program (which encodes a P2C-tweaked pubkey)
-        if (!(flags & SCRIPT_VERIFY_TAPROOT)) return set_success(serror);
+        if (!is_p2mr && !(flags & SCRIPT_VERIFY_TAPROOT)) return set_success(serror);
         if (stack.size() == 0) return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_WITNESS_EMPTY);
         if (stack.size() >= 2 && !stack.back().empty() && stack.back()[0] == ANNEX_TAG) {
             // Drop annex (this is non-standard; see IsWitnessStandard)
@@ -1926,6 +1951,7 @@ static bool VerifyWitnessProgram(const CScriptWitness& witness, int witversion, 
             execdata.m_annex_present = false;
         }
         execdata.m_annex_init = true;
+        if (is_p2mr && stack.size() < 2) return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
         if (stack.size() == 1) {
             // Key path spending (stack size is 1 after removing optional annex)
             if (!checker.CheckSchnorrSignature(stack.front(), program, SigVersion::TAPROOT, execdata, serror)) {
@@ -1936,14 +1962,39 @@ static bool VerifyWitnessProgram(const CScriptWitness& witness, int witversion, 
             // Script path spending (stack size is >1 after removing optional annex)
             const valtype& control = SpanPopBack(stack);
             const valtype& script = SpanPopBack(stack);
-            if (control.size() < TAPROOT_CONTROL_BASE_SIZE || control.size() > TAPROOT_CONTROL_MAX_SIZE || ((control.size() - TAPROOT_CONTROL_BASE_SIZE) % TAPROOT_CONTROL_NODE_SIZE) != 0) {
+            const size_t base_size{is_p2mr ? p2mr::CONTROL_BASE_SIZE : TAPROOT_CONTROL_BASE_SIZE};
+            if (control.size() < base_size || control.size() > base_size + TAPROOT_CONTROL_NODE_SIZE * TAPROOT_CONTROL_MAX_NODE_COUNT ||
+                (control.size() - base_size) % TAPROOT_CONTROL_NODE_SIZE != 0) {
                 return set_error(serror, SCRIPT_ERR_TAPROOT_WRONG_CONTROL_SIZE);
             }
             execdata.m_tapleaf_hash = ComputeTapleafHash(control[0] & TAPROOT_LEAF_MASK, script);
-            if (!VerifyTaprootCommitment(control, program, execdata.m_tapleaf_hash)) {
+            execdata.m_tapleaf_hash_init = true;
+            if (is_p2mr) {
+                // SYSCOIN: BIP360 omits the internal key and requires odd parity.
+                if (!(control[0] & 1)) return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
+                uint256 root{execdata.m_tapleaf_hash};
+                for (size_t offset = base_size; offset < control.size(); offset += TAPROOT_CONTROL_NODE_SIZE) {
+                    root = ComputeTapbranchHash(root, Span{control}.subspan(offset, TAPROOT_CONTROL_NODE_SIZE));
+                }
+                if (root != uint256{program}) return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
+                // BIP360 reserves depth zero for future rules. The collateral
+                // constructor and registrar enforce depth one at funding.
+                if (control.size() == base_size) {
+                    if (flags & SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_TAPROOT_VERSION)
+                        return set_error(serror, SCRIPT_ERR_DISCOURAGE_UPGRADABLE_TAPROOT_VERSION);
+                    return set_success(serror);
+                }
+                if ((control[0] & TAPROOT_LEAF_MASK) == p2mr::SLH_LEAF_VERSION) {
+                    if (execdata.m_annex_present || stack.size() != 2 || stack.front().size() != slhdsa::SIGNATURE_SIZE ||
+                        !p2mr::CheckSpendLeaf(script, control, stack.back())) return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
+                    execdata.m_codeseparator_pos = std::numeric_limits<uint32_t>::max();
+                    execdata.m_codeseparator_pos_init = true;
+                    if (!checker.CheckP2MRSignature(stack.front(), stack.back(), execdata)) return set_error(serror, SCRIPT_ERR_EVAL_FALSE);
+                    return set_success(serror);
+                }
+            } else if (!VerifyTaprootCommitment(control, program, execdata.m_tapleaf_hash)) {
                 return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
             }
-            execdata.m_tapleaf_hash_init = true;
             if ((control[0] & TAPROOT_LEAF_MASK) == TAPROOT_LEAF_TAPSCRIPT) {
                 // Tapscript (leaf version 0xc0)
                 exec_script = CScript(script.begin(), script.end());

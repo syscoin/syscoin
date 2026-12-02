@@ -28,6 +28,7 @@ namespace Governance
 } // namespace Governance
 
 namespace wallet {
+enum class PQKeyRole : uint8_t;
 class CKeyPool;
 class CMasterKey;
 class CWallet;
@@ -101,6 +102,8 @@ extern const std::string PQ_VOTING_KEY;
 extern const std::string PQ_VOTING_CRYPTED_KEY;
 extern const std::string PQ_OWNER_KEY;
 extern const std::string PQ_OWNER_CRYPTED_KEY;
+extern const std::string PQ_COLLATERAL_KEY;
+extern const std::string PQ_COLLATERAL_CRYPTED_KEY;
 
 // Keys in this set pertain only to the legacy wallet (LegacyScriptPubKeyMan) and are removed during migration from legacy to descriptors.
 extern const std::unordered_set<std::string> LEGACY_TYPES;
@@ -307,12 +310,9 @@ public:
     // SYSCOIN
     //! Write a CGovernanceObject to the database
     bool WriteGovernanceObject(const Governance::Object& obj);
-    bool WriteVotingKey(const slhdsa::PublicKey& public_key, const CKeyingMaterial& secret);
-    bool WriteCryptedVotingKey(const slhdsa::PublicKey& public_key,
-                               const std::vector<unsigned char>& secret, bool erase_plaintext = false);
-    bool WriteOwnerKey(const slhdsa::PublicKey& public_key, const CKeyingMaterial& secret);
-    bool WriteCryptedOwnerKey(const slhdsa::PublicKey& public_key,
-                             const std::vector<unsigned char>& secret, bool erase_plaintext = false);
+    bool WritePQKey(PQKeyRole role, const slhdsa::PublicKey& public_key, const CKeyingMaterial& secret);
+    bool WriteCryptedPQKey(PQKeyRole role, const slhdsa::PublicKey& public_key,
+                           const std::vector<unsigned char>& secret, bool erase_plaintext = false);
 private:
     std::unique_ptr<DatabaseBatch> m_batch;
     WalletDatabase& m_database;

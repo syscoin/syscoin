@@ -218,6 +218,7 @@ public:
         Field_vchNEVMAddress = 0x10000,
         Field_pqVotingKey = 0x20000,
         Field_pqOwnerKey = 0x40000,
+        Field_collateralOutpoint = 0x80000,
     };
 
 #define DMN_STATE_DIFF_ALL_FIELDS                      \
@@ -245,6 +246,15 @@ public:
     uint32_t fields{0};
     // we reuse the state class, but only the members as noted by fields are valid
     CDeterministicMNState state;
+    // The binding is a member of the MN record, outside its mutable state.
+    COutPoint collateralOutpoint;
+    void SetCollateralChange(const COutPoint& before, const COutPoint& after)
+    {
+        if (before != after) {
+            fields |= Field_collateralOutpoint;
+            collateralOutpoint = after;
+        }
+    }
 
 public:
     CDeterministicMNStateDiff() = default;
@@ -270,6 +280,7 @@ public:
 
         DMN_STATE_DIFF_ALL_FIELDS
 #undef DMN_STATE_DIFF_LINE
+        if (obj.fields & Field_collateralOutpoint) READWRITE(obj.collateralOutpoint);
         if (read_pubkey) {
             SER_READ(obj, obj.fields |= Field_nVersion);
         }

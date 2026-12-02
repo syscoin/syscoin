@@ -39,6 +39,7 @@
 #include <script/descriptor.h>
 #include <script/interpreter.h>
 #include <script/script.h>
+#include <script/p2mr.h> // SYSCOIN: cold collateral policy
 #include <script/sign.h>
 #include <script/signingprovider.h>
 #include <script/solver.h>
@@ -95,11 +96,14 @@ namespace wallet {
 
 namespace {
 
-constexpr std::array PQ_KEY_ROLES{PQKeyRole::VOTING, PQKeyRole::OWNER};
-constexpr uint8_t PQ_ALL_KEY_ROLES{static_cast<uint8_t>(PQKeyRole::VOTING) | static_cast<uint8_t>(PQKeyRole::OWNER)};
+constexpr std::array PQ_KEY_ROLES{PQKeyRole::VOTING, PQKeyRole::OWNER, PQKeyRole::COLLATERAL};
+constexpr uint8_t PQ_ALL_KEY_ROLES{static_cast<uint8_t>(PQKeyRole::VOTING) | static_cast<uint8_t>(PQKeyRole::OWNER) | static_cast<uint8_t>(PQKeyRole::COLLATERAL)};
 
 uint256 PQKeyEncryptionIV(PQKeyRole role, const slhdsa::PublicKey& public_key)
 {
+    if (role == PQKeyRole::COLLATERAL) {
+        return (CHashWriter{SER_GETHASH, 0} << std::string{"SYS_WALLET_PQ_COLLATERAL_KEY_V1"} << public_key).GetHash();
+    }
     assert(role == PQKeyRole::VOTING || role == PQKeyRole::OWNER);
     return (CHashWriter{SER_GETHASH, 0}
             << std::string{role == PQKeyRole::OWNER ? "SYS_WALLET_PQ_OWNER_KEY_V1" : "SYS_WALLET_PQ_VOTING_KEY_V1"}
@@ -108,8 +112,15 @@ uint256 PQKeyEncryptionIV(PQKeyRole role, const slhdsa::PublicKey& public_key)
 
 uint64_t PQKeyWalletFlag(PQKeyRole role)
 {
+    if (role == PQKeyRole::COLLATERAL) return WALLET_FLAG_PQ_COLLATERAL_KEYS;
     assert(role == PQKeyRole::VOTING || role == PQKeyRole::OWNER);
     return role == PQKeyRole::OWNER ? WALLET_FLAG_PQ_OWNER_KEYS : WALLET_FLAG_PQ_VOTING_KEYS;
+}
+
+CScript ColdCollateralScript(const slhdsa::PublicKey& public_key)
+{
+    const uint256& genesis{Params().GetConsensus().hashGenesisBlock};
+    return p2mr::CollateralScript(genesis, p2mr::KeyCommitment(genesis, public_key));
 }
 
 bool PQKeyMatchesPublic(const CKeyingMaterial& secret, const slhdsa::PublicKey& public_key)
@@ -124,6 +135,7 @@ bool PQKeyMatchesPublic(const CKeyingMaterial& secret, const slhdsa::PublicKey& 
 CWallet::PQPlainKeyMap& CWallet::PQPlainKeys(PQKeyRole role)
 {
     AssertLockHeld(cs_wallet);
+    if (role == PQKeyRole::COLLATERAL) return m_collateral_keys;
     assert(role == PQKeyRole::VOTING || role == PQKeyRole::OWNER);
     return role == PQKeyRole::OWNER ? m_owner_keys : m_voting_keys;
 }
@@ -131,6 +143,7 @@ CWallet::PQPlainKeyMap& CWallet::PQPlainKeys(PQKeyRole role)
 const CWallet::PQPlainKeyMap& CWallet::PQPlainKeys(PQKeyRole role) const
 {
     AssertLockHeld(cs_wallet);
+    if (role == PQKeyRole::COLLATERAL) return m_collateral_keys;
     assert(role == PQKeyRole::VOTING || role == PQKeyRole::OWNER);
     return role == PQKeyRole::OWNER ? m_owner_keys : m_voting_keys;
 }
@@ -138,6 +151,7 @@ const CWallet::PQPlainKeyMap& CWallet::PQPlainKeys(PQKeyRole role) const
 CWallet::PQCryptedKeyMap& CWallet::PQCryptedKeys(PQKeyRole role)
 {
     AssertLockHeld(cs_wallet);
+    if (role == PQKeyRole::COLLATERAL) return m_crypted_collateral_keys;
     assert(role == PQKeyRole::VOTING || role == PQKeyRole::OWNER);
     return role == PQKeyRole::OWNER ? m_crypted_owner_keys : m_crypted_voting_keys;
 }
@@ -145,6 +159,7 @@ CWallet::PQCryptedKeyMap& CWallet::PQCryptedKeys(PQKeyRole role)
 const CWallet::PQCryptedKeyMap& CWallet::PQCryptedKeys(PQKeyRole role) const
 {
     AssertLockHeld(cs_wallet);
+    if (role == PQKeyRole::COLLATERAL) return m_crypted_collateral_keys;
     assert(role == PQKeyRole::VOTING || role == PQKeyRole::OWNER);
     return role == PQKeyRole::OWNER ? m_crypted_owner_keys : m_crypted_voting_keys;
 }
@@ -176,7 +191,11 @@ bool CWallet::ReadPQKey(PQKeyRole role, const slhdsa::PublicKey& public_key,
             return false;
         }
     } else {
-        error = role == PQKeyRole::OWNER ? "Private owner key is not in this wallet" : "Private voting key is not in this wallet";
+        switch (role) {
+        case PQKeyRole::COLLATERAL: error = "Private collateral key is not in this wallet"; break;
+        case PQKeyRole::OWNER: error = "Private owner key is not in this wallet"; break;
+        case PQKeyRole::VOTING: error = "Private voting key is not in this wallet"; break;
+        }
         return false;
     }
     return true;
@@ -188,6 +207,10 @@ bool CWallet::LoadPQKey(PQKeyRole role, const slhdsa::PublicKey& public_key, con
     if (!IsWalletFlagSet(PQKeyWalletFlag(role)) || IsCrypted() ||
         IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS | WALLET_FLAG_EXTERNAL_SIGNER) ||
         HasPQKey(role, public_key) || !PQKeyMatchesPublic(secret, public_key)) return false;
+    if (role == PQKeyRole::COLLATERAL) {
+        if (HasVotingKey(public_key) || HasOwnerKey(public_key) ||
+            !m_collateral_scripts.emplace(ColdCollateralScript(public_key), public_key).second) return false;
+    }
     return PQPlainKeys(role).emplace(public_key, secret).second;
 }
 
@@ -199,27 +222,11 @@ bool CWallet::LoadCryptedPQKey(PQKeyRole role, const slhdsa::PublicKey& public_k
         IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS | WALLET_FLAG_EXTERNAL_SIGNER) ||
         HasPQKey(role, public_key) || secret.size() != slhdsa::SECRET_KEY_SIZE + WALLET_CRYPTO_IV_SIZE ||
         std::all_of(public_key.begin(), public_key.end(), [](uint8_t byte) { return byte == 0; })) return false;
+    if (role == PQKeyRole::COLLATERAL) {
+        if (HasVotingKey(public_key) || HasOwnerKey(public_key) ||
+            !m_collateral_scripts.emplace(ColdCollateralScript(public_key), public_key).second) return false;
+    }
     return PQCryptedKeys(role).emplace(public_key, secret).second;
-}
-
-bool CWallet::LoadVotingKey(const slhdsa::PublicKey& public_key, const CKeyingMaterial& secret)
-{
-    return LoadPQKey(PQKeyRole::VOTING, public_key, secret);
-}
-
-bool CWallet::LoadOwnerKey(const slhdsa::PublicKey& public_key, const CKeyingMaterial& secret)
-{
-    return LoadPQKey(PQKeyRole::OWNER, public_key, secret);
-}
-
-bool CWallet::LoadCryptedVotingKey(const slhdsa::PublicKey& public_key, const std::vector<unsigned char>& secret)
-{
-    return LoadCryptedPQKey(PQKeyRole::VOTING, public_key, secret);
-}
-
-bool CWallet::LoadCryptedOwnerKey(const slhdsa::PublicKey& public_key, const std::vector<unsigned char>& secret)
-{
-    return LoadCryptedPQKey(PQKeyRole::OWNER, public_key, secret);
 }
 
 bool CWallet::CheckPQDecryptionKey(const CKeyingMaterial& master_key) const
@@ -265,7 +272,7 @@ bool CWallet::GeneratePQKey(PQKeyRole role, slhdsa::PublicKey& public_key, std::
     }
     key.reset();
     LOCK(cs_wallet);
-    if (HasVotingKey(generated.public_key) || HasOwnerKey(generated.public_key)) {
+    if (std::any_of(PQ_KEY_ROLES.begin(), PQ_KEY_ROLES.end(), [&](PQKeyRole candidate) { return HasPQKey(candidate, generated.public_key); })) {
         error = "PQ key already exists";
         return false;
     }
@@ -284,6 +291,12 @@ bool CWallet::GenerateOwnerKey(slhdsa::PublicKey& public_key, std::string& error
 {
     return GeneratePQKey(PQKeyRole::OWNER, public_key, error);
 }
+
+bool CWallet::GenerateCollateralKey(slhdsa::PublicKey& public_key, std::string& error)
+{
+    return GeneratePQKey(PQKeyRole::COLLATERAL, public_key, error);
+}
+
 
 std::vector<PQKeyInfo> CWallet::ListPQKeys() const
 {
@@ -334,12 +347,13 @@ bool CWallet::ExportPQKey(const slhdsa::PublicKey& public_key, PQKeyExport& key,
     return true;
 }
 
-bool CWallet::ExportPQKeys(PQPlainKeyMap& voting_keys, PQPlainKeyMap& owner_keys, std::string& error) const
+bool CWallet::ExportPQKeys(PQPlainKeyMap& voting_keys, PQPlainKeyMap& owner_keys, std::string& error, PQPlainKeyMap* collateral_keys) const
 {
     LOCK(cs_wallet);
     voting_keys.clear();
     owner_keys.clear();
-    if (&voting_keys == &owner_keys) {
+    if (collateral_keys) collateral_keys->clear();
+    if (&voting_keys == &owner_keys || collateral_keys == &voting_keys || collateral_keys == &owner_keys) {
         error = "PQ export requires separate output maps for each role";
         return false;
     }
@@ -349,9 +363,10 @@ bool CWallet::ExportPQKeys(PQPlainKeyMap& voting_keys, PQPlainKeyMap& owner_keys
     }
     // Preserve legacy role records independently, including valid SLH
     // secrets whose private PRF seed differs under the same public key.
-    PQPlainKeyMap voters, owners;
+    PQPlainKeyMap voters, owners, collateral;
     for (const auto role : PQ_KEY_ROLES) {
-        auto& output{role == PQKeyRole::OWNER ? owners : voters};
+        if (role == PQKeyRole::COLLATERAL && !collateral_keys) continue;
+        auto& output{role == PQKeyRole::COLLATERAL ? collateral : role == PQKeyRole::OWNER ? owners : voters};
         const auto add = [&](const slhdsa::PublicKey& public_key) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet) {
             CKeyingMaterial secret;
             if (!ReadPQKey(role, public_key, secret, error)) return false;
@@ -367,6 +382,7 @@ bool CWallet::ExportPQKeys(PQPlainKeyMap& voting_keys, PQPlainKeyMap& owner_keys
     }
     voting_keys.swap(voters);
     owner_keys.swap(owners);
+    if (collateral_keys) collateral_keys->swap(collateral);
     error.clear();
     return true;
 }
@@ -399,10 +415,11 @@ bool CWallet::ImportPQKey(const PQKeyExport& key, std::string& error)
             return false;
         }
     }
-    PQPlainKeyMap voters, owners;
+    PQPlainKeyMap voters, owners, collateral;
+    if (key.roles & static_cast<uint8_t>(PQKeyRole::COLLATERAL)) collateral.emplace(key.public_key, key.secret);
     if (key.roles & static_cast<uint8_t>(PQKeyRole::VOTING)) voters.emplace(key.public_key, key.secret);
     if (key.roles & static_cast<uint8_t>(PQKeyRole::OWNER)) owners.emplace(key.public_key, key.secret);
-    return ImportPQKeys(voters, owners, error);
+    return ImportPQKeys(voters, owners, error, collateral);
 }
 
 bool CWallet::ImportVotingKeys(const PQPlainKeyMap& keys, std::string& error)
@@ -415,10 +432,10 @@ bool CWallet::ImportOwnerKeys(const PQPlainKeyMap& keys, std::string& error)
     return ImportPQKeys({}, keys, error);
 }
 
-bool CWallet::ImportPQKeys(const PQPlainKeyMap& voting_keys, const PQPlainKeyMap& owner_keys, std::string& error)
+bool CWallet::ImportPQKeys(const PQPlainKeyMap& voting_keys, const PQPlainKeyMap& owner_keys, std::string& error, const PQPlainKeyMap& collateral_keys)
 {
     LOCK(cs_wallet);
-    if (voting_keys.empty() && owner_keys.empty()) {
+    if (voting_keys.empty() && owner_keys.empty() && collateral_keys.empty()) {
         error.clear();
         return true;
     }
@@ -433,11 +450,22 @@ bool CWallet::ImportPQKeys(const PQPlainKeyMap& voting_keys, const PQPlainKeyMap
     // Validate each role before mutation. Keep historical backup semantics:
     // independently stored roles may have different private PRF seeds for the
     // same public key, but an existing role must never be silently overwritten.
-    std::array<PQPlainKeyMap, 2> plain_keys;
-    std::array<PQCryptedKeyMap, 2> encrypted_keys;
+    for (const auto& [pubkey, secret] : collateral_keys) {
+        if (voting_keys.contains(pubkey) || owner_keys.contains(pubkey) || HasVotingKey(pubkey) || HasOwnerKey(pubkey)) {
+            error = "Collateral requires a dedicated private key";
+            return false;
+        }
+    }
+    std::array<const PQPlainKeyMap*, PQ_KEY_ROLES.size()> inputs{&voting_keys, &owner_keys, &collateral_keys};
+    std::array<PQPlainKeyMap, PQ_KEY_ROLES.size()> plain_keys;
+    std::array<PQCryptedKeyMap, PQ_KEY_ROLES.size()> encrypted_keys;
     for (size_t i = 0; i < PQ_KEY_ROLES.size(); ++i) {
         const auto role{PQ_KEY_ROLES[i]};
-        for (const auto& [public_key, secret] : role == PQKeyRole::OWNER ? owner_keys : voting_keys) {
+        for (const auto& [public_key, secret] : *inputs[i]) {
+            if (role != PQKeyRole::COLLATERAL && HasPQKey(PQKeyRole::COLLATERAL, public_key)) {
+                error = "Collateral requires a dedicated private key";
+                return false;
+            }
             if (!PQKeyMatchesPublic(secret, public_key)) {
                 error = "Invalid PQ key record";
                 return false;
@@ -463,7 +491,8 @@ bool CWallet::ImportPQKeys(const PQPlainKeyMap& voting_keys, const PQPlainKeyMap
             }
         }
     }
-    if (plain_keys[0].empty() && plain_keys[1].empty() && encrypted_keys[0].empty() && encrypted_keys[1].empty()) {
+    if (std::all_of(plain_keys.begin(), plain_keys.end(), [](const auto& keys) { return keys.empty(); }) &&
+        std::all_of(encrypted_keys.begin(), encrypted_keys.end(), [](const auto& keys) { return keys.empty(); })) {
         error.clear();
         return true;
     }
@@ -479,15 +508,16 @@ bool CWallet::ImportPQKeys(const PQPlainKeyMap& voting_keys, const PQPlainKeyMap
     };
     const uint64_t flags{m_wallet_flags.load() |
         (voting_keys.empty() ? 0 : WALLET_FLAG_PQ_VOTING_KEYS) |
-        (owner_keys.empty() ? 0 : WALLET_FLAG_PQ_OWNER_KEYS)};
+        (owner_keys.empty() ? 0 : WALLET_FLAG_PQ_OWNER_KEYS) |
+        (collateral_keys.empty() ? 0 : WALLET_FLAG_PQ_COLLATERAL_KEYS)};
     if (!batch.WriteWalletFlags(flags)) return abort();
     for (size_t i = 0; i < PQ_KEY_ROLES.size(); ++i) {
-        const bool owner{PQ_KEY_ROLES[i] == PQKeyRole::OWNER};
+        const auto role{PQ_KEY_ROLES[i]};
         for (const auto& [public_key, secret] : plain_keys[i]) {
-            if (!(owner ? batch.WriteOwnerKey(public_key, secret) : batch.WriteVotingKey(public_key, secret))) return abort();
+            if (!batch.WritePQKey(role, public_key, secret)) return abort();
         }
         for (const auto& [public_key, encrypted] : encrypted_keys[i]) {
-            if (!(owner ? batch.WriteCryptedOwnerKey(public_key, encrypted) : batch.WriteCryptedVotingKey(public_key, encrypted))) return abort();
+            if (!batch.WriteCryptedPQKey(role, public_key, encrypted)) return abort();
         }
     }
     if (!batch.TxnCommit()) return abort();
@@ -495,6 +525,10 @@ bool CWallet::ImportPQKeys(const PQPlainKeyMap& voting_keys, const PQPlainKeyMap
     for (size_t i = 0; i < PQ_KEY_ROLES.size(); ++i) {
         PQPlainKeys(PQ_KEY_ROLES[i]).merge(plain_keys[i]);
         PQCryptedKeys(PQ_KEY_ROLES[i]).merge(encrypted_keys[i]);
+    }
+    if (!collateral_keys.empty()) m_birth_time = 1; // SYSCOIN: selective key backups have no birthday.
+    for (const auto& [public_key, secret] : collateral_keys) {
+        m_collateral_scripts.emplace(ColdCollateralScript(public_key), public_key);
     }
     error.clear();
     return true;
@@ -761,6 +795,8 @@ std::shared_ptr<CWallet> LoadWalletInternal(WalletContext& context, const std::s
     }
 }
 
+} // namespace
+
 class FastWalletRescanFilter
 {
 public:
@@ -769,6 +805,7 @@ public:
         // fast rescanning via block filters is only supported by descriptor wallets right now
         assert(!m_wallet.IsLegacy());
 
+        AddCollateralScripts();
         // create initial filter with scripts from all ScriptPubKeyMans
         for (auto spkm : m_wallet.GetAllScriptPubKeyMans()) {
             auto desc_spkm{dynamic_cast<DescriptorScriptPubKeyMan*>(spkm)};
@@ -783,6 +820,7 @@ public:
 
     void UpdateIfNeeded()
     {
+        AddCollateralScripts();
         // repopulate filter with new scripts if top-up has happened since last iteration
         for (const auto& [desc_spkm_id, last_range_end] : m_last_range_ends) {
             auto desc_spkm{dynamic_cast<DescriptorScriptPubKeyMan*>(m_wallet.GetScriptPubKeyMan(desc_spkm_id))};
@@ -810,6 +848,18 @@ private:
       */
     std::map<uint256, int32_t> m_last_range_ends;
     GCSFilter::ElementSet m_filter_set;
+    size_t m_collateral_script_count{0};
+
+    // SYSCOIN: imports append to the cold key store independently of descriptor top-ups.
+    void AddCollateralScripts()
+    {
+        LOCK(m_wallet.cs_wallet);
+        if (m_collateral_script_count == m_wallet.m_collateral_scripts.size()) return;
+        for (const auto& [script, key] : m_wallet.m_collateral_scripts) {
+            m_filter_set.emplace(script.begin(), script.end());
+        }
+        m_collateral_script_count = m_wallet.m_collateral_scripts.size();
+    }
 
     void AddScriptPubKeys(const DescriptorScriptPubKeyMan* desc_spkm, int32_t last_range_end = 0)
     {
@@ -818,7 +868,6 @@ private:
         }
     }
 };
-} // namespace
 
 std::shared_ptr<CWallet> LoadWallet(WalletContext& context, const std::string& name, std::optional<bool> load_on_start, const DatabaseOptions& options, DatabaseStatus& status, bilingual_str& error, std::vector<bilingual_str>& warnings)
 {
@@ -1304,15 +1353,13 @@ bool CWallet::EncryptWallet(const SecureString& strWalletPassphrase)
 
         // SYSCOIN: Encrypt both PQ roles atomically, retaining their existing
         // database records and distinct encryption domains.
-        std::array<PQCryptedKeyMap, 2> encrypted_pq_keys;
+        std::array<PQCryptedKeyMap, PQ_KEY_ROLES.size()> encrypted_pq_keys;
         for (size_t i = 0; i < PQ_KEY_ROLES.size(); ++i) {
             const auto role{PQ_KEY_ROLES[i]};
             for (const auto& [public_key, secret] : PQPlainKeys(role)) {
                 std::vector<unsigned char> encrypted;
                 if (!EncryptSecret(_vMasterKey, secret, PQKeyEncryptionIV(role, public_key), encrypted) ||
-                    !(role == PQKeyRole::OWNER
-                        ? encrypted_batch->WriteCryptedOwnerKey(public_key, encrypted, /*erase_plaintext=*/true)
-                        : encrypted_batch->WriteCryptedVotingKey(public_key, encrypted, /*erase_plaintext=*/true))) {
+                    !encrypted_batch->WriteCryptedPQKey(role, public_key, encrypted, /*erase_plaintext=*/true)) {
                     encrypted_batch->TxnAbort();
                     delete encrypted_batch;
                     mapMasterKeys.erase(nMasterKeyMaxID--);
@@ -2085,6 +2132,8 @@ isminetype CWallet::IsMine(const CTxDestination& dest) const
 isminetype CWallet::IsMine(const CScript& script) const
 {
     AssertLockHeld(cs_wallet);
+    // SYSCOIN: the cold collateral policy is owned independently of descriptor keys.
+    if (p2mr::IsOutput(script) && m_collateral_scripts.contains(script)) return ISMINE_SPENDABLE;
     isminetype result = ISMINE_NO;
     for (const auto& spk_man_pair : m_spk_managers) {
         result = std::max(result, spk_man_pair.second->IsMine(script));
@@ -2627,6 +2676,30 @@ bool CWallet::SignTransaction(CMutableTransaction& tx) const
 
 bool CWallet::SignTransaction(CMutableTransaction& tx, const std::map<COutPoint, Coin>& coins, int sighash, std::map<int, bilingual_str>& input_errors) const
 {
+    // SYSCOIN: fill cold SLH witnesses before ordinary wallet signing and validation.
+    {
+        LOCK(cs_wallet);
+        std::vector<CTxOut> spent_outputs;
+        std::vector<std::pair<uint32_t, slhdsa::PublicKey>> cold_inputs;
+        for (uint32_t i = 0; !m_collateral_scripts.empty() && i < tx.vin.size(); ++i) {
+            const auto it{coins.find(tx.vin[i].prevout)};
+            if (it == coins.end() || it->second.IsSpent() || it->second.out.nValue == MAX_MONEY) break;
+            spent_outputs.push_back(it->second.out);
+            const auto key{m_collateral_scripts.find(it->second.out.scriptPubKey)};
+            if (key != m_collateral_scripts.end() && tx.vin[i].scriptWitness.IsNull()) cold_inputs.emplace_back(i, key->second);
+        }
+        if (!cold_inputs.empty() && spent_outputs.size() == tx.vin.size() && sighash == SIGHASH_DEFAULT) {
+            PrecomputedTransactionData txdata;
+            txdata.Init(tx, std::move(spent_outputs), true);
+            for (const auto& [i, public_key] : cold_inputs) {
+                CKeyingMaterial bytes;
+                std::string error;
+                if (!ReadPQKey(PQKeyRole::COLLATERAL, public_key, bytes, error)) continue;
+                auto secret{slhdsa::ImportSecretKey(bytes)};
+                if (secret) p2mr::SignSpend(Params().GetConsensus().hashGenesisBlock, *secret, tx, i, txdata, tx.vin[i].scriptWitness);
+            }
+        }
+    }
     // Try to sign with all ScriptPubKeyMans
     for (ScriptPubKeyMan* spk_man : GetAllScriptPubKeyMans()) {
         // spk_man->SignTransaction will return true if the transaction is complete,
@@ -3657,6 +3730,7 @@ std::shared_ptr<CWallet> CWallet::Create(WalletContext& context, const std::stri
         int64_t time = spk_man->GetTimeFirstKey();
         if (!time_first_key || time < *time_first_key) time_first_key = time;
     }
+    if (walletInstance->IsWalletFlagSet(WALLET_FLAG_PQ_COLLATERAL_KEYS)) time_first_key = 1; // SYSCOIN: cold key records have no birthday.
     if (time_first_key) walletInstance->m_birth_time = *time_first_key;
 
     if (chain && !AttachChain(walletInstance, *chain, rescan_required, error, warnings)) {

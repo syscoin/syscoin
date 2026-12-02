@@ -23,17 +23,18 @@ class WalletPQKeysTest(SyscoinTestFramework):
     @staticmethod
     def inventory(wallet):
         result = wallet.listpqkeys()
-        public_keys = [entry["public_key"] for entry in result]
+        public_keys = [entry.get("public_key", entry.get("key_commitment")) for entry in result]
         assert_equal(len(public_keys), len(set(public_keys)))
         for entry in result:
+            identity = "key_commitment" if entry["roles"] == ["collateral"] else "public_key"
             assert_equal(set(entry), {
-                "public_key", "algorithm", "roles", "has_private_key", "associations"})
-            assert_equal(len(entry["public_key"]), 64)
+                identity, "algorithm", "roles", "has_private_key", "associations"})
+            assert_equal(len(entry[identity]), 64)
             assert_equal(entry["algorithm"], "SLH-DSA-SHAKE-128s")
             assert_equal(entry["has_private_key"], True)
-            assert set(entry["roles"]).issubset({"owner", "voting"})
+            assert set(entry["roles"]).issubset({"owner", "voting", "collateral"})
             assert entry["roles"]
-        return {entry["public_key"]: entry for entry in result}
+        return dict(zip(public_keys, result))
 
     def run_test(self):
         node = self.nodes[0]
@@ -52,13 +53,20 @@ class WalletPQKeysTest(SyscoinTestFramework):
         voting_public = source.protx_generate_voting_key()
         extra_owner = source.protx_generate_owner_key()
         ordinary_address = source.getnewaddress()
+        cold = source.protx_generate_collateral_key()
+        assert_equal(set(cold), {"key_commitment", "address"})
+        cold_id = cold["key_commitment"]
+        assert source.getaddressinfo(cold["address"])["ismine"]
+        assert_raises_rpc_error(-4, "cannot store private", watchonly.protx_generate_collateral_key)
         initial = self.inventory(source)
-        assert_equal(set(initial), {owner_public, voting_public, extra_owner})
+        assert_equal(set(initial), {owner_public, voting_public, extra_owner, cold_id})
         assert_equal(initial[owner_public]["roles"], ["owner"])
         assert_equal(initial[voting_public]["roles"], ["voting"])
         assert all(entry["associations"] == [] for entry in initial.values())
 
         self.log.info("Selective backups preserve PQ roles without exporting other wallet keys")
+        cold_record = source.dumppqkey(cold_id)
+        assert_equal(initial[cold_id]["roles"], ["collateral"])
         owner_record = source.dumppqkey(owner_public)
         voting_record = source.dumppqkey(voting_public)
         assert owner_record.startswith("syspqkey1:")
@@ -101,6 +109,7 @@ class WalletPQKeysTest(SyscoinTestFramework):
         assert_equal(self.inventory(source), initial)
         assert_raises_rpc_error(-13, "walletpassphrase", source.dumppqkey, owner_public)
         assert_raises_rpc_error(-13, "walletpassphrase", source.dumppqkey, voting_public)
+        assert_raises_rpc_error(-13, "walletpassphrase", source.dumppqkey, cold_id)
         source.walletpassphrase(passphrase, 120)
         assert_equal(source.dumppqkey(owner_public), owner_record)
         source.walletlock()
@@ -138,6 +147,22 @@ class WalletPQKeysTest(SyscoinTestFramework):
         assert_raises_rpc_error(-13, "walletpassphrase", source.dumppqkey, owner_public)
         source.walletpassphrase(passphrase, 120)
         assert_equal(source.dumppqkey(owner_public), owner_record)
+
+        self.log.info("Cold collateral survives encrypted restart, selective restore and complete wallet backup")
+        assert_equal(source.dumppqkey(cold_id), cold_record)
+        if "encrypted" not in node.listwallets():
+            node.loadwallet("encrypted")
+        encrypted = node.get_wallet_rpc("encrypted")
+        encrypted.walletpassphrase(passphrase, 120)
+        assert_equal(encrypted.importpqkey(cold_record), {"key_commitment": cold_id, "roles": ["collateral"]})
+        assert encrypted.getaddressinfo(cold["address"])["ismine"]
+        backup = node.datadir_path / "cold-pq-wallet.bak"
+        source.backupwallet(backup)
+        node.restorewallet("cold-restore", str(backup))
+        restored = node.get_wallet_rpc("cold-restore")
+        restored.walletpassphrase(passphrase, 120)
+        assert_equal(restored.dumppqkey(cold_id), cold_record)
+        assert restored.getaddressinfo(cold["address"])["ismine"]
 
 
 if __name__ == "__main__":

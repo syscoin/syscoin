@@ -20,7 +20,8 @@ constexpr std::array<unsigned char, 4> MAGIC{'S', 'P', 'Q', 'K'};
 constexpr unsigned char FORMAT_VERSION{1};
 constexpr unsigned char ALGORITHM_SLH_DSA_SHAKE_128S{1};
 constexpr uint8_t VALID_ROLES{static_cast<uint8_t>(PQKeyRole::VOTING) |
-                              static_cast<uint8_t>(PQKeyRole::OWNER)};
+                              static_cast<uint8_t>(PQKeyRole::OWNER) |
+                              static_cast<uint8_t>(PQKeyRole::COLLATERAL)};
 constexpr size_t HEADER_SIZE{MAGIC.size() + 3};
 constexpr size_t PAYLOAD_SIZE{HEADER_SIZE + slhdsa::PUBLIC_KEY_SIZE + slhdsa::SECRET_KEY_SIZE};
 constexpr size_t CHECKED_SIZE{PAYLOAD_SIZE + 4};
@@ -29,6 +30,7 @@ constexpr size_t ENCODED_SIZE{PREFIX.size() + CHECKED_SIZE * 2};
 bool IsValidRecord(const PQKeyExport& record)
 {
     if (record.roles == 0 || (record.roles & ~VALID_ROLES) != 0 ||
+        ((record.roles & static_cast<uint8_t>(PQKeyRole::COLLATERAL)) && record.roles != static_cast<uint8_t>(PQKeyRole::COLLATERAL)) ||
         record.secret.size() != slhdsa::SECRET_KEY_SIZE) return false;
     const auto key{slhdsa::ImportSecretKey(record.secret)};
     slhdsa::PublicKey derived{};

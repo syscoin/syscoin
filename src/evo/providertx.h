@@ -31,6 +31,8 @@ enum class SpecialTxValidationContext : uint8_t;
 struct ProviderMutationIdentity {
     uint256 pro_tx_hash;
     bool is_pq_revocation{false};
+    bool is_collateral_rollover{false};
+    bool RequiresExclusiveBlockUpdate() const { return is_pq_revocation || is_collateral_rollover; }
 };
 
 /** Strict, non-throwing decoding for provider-update conflict detection. */
@@ -218,7 +220,14 @@ public:
     }
     uint16_t nVersion{LEGACY_BLS_VERSION}; // message version
     uint256 proTxHash;
-    uint16_t nMode{0}; // only 0 supported for now
+    static constexpr uint16_t COLLATERAL_ROLLOVER = 1;
+    uint16_t nMode{0};
+    uint32_t collateralOutputIndex{0};
+    uint256 collateralKeyCommitment;
+    [[nodiscard]] bool IsCollateralRollover() const
+    {
+        return nVersion == PQ_VERSION && nMode == COLLATERAL_ROLLOVER;
+    }
     CLegacyBLSPublicKey pubKeyOperator;
     CKeyID keyIDVoting;
     llmq::pq::GlobalPublicKey pqVotingPublicKey{};
@@ -242,6 +251,11 @@ public:
         READWRITE(
                 obj.proTxHash,
                 obj.nMode);
+        if (obj.IsCollateralRollover()) {
+            READWRITE(obj.collateralOutputIndex, obj.collateralKeyCommitment);
+        } else {
+            SER_READ(obj, obj.collateralOutputIndex = 0; obj.collateralKeyCommitment.SetNull());
+        }
         if (obj.nVersion <= BASIC_BLS_VERSION) {
             READWRITE(obj.pubKeyOperator);
         }
@@ -273,6 +287,10 @@ public:
         obj.pushKV("version", nVersion);
         obj.pushKV("proTxHash", proTxHash.ToString());
         obj.pushKV("votingAddress", EncodeDestination(WitnessV0KeyHash(keyIDVoting)));
+        if (IsCollateralRollover()) {
+            obj.pushKV("collateralOutputIndex", collateralOutputIndex);
+            obj.pushKV("collateralKeyCommitment", collateralKeyCommitment.ToString());
+        }
         if (nVersion == PQ_VERSION) {
             obj.pushKV("pqVotingPublicKey", HexStr(pqVotingPublicKey));
             obj.pushKV("pqOwnerPublicKey", HexStr(pqOwnerPublicKey));
@@ -297,7 +315,7 @@ public:
 
 bool CheckProRegTx(const CTransaction& tx, const CBlockIndex* pindexPrev, TxValidationState& state, CCoinsViewCache& view, bool fJustCheck, bool check_sigs) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 bool CheckProRegTx(const CTransaction& tx, const CBlockIndex* pindexPrev, TxValidationState& state, CCoinsViewCache& view, bool fJustCheck, bool check_sigs, SpecialTxValidationContext validation_context) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
-bool CheckProUpServTx(const CTransaction& tx, const CBlockIndex* pindexPrev, TxValidationState& state, bool fJustCheck, bool check_sigs, SpecialTxValidationContext validation_context) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+bool CheckProUpServTx(const CTransaction& tx, const CBlockIndex* pindexPrev, TxValidationState& state, const CCoinsViewCache& view, bool fJustCheck, bool check_sigs, SpecialTxValidationContext validation_context) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 bool CheckProUpRegTx(const CTransaction& tx, const CBlockIndex* pindexPrev, TxValidationState& state, CCoinsViewCache& view, bool fJustCheck, bool check_sigs) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 bool CheckProUpRegTx(const CTransaction& tx, const CBlockIndex* pindexPrev, TxValidationState& state, CCoinsViewCache& view, bool fJustCheck, bool check_sigs, SpecialTxValidationContext validation_context) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 bool CheckProUpRevTx(const CTransaction& tx, const CBlockIndex* pindexPrev, TxValidationState& state, bool fJustCheck, bool check_sigs, SpecialTxValidationContext validation_context) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);

@@ -8,10 +8,13 @@
 #include <common/system.h>
 #include <core_io.h>
 #include <key.h>
+#include <key_io.h>
+#include <policy/policy.h>
 #include <rpc/util.h>
 #include <script/script.h>
 #include <script/script_error.h>
 #include <script/sigcache.h>
+#include <script/p2mr.h> // SYSCOIN
 #include <script/sign.h>
 #include <script/signingprovider.h>
 #include <script/solver.h>
@@ -1895,6 +1898,172 @@ BOOST_AUTO_TEST_CASE(compute_tapleaf)
 
     BOOST_CHECK_EQUAL(ComputeTapleafHash(0xc0, Span(script)), tlc0);
     BOOST_CHECK_EQUAL(ComputeTapleafHash(0xc2, Span(script)), tlc2);
+}
+
+BOOST_AUTO_TEST_CASE(p2mr_commitment_vector)
+{
+    // Independent SHA256 tagged-hash vector, using consensus byte order.
+    const uint256 genesis{uint256::ONEV};
+    slhdsa::PublicKey key{};
+    for (size_t i = 0; i < key.size(); ++i) key[i] = i;
+    const uint256 commitment{p2mr::KeyCommitment(genesis, key)};
+    BOOST_CHECK_EQUAL(commitment.GetHex(), "aaba97151d22d85ce9f425725218f8dd16945f76ab9f44168962a69d110b4e01");
+    const CScript script{p2mr::CollateralScript(genesis, commitment)};
+    BOOST_CHECK_EQUAL(HexStr(script), "5220ef3e7456afaeddf0cbb5267e503899acbea9e73128d12bc0778604ba9f168023");
+    BOOST_CHECK(p2mr::IsOutput(script));
+    CTxDestination destination;
+    BOOST_REQUIRE(ExtractDestination(script, destination));
+    const std::string address{EncodeDestination(destination)};
+    BOOST_CHECK(GetScriptForDestination(DecodeDestination(address)) == script);
+    BOOST_CHECK(address.starts_with(Params().Bech32HRP() + "1z"));
+    BOOST_CHECK(p2mr::KeyCommitment(uint256{}, key) != commitment);
+    BOOST_CHECK(p2mr::CollateralScript(uint256{}, commitment) != script);
+    BOOST_CHECK(!p2mr::IsActive(10, 9));
+    BOOST_CHECK(p2mr::IsActive(10, 10));
+    BOOST_CHECK(!p2mr::IsActive(std::numeric_limits<int>::max(), std::numeric_limits<int>::max()));
+}
+
+BOOST_AUTO_TEST_CASE(p2mr_native_tree)
+{
+    // BIP360 validates the Merkle path before applying the leaf version or
+    // depth-zero rule. Syscoin's typed collateral always uses depth one.
+    const CScript good_leaf{CScript{} << OP_TRUE};
+    const CScript dead_leaf{CScript{} << OP_RETURN};
+    const uint256 good_hash{ComputeTapleafHash(TAPROOT_LEAF_TAPSCRIPT, good_leaf)};
+    const uint256 dead_hash{ComputeTapleafHash(TAPROOT_LEAF_TAPSCRIPT, dead_leaf)};
+    const uint256 root{ComputeTapbranchHash(good_hash, dead_hash)};
+    const CScript output{CScript{} << OP_2 << ToByteVector(root)};
+    const CScript depth_zero{CScript{} << OP_2 << ToByteVector(dead_hash)};
+    const unsigned int flags{SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_WITNESS | SCRIPT_VERIFY_P2MR};
+    CScriptWitness witness;
+    const auto set_leaf = [&](const CScript& leaf, const uint256& sibling) {
+        std::vector<unsigned char> control{TAPROOT_LEAF_TAPSCRIPT | 1};
+        control.insert(control.end(), sibling.begin(), sibling.end());
+        witness.stack = {{leaf.begin(), leaf.end()}, std::move(control)};
+    };
+    set_leaf(good_leaf, dead_hash);
+    BOOST_CHECK(VerifyScript({}, output, &witness, flags, BaseSignatureChecker{}));
+    witness.stack.emplace_back(1, ANNEX_TAG);
+    BOOST_CHECK(VerifyScript({}, output, &witness, flags, BaseSignatureChecker{}));
+    set_leaf(dead_leaf, good_hash);
+    BOOST_CHECK(!VerifyScript({}, output, &witness, flags, BaseSignatureChecker{}));
+    witness.stack.back().resize(1);
+    BOOST_CHECK(!VerifyScript({}, output, &witness, flags, BaseSignatureChecker{}));
+    BOOST_CHECK(VerifyScript({}, depth_zero, &witness, flags, BaseSignatureChecker{}));
+    BOOST_CHECK(!VerifyScript({}, depth_zero, &witness, STANDARD_SCRIPT_VERIFY_FLAGS, BaseSignatureChecker{}));
+    witness.stack = {{OP_TRUE}, {ANNEX_TAG}};
+    BOOST_CHECK(!VerifyScript({}, output, &witness, flags, BaseSignatureChecker{}));
+
+    CMutableTransaction funding;
+    funding.vin.emplace_back(uint256::ONEV, 4);
+    funding.vout.emplace_back(COIN, output);
+    std::string reason;
+    const CFeeRate dust{DUST_RELAY_TX_FEE};
+    BOOST_CHECK(!IsStandardTx(CTransaction{funding}, MAX_OP_RETURN_RELAY, true, dust, reason, false));
+    BOOST_CHECK_EQUAL(reason, "premature-p2mr");
+    BOOST_CHECK(IsStandardTx(CTransaction{funding}, MAX_OP_RETURN_RELAY, true, dust, reason, true));
+}
+
+BOOST_AUTO_TEST_CASE(p2mr_slh_spend)
+{
+    const uint256 genesis{uint256::ONEV};
+    const auto key{slhdsa::GenerateSecretKey(slhdsa::KeyGenerationSeed{})};
+    BOOST_REQUIRE(key.has_value());
+    slhdsa::PublicKey pubkey;
+    BOOST_REQUIRE(key->GetPublicKey(pubkey));
+    const CTxOut collateral{10 * COIN, p2mr::CollateralScript(genesis, p2mr::KeyCommitment(genesis, pubkey))};
+    const CTxOut fee_coin{COIN, CScript{} << OP_TRUE};
+    CMutableTransaction spend;
+    spend.vin.emplace_back(uint256::ONEV, 1);
+    spend.vin.emplace_back(uint256::ONEV, 2);
+    spend.vout.emplace_back(10 * COIN, CScript{} << OP_TRUE);
+    spend.vout.emplace_back(COIN / 2, CScript{} << OP_TRUE);
+
+    PrecomputedTransactionData signing_data;
+    signing_data.Init(spend, {collateral, fee_coin}, true);
+    BOOST_CHECK(!p2mr::SignSpend(uint256{}, *key, spend, 0, signing_data, spend.vin[0].scriptWitness));
+    BOOST_CHECK(!p2mr::SignSpend(genesis, *key, spend, 1, signing_data, spend.vin[0].scriptWitness));
+    BOOST_REQUIRE(p2mr::SignSpend(genesis, *key, spend, 0, signing_data, spend.vin[0].scriptWitness));
+    const auto verify = [&](const CMutableTransaction& candidate, const CTxOut& other_input,
+                            unsigned int flags = STANDARD_SCRIPT_VERIFY_FLAGS) {
+        CTransaction tx{candidate};
+        PrecomputedTransactionData data;
+        data.Init(tx, {collateral, other_input});
+        const TransactionSignatureChecker checker{&tx, 0, collateral.nValue, data, MissingDataBehavior::FAIL};
+        return VerifyScript(tx.vin[0].scriptSig, collateral.scriptPubKey, &tx.vin[0].scriptWitness, flags, checker);
+    };
+    BOOST_REQUIRE(verify(spend, fee_coin));
+    // All prevout amounts, scripts, outpoints, sequences and every output are signed.
+    CTxOut changed_fee_coin{fee_coin};
+    changed_fee_coin.nValue++;
+    BOOST_CHECK(!verify(spend, changed_fee_coin));
+    changed_fee_coin = fee_coin;
+    changed_fee_coin.scriptPubKey << OP_NOP;
+    BOOST_CHECK(!verify(spend, changed_fee_coin));
+    for (int change = 0; change < 7; ++change) {
+        CMutableTransaction changed{spend};
+        switch (change) {
+        case 0: ++changed.nLockTime; break;
+        case 1: ++changed.nVersion; break;
+        case 2: --changed.vin[1].nSequence; break;
+        case 3: ++changed.vin[1].prevout.n; break;
+        case 4: --changed.vout[1].nValue; break;
+        case 5: changed.vout[0].scriptPubKey << OP_NOP; break;
+        case 6: std::swap(changed.vout[0], changed.vout[1]); break;
+        }
+        BOOST_CHECK(!verify(changed, fee_coin));
+    }
+
+    const auto& stack{spend.vin[0].scriptWitness.stack};
+    BOOST_REQUIRE_EQUAL(stack.size(), 4U);
+    BOOST_CHECK_EQUAL(41 * 4 + GetSerializeSize(stack, PROTOCOL_VERSION), p2mr::COLLATERAL_INPUT_WEIGHT);
+    BOOST_CHECK_EQUAL(stack[0].size(), slhdsa::SIGNATURE_SIZE);
+    BOOST_CHECK_EQUAL(stack[1].size(), slhdsa::PUBLIC_KEY_SIZE);
+    BOOST_CHECK_EQUAL(stack[3].size(), 33U);
+    // The exact leaf, signature, public key, sibling and odd control byte must all agree.
+    for (size_t item = 0; item < stack.size(); ++item) {
+        CMutableTransaction changed{spend};
+        changed.vin[0].scriptWitness.stack[item].back() ^= 1;
+        BOOST_CHECK(!verify(changed, fee_coin));
+    }
+    CMutableTransaction changed{spend};
+    changed.vin[0].scriptWitness.stack.back().front() ^= 1;
+    BOOST_CHECK(!verify(changed, fee_coin));
+    changed = spend;
+    changed.vin[0].scriptWitness.stack.emplace_back(1, ANNEX_TAG);
+    BOOST_CHECK(!verify(changed, fee_coin));
+    changed = spend;
+    changed.vin[0].scriptWitness.stack.front().pop_back();
+    BOOST_CHECK(!verify(changed, fee_coin));
+    changed = spend;
+    changed.vin[0].scriptWitness.stack.back().resize(1);
+    BOOST_CHECK(!verify(changed, fee_coin));
+    changed.vin[0].scriptWitness.stack.clear();
+    BOOST_CHECK(!verify(changed, fee_coin));
+    BOOST_CHECK(verify(changed, fee_coin, SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_WITNESS));
+
+#if defined(HAVE_CONSENSUS_LIB)
+    CDataStream stream(SER_NETWORK, PROTOCOL_VERSION);
+    stream << CTransaction{spend};
+    const UTXO prevouts[]{
+        {collateral.scriptPubKey.data(), static_cast<unsigned int>(collateral.scriptPubKey.size()), collateral.nValue},
+        {fee_coin.scriptPubKey.data(), static_cast<unsigned int>(fee_coin.scriptPubKey.size()), fee_coin.nValue},
+    };
+    const unsigned int flags{syscoinconsensus_SCRIPT_FLAGS_VERIFY_ALL};
+    syscoinconsensus_error err;
+    BOOST_CHECK_EQUAL(syscoinconsensus_verify_script_with_spent_outputs(collateral.scriptPubKey.data(), collateral.scriptPubKey.size(),
+        collateral.nValue, UCharCast(stream.data()), stream.size(), prevouts, 2, 0, flags, &err), 1);
+    BOOST_CHECK_EQUAL(err, syscoinconsensus_ERR_OK);
+    BOOST_CHECK_EQUAL(syscoinconsensus_verify_script_with_amount(collateral.scriptPubKey.data(), collateral.scriptPubKey.size(),
+        collateral.nValue, UCharCast(stream.data()), stream.size(), 0, flags, &err), 0);
+    BOOST_CHECK_EQUAL(err, syscoinconsensus_ERR_SPENT_OUTPUTS_REQUIRED);
+    BOOST_CHECK_EQUAL(syscoinconsensus_verify_script_with_spent_outputs(collateral.scriptPubKey.data(), collateral.scriptPubKey.size(),
+        collateral.nValue + 1, UCharCast(stream.data()), stream.size(), prevouts, 2, 0, flags, &err), 0);
+    BOOST_CHECK_EQUAL(err, syscoinconsensus_ERR_SPENT_OUTPUTS_MISMATCH);
+    BOOST_CHECK_EQUAL(syscoinconsensus_verify_script_with_spent_outputs(collateral.scriptPubKey.data(), collateral.scriptPubKey.size(),
+        collateral.nValue, UCharCast(stream.data()), stream.size(), prevouts, 2, 0, syscoinconsensus_SCRIPT_FLAGS_VERIFY_P2MR, &err), 0);
+    BOOST_CHECK_EQUAL(err, syscoinconsensus_ERR_INVALID_FLAGS);
+#endif
 }
 
 BOOST_AUTO_TEST_SUITE_END()

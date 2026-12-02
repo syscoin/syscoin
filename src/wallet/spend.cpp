@@ -24,6 +24,8 @@
 #include <wallet/fees.h>
 #include <wallet/receive.h>
 #include <wallet/spend.h>
+#include <chainparams.h>
+#include <script/p2mr.h> // SYSCOIN: exact cold collateral input weight
 #include <wallet/transaction.h>
 #include <wallet/wallet.h>
 
@@ -93,6 +95,13 @@ int CalculateMaximumSignedInputSize(const CTxOut& txout, const COutPoint outpoin
 
 int CalculateMaximumSignedInputSize(const CTxOut& txout, const CWallet* wallet, const CCoinControl* coin_control)
 {
+    // SYSCOIN: a cold collateral opening has one fixed witness size.
+    if (p2mr::IsOutput(txout.scriptPubKey)) {
+        LOCK(wallet->cs_wallet);
+        if (wallet->IsMine(txout.scriptPubKey) & ISMINE_SPENDABLE) {
+            return static_cast<int>(GetVirtualTransactionSize(p2mr::COLLATERAL_INPUT_WEIGHT, 0, 0));
+        }
+    }
     const std::unique_ptr<SigningProvider> provider = wallet->GetSolvingProvider(txout.scriptPubKey);
     return CalculateMaximumSignedInputSize(txout, COutPoint(), provider.get(), wallet->CanGrindR(), coin_control);
 }
@@ -121,6 +130,11 @@ static std::optional<int64_t> GetSignedTxinWeight(const CWallet* wallet, const C
         return coin_control->GetInputWeight(txin.prevout);
     }
 
+    // SYSCOIN: the dedicated SLH key store signs a fixed collateral policy.
+    if (p2mr::IsOutput(txo.scriptPubKey)) {
+        LOCK(wallet->cs_wallet);
+        if (wallet->IsMine(txo.scriptPubKey) & ISMINE_SPENDABLE) return p2mr::COLLATERAL_INPUT_WEIGHT;
+    }
     // Otherwise, use the maximum satisfaction size provided by the descriptor.
     std::unique_ptr<Descriptor> desc{GetDescriptor(wallet, coin_control, txo.scriptPubKey)};
     if (desc) return MaxInputWeight(*desc, {txin}, coin_control, tx_is_segwit, can_grind_r);
@@ -136,6 +150,7 @@ TxSize CalculateMaximumSignedTxSize(const CTransaction &tx, const CWallet *walle
     // Whether any input spends a witness program. Necessary to run before the next loop over the
     // inputs in order to accurately compute the compactSize length for the witness data per input.
     bool is_segwit = std::any_of(txouts.begin(), txouts.end(), [&](const CTxOut& txo) {
+        if (p2mr::IsOutput(txo.scriptPubKey)) return true; // SYSCOIN
         std::unique_ptr<Descriptor> desc{GetDescriptor(wallet, coin_control, txo.scriptPubKey)};
         if (desc) return IsSegwit(*desc);
         return false;
@@ -391,6 +406,8 @@ CoinsResult AvailableCoins(const CWallet& wallet,
             const CTxOut& output = wtx.tx->vout[i];
             const COutPoint outpoint(wtxid, i);
 
+            // SYSCOIN: cold collateral requires explicit selection, even before registration.
+            if (feerate.has_value() && p2mr::IsOutput(output.scriptPubKey)) continue;
             // SYSCOIN: Asset inputs need explicit selection and matching outputs.
             if (!params.include_assets && !output.assetInfo.IsNull())
                 continue;
@@ -420,7 +437,9 @@ CoinsResult AvailableCoins(const CWallet& wallet,
 
             std::unique_ptr<SigningProvider> provider = wallet.GetSolvingProvider(output.scriptPubKey);
 
-            int input_bytes = CalculateMaximumSignedInputSize(output, COutPoint(), provider.get(), can_grind_r, coinControl);
+            int input_bytes = p2mr::IsOutput(output.scriptPubKey) && (mine & ISMINE_SPENDABLE) ?
+                GetVirtualTransactionSize(p2mr::COLLATERAL_INPUT_WEIGHT, 0, 0) :
+                CalculateMaximumSignedInputSize(output, COutPoint(), provider.get(), can_grind_r, coinControl);
             // Because CalculateMaximumSignedInputSize infers a solvable descriptor to get the satisfaction size,
             // it is safe to assume that this input is solvable if input_bytes is greater than -1.
             bool solvable = input_bytes > -1;
@@ -1098,6 +1117,10 @@ static util::Result<CreatedTransactionResult> CreateTransactionInternal(
     {
         // SYSCOIN
         const auto &destination = GetScriptForDestination(recipient.dest);
+        // SYSCOIN: pre-activation witness v2 outputs have no enforceable collateral rule.
+        if (p2mr::IsOutput(destination) && !p2mr::IsActive(Params().GetConsensus().nPQPreparationHeight, wallet.GetLastBlockHeight() + 1)) {
+            return util::Error{_("P2MR collateral is not active at the next block height")};
+        }
         CTxOut txout(recipient.nAmount, destination);
         // add poda data to opreturn output
         if(!coin_control.m_nevmdata.empty() && destination.IsUnspendable()) {

@@ -1194,6 +1194,9 @@ void CActiveMasternodeManager::ReconcileActiveTip()
                 operator_state->global_key.key_version;
             ++activeMasternodeInfo.identityGeneration;
         }
+        // A collateral rollover changes this RPC/governance identifier in
+        // either chain direction while retaining the active operator key.
+        activeMasternodeInfo.outpoint = newDmn->collateralOutpoint;
         RequestActiveChildKeyTrees(*operator_state);
 
         if (newDmn->pdmnState->addr != activeMasternodeInfo.service) {

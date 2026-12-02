@@ -1929,7 +1929,7 @@ static void CheckEmptyPQPaymentRegistration(bool start_empty)
             const auto service_tx{MakeTransactionRef(std::move(service))};
             TxValidationState service_state;
             BOOST_REQUIRE_MESSAGE(CheckProUpServTx(
-                *service_tx, parent, service_state, /*fJustCheck=*/true,
+                *service_tx, parent, service_state, view, /*fJustCheck=*/true,
                 /*check_sigs=*/true, SpecialTxValidationContext::NORMAL),
                 service_state.ToString());
             block.vtx.emplace_back(service_tx);

@@ -10,6 +10,7 @@
 #include <hash.h>
 #include <interfaces/chain.h>
 #include <key_io.h>
+#include <script/p2mr.h> // SYSCOIN: hidden collateral key inventory
 #include <merkleblock.h>
 #include <node/context.h>
 #include <rpc/util.h>
@@ -73,6 +74,7 @@ static std::string DecodeDumpString(const std::string &str) {
 
 // SYSCOIN BEGIN: Tagged independent PQ voting-key records in legacy wallet dumps.
 static constexpr std::string_view PQ_VOTING_DUMP_PREFIX{"pqvotingkey="};
+static constexpr std::string_view PQ_COLLATERAL_DUMP_PREFIX{"pqcollateralkey="};
 static constexpr std::string_view PQ_OWNER_DUMP_PREFIX{"pqownerkey="};
 
 static bool ParsePQKeyDumpRecord(std::string_view line, std::string_view prefix,
@@ -119,7 +121,17 @@ static UniValue PQKeyRolesJSON(uint8_t roles)
     UniValue result{UniValue::VARR};
     if (roles & static_cast<uint8_t>(PQKeyRole::OWNER)) result.push_back("owner");
     if (roles & static_cast<uint8_t>(PQKeyRole::VOTING)) result.push_back("voting");
+    if (roles & static_cast<uint8_t>(PQKeyRole::COLLATERAL)) result.push_back("collateral");
     return result;
+}
+
+static void AddPQKeyIdentity(UniValue& result, const slhdsa::PublicKey& public_key, uint8_t roles)
+{
+    if (roles & static_cast<uint8_t>(PQKeyRole::COLLATERAL)) {
+        result.pushKV("key_commitment", p2mr::KeyCommitment(Params().GetConsensus().hashGenesisBlock, public_key).GetHex());
+    } else {
+        result.pushKV("public_key", HexStr(public_key));
+    }
 }
 
 RPCHelpMan listpqkeys()
@@ -131,9 +143,10 @@ RPCHelpMan listpqkeys()
         {},
         RPCResult{RPCResult::Type::ARR, "", "Public key inventory; never contains private keys", {
             {RPCResult::Type::OBJ, "", "", {
-                {RPCResult::Type::STR_HEX, "public_key", "32-byte PQ public key"},
+                {RPCResult::Type::STR_HEX, "public_key", /*optional=*/true, "32-byte public key for owner or voting"},
+                {RPCResult::Type::STR_HEX, "key_commitment", /*optional=*/true, "32-byte cold collateral key commitment"},
                 {RPCResult::Type::STR, "algorithm", "SLH-DSA-SHAKE-128s"},
-                {RPCResult::Type::ARR, "roles", "Local wallet roles", {{RPCResult::Type::STR, "", "owner or voting"}}},
+                {RPCResult::Type::ARR, "roles", "Local wallet roles", {{RPCResult::Type::STR, "", "owner, voting or collateral"}}},
                 {RPCResult::Type::BOOL, "has_private_key", "Whether this wallet stores the private key, including when encrypted and locked"},
                 {RPCResult::Type::ARR, "associations", "Current masternode owner/voting assignments at the active chain tip", {
                     {RPCResult::Type::OBJ, "", "", {
@@ -180,7 +193,7 @@ RPCHelpMan listpqkeys()
             UniValue result{UniValue::VARR};
             for (const auto& key : inventory) {
                 UniValue entry{UniValue::VOBJ};
-                entry.pushKV("public_key", HexStr(key.public_key));
+                AddPQKeyIdentity(entry, key.public_key, key.roles);
                 entry.pushKV("algorithm", "SLH-DSA-SHAKE-128s");
                 entry.pushKV("roles", PQKeyRolesJSON(key.roles));
                 entry.pushKV("has_private_key", true);
@@ -196,7 +209,7 @@ RPCHelpMan dumppqkey()
     return RPCHelpMan{"dumppqkey",
         "\nExports one independent PQ private key and its local roles in a versioned, checksummed record.\n"
         "Works with legacy and descriptor wallets. Requires an unlocked wallet. The result contains an unencrypted private key; keep it private.\n",
-        {{"public_key", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The 32-byte public key from listpqkeys"}},
+        {{"public_key", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The 32-byte public key or cold key commitment from listpqkeys"}},
         RPCResult{RPCResult::Type::STR, "", "Portable private-key record for importpqkey"},
         RPCExamples{HelpExampleCli("dumppqkey", "\"public_key\"")},
         [](const RPCHelpMan&, const node::JSONRPCRequest& request) -> UniValue {
@@ -210,6 +223,13 @@ RPCHelpMan dumppqkey()
             const auto bytes{ParseHex(encoded)};
             slhdsa::PublicKey public_key{};
             std::copy(bytes.begin(), bytes.end(), public_key.begin());
+            for (const auto& candidate : wallet->ListPQKeys()) {
+                if (candidate.roles == static_cast<uint8_t>(PQKeyRole::COLLATERAL) &&
+                    p2mr::KeyCommitment(Params().GetConsensus().hashGenesisBlock, candidate.public_key) == uint256S(encoded)) {
+                    public_key = candidate.public_key;
+                    break;
+                }
+            }
             PQKeyExport key;
             std::string error;
             if (!wallet->ExportPQKey(public_key, key, error)) throw JSONRPCError(RPC_WALLET_ERROR, error);
@@ -222,13 +242,14 @@ RPCHelpMan dumppqkey()
 RPCHelpMan importpqkey()
 {
     return RPCHelpMan{"importpqkey",
-        "\nImports one record from dumppqkey, preserving its owner/voting role metadata.\n"
+        "\nImports one record from dumppqkey, preserving its owner, voting or collateral role. For previously received funds, rescan the chain after importing the collateral key.\n"
         "Works with legacy and descriptor wallets. Requires an unlocked wallet with private-key support.\n"
         "Does not enroll the key on-chain, restore an obsolete key version, or rescan spending transactions.\n",
         {{"record", RPCArg::Type::STR, RPCArg::Optional::NO, "Versioned, checksummed private-key record from dumppqkey"}},
         RPCResult{RPCResult::Type::OBJ, "", "Imported public identity and local roles", {
-            {RPCResult::Type::STR_HEX, "public_key", "32-byte PQ public key"},
-            {RPCResult::Type::ARR, "roles", "Roles carried by the imported record", {{RPCResult::Type::STR, "", "owner or voting"}}},
+            {RPCResult::Type::STR_HEX, "public_key", /*optional=*/true, "32-byte public key for owner or voting"},
+                {RPCResult::Type::STR_HEX, "key_commitment", /*optional=*/true, "32-byte cold collateral key commitment"},
+            {RPCResult::Type::ARR, "roles", "Roles carried by the imported record", {{RPCResult::Type::STR, "", "owner, voting or collateral"}}},
         }},
         RPCExamples{HelpExampleCli("importpqkey", "\"record\"")},
         [](const RPCHelpMan&, const node::JSONRPCRequest& request) -> UniValue {
@@ -240,7 +261,7 @@ RPCHelpMan importpqkey()
             if (!key) throw JSONRPCError(RPC_INVALID_PARAMETER, error);
             if (!wallet->ImportPQKey(*key, error)) throw JSONRPCError(RPC_WALLET_ERROR, error);
             UniValue result{UniValue::VOBJ};
-            result.pushKV("public_key", HexStr(key->public_key));
+            AddPQKeyIdentity(result, key->public_key, key->roles);
             result.pushKV("roles", PQKeyRolesJSON(key->roles));
             return result;
         }};
@@ -735,7 +756,7 @@ RPCHelpMan importwallet()
         std::vector<std::tuple<CKey, int64_t, bool, std::string>> keys;
         std::vector<std::pair<CScript, int64_t>> scripts;
         // SYSCOIN BEGIN: Parse and validate PQ records before importing any keys.
-        std::map<slhdsa::PublicKey, CKeyingMaterial> voting_keys, owner_keys;
+        std::map<slhdsa::PublicKey, CKeyingMaterial> voting_keys, owner_keys, collateral_keys;
         // SYSCOIN END: Parse and validate PQ records before importing any keys.
         while (file.good()) {
             pwallet->chain().showProgress("", std::max(1, std::min(50, (int)(((double)file.tellg() / (double)nFilesize) * 100))), false);
@@ -746,7 +767,8 @@ RPCHelpMan importwallet()
             const std::string_view line_view{line.data(), line.size()};
             try {
                 if (ParsePQKeyDumpRecord(line_view, PQ_VOTING_DUMP_PREFIX, voting_keys) ||
-                    ParsePQKeyDumpRecord(line_view, PQ_OWNER_DUMP_PREFIX, owner_keys)) continue;
+                    ParsePQKeyDumpRecord(line_view, PQ_OWNER_DUMP_PREFIX, owner_keys) ||
+                    ParsePQKeyDumpRecord(line_view, PQ_COLLATERAL_DUMP_PREFIX, collateral_keys)) continue;
             } catch (...) {
                 pwallet->chain().showProgress("", 100, false);
                 throw;
@@ -793,6 +815,7 @@ RPCHelpMan importwallet()
         }
         // SYSCOIN END: Reject incomplete reads before persisting a partial dump.
         file.close();
+        if (!collateral_keys.empty()) nTimeBegin = 1; // SYSCOIN: imported cold keys have no timestamp.
         EnsureBlockDataFromTime(*pwallet, nTimeBegin);
         // We now know whether we are importing private keys, so we can error if private keys are disabled
         if (keys.size() > 0 && pwallet->IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS)) {
@@ -801,7 +824,7 @@ RPCHelpMan importwallet()
         }
         // SYSCOIN BEGIN: Validate all PQ keys and atomically persist their mandatory flag.
         std::string voting_error;
-        if (!pwallet->ImportPQKeys(voting_keys, owner_keys, voting_error)) {
+        if (!pwallet->ImportPQKeys(voting_keys, owner_keys, voting_error, collateral_keys)) {
             pwallet->chain().showProgress("", 100, false);
             throw JSONRPCError(RPC_WALLET_ERROR, voting_error);
         }
@@ -959,9 +982,9 @@ RPCHelpMan dumpwallet()
     }
 
     // SYSCOIN BEGIN: Export every PQ secret before creating the dumpfile.
-    std::map<slhdsa::PublicKey, CKeyingMaterial> voting_keys, owner_keys;
+    std::map<slhdsa::PublicKey, CKeyingMaterial> voting_keys, owner_keys, collateral_keys;
     std::string voting_error;
-    if (!wallet.ExportPQKeys(voting_keys, owner_keys, voting_error)) {
+    if (!wallet.ExportPQKeys(voting_keys, owner_keys, voting_error, &collateral_keys)) {
         throw JSONRPCError(RPC_WALLET_ERROR, voting_error);
     }
     // SYSCOIN END: Export every PQ secret before creating the dumpfile.
@@ -1053,10 +1076,17 @@ RPCHelpMan dumpwallet()
     }
     file << "\n";
     // SYSCOIN BEGIN: Explicit PQ tags cannot be confused with legacy keys or scripts.
-    for (const bool owner : {false, true}) {
-        const auto& pq_keys{owner ? owner_keys : voting_keys};
+    struct DumpRole {
+        std::string_view name;
+        std::string_view prefix;
+        const std::map<slhdsa::PublicKey, CKeyingMaterial>& keys;
+    };
+    for (const DumpRole& role : {DumpRole{"voting", PQ_VOTING_DUMP_PREFIX, voting_keys},
+                                 DumpRole{"owner", PQ_OWNER_DUMP_PREFIX, owner_keys},
+                                 DumpRole{"collateral", PQ_COLLATERAL_DUMP_PREFIX, collateral_keys}}) {
+        const auto& pq_keys{role.keys};
         if (pq_keys.empty()) continue;
-        file << "# Independent PQ " << (owner ? "owner" : "voting")
+        file << "# Independent PQ " << role.name
              << " private keys; restore with PQ-capable importwallet.\n";
         for (const auto& [public_key, secret] : pq_keys) {
             static constexpr char HEX_DIGITS[]{"0123456789abcdef"};
@@ -1065,7 +1095,7 @@ RPCHelpMan dumpwallet()
                 encoded[2 * i] = HEX_DIGITS[secret[i] >> 4];
                 encoded[2 * i + 1] = HEX_DIGITS[secret[i] & 15];
             }
-            file << (owner ? PQ_OWNER_DUMP_PREFIX : PQ_VOTING_DUMP_PREFIX);
+            file << role.prefix;
             file.write(encoded.data(), encoded.size());
             file << ' ' << HexStr(public_key) << '\n';
         }

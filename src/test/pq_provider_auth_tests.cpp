@@ -16,6 +16,7 @@
 #include <node/blockstorage.h>
 #include <node/kernel_notifications.h>
 #include <primitives/block.h>
+#include <script/p2mr.h>
 #include <script/script.h>
 #include <test/util/pq_registry_read_error.h>
 #include <test/util/setup_common.h>
@@ -388,7 +389,7 @@ public:
             return CheckProRegTx(transaction, parent, state, view,
                                  just_check, check_sigs, context);
         case SYSCOIN_TX_VERSION_MN_UPDATE_SERVICE:
-            return CheckProUpServTx(transaction, parent, state,
+            return CheckProUpServTx(transaction, parent, state, view,
                                     just_check, check_sigs, context);
         case SYSCOIN_TX_VERSION_MN_UPDATE_REGISTRAR:
             return CheckProUpRegTx(transaction, parent, state, view,
@@ -416,7 +417,7 @@ BOOST_AUTO_TEST_CASE(disabled_activation_replays_legacy_provider_versions)
     LOCK(cs_main);
 
     TxValidationState service_state;
-    BOOST_CHECK(CheckProUpServTx(
+    BOOST_CHECK(CheckProvider(
         service, &parent_index, service_state, /*fJustCheck=*/false,
         /*check_sigs=*/true, SpecialTxValidationContext::NORMAL));
 
@@ -426,7 +427,7 @@ BOOST_AUTO_TEST_CASE(disabled_activation_replays_legacy_provider_versions)
         /*check_sigs=*/true, SpecialTxValidationContext::NORMAL));
 
     TxValidationState pq_state;
-    BOOST_CHECK(!CheckProUpServTx(
+    BOOST_CHECK(!CheckProvider(
         ServiceMutation(), &parent_index, pq_state, /*fJustCheck=*/false,
         /*check_sigs=*/true, SpecialTxValidationContext::NORMAL));
     BOOST_CHECK_EQUAL(pq_state.GetRejectReason(), "bad-protx-version");
@@ -441,7 +442,7 @@ BOOST_AUTO_TEST_CASE(post_pq_auth_is_independent_of_script_checks)
     LOCK(cs_main);
 
     TxValidationState service_precheck;
-    BOOST_CHECK(CheckProUpServTx(
+    BOOST_CHECK(CheckProvider(
         service, &parent_index, service_precheck, /*fJustCheck=*/true,
         /*check_sigs=*/false,
         SpecialTxValidationContext::MEMPOOL_PRECHECK));
@@ -455,7 +456,7 @@ BOOST_AUTO_TEST_CASE(post_pq_auth_is_independent_of_script_checks)
     // The post-script mempool pass and every normal ConnectBlock call use this
     // context, so check_sigs=false must not suppress post-quantum authorization.
     TxValidationState service_normal;
-    BOOST_CHECK(!CheckProUpServTx(
+    BOOST_CHECK(!CheckProvider(
         service, &parent_index, service_normal, /*fJustCheck=*/false,
         /*check_sigs=*/false, SpecialTxValidationContext::NORMAL));
     BOOST_CHECK_EQUAL(service_normal.GetRejectReason(), "bad-protx-pq-key");
@@ -478,7 +479,7 @@ BOOST_AUTO_TEST_CASE(post_pq_auth_is_independent_of_script_checks)
         SpecialTxValidationContext::PQ_REGISTRY_PRECHECK));
 
     TxValidationState service_registry_precheck;
-    BOOST_CHECK(!CheckProUpServTx(
+    BOOST_CHECK(!CheckProvider(
         service, &parent_index, service_registry_precheck,
         /*fJustCheck=*/false, /*check_sigs=*/true,
         SpecialTxValidationContext::PQ_REGISTRY_PRECHECK));
@@ -489,7 +490,7 @@ BOOST_AUTO_TEST_CASE(post_pq_auth_is_independent_of_script_checks)
     // Roll-forward is not a second validation path. It only reapplies effects
     // from a block which passed full validation before the interrupted flush.
     TxValidationState service_rollforward;
-    BOOST_CHECK(CheckProUpServTx(
+    BOOST_CHECK(CheckProvider(
         service, &parent_index, service_rollforward, /*fJustCheck=*/false,
         /*check_sigs=*/false,
         SpecialTxValidationContext::ALREADY_VALIDATED_ROLLFORWARD));
@@ -508,11 +509,9 @@ BOOST_AUTO_TEST_CASE(unavailable_parent_registry_is_a_local_error)
     // Missing local registry state must not be classified as an invalid key.
     for (const bool just_check : {false, true}) {
         for (const bool check_sigs : {false, true}) {
-            for (const auto& [transaction, check_provider] : {
-                     std::pair{ServiceMutation(), &CheckProUpServTx},
-                     std::pair{RevokeMutation(), &CheckProUpRevTx}}) {
+            for (const auto& transaction : {ServiceMutation(), RevokeMutation()}) {
                 TxValidationState state;
-                BOOST_CHECK(!check_provider(transaction, &parent_index, state,
+                BOOST_CHECK(!CheckProvider(transaction, &parent_index, state,
                     just_check, check_sigs, SpecialTxValidationContext::NORMAL));
                 BOOST_CHECK(state.IsError());
                 BOOST_CHECK(!state.IsInvalid());
@@ -521,7 +520,7 @@ BOOST_AUTO_TEST_CASE(unavailable_parent_registry_is_a_local_error)
         }
     }
     TxValidationState service_precheck;
-    BOOST_CHECK(!CheckProUpServTx(ServiceMutation(), &parent_index,
+    BOOST_CHECK(!CheckProvider(ServiceMutation(), &parent_index,
         service_precheck, /*fJustCheck=*/false, /*check_sigs=*/true,
         SpecialTxValidationContext::PQ_REGISTRY_PRECHECK));
     BOOST_CHECK(service_precheck.IsError());
@@ -819,6 +818,177 @@ BOOST_AUTO_TEST_CASE(pq_voting_registrar_remains_owner_authorized)
         BOOST_CHECK(wrong_owner.IsInvalid());
         BOOST_CHECK_EQUAL(wrong_owner.GetRejectReason(), "bad-protx-hash-sig");
     }
+}
+
+BOOST_AUTO_TEST_CASE(pq_collateral_rollover_authenticates_and_rebinds_exact_output)
+{
+    LOCK(cs_main);
+    auto& consensus = const_cast<Consensus::Params&>(Params().GetConsensus());
+    consensus.nPQActivationHeight = parent_index.nHeight + 2;
+    const auto& genesis = consensus.hashGenesisBlock;
+    auto parent = deterministicMNManager->GetListForBlock(&parent_index);
+    const auto member = parent.GetMN(pro_tx_hash);
+    BOOST_REQUIRE(member);
+    auto original = std::make_shared<CDeterministicMNState>(*member->pdmnState);
+    original->scriptPayout = GetScriptForDestination(WitnessV0KeyHash{NonNullKeyID(72)});
+    original->nPoSePenalty = 13;
+    original->BanIfNotBanned(parent_index.nHeight - 5);
+    slhdsa::KeyGenerationSeed seed{};
+    seed.fill(0x61);
+    auto owner = slhdsa::GenerateSecretKey(seed);
+    BOOST_REQUIRE(owner);
+    llmq::pq::GlobalPublicKey owner_public{};
+    BOOST_REQUIRE(owner->GetPublicKey(owner_public));
+    BOOST_REQUIRE(original->pqOwnerKey.UpdatePublicKey(owner_public, parent_index.nHeight));
+    parent.UpdateMN(pro_tx_hash, original);
+    deterministicMNManager->m_evoDb->WriteCache(parent_hash, parent);
+
+    CCoinsView base_view;
+    CCoinsViewCache view{&base_view};
+    view.AddCoin(member->collateralOutpoint, Coin{CTxOut{nMNCollateralRequired,
+        GetScriptForDestination(WitnessV0KeyHash{NonNullKeyID(70)})}, parent_index.nHeight - 100, false}, false);
+
+    CProUpRegTx payload;
+    payload.nVersion = CProUpRegTx::PQ_VERSION;
+    payload.nMode = CProUpRegTx::COLLATERAL_ROLLOVER;
+    payload.proTxHash = pro_tx_hash;
+    payload.ownerKeyVersion = original->pqOwnerKey.key_version;
+    payload.keyIDVoting = original->keyIDVoting;
+    payload.scriptPayout = original->scriptPayout;
+    payload.collateralOutputIndex = 1;
+    llmq::pq::GlobalPublicKey cold_key{};
+    cold_key.fill(0x90);
+    payload.collateralKeyCommitment = p2mr::KeyCommitment(genesis, cold_key);
+    CMutableTransaction tx;
+    tx.nVersion = SYSCOIN_TX_VERSION_MN_UPDATE_REGISTRAR;
+    tx.vin.emplace_back(member->collateralOutpoint);
+    tx.vout.emplace_back(0, CScript{} << OP_TRUE);
+    tx.vout.emplace_back(nMNCollateralRequired, p2mr::CollateralScript(genesis, payload.collateralKeyCommitment));
+    payload.inputsHash = CalcTxInputsHash(CTransaction{tx});
+    const auto digest = GetProUpRegOwnerAuthorizationHash(genesis, payload);
+    llmq::pq::GlobalSignature signature{};
+    const auto context = llmq::pq::PQ_OWNER_UPDATE_CONTEXT;
+    BOOST_REQUIRE(slhdsa::SignDeterministic(*owner, {digest.begin(), digest.size()},
+        {reinterpret_cast<const uint8_t*>(context.data()), context.size()}, signature));
+    payload.vchSig.assign(signature.begin(), signature.end());
+
+    const auto check = [&](CMutableTransaction tx_copy, const CProUpRegTx& candidate, const std::string& reason) EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
+        SetTxPayload(tx_copy, candidate);
+        TxValidationState state;
+        const bool ok = CheckProUpRegTx(CTransaction{tx_copy}, &parent_index, state, view,
+            false, false, SpecialTxValidationContext::NORMAL);
+        BOOST_CHECK_MESSAGE(ok == reason.empty(), state.ToString());
+        BOOST_CHECK_EQUAL(state.GetRejectReason(), reason);
+    };
+    check(tx, payload, "");
+    auto replacement = tx;
+    replacement.vin.front().prevout.n++;
+    check(replacement, payload, "bad-protx-collateral-input");
+    replacement = tx;
+    --replacement.vout[1].nValue;
+    check(replacement, payload, "bad-protx-collateral-output");
+    replacement = tx;
+    replacement.vout[1].scriptPubKey.back() ^= 1;
+    check(replacement, payload, "bad-protx-collateral-output");
+    auto changed = payload;
+    changed.collateralOutputIndex = 3;
+    check(tx, changed, "bad-protx-collateral-index");
+    replacement = tx;
+    std::swap(replacement.vout[0], replacement.vout[1]);
+    changed.collateralOutputIndex = 0;
+    check(replacement, changed, "bad-protx-pq-owner-sig");
+    changed = payload;
+    changed.collateralKeyCommitment = NonNullHash(91);
+    replacement = tx;
+    replacement.vout[1].scriptPubKey = p2mr::CollateralScript(genesis, changed.collateralKeyCommitment);
+    check(replacement, changed, "bad-protx-pq-owner-sig");
+    changed.collateralKeyCommitment = p2mr::KeyCommitment(genesis, owner_public);
+    replacement.vout[1].scriptPubKey = p2mr::CollateralScript(genesis, changed.collateralKeyCommitment);
+    check(replacement, changed, "bad-protx-collateral-reuse");
+    consensus.nPQPreparationHeight += 2;
+    check(tx, payload, "bad-protx-version");
+    consensus.nPQPreparationHeight -= 2;
+
+    // Even the first spend of the protected collateral reveals the old key.
+    // Rolling it back to that script, or publishing its key for another role,
+    // would lose the intended unopened-key protection.
+    view.AddCoin(member->collateralOutpoint, Coin{tx.vout[1], parent_index.nHeight - 100, false}, true);
+    check(tx, payload, "bad-protx-collateral-reuse");
+    const int preparation_activation = consensus.nPQActivationHeight;
+    consensus.nPQActivationHeight = parent_index.nHeight + 1;
+    changed = payload;
+    changed.nMode = 0;
+    changed.scriptPayout = tx.vout[1].scriptPubKey;
+    check(tx, changed, "bad-protx-collateral-reuse");
+    changed.scriptPayout = original->scriptPayout;
+    changed.pqVotingPublicKey = cold_key;
+    check(tx, changed, "bad-protx-collateral-reuse");
+    consensus.nPQActivationHeight = preparation_activation;
+    view.AddCoin(member->collateralOutpoint, Coin{CTxOut{nMNCollateralRequired,
+        GetScriptForDestination(WitnessV0KeyHash{NonNullKeyID(70)})}, parent_index.nHeight - 100, false}, true);
+
+    SetTxPayload(tx, payload);
+    const auto rollover = MakeTransactionRef(tx);
+    BOOST_CHECK(CDeterministicMNManager::IsProTxWithCollateral(rollover, payload.collateralOutputIndex));
+    BOOST_CHECK(!CDeterministicMNManager::IsProTxWithCollateral(rollover, 0));
+    const COutPoint new_collateral{rollover->GetHash(), payload.collateralOutputIndex};
+    CBlock block;
+    block.vtx = {MakeTransactionRef(CMutableTransaction{}), rollover};
+    const llmq::CFinalCommitmentTxPayload no_legacy_commitment;
+    CDeterministicMNList child, old;
+    BlockValidationState state;
+    BOOST_REQUIRE_MESSAGE(deterministicMNManager->BuildNewListFromBlock(
+        block, &parent_index, state, view, child, old, no_legacy_commitment), state.ToString());
+    const auto rebound = child.GetMNByCollateral(new_collateral);
+    BOOST_REQUIRE(rebound);
+    BOOST_CHECK(rebound->proTxHash == pro_tx_hash);
+    BOOST_CHECK_EQUAL(rebound->GetInternalId(), member->GetInternalId());
+    BOOST_CHECK_EQUAL(rebound->pdmnState->nCollateralHeight, original->nCollateralHeight);
+    BOOST_CHECK_EQUAL(rebound->pdmnState->nRegisteredHeight, original->nRegisteredHeight);
+    BOOST_CHECK_EQUAL(rebound->pdmnState->nPoSePenalty, original->nPoSePenalty);
+    BOOST_CHECK_EQUAL(rebound->pdmnState->GetBannedHeight(), original->GetBannedHeight());
+    BOOST_CHECK(!child.GetMNByCollateral(member->collateralOutpoint));
+    BOOST_CHECK_EQUAL(child.GetTotalRegisteredCount(), parent.GetTotalRegisteredCount());
+    BOOST_CHECK(child.GetOrComputePQGovernanceAuthorityHash(genesis) != parent.GetOrComputePQGovernanceAuthorityHash(genesis));
+
+    CDeterministicMNListDiff forward, inverse;
+    CDeterministicMNListNEVMAddressDiff nevm;
+    parent.BuildDiff(child, forward, nevm);
+    const auto child_hash = NonNullHash(92);
+    child.SetBlockHash(child_hash);
+    CBlockIndex child_index;
+    child_index.nHeight = parent_index.nHeight + 1;
+    child_index.phashBlock = &child_hash;
+    const auto reapplied = parent.ApplyDiff(&child_index, forward, child.GetTotalRegisteredCount());
+    BOOST_CHECK(reapplied.GetPQLegacyStateHash(genesis) == child.GetPQLegacyStateHash(genesis));
+    BOOST_CHECK(reapplied.GetOrComputePQGovernanceAuthorityHash(genesis) == child.GetOrComputePQGovernanceAuthorityHash(genesis));
+    child.BuildTrackedInverseDiff(parent, inverse);
+    CDataStream disk{SER_DISK, PROTOCOL_VERSION};
+    disk << inverse;
+    CDeterministicMNListDiff decoded;
+    disk >> decoded;
+    const auto recovered = child.ApplyDiff(&parent_index, decoded, parent.GetTotalRegisteredCount());
+    BOOST_CHECK(recovered.GetPQLegacyStateHash(genesis) == parent.GetPQLegacyStateHash(genesis));
+    BOOST_CHECK(recovered.GetOrComputePQGovernanceAuthorityHash(genesis) == parent.GetOrComputePQGovernanceAuthorityHash(genesis));
+    BOOST_CHECK(recovered.GetMNByCollateral(member->collateralOutpoint));
+    BOOST_CHECK(!recovered.GetMNByCollateral(new_collateral));
+
+    for (bool rollover_first : {false, true}) {
+        const auto service = MakeTransactionRef(ServiceMutation());
+        CBlock conflict;
+        conflict.vtx = {block.vtx.front(), rollover_first ? rollover : service, rollover_first ? service : rollover};
+        BlockValidationState rejected;
+        BOOST_CHECK(!deterministicMNManager->BuildNewListFromBlock(
+            conflict, &parent_index, rejected, view, child, old, no_legacy_commitment));
+        BOOST_CHECK_EQUAL(rejected.GetRejectReason(), "bad-protx-collateral-update-conflict");
+    }
+
+    CMutableTransaction spend;
+    spend.vin.emplace_back(new_collateral);
+    block.vtx.push_back(MakeTransactionRef(spend));
+    BOOST_REQUIRE(deterministicMNManager->BuildNewListFromBlock(
+        block, &parent_index, state, view, child, old, no_legacy_commitment));
+    BOOST_CHECK(!child.HasMN(pro_tx_hash));
 }
 
 BOOST_AUTO_TEST_CASE(pq_owner_migration_and_rotation_require_current_authority)
