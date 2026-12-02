@@ -295,6 +295,14 @@ BOOST_AUTO_TEST_CASE(registration_and_signer_publish_one_atomic_public_cache)
     commitment.root = tree->GetRoot();
     const auto directory{m_path_root / CHILD_KEY_TREE_CACHE_DIRECTORY};
     const auto path{ChildKeyTreeCachePath(directory, commitment)};
+    BOOST_CHECK_EQUAL(fs::PathToString(path.filename()).size(), 68U);
+    BOOST_CHECK(path.extension() == ".dat");
+    auto other{commitment};
+    other.tree_id.begin()[0] ^= 1;
+    BOOST_CHECK(ChildKeyTreeCachePath(directory, other) != path);
+    other = commitment;
+    ++other.generation;
+    BOOST_CHECK(ChildKeyTreeCachePath(directory, other) != path);
     bool saved_by_registrar{false}, saved_by_signer{false};
     std::thread registrar{[&] { saved_by_registrar = tree->Save(path); }};
     std::thread signer{[&] { saved_by_signer = tree->Save(path); }};

@@ -3378,11 +3378,7 @@ void PrepareCatchupOperator(
         cache << node;
     }
     cache << checksum.GetHash();
-    const std::string cache_filename{
-        commitment.tree_id.ToString() + "-" +
-        std::to_string(commitment.generation) + "-" +
-        commitment.root.ToString() + ".dat"};
-    const fs::path cache_path{fs::path{output.parent_path()} / fs::u8path(cache_filename)};
+    const auto cache_path{ChildKeyTreeCachePath(output.parent_path(), commitment)};
     if (!WriteBinaryFile(cache_path, cache.str())) {
         throw std::runtime_error("unable to write catch-up operator public cache");
     }
@@ -3416,7 +3412,7 @@ void PrepareCatchupOperator(
     result.pushKV("global_secret_key", HexStr(encoded_global_key));
     result.pushKV("global_public_key", HexStr(key_manager.GetGlobalPublicKey()));
     result.pushKV("chainlock_seed", master_seed_hex);
-    result.pushKV("cache_filename", cache_filename);
+    result.pushKV("cache_filename", fs::PathToString(cache_path.filename()));
     result.pushKV("cache_path", fs::PathToString(cache_path));
     result.pushKV("genesis_hash", fixture.genesis_hash.ToString());
     result.pushKV("tree_id", commitment.tree_id.ToString());

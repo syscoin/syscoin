@@ -9,7 +9,6 @@
 #include <hash.h>
 #include <llmq/pq_child_key_derivation.h>
 #include <random.h>
-#include <tinyformat.h>
 #include <span.h>
 #include <streams.h>
 #include <util/fs_helpers.h>
@@ -361,8 +360,11 @@ std::optional<ChildKeyProof> ChildKeyTree::GetConsensusProof(
 
 fs::path ChildKeyTreeCachePath(const fs::path& directory, const ChildKeyTreeCommitment& commitment)
 {
-    return directory / fs::u8path(strprintf("%s-%u-%s.dat", commitment.tree_id.ToString(),
-                                            commitment.generation, commitment.root.ToString()));
+    // Keep the cache basename short enough for the ordinary Windows file APIs.
+    CHashWriter writer{SER_GETHASH, 0};
+    WriteDomain(writer, "SYS_PQ_CHILD_TREE_CACHE_PATH_V1");
+    writer << commitment.tree_id << commitment.generation << commitment.root;
+    return directory / fs::u8path(writer.GetHash().ToString() + ".dat");
 }
 
 bool ChildKeyTree::Save(const fs::path& path) const noexcept
