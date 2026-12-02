@@ -16416,6 +16416,28 @@ BOOST_FIXTURE_TEST_CASE(coins_replay_restores_external_registration_height_from_
     BOOST_CHECK(!state.ReplayBlocks());
     interrupted();
     flip_checksum();
+
+    // Reframe and checksum the entire last undo record, so the disk reader
+    // accepts the bytes even though the historical collateral height is invalid.
+    const auto write_undo = [&](const CBlockUndo& record) {
+        auto size_pos{WITH_LOCK(::cs_main, return spend->GetUndoPos())};
+        size_pos.nPos -= sizeof(uint32_t);
+        CAutoFile file{undo_files.Open(size_pos), CLIENT_VERSION};
+        BOOST_REQUIRE(!file.IsNull());
+        HashWriter checksum;
+        checksum << spend->pprev->GetBlockHash() << record;
+        file << static_cast<uint32_t>(GetSerializeSize(record, CLIENT_VERSION)) << record << checksum.GetHash();
+        BOOST_REQUIRE_EQUAL(file.fclose(), 0);
+    };
+    auto zero_height{undo};
+    zero_height.vtxundo[0].vprevout[0].nHeight = 0;
+    write_undo(zero_height);
+    CBlockUndo read_back;
+    BOOST_REQUIRE(chainman.m_blockman.UndoReadFromDisk(read_back, *spend));
+    BOOST_REQUIRE_EQUAL(read_back.vtxundo.at(0).vprevout.at(0).nHeight, 0U);
+    BOOST_CHECK(!state.ReplayBlocks());
+    interrupted();
+    write_undo(undo);
     BOOST_REQUIRE(state.ReplayBlocks());
     {
         LOCK(::cs_main);

@@ -11706,6 +11706,9 @@ public:
             if (it == m_spent.end() || it->second.IsSpent()) {
                 return error("Missing historical external collateral %s for registration %s", outpoint->ToString(), tx->GetHash().ToString());
             }
+            if (it->second.nHeight == 0) {
+                return error("External collateral undo has unknown funding height for %s", outpoint->ToString());
+            }
             if (it->second.nHeight >= static_cast<uint32_t>(index.nHeight)) {
                 return error("External collateral %s did not exist at the registration parent", outpoint->ToString());
             }
