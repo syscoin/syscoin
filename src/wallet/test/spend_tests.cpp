@@ -3,10 +3,15 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <consensus/amount.h>
+#include <core_io.h>
+#include <key_io.h>
 #include <policy/fees.h>
+#include <rpc/server.h>
+#include <script/p2mr.h>
 #include <script/solver.h>
 #include <validation.h>
 #include <wallet/coincontrol.h>
+#include <wallet/context.h>
 #include <wallet/spend.h>
 #include <wallet/test/util.h>
 #include <wallet/test/wallet_test_fixture.h>
@@ -16,6 +21,8 @@
 #include <boost/test/unit_test.hpp>
 
 namespace wallet {
+RPCHelpMan sendall();
+
 BOOST_FIXTURE_TEST_SUITE(spend_tests, WalletTestingSetup)
 
 BOOST_FIXTURE_TEST_CASE(SubtractFee, TestChain100Setup)
@@ -134,6 +141,78 @@ BOOST_AUTO_TEST_CASE(p2mr_selected_inputs_require_preparation)
         BOOST_REQUIRE(!selected);
         BOOST_CHECK_EQUAL(util::ErrorString(selected).original, "P2MR is not active at the next block height");
     }
+}
+
+struct PaymentPreparationSetup : TestChain100Setup {
+    PaymentPreparationSetup() : TestChain100Setup{ChainType::REGTEST, {"-pqpreparationheight=102"}} {}
+};
+
+BOOST_FIXTURE_TEST_CASE(payment_inventory_and_automatic_spends_across_preparation, PaymentPreparationSetup)
+{
+    WalletContext context;
+    context.args = &m_args;
+    auto wallet{std::make_shared<CWallet>(m_node.chain.get(), "", CreateMockableWalletDatabase())};
+    wallet->LoadWallet();
+    const auto& genesis{m_node.chainman->GetConsensus().hashGenesisBlock};
+    CMutableTransaction funding;
+    CTxDestination recipient;
+    {
+        LOCK2(cs_main, wallet->cs_wallet);
+        const auto* tip{m_node.chainman->ActiveChain().Tip()};
+        wallet->SetLastBlockProcessed(tip->nHeight, tip->GetBlockHash());
+        wallet->SetWalletFlag(WALLET_FLAG_DESCRIPTORS);
+        wallet->SetupDescriptorScriptPubKeyMans();
+        recipient = getNewDestination(*wallet, OutputType::BECH32);
+        slhdsa::PublicKey key;
+        std::string error;
+        BOOST_REQUIRE_MESSAGE(wallet->GeneratePaymentKey(key, error), error);
+        funding.vin.emplace_back(uint256::ONEV, 0);
+        funding.vout.emplace_back(COIN, GetScriptForDestination(recipient));
+        funding.vout.emplace_back(2 * COIN, p2mr::AuthorityScript(genesis,
+            p2mr::KeyCommitment(genesis, key, p2mr::Role::PAYMENT), p2mr::Role::PAYMENT));
+        // Model a restored wallet with both records, independent of block admission.
+        BOOST_REQUIRE(wallet->AddToWallet(MakeTransactionRef(funding), TxStateConfirmed{genesis, 0, 0}));
+    }
+    BOOST_REQUIRE(AddWallet(context, wallet));
+    CCoinControl control;
+    control.m_feerate.emplace(2000);
+    node::JSONRPCRequest request;
+    request.context = &context;
+    UniValue recipients{UniValue::VARR};
+    recipients.push_back(EncodeDestination(recipient));
+    UniValue options{UniValue::VOBJ};
+    options.pushKV("add_to_wallet", false);
+    request.params.setArray();
+    request.params.push_back(recipients);
+    request.params.push_back(UniValue::VNULL);
+    request.params.push_back(UniValue::VNULL);
+    request.params.push_back(2);
+    request.params.push_back(options);
+
+    for (const bool prepared : {false, true}) {
+        if (prepared) CreateAndProcessBlock({}, GetScriptForRawPubKey(coinbaseKey.GetPubKey()));
+        {
+            LOCK2(cs_main, wallet->cs_wallet);
+            const auto* tip{m_node.chainman->ActiveChain().Tip()};
+            BOOST_REQUIRE_EQUAL(tip->nHeight, prepared ? 101 : 100);
+            wallet->SetLastBlockProcessed(tip->nHeight, tip->GetBlockHash());
+            BOOST_CHECK_EQUAL(AvailableCoinsListUnspent(*wallet).Size(), 2U);
+        }
+        const auto funded{CreateTransaction(*wallet, {{recipient, COIN + COIN / 2, false}}, -1, control, /*sign=*/false)};
+        BOOST_CHECK_EQUAL(funded.has_value(), prepared);
+        if (!funded) BOOST_CHECK_EQUAL(util::ErrorString(funded).original, "Insufficient funds");
+
+        const auto sweep{sendall().HandleRequest(request)};
+        BOOST_REQUIRE(sweep["complete"].get_bool());
+        CMutableTransaction tx;
+        BOOST_REQUIRE(DecodeHexTx(tx, sweep["hex"].get_str()));
+        std::set<COutPoint> inputs;
+        for (const auto& input : tx.vin) inputs.insert(input.prevout);
+        BOOST_CHECK(inputs.count(COutPoint(funding.GetHash(), 0)));
+        BOOST_CHECK_EQUAL(inputs.count(COutPoint(funding.GetHash(), 1)), prepared);
+        BOOST_CHECK_EQUAL(tx.vin.size(), prepared ? 2U : 1U);
+    }
+    RemoveWallet(context, wallet, /*load_on_start=*/std::nullopt);
 }
 
 // SYSCOIN BEGIN: Ordinary wallet spending must preserve asset-bearing UTXOs.

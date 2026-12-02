@@ -415,10 +415,9 @@ CoinsResult AvailableCoins(const CWallet& wallet,
             const CTxOut& output = wtx.tx->vout[i];
             const COutPoint outpoint(wtxid, i);
 
-            // SYSCOIN: collateral and administrative funds require explicit selection;
-            // ordinary P2MR payments participate in automatic coin selection.
+            // SYSCOIN: automatic spending can select PAYMENT outputs starting at preparation.
             if (feerate.has_value() && p2mr::IsOutput(output.scriptPubKey) &&
-                !wallet.IsPaymentP2MRScript(output.scriptPubKey)) continue;
+                (IsPrematureP2MROutput(wallet, output.scriptPubKey) || !wallet.IsPaymentP2MRScript(output.scriptPubKey))) continue;
             // SYSCOIN: Asset inputs need explicit selection and matching outputs.
             if (!params.include_assets && !output.assetInfo.IsNull())
                 continue;
