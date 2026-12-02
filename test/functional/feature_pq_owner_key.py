@@ -32,7 +32,7 @@ class PQOwnerKeyTest(PQOperatorLifecycleTest):
             node.url + "/wallet/provider", node.index, timeout=1200,
             coveragedir=node.coverage_dir)
 
-    def create_owned_masternode(self, service_index):
+    def create_owned_masternode(self, service_index, collateral_type="bech32"):
         node = self.nodes[0]
         owner_address = self.customer.getnewaddress()
         funds_address = self.controller.getnewaddress()
@@ -41,8 +41,9 @@ class PQOwnerKeyTest(PQOperatorLifecycleTest):
         self.controller.sendtoaddress(fee_address, 1)
         self.generate(node, 1)
         keys = self.provider.protx_generate_operator_keypair()
+        collateral_address = self.controller.getnewaddress(address_type=collateral_type)
         protx_hash = self.controller.protx_register_fund(
-            self.controller.getnewaddress(),
+            collateral_address,
             "127.0.0.1:%d" % p2p_port(service_index),
             owner_address, "", owner_address, 0,
             self.controller.getnewaddress(), funds_address)
@@ -56,6 +57,7 @@ class PQOwnerKeyTest(PQOperatorLifecycleTest):
         return {
             "protx_hash": protx_hash,
             "collateral": collateral,
+            "collateral_descriptor": self.controller.getaddressinfo(collateral_address)["desc"],
             "operator_key": keys["operatorKey"],
             "chainlock_seed": keys["chainlockSeed"],
             "fee_address": fee_address,
@@ -186,7 +188,7 @@ class PQOwnerKeyTest(PQOperatorLifecycleTest):
         node.createwallet("provider", descriptors=True)
         self.wallets()
         legacy_mn = self.create_owned_masternode(2)
-        pq_mn = self.create_owned_masternode(3)
+        pq_mn = self.create_owned_masternode(3, collateral_type="p2sh-segwit")
 
         self.log.info("The customer signs a provider-funded bootstrap without fee funds")
         self.handoff(legacy_mn)
@@ -279,9 +281,11 @@ class PQOwnerKeyTest(PQOperatorLifecycleTest):
         old = pq_mn["collateral"]
         principal = node.gettxout(old["txid"], old["vout"])["value"]
         fee_address = self.fund_customer()
-        partial = self.customer.protx_update_owner(
-            pq_mn["protx_hash"], before["state"]["pqOwnerPublicKey"], fee_address,
-            "", cold["key_commitment"], False)
+        rollover_args = (pq_mn["protx_hash"], before["state"]["pqOwnerPublicKey"], fee_address,
+                         "", cold["key_commitment"], False)
+        assert_raises_rpc_error(-8, "descriptor for the registered collateral",
+                                self.customer.protx_update_owner, *rollover_args, legacy_mn["collateral_descriptor"])
+        partial = self.customer.protx_update_owner(*rollover_args, pq_mn["collateral_descriptor"])
         prepared = node.decoderawtransaction(partial)
         assert_equal(prepared["vout"][0]["scriptPubKey"]["address"], cold["address"])
         assert_equal(prepared["vout"][0]["value"], principal)
@@ -299,7 +303,7 @@ class PQOwnerKeyTest(PQOperatorLifecycleTest):
         assert_equal(after["state"]["pqOwnerPublicKey"], before["state"]["pqOwnerPublicKey"])
         assert_equal(node.gettxout(old["txid"], old["vout"]), None)
         assert {"txid": rollover, "vout": 0} in cold_wallet.listlockunspent()
-        node.createwallet("restored_collateral", descriptors=True)
+        node.createwallet("restored_collateral", blank=True, descriptors=True)
         restored = node.get_wallet_rpc("restored_collateral")
         restored.importpqkey(cold_record)
         restored.rescanblockchain(after["state"]["registeredHeight"])
@@ -309,6 +313,13 @@ class PQOwnerKeyTest(PQOperatorLifecycleTest):
         assert not self.customer.signrawtransactionwithwallet(spend)["complete"]
         signed_spend = restored.signrawtransactionwithwallet(spend)
         assert signed_spend["complete"]
+        fee_coin = self.controller.listunspent()[0]
+        mixed_spend = node.createrawtransaction(
+            [{"txid": rollover, "vout": 0}, {"txid": fee_coin["txid"], "vout": fee_coin["vout"]}],
+            {self.controller.getnewaddress(): principal})
+        mixed = restored.signrawtransactionwithwallet(mixed_spend)
+        assert not mixed["complete"]
+        assert_equal(len(node.decoderawtransaction(mixed["hex"])["vin"][0]["txinwitness"]), 4)
         assert node.testmempoolaccept([signed_spend["hex"]])[0]["allowed"]
         expected_operator = node.protx_operator_key_info(pq_mn["protx_hash"])
         self.check_restart_and_fresh_replay(

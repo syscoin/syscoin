@@ -2701,7 +2701,12 @@ bool CWallet::SignTransaction(CMutableTransaction& tx, const std::map<COutPoint,
         }
     }
     // Try to sign with all ScriptPubKeyMans
-    for (ScriptPubKeyMan* spk_man : GetAllScriptPubKeyMans()) {
+    const auto managers{GetAllScriptPubKeyMans()};
+    if (managers.empty()) {
+        // SYSCOIN: a blank descriptor wallet can own a restored cold key exclusively.
+        return ::SignTransaction(tx, &DUMMY_SIGNING_PROVIDER, coins, sighash, input_errors);
+    }
+    for (ScriptPubKeyMan* spk_man : managers) {
         // spk_man->SignTransaction will return true if the transaction is complete,
         // so we can exit early and return true if that happens
         if (spk_man->SignTransaction(tx, coins, sighash, input_errors)) {

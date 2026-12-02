@@ -16,6 +16,7 @@
 #include <validation.h>
 
 #include <wallet/coincontrol.h>
+#include <script/descriptor.h>
 #include <wallet/pq_key_schedule.h>
 #include <wallet/spend.h>
 #include <wallet/rpc/util.h>
@@ -555,7 +556,8 @@ static void EnsureCurrentChildKeyCommitmentSchedule(
 
 template<typename SpecialTxPayload>
 static void FundSpecialTx(wallet::CWallet& pwallet, CMutableTransaction& tx, const SpecialTxPayload& payload, const CTxDestination& fundDest,
-                          const std::optional<std::pair<COutPoint, CTxOut>>& collateral = std::nullopt)
+                          const std::optional<std::pair<COutPoint, CTxOut>>& collateral = std::nullopt,
+                          const std::string& collateral_descriptor = {})
 {
 
     // Make sure the results are valid at least up to the most recent block
@@ -580,6 +582,18 @@ static void FundSpecialTx(wallet::CWallet& pwallet, CMutableTransaction& tx, con
 
         CCoinControl coinControl;
         coinControl.destChange = fundDest;
+        if (!collateral_descriptor.empty()) {
+            if (!collateral) throw JSONRPCError(RPC_INVALID_PARAMETER, "A collateral input descriptor requires a rollover");
+            FlatSigningProvider provider;
+            std::string error;
+            std::vector<CScript> scripts;
+            auto descriptor{Parse(collateral_descriptor, provider, error, /*require_checksum=*/true)};
+            if (!descriptor || descriptor->IsRange() || !descriptor->IsSolvable() || !provider.keys.empty() ||
+                !descriptor->Expand(0, provider, scripts, coinControl.m_external_provider) ||
+                scripts.size() != 1 || scripts.front() != collateral->second.scriptPubKey) {
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Supply a public, fully specified descriptor for the registered collateral input");
+            }
+        }
 
         std::vector<COutput> vecOutputs;
         vecOutputs = AvailableCoins(pwallet).All();
@@ -1831,7 +1845,8 @@ static RPCHelpMan protx_update_owner()
          {"feeSourceAddress", RPCArg::Type::STR, RPCArg::Default{""}, "Fee source, or empty to use the existing payout address."},
          {"votingPublicKey", RPCArg::Type::STR, RPCArg::Default{""}, "Public key from protx_generate_voting_key in the owner's or delegate's wallet. Empty preserves the current voting key. Before activation only initial voting enrollment is allowed."},
          {"collateralKeyCommitment", RPCArg::Type::STR, RPCArg::Default{""}, "Commitment from protx_generate_collateral_key. Empty leaves collateral in place."},
-         {"submit", RPCArg::Type::BOOL, RPCArg::Default{true}, "Broadcast the signed transaction. False returns transaction hex so a separate collateral wallet can verify the destination and sign."}},
+         {"submit", RPCArg::Type::BOOL, RPCArg::Default{true}, "Broadcast the signed transaction. False returns transaction hex so a separate collateral wallet can verify the destination and sign."},
+         {"collateralInputDescriptor", RPCArg::Type::STR, RPCArg::Default{""}, "Public input descriptor with checksum from the collateral custodian, for estimating fees on script-hash collateral."}},
         RPCResult{RPCResult::Type::STR_HEX, "", "Transaction hash, or signed transaction hex when submit is false"},
         RPCExamples{HelpExampleCli("protx_update_owner", "<proTxHash> <ownerPublicKey> <feeSourceAddress> <votingPublicKey>")},
         [](const RPCHelpMan&, const node::JSONRPCRequest& request) -> UniValue {
@@ -1910,7 +1925,8 @@ static RPCHelpMan protx_update_owner()
                 payload.collateralOutputIndex = 0;
                 tx.vout.emplace_back(old.out.nValue, replacement);
             }
-            FundSpecialTx(*wallet, tx, payload, fee_source, collateral);
+            FundSpecialTx(*wallet, tx, payload, fee_source, collateral,
+                          request.params[6].isNull() ? "" : request.params[6].get_str());
             UpdateSpecialTxInputsHash(tx, payload);
             std::string error;
             if (!wallet->SignOwnerAuthorization(payload.pqOwnerPublicKey,
