@@ -1352,14 +1352,13 @@ class SegWitTest(SyscoinTestFramework):
         tx = CTransaction()
         witness_script = CScript([OP_TRUE])
         witness_hash = sha256(witness_script)
+        # SYSCOIN: 32-byte v1 and v2 programs are assigned to Taproot and P2MR.
+        unassigned_program = witness_hash + b'\x00'
         assert_equal(len(self.nodes[1].getrawmempool()), 0)
         for version in list(range(OP_1, OP_16 + 1)) + [OP_0]:
             # First try to spend to a future version segwit script_pubkey.
-            if version == OP_1:
-                # Don't use 32-byte v1 witness (used by Taproot; see BIP 341)
-                script_pubkey = CScript([CScriptOp(version), witness_hash + b'\x00'])
-            else:
-                script_pubkey = CScript([CScriptOp(version), witness_hash])
+            program = unassigned_program if version in (OP_1, OP_2) else witness_hash
+            script_pubkey = CScript([CScriptOp(version), program])
             tx.vin = [CTxIn(COutPoint(self.utxo[0].sha256, self.utxo[0].n), b"")]
             tx.vout = [CTxOut(self.utxo[0].nValue - 1000, script_pubkey)]
             tx.rehash()
@@ -1373,7 +1372,7 @@ class SegWitTest(SyscoinTestFramework):
 
         # Finally, verify that version 0 -> version 2 transactions
         # are standard
-        script_pubkey = CScript([CScriptOp(OP_2), witness_hash])
+        script_pubkey = CScript([CScriptOp(OP_2), unassigned_program])
         tx2 = CTransaction()
         tx2.vin = [CTxIn(COutPoint(tx.sha256, 0), b"")]
         tx2.vout = [CTxOut(tx.vout[0].nValue - 1000, script_pubkey)]
@@ -1386,7 +1385,7 @@ class SegWitTest(SyscoinTestFramework):
         temp_utxo.pop()  # last entry in temp_utxo was the output we just spent
         temp_utxo.append(UTXO(tx2.sha256, 0, tx2.vout[0].nValue))
 
-        # Spend everything in temp_utxo into an segwit v1 output.
+        # Spend everything in temp_utxo into the unassigned v2 output.
         tx3 = CTransaction()
         total_value = 0
         for i in temp_utxo:
