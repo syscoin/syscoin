@@ -10,6 +10,8 @@
 #include <span.h>
 #include <streams.h>
 #include <test/util/setup_common.h>
+
+#include <thread>
 #include <util/fs.h>
 
 #include <boost/test/unit_test.hpp>
@@ -48,6 +50,7 @@ ChildKeyTreeConfig TestConfig()
         .generation = 1,
         .first_epoch = 100,
         .depth = 4,
+        .profile = CHILD_SCHEDULED_WOTS_SHAKE_128_V1,
     };
 }
 
@@ -279,6 +282,30 @@ BOOST_AUTO_TEST_CASE(committed_kdf_is_domain_generation_and_epoch_bound)
     BOOST_CHECK(!DeriveCommittedChildPublicKey(
         seed, config.genesis_hash, config.tree_id,
         CHILD_KEY_TREE_MAX_GENERATION + 1, 100));
+}
+
+BOOST_AUTO_TEST_CASE(registration_and_signer_publish_one_atomic_public_cache)
+{
+    const auto config{TestConfig()};
+    const auto tree{ChildKeyTree::Build(TestSeed(), config, 1)};
+    BOOST_REQUIRE(tree);
+    ChildKeyTreeCommitment commitment;
+    commitment.tree_id = config.tree_id;
+    commitment.generation = config.generation;
+    commitment.root = tree->GetRoot();
+    const auto directory{m_path_root / CHILD_KEY_TREE_CACHE_DIRECTORY};
+    const auto path{ChildKeyTreeCachePath(directory, commitment)};
+    bool saved_by_registrar{false}, saved_by_signer{false};
+    std::thread registrar{[&] { saved_by_registrar = tree->Save(path); }};
+    std::thread signer{[&] { saved_by_signer = tree->Save(path); }};
+    registrar.join();
+    signer.join();
+    BOOST_CHECK(saved_by_registrar);
+    BOOST_CHECK(saved_by_signer);
+    BOOST_REQUIRE(ChildKeyTree::Load(path, config, commitment.root));
+    BOOST_CHECK_EQUAL(std::distance(fs::directory_iterator{directory}, fs::directory_iterator{}), 1);
+    commitment.root.begin()[0] ^= 1;
+    BOOST_CHECK(!fs::exists(ChildKeyTreeCachePath(directory, commitment)));
 }
 
 BOOST_AUTO_TEST_CASE(cache_rejects_rechecksummed_noncanonical_tree)

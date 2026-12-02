@@ -144,10 +144,10 @@ PaymentAuditSeed Seed(const PaymentAuditEpochSchedule& schedule)
 AuthenticatedChildSignature Signature(uint16_t salt)
 {
     AuthenticatedChildSignature signature;
-    signature.key_proof.public_key[0] = 1;
-    signature.key_proof.public_key[1] = static_cast<uint8_t>(salt);
-    signature.signature[0] = static_cast<uint8_t>(salt);
-    signature.signature[1] = static_cast<uint8_t>(salt >> 8);
+
+    signature.inner[0][1] = static_cast<uint8_t>(salt);
+    signature.body[0] = static_cast<uint8_t>(salt);
+    signature.body[1] = static_cast<uint8_t>(salt >> 8);
     return signature;
 }
 
@@ -541,7 +541,7 @@ BOOST_AUTO_TEST_CASE(reporter_thresholds_derive_semantic_result_hash)
         genesis_hash, audit, *classification)};
     auto signature_variant{audit};
     signature_variant.report_witnesses[0]
-        .authenticated_signature.signature[7] ^= 1;
+        .authenticated_signature.body[7] ^= 1;
     const auto same_classification{
         ClassifyPaymentAuditReports(signature_variant)};
     BOOST_REQUIRE(same_classification);
@@ -654,7 +654,7 @@ BOOST_AUTO_TEST_CASE(share_and_final_certificate_keep_three_of_four_geometry)
     auto alternate{ValidFinalAudit(
         config, *schedule, genesis_hash, 0x0e)};
     alternate.report_witnesses.back()
-        .authenticated_signature.signature[7] ^= 1;
+        .authenticated_signature.body[7] ^= 1;
     BOOST_REQUIRE(alternate.IsStructurallyValid());
     BOOST_CHECK(alternate.GetLogicalId(genesis_hash) ==
                 audit.GetLogicalId(genesis_hash));

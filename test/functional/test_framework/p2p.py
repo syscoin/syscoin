@@ -87,6 +87,8 @@ from test_framework.messages import (
     msg_cmpclsig,
     msg_partclsig,
     msg_pqclshare,
+    msg_pqclbatch,
+    msg_pqclack,
     msg_pqposecert,
     msg_getclsig,
     # SYSCOIN END: ChainLock and payment-audit imports.
@@ -175,6 +177,8 @@ MESSAGEMAP = {
     b"getsporks": None,
     b"govpage": None,
     b"pqclshare": msg_pqclshare,
+    b"pqclbatch": msg_pqclbatch,
+    b"pqclack": msg_pqclack,
     b"pqposecert": msg_pqposecert,
     b"spork": None,
     # SYSCOIN END: Fork-specific P2P commands.
@@ -500,6 +504,8 @@ class P2PInterface(P2PConnection):
     def on_cmpclsig(self, message): pass
     def on_partclsig(self, message): pass
     def on_pqclshare(self, message): pass
+    def on_pqclbatch(self, message): pass
+    def on_pqclack(self, message): pass
     def on_pqposecert(self, message): pass
     def on_getclsig(self, message): pass
     # SYSCOIN END: ChainLock and payment-audit callbacks.

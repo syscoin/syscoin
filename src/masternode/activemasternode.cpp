@@ -46,15 +46,6 @@ bool ContainsCommitment(
            commitments.end();
 }
 
-fs::path ChildTreeCachePath(
-    const fs::path& directory,
-    const ChildKeyTreeCommitment& commitment)
-{
-    return directory / fs::u8path(strprintf(
-        "%s-%u-%s.dat", commitment.tree_id.ToString(),
-        commitment.generation, commitment.root.ToString()));
-}
-
 std::chrono::seconds ChildTreeRetryDelay(uint32_t failures) noexcept
 {
     const uint32_t shift{
@@ -87,7 +78,7 @@ public:
     }
 
     void Request(
-        const uint256& genesis_hash,
+        const uint256& genesis_hash, const uint256& pro_tx_hash,
         const std::vector<ChildKeyTreeCommitment>& commitments)
     {
         std::vector<ChildKeyTreeCommitment> desired;
@@ -103,12 +94,13 @@ public:
 
         {
             std::lock_guard lock{m_mutex};
-            if (m_genesis_hash != genesis_hash) {
+            if (m_genesis_hash != genesis_hash || m_pro_tx_hash != pro_tx_hash) {
                 m_recovery_desired.clear();
                 m_failed.clear();
                 m_transient_failures.clear();
             }
             m_genesis_hash = genesis_hash;
+            m_pro_tx_hash = pro_tx_hash;
             m_base_desired = std::move(desired);
             RebuildDesired();
         }
@@ -152,10 +144,10 @@ public:
             return std::nullopt;
         }
 
-        std::shared_ptr<const scheduled_wots::SecretKey> secret_key;
+        std::shared_ptr<const scheduled_wots::hidden::EpochTree> epoch_tree;
         {
             std::lock_guard lock{m_mutex};
-            if (m_genesis_hash != genesis_hash ||
+            if (m_genesis_hash != genesis_hash || m_pro_tx_hash != pro_tx_hash ||
                 !ContainsCommitment(m_desired, record.commitment)) {
                 return std::nullopt;
             }
@@ -164,20 +156,18 @@ public:
                     return entry.commitment == record.commitment;
                 })};
             if (it == m_ready.end()) return std::nullopt;
-            const auto cached{it->child_keys.find(record.epoch)};
-            if (cached != it->child_keys.end()) secret_key = cached->second;
+            const auto cached{it->epoch_trees.find(record.epoch)};
+            if (cached != it->epoch_trees.end()) epoch_tree = cached->second;
         }
 
-        if (!secret_key) {
-            auto derived{m_key_manager.DeriveCommittedChildKey(
-                genesis_hash, record.commitment.tree_id,
-                record.commitment.generation, record.epoch)};
+        if (!epoch_tree) {
+            auto derived{m_key_manager.BuildHiddenEpochTree(genesis_hash, pro_tx_hash, record.commitment, record.epoch)};
             if (!derived) return std::nullopt;
             auto candidate{
-                std::make_shared<scheduled_wots::SecretKey>(
+                std::make_shared<scheduled_wots::hidden::EpochTree>(
                     std::move(*derived))};
             std::lock_guard lock{m_mutex};
-            if (m_genesis_hash != genesis_hash ||
+            if (m_genesis_hash != genesis_hash || m_pro_tx_hash != pro_tx_hash ||
                 !ContainsCommitment(m_desired, record.commitment)) {
                 return std::nullopt;
             }
@@ -187,21 +177,20 @@ public:
                 })};
             if (it == m_ready.end()) return std::nullopt;
             const auto [cached, inserted]{
-                it->child_keys.emplace(record.epoch, std::move(candidate))};
-            secret_key = cached->second;
-            while (it->child_keys.size() > MAX_CACHED_ACTIVE_CHILD_KEYS) {
-                it->child_keys.erase(it->child_keys.begin());
+                it->epoch_trees.emplace(record.epoch, std::move(candidate))};
+            epoch_tree = cached->second;
+            while (it->epoch_trees.size() > MAX_CACHED_ACTIVE_CHILD_KEYS) {
+                it->epoch_trees.erase(it->epoch_trees.begin());
             }
         }
-        ChildPublicKey public_key{};
-        if (!secret_key->GetPublicKey(public_key)) return std::nullopt;
+        const auto& public_key{epoch_tree->Root()};
 
         std::optional<ChildKeyProof> proof;
         {
             // Key derivation is expensive, so keep it outside this lock and
             // revalidate that Request() did not replace the ready tree.
             std::lock_guard lock{m_mutex};
-            if (m_genesis_hash != genesis_hash ||
+            if (m_genesis_hash != genesis_hash || m_pro_tx_hash != pro_tx_hash ||
                 !ContainsCommitment(m_desired, record.commitment)) {
                 return std::nullopt;
             }
@@ -218,7 +207,7 @@ public:
             return std::nullopt;
         }
         return ActiveChildSigningMaterial{
-            std::move(secret_key), *proof, nullptr, 0, 0};
+            std::move(epoch_tree), *proof, nullptr, 0, 0};
     }
 
 private:
@@ -226,7 +215,7 @@ private:
         ChildKeyTreeCommitment commitment;
         ChildKeyTree tree;
         std::map<uint32_t,
-                 std::shared_ptr<const scheduled_wots::SecretKey>> child_keys;
+                 std::shared_ptr<const scheduled_wots::hidden::EpochTree>> epoch_trees;
     };
 
     struct TransientFailure {
@@ -340,7 +329,7 @@ private:
     {
         while (true) {
             ChildKeyTreeCommitment commitment;
-            uint256 genesis_hash;
+            uint256 genesis_hash, pro_tx_hash;
             {
                 std::unique_lock lock{m_mutex};
                 while (!m_stopping && m_pending.empty()) {
@@ -357,6 +346,7 @@ private:
                 m_pending.pop_front();
                 m_building = commitment;
                 genesis_hash = m_genesis_hash;
+                pro_tx_hash = m_pro_tx_hash;
             }
 
             enum class BuildOutcome : uint8_t {
@@ -370,7 +360,7 @@ private:
                 genesis_hash, commitment)};
             if (config) {
                 const fs::path path{
-                    ChildTreeCachePath(m_cache_directory, commitment)};
+                    ChildKeyTreeCachePath(m_cache_directory, commitment)};
                 tree = ChildKeyTree::Load(path, *config, commitment.root);
                 if (!tree) {
                     LogPrintf("PQ child-key tree cache miss for %s; "
@@ -378,7 +368,7 @@ private:
                               commitment.tree_id.ToString());
                     try {
                         tree = m_key_manager.BuildCommittedChildKeyTree(
-                            *config, DefaultChildKeyTreeWorkerCount(),
+                            pro_tx_hash, *config, DefaultChildKeyTreeWorkerCount(),
                             &m_cancel_build);
                     } catch (const std::exception& exception) {
                         LogPrintf("PQ child-key tree cache build for %s "
@@ -391,13 +381,6 @@ private:
                                   commitment.tree_id.ToString());
                     }
                     if (tree && tree->GetRoot() == commitment.root) {
-                        try {
-                            fs::create_directories(m_cache_directory);
-                        } catch (...) {
-                            LogPrintf("Unable to create PQ child-key cache "
-                                      "directory %s\n",
-                                      fs::PathToString(m_cache_directory));
-                        }
                         if (!tree->Save(path)) {
                             LogPrintf("Unable to persist PQ child-key tree "
                                       "cache %s\n",
@@ -417,7 +400,7 @@ private:
                 std::lock_guard lock{m_mutex};
                 m_building.reset();
                 if (outcome == BuildOutcome::READY && tree &&
-                    m_genesis_hash == genesis_hash &&
+                    m_genesis_hash == genesis_hash && m_pro_tx_hash == pro_tx_hash &&
                     ContainsCommitment(m_desired, commitment)) {
                     const auto transient{FindTransientFailure(commitment)};
                     if (transient != m_transient_failures.end()) {
@@ -432,7 +415,7 @@ private:
                         m_ready.end());
                     m_ready.push_back(
                         ReadyTree{commitment, std::move(*tree), {}});
-                } else if (m_genesis_hash == genesis_hash &&
+                } else if (m_genesis_hash == genesis_hash && m_pro_tx_hash == pro_tx_hash &&
                            ContainsCommitment(m_desired, commitment)) {
                     if (outcome == BuildOutcome::PERMANENT_MISMATCH) {
                         const auto transient{
@@ -462,6 +445,7 @@ private:
     std::atomic<bool> m_cancel_build{false};
     bool m_stopping{false};
     uint256 m_genesis_hash;
+    uint256 m_pro_tx_hash;
     std::vector<ChildKeyTreeCommitment> m_base_desired;
     std::vector<ChildKeyTreeCommitment> m_recovery_desired;
     std::vector<ChildKeyTreeCommitment> m_desired;
@@ -486,10 +470,10 @@ ActiveChildKeyCache::ActiveChildKeyCache(
 ActiveChildKeyCache::~ActiveChildKeyCache() = default;
 
 void ActiveChildKeyCache::Request(
-    const uint256& genesis_hash,
+    const uint256& genesis_hash, const uint256& pro_tx_hash,
     const std::vector<ChildKeyTreeCommitment>& commitments)
 {
-    m_impl->Request(genesis_hash, commitments);
+    m_impl->Request(genesis_hash, pro_tx_hash, commitments);
 }
 
 void ActiveChildKeyCache::RequestRecovery(
@@ -755,7 +739,7 @@ void RequestActiveChildKeyTrees(
     if (commitments.empty()) {
         if (activeMasternodeInfo.childKeyCache) {
             activeMasternodeInfo.childKeyCache->Request(
-                Params().GenesisBlock().GetHash(), {});
+                Params().GenesisBlock().GetHash(), operator_state.pro_tx_hash, {});
         }
         return;
     }
@@ -763,10 +747,10 @@ void RequestActiveChildKeyTrees(
         activeMasternodeInfo.childKeyCache =
             std::make_unique<llmq::pq::ActiveChildKeyCache>(
                 *activeMasternodeInfo.operatorKeyManager,
-                gArgs.GetDataDirNet() / "llmq/pq-child-key-trees");
+                gArgs.GetDataDirNet() / llmq::pq::CHILD_KEY_TREE_CACHE_DIRECTORY);
     }
     activeMasternodeInfo.childKeyCache->Request(
-        Params().GenesisBlock().GetHash(), commitments);
+        Params().GenesisBlock().GetHash(), operator_state.pro_tx_hash, commitments);
 }
 // SYSCOIN END: Active PQ child-tree cache requests and regtest stubs.
 

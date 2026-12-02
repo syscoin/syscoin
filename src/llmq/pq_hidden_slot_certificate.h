@@ -12,22 +12,7 @@
 #include <vector>
 
 namespace llmq::pq::hidden_slot {
-struct FullCertificate {
-    static constexpr std::size_t HEADER_SIZE{ChainLockStatement::WIRE_SIZE + 1 +
-                                              ACTIVE_QUORUMS * BITMAP_SIZE + sizeof(uint16_t)};
-    static constexpr std::size_t WIRE_SIZE{HEADER_SIZE + FINAL_SIGNATURE_COUNT * sizeof(FullProof)};
-    ChainLockStatement statement;
-    uint8_t selected_quorum_mask{};
-    ChainLockSignerBitmaps signer_bitmaps{};
-    std::vector<FullProof> signatures;
-    [[nodiscard]] bool IsStructurallyValid() const;
-    SERIALIZE_METHODS(FullCertificate, obj)
-    {
-        SerializeFinalChainLock(obj, s, ser_action, crypto::PROFILE_ID);
-    }
-    friend bool operator==(const FullCertificate&, const FullCertificate&) = default;
-};
-static_assert(FullCertificate::WIRE_SIZE == 1'091'284);
+using FullCertificate = FinalChainLock;
 
 /** Pinned by the requester until completion; the response never selects its own layout. */
 struct CompactRequest {

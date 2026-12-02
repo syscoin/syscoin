@@ -64,8 +64,7 @@ bool VerifyEpochRoot(const FrozenAuthority& authority, const crypto::Hash& epoch
 {
     // Use the existing outer tree's epoch offset, domain, tree metadata and
     // ordered hashing. The reconstructed epoch root occupies its 32-byte leaf.
-    return VerifyChildKeyTreeProof(authority.tree, authority.outer_root, authority.epoch,
-                                   ChildKeyTreeProof{epoch_root, {path.begin(), path.end()}});
+    return VerifyChildKeyTreePath(authority.tree, authority.outer_root, authority.epoch, epoch_root, path);
 }
 } // namespace
 
@@ -129,13 +128,15 @@ std::optional<ShareBinding> MakeBinding(const FrozenAuthority& authority,
     return ShareBinding{authority, *slot, GetPaymentAuditShareHash(authority.tree.genesis_hash, transcript)};
 }
 
-bool VerifyFull(const ShareBinding& binding, const FullProof& proof)
+bool VerifyFull(const ShareBinding& binding, const FullProof& proof, crypto::Hash* recovered_leaf)
 {
     const auto& context{binding.SigningContext()};
     const auto leaf{crypto::RecoverLeaf(context, binding.Slot(), binding.OuterRoot(), binding.Message(), proof.body)};
     if (!leaf) return false;
     const auto epoch_root{crypto::RootFromPath(context, binding.Slot(), *leaf, proof.inner)};
-    return epoch_root && VerifyEpochRoot(binding.Authority(), *epoch_root, proof.outer);
+    if (!epoch_root || !VerifyEpochRoot(binding.Authority(), *epoch_root, proof.outer)) return false;
+    if (recovered_leaf) *recovered_leaf = *leaf;
+    return true;
 }
 
 PairCache::PairCache(const FrozenAuthority& authority, const OuterPath& outer, crypto::PairTree tree)
@@ -155,8 +156,8 @@ bool PairCache::NeedsSibling(uint32_t slot) const noexcept
     return slot < crypto::AUTHORIZED_SLOTS - 1 && !m_expansions[slot / 2].has_value();
 }
 
-std::optional<FullProof> PairCache::Expand(const ShareBinding& binding, const crypto::Body& body,
-                                           const std::optional<crypto::Hash>& sibling)
+std::optional<crypto::Hash> PairCache::RememberPair(const ShareBinding& binding, const crypto::Hash& leaf,
+                                                    const std::optional<crypto::Hash>& sibling)
 {
     if (!SameAuthority(m_authority, binding.Authority())) return std::nullopt;
     const auto& context{binding.SigningContext()};
@@ -164,12 +165,9 @@ std::optional<FullProof> PairCache::Expand(const ShareBinding& binding, const cr
     const uint32_t pair{slot / 2};
     const uint32_t side{slot % 2};
     auto& expanded{m_expansions[pair]};
-    const auto leaf{crypto::RecoverLeaf(context, slot, binding.OuterRoot(), binding.Message(), body)};
-    if (!leaf) return std::nullopt;
-
     std::optional<crypto::Hash> neighbor{sibling};
     if (expanded) {
-        if ((*expanded)[side] != *leaf || (neighbor && *neighbor != (*expanded)[1 - side])) return std::nullopt;
+        if ((*expanded)[side] != leaf || (neighbor && *neighbor != (*expanded)[1 - side])) return std::nullopt;
         neighbor = (*expanded)[1 - side];
     } else if (slot == crypto::AUTHORIZED_SLOTS - 1) {
         const auto padding{crypto::PaddingLeaf(context, slot + 1)};
@@ -178,17 +176,27 @@ std::optional<FullProof> PairCache::Expand(const ShareBinding& binding, const cr
     }
     if (!neighbor) return std::nullopt;
     std::array<crypto::Hash, 2> children;
-    children[side] = *leaf;
+    children[side] = leaf;
     children[1 - side] = *neighbor;
     if (!expanded && m_tree.Pair(pair) != crypto::PairRoot(context, pair, children[0], children[1])) {
         return std::nullopt;
     }
-    const auto upper{m_tree.Path(pair)};
+    expanded = children;
+    return neighbor;
+}
+
+std::optional<FullProof> PairCache::Expand(const ShareBinding& binding, const crypto::Body& body,
+                                           const std::optional<crypto::Hash>& sibling)
+{
+    const auto leaf{crypto::RecoverLeaf(binding.SigningContext(), binding.Slot(), binding.OuterRoot(), binding.Message(), body)};
+    if (!leaf) return std::nullopt;
+    const auto neighbor{RememberPair(binding, *leaf, sibling)};
+    if (!neighbor) return std::nullopt;
+    const auto upper{m_tree.Path(binding.Slot() / 2)};
     if (!upper) return std::nullopt;
     FullProof full{body, {}, m_outer};
     full.inner.front() = *neighbor;
     std::copy(upper->begin(), upper->end(), full.inner.begin() + 1);
-    expanded = children;
     return full;
 }
 } // namespace llmq::pq::hidden_slot

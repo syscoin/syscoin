@@ -32,6 +32,7 @@
 #include <governance/governancevote.h>
 
 #include <llmq/pq_global_auth.h>
+#include <llmq/pq_hidden_slot_tree.h>
 
 #include <masternode/masternodemeta.h>
 #include <masternode/pq_operatorkeys.h>
@@ -278,8 +279,8 @@ static llmq::pq::ChildKeyTreeCommitment BuildChildKeyTreeCommitment(
     }
     std::optional<llmq::pq::ChildKeyTree> tree;
     if (fixture_root.IsNull() || verify_fixture) {
-        tree = llmq::pq::ChildKeyTree::Build(
-            chainlock_seed, config,
+        tree = llmq::pq::hidden_slot::BuildRegistrationTree(
+            chainlock_seed, pro_tx_hash, config,
             llmq::pq::DefaultChildKeyTreeWorkerCount());
         if (!tree) {
             throw JSONRPCError(
@@ -304,6 +305,14 @@ static llmq::pq::ChildKeyTreeCommitment BuildChildKeyTreeCommitment(
     if (!commitment.IsStructurallyValid()) {
         throw JSONRPCError(RPC_INTERNAL_ERROR,
                            "Generated scheduled-WOTS child-key commitment is invalid");
+    }
+    if (tree) {
+        // A co-located operator can open this exact public tree when its registration becomes active.
+        const auto path{llmq::pq::ChildKeyTreeCachePath(
+            gArgs.GetDataDirNet() / llmq::pq::CHILD_KEY_TREE_CACHE_DIRECTORY, commitment)};
+        if (!tree->Save(path)) {
+            LogPrintf("Unable to persist public PQ registration tree %s\n", fs::PathToString(path));
+        }
     }
     return commitment;
 }

@@ -95,7 +95,7 @@ std::optional<uint256> GetChildKeyTreeId(
 bool ChildKeyTreeCommitment::IsStructurallyValid() const noexcept
 {
     if (version != CHILD_KEY_TREE_COMMITMENT_VERSION ||
-        profile != CHILD_SCHEDULED_WOTS_SHAKE_128_V1 || usage_cap != SCHEDULED_WOTS_USAGE_CAP ||
+        profile != CHILD_HIDDEN_SLOT_WOTS_V1 || usage_cap != SCHEDULED_WOTS_USAGE_CAP ||
         depth != CHILD_KEY_TREE_DEPTH ||
         !IsValidChildKeyTreeGeneration(generation) || tree_id.IsNull() ||
         root.IsNull()) {
@@ -424,7 +424,7 @@ bool CompactChainLockShare::IsStructurallyValid() const noexcept
 DescriptorChainLockShare DescriptorChainLockShare::FromFull(const CompactChainLockShare& full)
 {
     DescriptorChainLockShare result{static_cast<const ChainLockShareRef&>(full), {}};
-    std::copy_n(full.authenticated_signature.signature.begin(), result.signature.size(), result.signature.begin());
+    result.signature = full.authenticated_signature.body;
     return result;
 }
 
@@ -490,19 +490,30 @@ ChainLockAnnouncement ChainLockAnnouncement::FromFull(const FinalChainLock& full
 
 bool CompactFinalChainLock::IsStructurallyValid() const
 {
+    size_t count{0};
+    for (size_t slot{0}; slot < ACTIVE_QUORUMS; ++slot) {
+        if (!IsQuorumBitmapSubset(needed_siblings[slot], signer_bitmaps[slot])) return false;
+        count += CountSet(needed_siblings[slot]);
+    }
+    if (count != siblings.size()) return false;
     return signatures.size() == FINAL_SIGNATURE_COUNT && statement.IsStructurallyValid() &&
            IsSelectedQuorumMask(selected_quorum_mask) &&
            AreChainLockSignerBitmapsValid(selected_quorum_mask, signer_bitmaps);
 }
 
-std::optional<CompactFinalChainLock> CompactFinalChainLock::FromFull(const FinalChainLock& full)
+std::optional<CompactFinalChainLock> CompactFinalChainLock::FromFull(const FinalChainLock& full, const ChainLockSignerBitmaps& needed)
 {
     if (!full.IsStructurallyValid()) return std::nullopt;
-    CompactFinalChainLock compact{full.statement, full.selected_quorum_mask, full.signer_bitmaps, {}};
+    CompactFinalChainLock compact{full.statement, full.selected_quorum_mask, full.signer_bitmaps, {}, {}, needed};
     compact.signatures.reserve(FINAL_SIGNATURE_COUNT);
-    for (const auto& authenticated : full.signatures) {
-        auto& signature{compact.signatures.emplace_back()};
-        std::copy_n(authenticated.signature.begin(), signature.size(), signature.begin());
+    for (size_t slot = 0; slot < ACTIVE_QUORUMS; ++slot) {
+        if (!IsQuorumBitmapSubset(needed[slot], full.signer_bitmaps[slot])) return std::nullopt;
+        for (size_t member = 0; member < QUORUM_SIZE; ++member) {
+            if (!IsQuorumMemberSet(full.signer_bitmaps[slot], member)) continue;
+            const auto& proof{full.signatures[compact.signatures.size()]};
+            compact.signatures.push_back(proof.body);
+            if (IsQuorumMemberSet(needed[slot], member)) compact.siblings.push_back(proof.inner.front());
+        }
     }
     return compact;
 }

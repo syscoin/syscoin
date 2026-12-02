@@ -2769,9 +2769,6 @@ BOOST_AUTO_TEST_CASE(recovery_requires_three_usable_retained_rosters)
     BOOST_REQUIRE(prepared);
     certificate.selected_quorum_mask = 0b0111;
     certificate.signatures.resize(FINAL_SIGNATURE_COUNT);
-    for (auto& signature : certificate.signatures) {
-        signature.key_proof.public_key[0] = 1;
-    }
     for (std::size_t slot{0}; slot < REQUIRED_QUORUMS; ++slot) {
         auto& bitmap{certificate.signer_bitmaps[slot]};
         std::size_t count{0};

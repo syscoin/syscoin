@@ -30,7 +30,7 @@ constexpr uint64_t TAGGED_HASHES_PER_FIXED_ROOT{
     2 * MERKLE_LEAF_COUNT - 1};
 constexpr std::size_t SERIAL_PREFLIGHT_CHECKS{4};
 constexpr std::string_view SUCCESS_CACHE_DOMAIN{
-    "SYS_PQ_SCHEDULED_WOTS_SUCCESS_CACHE_V1"};
+    "SYS_PQ_HIDDEN_SLOT_WOTS_SUCCESS_CACHE_V1"};
 constexpr uint8_t ALL_ROSTERS_AUTHORIZATION_MASK{
     static_cast<uint8_t>((uint8_t{1} << ACTIVE_QUORUMS) - 1)};
 constexpr uint8_t PRE_ROTATION_AUTHORIZATION_MASK{
@@ -75,15 +75,14 @@ void SetError(ChainLockVerificationError* error, ChainLockVerificationError valu
     if (error != nullptr) *error = value;
 }
 
-uint256 GetScheduledWOTSSuccessCacheKey(
-    const scheduled_wots::PublicKey& public_key,
-    uint8_t leaf_index,
-    const scheduled_wots::Message& message)
+uint256 GetScheduledWOTSSuccessCacheKey(const hidden_slot::ShareBinding& binding)
 {
-    CHashWriter writer{SER_GETHASH, 0};
-    WriteDomain(writer, SUCCESS_CACHE_DOMAIN);
-    writer << public_key << leaf_index << message;
-    return writer.GetHash();
+    const auto& authority{binding.Authority()};
+    const auto& tree{authority.tree};
+    return TaggedHash(SUCCESS_CACHE_DOMAIN, tree.genesis_hash, tree.tree_id, tree.generation,
+                      tree.first_epoch, tree.depth, tree.profile, authority.outer_root, authority.operator_id,
+                      authority.epoch, authority.quorum_base_hash, authority.member_index, authority.profile,
+                      binding.Slot(), binding.Message());
 }
 
 template <typename LeafBuilder>
@@ -125,7 +124,7 @@ bool IsDescriptorStructureValid(const QuorumDescriptor& descriptor)
            !descriptor.base_hash.IsNull() &&
            !descriptor.snapshot_hash.IsNull() &&
            !descriptor.roster_beacon_hash.IsNull() &&
-           descriptor.profile == CHILD_SCHEDULED_WOTS_SHAKE_128_V1 &&
+           descriptor.profile == CHILD_HIDDEN_SLOT_WOTS_V1 &&
            descriptor.usage_cap == SCHEDULED_WOTS_USAGE_CAP &&
            descriptor.valid_count == CountSet(descriptor.valid_members) &&
            descriptor.valid_count <= QUORUM_SIZE && !descriptor.member_root.IsNull() &&
@@ -661,20 +660,20 @@ public:
         m_entries.reserve(m_capacity);
     }
 
-    [[nodiscard]] bool Contains(const uint256& key,
-                                const uint256& signature_hash)
+    [[nodiscard]] std::optional<scheduled_wots::hidden::Hash> Lookup(
+        const uint256& key, const uint256& signature_hash, bool count_miss)
         EXCLUSIVE_LOCKS_REQUIRED(!m_mutex)
     {
         LOCK(m_mutex);
         const auto entry{m_entries.find(key)};
-        if (entry != m_entries.end() && entry->second == signature_hash) {
-            return true;
+        if (entry != m_entries.end() && entry->second.proof_hash == signature_hash) {
+            return entry->second.leaf;
         }
-        ++m_misses;
-        return false;
+        if (count_miss) ++m_misses;
+        return std::nullopt;
     }
 
-    void Insert(const uint256& key, const uint256& signature_hash) noexcept
+    void Insert(const uint256& key, const uint256& signature_hash, const scheduled_wots::hidden::Hash& leaf) noexcept
         EXCLUSIVE_LOCKS_REQUIRED(!m_mutex)
     {
         LOCK(m_mutex);
@@ -686,7 +685,7 @@ public:
             m_entries.erase(m_order[m_next]);
         }
         try {
-            if (!m_entries.emplace(key, signature_hash).second) return;
+            if (!m_entries.emplace(key, Success{signature_hash, leaf}).second) return;
         } catch (const std::bad_alloc&) {
             // A cache optimization must never turn a valid certificate into
             // a process failure. The check remains valid but uncached.
@@ -706,7 +705,11 @@ public:
 private:
     const std::size_t m_capacity;
     mutable Mutex m_mutex;
-    std::unordered_map<uint256, uint256, SaltedTxidHasher> m_entries GUARDED_BY(m_mutex);
+    struct Success {
+        uint256 proof_hash;
+        scheduled_wots::hidden::Hash leaf;
+    };
+    std::unordered_map<uint256, Success, SaltedTxidHasher> m_entries GUARDED_BY(m_mutex);
     std::vector<uint256> m_order GUARDED_BY(m_mutex);
     std::size_t m_next GUARDED_BY(m_mutex){0};
     uint64_t m_misses GUARDED_BY(m_mutex){0};
@@ -1045,28 +1048,19 @@ std::optional<std::size_t> PreparedChainLockContext::FindQuorumSlot(
     return llmq::pq::FindQuorumSlot(transcript, Rosters());
 }
 
-ScheduledWOTSCheck::ScheduledWOTSCheck(
-    scheduled_wots::PublicKey public_key,
-    uint8_t leaf_index,
-    scheduled_wots::Message message,
-    scheduled_wots::Signature signature)
-    : m_public_key(std::move(public_key)),
-      m_leaf_index(leaf_index),
-      m_message(std::move(message)),
-      m_signature(std::move(signature))
+ScheduledWOTSCheck::ScheduledWOTSCheck(hidden_slot::ShareBinding binding, AuthenticatedChildSignature proof)
+    : m_binding{std::move(binding)}, m_proof{std::move(proof)}
 {
 }
 
 bool ScheduledWOTSCheck::operator()() const
 {
     if (m_success_cache != nullptr &&
-        m_success_cache->Contains(m_success_cache_key,
-                                  m_success_cache_signature_hash)) return true;
-    const bool valid{scheduled_wots::Verify(
-        m_public_key, m_leaf_index, m_message, m_signature)};
+        m_success_cache->Lookup(m_success_cache_key, m_success_cache_signature_hash, /*count_miss=*/true)) return true;
+    scheduled_wots::hidden::Hash leaf;
+    const bool valid{hidden_slot::VerifyFull(m_binding, m_proof, &leaf)};
     if (valid && m_success_cache != nullptr) {
-        m_success_cache->Insert(m_success_cache_key,
-                                m_success_cache_signature_hash);
+        m_success_cache->Insert(m_success_cache_key, m_success_cache_signature_hash, leaf);
     }
     if (!valid && m_accumulated_result != nullptr) {
         m_accumulated_result->store(false, std::memory_order_release);
@@ -1082,37 +1076,15 @@ void ScheduledWOTSCheck::UseSuccessCache(
 {
     m_success_cache = cache;
     if (m_success_cache == nullptr) return;
-    // The prepared message is the domain-separated hash of the complete
-    // per-member transcript. Together with the public key and scheduled leaf,
-    // this binds the logical statement, roster slot and member. Occupancy is
-    // per statement, but a hit still requires the exact successful signature.
-    // Ordinary live-share checks do not use the cache.
-    m_success_cache_key = GetScheduledWOTSSuccessCacheKey(
-        m_public_key, m_leaf_index, m_message);
-    m_success_cache_signature_hash = Hash(m_signature);
+    // Bind every roster coordinate and root parameter. Only an exact prior
+    // proof, including both authentication paths, qualifies for the hit.
+    m_success_cache_key = GetScheduledWOTSSuccessCacheKey(m_binding);
+    m_success_cache_signature_hash = ::SerializeHash(m_proof);
 }
 
 void ScheduledWOTSCheck::AccumulateResult(std::atomic<bool>* result) noexcept
 {
     m_accumulated_result = result;
-}
-
-const scheduled_wots::PublicKey&
-ScheduledWOTSCheck::GetPublicKey() const noexcept
-{
-    return m_public_key;
-}
-
-const scheduled_wots::Message&
-ScheduledWOTSCheck::GetMessageBytes() const noexcept
-{
-    return m_message;
-}
-
-const scheduled_wots::Signature&
-ScheduledWOTSCheck::GetSignature() const noexcept
-{
-    return m_signature;
 }
 
 uint256 ComputeQuorumMemberRoot(const uint256& genesis_hash,
@@ -1285,25 +1257,13 @@ PrepareChainLockShareVerificationInternal(
         return std::nullopt;
     }
 
-    if (!VerifyCommittedChildKeyProof(
-            genesis_hash, member.child_root->commitment,
-            roster.descriptor.epoch,
-            share.authenticated_signature.key_proof)) {
+    const auto authority{hidden_slot::FrozenAuthority::FromRoster(genesis_hash, roster, member_index)};
+    const auto binding{authority ? hidden_slot::MakeBinding(*authority, schedule, share.transcript) : std::nullopt};
+    if (!binding || binding->Slot() != *leaf_index) {
         SetError(error, ChainLockVerificationError::INVALID_CHILD_PROOF);
         return std::nullopt;
     }
-    scheduled_wots::PublicKey public_key{
-        share.authenticated_signature.key_proof.public_key};
-    const uint256 share_hash{GetChainLockShareHash(genesis_hash, share.transcript)};
-    scheduled_wots::Message message;
-    std::copy(share_hash.begin(), share_hash.end(), message.begin());
-    scheduled_wots::Signature signature;
-    std::copy(share.authenticated_signature.signature.begin(),
-              share.authenticated_signature.signature.end(),
-              signature.begin());
-    return ScheduledWOTSCheck{
-        std::move(public_key), *leaf_index, std::move(message),
-        std::move(signature)};
+    return ScheduledWOTSCheck{*binding, share.authenticated_signature};
 }
 
 } // namespace
@@ -1364,17 +1324,6 @@ PrepareFinalChainLockVerificationInternal(
             const auto& member = roster.members[member_index];
             const auto& authenticated{
                 chainlock.signatures[signature_index]};
-            if (!VerifyCommittedChildKeyProof(
-                    genesis_hash, member.child_root->commitment,
-                    roster.descriptor.epoch,
-                    authenticated.key_proof)) {
-                SetError(error,
-                         ChainLockVerificationError::INVALID_CHILD_PROOF);
-                return std::nullopt;
-            }
-            scheduled_wots::PublicKey public_key{
-                authenticated.key_proof.public_key};
-
             const auto transcript = BuildChainLockShareTranscript(
                 chainlock, roster.descriptor, static_cast<uint16_t>(member_index),
                 member.pro_tx_hash);
@@ -1382,15 +1331,13 @@ PrepareFinalChainLockVerificationInternal(
                 SetError(error, ChainLockVerificationError::INVALID_SIGNER);
                 return std::nullopt;
             }
-            const uint256 share_hash = GetChainLockShareHash(genesis_hash, transcript);
-            scheduled_wots::Message message;
-            std::copy(share_hash.begin(), share_hash.end(), message.begin());
-            scheduled_wots::Signature signature;
-            std::copy(authenticated.signature.begin(),
-                      authenticated.signature.end(), signature.begin());
-            prepared.checks.emplace_back(
-                std::move(public_key), *leaf_index, std::move(message),
-                std::move(signature));
+            const auto authority{hidden_slot::FrozenAuthority::FromRoster(genesis_hash, roster, member_index)};
+            const auto binding{authority ? hidden_slot::MakeBinding(*authority, schedule, transcript) : std::nullopt};
+            if (!binding || binding->Slot() != *leaf_index) {
+                SetError(error, ChainLockVerificationError::INVALID_CHILD_PROOF);
+                return std::nullopt;
+            }
+            prepared.checks.emplace_back(*binding, authenticated);
             ++signature_index;
         }
     }
@@ -1550,6 +1497,12 @@ bool ChainLockVerifier::VerifyChecks(std::vector<ScheduledWOTSCheck>&& checks)
     const bool queue_completed{
         VerifyScheduledWOTSChecks(std::move(checks), &m_queue)};
     return queue_completed && all_valid.load(std::memory_order_acquire);
+}
+
+std::optional<scheduled_wots::hidden::Hash> ChainLockVerifier::GetVerifiedLeaf(
+    const hidden_slot::ShareBinding& binding, const AuthenticatedChildSignature& proof) const
+{
+    return m_success_cache->Lookup(GetScheduledWOTSSuccessCacheKey(binding), ::SerializeHash(proof), /*count_miss=*/false);
 }
 
 uint64_t ChainLockVerifier::GetSuccessCacheMissCountForTesting() const

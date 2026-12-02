@@ -40,7 +40,7 @@ struct SchemaValue {
     uint256 genesis_hash;
     uint16_t audit_version{PAYMENT_AUDIT_VERSION};
     uint16_t receipt_version{PAYMENT_AUDIT_RECEIPT_VERSION};
-    uint16_t child_profile{CHILD_SCHEDULED_WOTS_SHAKE_128_V1};
+    uint16_t child_profile{CHILD_HIDDEN_SLOT_WOTS_V1};
     uint16_t child_usage_cap{SCHEDULED_WOTS_USAGE_CAP};
     uint32_t child_signature_size{CHILD_SIGNATURE_SIZE};
     uint32_t final_audit_wire_size{FinalPaymentAudit::WIRE_SIZE};
@@ -65,7 +65,7 @@ SchemaValue MakeSchemaValue(const uint256& genesis_hash)
         genesis_hash,
         PAYMENT_AUDIT_VERSION,
         PAYMENT_AUDIT_RECEIPT_VERSION,
-        CHILD_SCHEDULED_WOTS_SHAKE_128_V1,
+        CHILD_HIDDEN_SLOT_WOTS_V1,
         SCHEDULED_WOTS_USAGE_CAP,
         CHILD_SIGNATURE_SIZE,
         FinalPaymentAudit::WIRE_SIZE};
@@ -1861,7 +1861,7 @@ constexpr std::size_t RECOVERY_RECORD_SIZE{
     2 * sizeof(uint32_t) + RECOVERY_IDENTITY_SIZE + FinalPaymentAudit::WIRE_SIZE + 32};
 static_assert(RECOVERY_SCHEMA_SIZE == 92);
 static_assert(RECOVERY_MANIFEST_SIZE == 250);
-static_assert(RECOVERY_RECORD_SIZE == 1'042'115);
+static_assert(RECOVERY_RECORD_SIZE == 1'131'827);
 
 RecoverySchema MakeRecoverySchema(const uint256& genesis_hash)
 {

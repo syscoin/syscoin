@@ -18,7 +18,7 @@ namespace llmq::pq::hidden_slot {
 namespace crypto = scheduled_wots::hidden;
 
 /** Supplied by the authenticated roster, after checking member eligibility and
- * the authorization mask. This prototype type has no live consensus decoder. */
+ * the authorization mask. */
 struct FrozenAuthority {
     ChildKeyTreeConfig tree;
     uint256 outer_root;
@@ -63,19 +63,7 @@ private:
 using OuterPath = std::array<uint256, CHILD_KEY_TREE_DEPTH>;
 
 /** The canonical cold witness never contains an explicitly supplied epoch root. */
-struct FullProof {
-    crypto::Body body{};
-    crypto::InnerPath inner{};
-    OuterPath outer{};
-    SERIALIZE_METHODS(FullProof, obj)
-    {
-        READWRITE(obj.body);
-        for (auto& sibling : obj.inner) READWRITE(sibling);
-        for (auto& sibling : obj.outer) READWRITE(sibling);
-    }
-    friend bool operator==(const FullProof&, const FullProof&) = default;
-};
-static_assert(sizeof(FullProof) == 1360);
+using FullProof = AuthenticatedChildSignature;
 
 struct PairDescriptor {
     crypto::PairRoots pairs{};
@@ -87,7 +75,7 @@ struct PairDescriptor {
     }
 };
 
-[[nodiscard]] bool VerifyFull(const ShareBinding& binding, const FullProof& proof);
+[[nodiscard]] bool VerifyFull(const ShareBinding& binding, const FullProof& proof, crypto::Hash* recovered_leaf = nullptr);
 
 /** One receiver's authenticated descriptor and expansions for one frozen member.
  * Callers synchronize access and retain this context for the duration of a request. */
@@ -96,6 +84,9 @@ public:
     [[nodiscard]] static std::optional<PairCache> Build(const FrozenAuthority&,
                                                        const PairDescriptor&);
     [[nodiscard]] bool NeedsSibling(uint32_t slot) const noexcept;
+    /** Authenticate both child commitments against this frozen descriptor before caching them. */
+    [[nodiscard]] std::optional<crypto::Hash> RememberPair(const ShareBinding& binding,
+        const crypto::Hash& leaf, const std::optional<crypto::Hash>& sibling);
     /** Returns the exact cold witness only after checking the signed slot. An
      * unsuccessful check never warms the cache. Slot 234's sibling is canonical. */
     [[nodiscard]] std::optional<FullProof> Expand(const ShareBinding& binding,

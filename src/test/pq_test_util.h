@@ -8,6 +8,7 @@
 #include <hash.h>
 #include <llmq/pq_chainlock_collector.h>
 #include <llmq/pq_child_key_tree.h>
+#include <llmq/pq_hidden_slot_proof.h>
 #include <llmq/pq_chainlock_verify.h>
 #include <llmq/pq_roster_beacon.h>
 #include <span.h>
@@ -15,7 +16,9 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
+#include <set>
 #include <string_view>
 #include <utility>
 
@@ -32,10 +35,9 @@ public:
         for (std::size_t member{first_member};
              member < first_member + count; ++member) {
             llmq::pq::AuthenticatedChildSignature signature;
-            signature.key_proof.public_key[0] = 1;
-            signature.signature[0] = tag;
-            signature.signature[1] = static_cast<uint8_t>(member);
-            signature.signature[2] = static_cast<uint8_t>(member >> 8);
+            signature.body[0] = tag;
+            signature.body[1] = static_cast<uint8_t>(member);
+            signature.body[2] = static_cast<uint8_t>(member >> 8);
             collector.m_shares[quorum_slot].emplace(
                 static_cast<uint16_t>(member), std::move(signature));
         }
@@ -161,6 +163,54 @@ public:
 
 namespace llmq::pq::test {
 
+/** A genuinely signable hidden epoch in a sparse depth-16 registration fixture. */
+struct HiddenTestKey {
+    using Hash = hidden_slot::crypto::Hash;
+    Hash master;
+    hidden_slot::crypto::Context context;
+    hidden_slot::crypto::EpochTree epoch_tree;
+
+    static std::optional<HiddenTestKey> Create(const uint256& genesis, const uint256& operator_id,
+                                               uint32_t epoch, const Hash& master)
+    {
+        const auto id = GetChildKeyTreeId(genesis, operator_id, 1, 0);
+        if (!id) return std::nullopt;
+        const auto bytes = [](const uint256& v) {
+            Hash h;
+            std::copy(v.begin(), v.end(), h.begin());
+            return h;
+        };
+        hidden_slot::crypto::Context context{bytes(genesis), bytes(operator_id), bytes(*id), 1, epoch};
+        auto tree = hidden_slot::crypto::EpochTree::Build(master, context);
+        if (!tree) return std::nullopt;
+        return HiddenTestKey{master, context, std::move(*tree)};
+    }
+
+    bool SignProof(const hidden_slot::ShareBinding& binding, const hidden_slot::OuterPath& outer,
+                   AuthenticatedChildSignature& proof, std::optional<uint8_t> slot_override = {}) const
+    {
+        if (binding.SigningContext() != context) return false;
+        const auto slot = slot_override.value_or(binding.Slot());
+        const auto body = hidden_slot::crypto::Sign(master, context, slot, binding.OuterRoot(), binding.Message());
+        const auto path = epoch_tree.Path(slot);
+        if (!body || !path) return false;
+        proof = {*body, *path, outer};
+        return true;
+    }
+
+    template<typename Schedule, typename Transcript>
+    bool SignForRoster(const uint256& genesis, const FrozenQuorumRoster& roster,
+                       const Schedule& schedule, const Transcript& transcript,
+                       const hidden_slot::OuterPath& outer, AuthenticatedChildSignature& proof,
+                       std::optional<uint8_t> slot_override = {}) const
+    {
+        auto authority = hidden_slot::FrozenAuthority::FromRoster(genesis, roster, transcript.member_index);
+        if (!authority) return false;
+        const auto binding = hidden_slot::MakeBinding(*authority, schedule, transcript);
+        return binding && SignProof(*binding, outer, proof, slot_override);
+    }
+};
+
 struct SyntheticChildAuthorization {
     FrozenChildRootRecord record;
     ChildKeyProof proof;
@@ -205,6 +255,7 @@ inline SyntheticChildAuthorization MakeSyntheticChildAuthorization(
         commitment.generation,
         commitment.first_epoch,
         commitment.depth,
+        commitment.profile,
     };
     ChildKeyProof proof;
     proof.public_key = public_key;
@@ -227,6 +278,68 @@ inline SyntheticChildAuthorization MakeSyntheticChildAuthorization(
         proof,
     };
 }
+
+/** Genuine proofs for a small declared set of slots. Unopened subtrees in
+ * these fixed-input fixtures are opaque, just as they are to a full node. */
+struct SparseHiddenTestKey {
+    hidden_slot::crypto::Hash master;
+    SyntheticChildAuthorization authorization;
+    std::map<uint8_t, hidden_slot::crypto::InnerPath> paths;
+
+    static SparseHiddenTestKey Create(const uint256& genesis, const uint256& id,
+                                      uint32_t epoch, uint64_t tag, const std::set<uint8_t>& slots)
+    {
+        using namespace hidden_slot;
+        const auto bytes = [](const uint256& hash) {
+            crypto::Hash value;
+            std::copy(hash.begin(), hash.end(), value.begin());
+            return value;
+        };
+        const auto tree_id = GetChildKeyTreeId(genesis, id, 1, 0).value();
+        const crypto::Context context{bytes(genesis), bytes(id), bytes(tree_id), 1, epoch};
+        const auto master = bytes(SyntheticHash("SYS_PQ_TEST_SLOT_MASTER", genesis, id, tag, 0));
+        crypto::PairRoots pairs{};
+        std::map<uint8_t, crypto::Hash> siblings;
+        for (uint32_t pair = 0; pair < pairs.size(); ++pair) {
+            const auto left = static_cast<uint8_t>(pair * 2);
+            const auto right = static_cast<uint8_t>(left + 1);
+            if (!slots.contains(left) && !slots.contains(right)) {
+                pairs[pair] = bytes(SyntheticHash("SYS_PQ_TEST_CLOSED_PAIR", genesis, id, tag, pair));
+                continue;
+            }
+            const auto leaf = [&](uint8_t slot) {
+                if (slot >= crypto::AUTHORIZED_SLOTS) return crypto::PaddingLeaf(context, slot);
+                if (slots.contains(slot)) return crypto::PublicLeaf(master, context, slot).value();
+                return bytes(SyntheticHash("SYS_PQ_TEST_CLOSED_SLOT", genesis, id, tag, slot));
+            };
+            const auto left_hash = leaf(left);
+            const auto right_hash = leaf(right);
+            pairs[pair] = crypto::PairRoot(context, pair, left_hash, right_hash);
+            if (slots.contains(left)) siblings.emplace(left, right_hash);
+            if (slots.contains(right)) siblings.emplace(right, left_hash);
+        }
+        const auto tree = crypto::PairTree::Build(context, pairs);
+        SparseHiddenTestKey key{master, MakeSyntheticChildAuthorization(genesis, id, epoch, tree.Root(), tag), {}};
+        for (const auto& [slot, sibling] : siblings) {
+            auto& path = key.paths[slot];
+            path[0] = sibling;
+            const auto upper = tree.Path(slot / 2).value();
+            std::copy(upper.begin(), upper.end(), path.begin() + 1);
+        }
+        return key;
+    }
+
+    template<typename Schedule, typename Transcript>
+    AuthenticatedChildSignature Sign(const uint256& genesis, const FrozenQuorumRoster& roster,
+                                     const Schedule& schedule, const Transcript& transcript) const
+    {
+        const auto authority = hidden_slot::FrozenAuthority::FromRoster(genesis, roster, transcript.member_index).value();
+        const auto binding = hidden_slot::MakeBinding(authority, schedule, transcript).value();
+        return {hidden_slot::crypto::Sign(master, binding.SigningContext(), binding.Slot(), binding.OuterRoot(),
+                                          binding.Message()).value(),
+                paths.at(binding.Slot()), authorization.proof.siblings};
+    }
+};
 
 /**
  * Reconstruct the external normal-path facts represented by a synthetic test

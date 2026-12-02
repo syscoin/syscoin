@@ -23,7 +23,7 @@ class ChainstateManager;
 namespace llmq::pq {
 
 struct ActiveChildSigningMaterial {
-    std::shared_ptr<const scheduled_wots::SecretKey> secret_key;
+    std::shared_ptr<const scheduled_wots::hidden::EpochTree> epoch_tree;
     ChildKeyProof key_proof;
     std::shared_ptr<const LocalOperatorKeyManager> active_key_manager;
     uint32_t active_global_key_version{0};
@@ -47,7 +47,7 @@ public:
     ActiveChildKeyCache(const ActiveChildKeyCache&) = delete;
     ActiveChildKeyCache& operator=(const ActiveChildKeyCache&) = delete;
 
-    void Request(const uint256& genesis_hash,
+    void Request(const uint256& genesis_hash, const uint256& pro_tx_hash,
                  const std::vector<ChildKeyTreeCommitment>& commitments);
 
     /** Pin the bounded set needed by one crash-durable recovery attempt. */

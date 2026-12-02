@@ -66,6 +66,8 @@ const char *CLANN="clann";
 const char *GETCLDATA="getcldata";
 const char *CLNOTFOUND="clnotfound";
 const char *PQCLSHARE="pqclshare";
+const char *PQCLBATCH="pqclbatch";
+const char *PQCLACK="pqclack";
 const char *PQPOSEHAVE="pqposehave";
 const char *PQPOSERESP="pqposeresp";
 const char *PQPOSESHARE="pqposeshare";
@@ -125,6 +127,8 @@ const static std::vector<std::string> g_all_net_message_types{
     NetMsgType::GETCLDATA,
     NetMsgType::CLNOTFOUND,
     NetMsgType::PQCLSHARE,
+    NetMsgType::PQCLBATCH,
+    NetMsgType::PQCLACK,
     NetMsgType::PQPOSEHAVE,
     NetMsgType::PQPOSERESP,
     NetMsgType::PQPOSESHARE,

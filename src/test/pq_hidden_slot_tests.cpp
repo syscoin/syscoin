@@ -97,7 +97,7 @@ struct Fixture {
     std::optional<crypto::EpochTree> tree;
     profile::OuterPath outer{};
 
-    explicit Fixture(uint32_t first_epoch = 7)
+    explicit Fixture(uint32_t first_epoch = 7, uint32_t generation = 3)
     {
         // A mixed left/right production-depth path. Epoch is a multiple of five
         // so this active roster sees all 231 ordinary ChainLock slots.
@@ -108,7 +108,7 @@ struct Fixture {
         authority.member_index = 37;
         auto& cfg{authority.tree};
         cfg.genesis_hash = uint256{13};
-        cfg.generation = 3;
+        cfg.generation = generation;
         cfg.first_epoch = first_epoch;
         cfg.depth = CHILD_KEY_TREE_DEPTH;
         cfg.profile = crypto::PROFILE_ID;
@@ -316,6 +316,11 @@ BOOST_AUTO_TEST_CASE(cold_and_compact_reconstruct_the_same_witness_across_purpos
     const auto adjacent{cache.Expand(audit_binding, audit_full.body, std::nullopt)};
     BOOST_REQUIRE(adjacent);
     BOOST_CHECK(*adjacent == audit_full);
+    // A payment-audit opening can arrive before the corresponding ChainLock.
+    auto audit_first{fixture.Cache()};
+    BOOST_CHECK(audit_first.Expand(audit_binding, audit_full.body, audit_full.inner.front()) == audit_full);
+    BOOST_CHECK(!audit_first.NeedsSibling(230));
+    BOOST_CHECK(audit_first.Expand(chain_binding, full.body, std::nullopt) == full);
     DataStream cold_bytes, warm_bytes;
     cold_bytes << audit_full;
     warm_bytes << *adjacent;
@@ -560,7 +565,7 @@ BOOST_FIXTURE_TEST_CASE(journal_preserves_physical_slot_across_roots_and_restart
         BOOST_REQUIRE(profile::VerifyFull(binding, {*body, path, fixture.outer}));
     }
     {
-        Journal other_profile{db};
+        Journal other_profile{db, 1 << 20, {}, CHILD_SCHEDULED_WOTS_SHAKE_128_V1};
         BOOST_CHECK(!other_profile.IsHealthy());
     }
     Journal journal{db, 1 << 20, {}, crypto::PROFILE_ID};
@@ -585,6 +590,36 @@ BOOST_FIXTURE_TEST_CASE(journal_preserves_physical_slot_across_roots_and_restart
     const auto changed{profile::SignChainLock(journal, fixture.master, fixture.authority,
         fixture.chain, conflicting_vote, path, fixture.outer, expected)};
     BOOST_CHECK(changed.outcome == Outcome::BRANCH_CONFLICT && !changed.body);
+}
+
+BOOST_FIXTURE_TEST_CASE(rotation_keeps_frozen_tree_replay_and_the_height_lock, BasicTestingSetup)
+{
+    using Outcome = llmq::PQSignerJournalOutcome;
+    Fixture original{7, 3}, rotated{7, 4};
+    const auto vote{original.ChainVote(230)};
+    const auto seal{llmq::PQSignerBranchLock{vote.statement.height, vote.statement.block_hash,
+        GetLogicalChainLockId(original.authority.tree.genesis_hash, vote.statement)}};
+    const auto db{m_path_root / "hidden_rotation"};
+    std::optional<crypto::Body> before;
+    {
+        llmq::CPQSignerJournal journal{db};
+        auto first{profile::SignChainLock(journal, original.master, original.authority, original.chain,
+            vote, original.tree->Path(230).value(), original.outer, std::nullopt)};
+        BOOST_REQUIRE(first.outcome == Outcome::STORED && first.body);
+        before = first.body;
+    }
+    llmq::CPQSignerJournal journal{db};
+    auto replacement_vote{vote};
+    replacement_vote.statement.block_hash = uint256{99};
+    auto denied{profile::SignChainLock(journal, rotated.master, rotated.authority, rotated.chain,
+        replacement_vote, rotated.tree->Path(230).value(), rotated.outer, seal)};
+    BOOST_CHECK(denied.outcome == Outcome::BRANCH_CONFLICT && !denied.body);
+    const auto same_height{profile::SignChainLock(journal, rotated.master, rotated.authority, rotated.chain,
+        vote, rotated.tree->Path(230).value(), rotated.outer, seal)};
+    BOOST_REQUIRE(same_height.outcome == Outcome::STORED && same_height.body != before);
+    const auto old_replay{profile::SignChainLock(journal, original.master, original.authority, original.chain,
+        vote, original.tree->Path(230).value(), original.outer, seal)};
+    BOOST_CHECK(old_replay.outcome == Outcome::REPLAY && old_replay.body == before);
 }
 
 BOOST_FIXTURE_TEST_CASE(reserved_hidden_slot_remains_consumed_after_restart, BasicTestingSetup)
@@ -617,30 +652,44 @@ BOOST_FIXTURE_TEST_CASE(journal_pins_audit_seal_and_observed_members, BasicTesti
     Fixture fixture;
     const auto audit{fixture.AuditVote(231)};
     const auto path{fixture.tree->Path(231).value()};
-    llmq::CPQSignerJournal journal{m_path_root / "hidden_audit", 1 << 20, {}, crypto::PROFILE_ID};
-    const auto sign = [&](const PaymentAuditShareTranscript& report) {
+    const auto db{m_path_root / "hidden_audit"};
+    const auto& genesis{fixture.authority.tree.genesis_hash};
+    const auto& seal{audit.statement.seal_statement};
+    const FinalChainLockRecordMetadata sealed{GetLogicalChainLockId(genesis, seal), uint256{98}, seal};
+    const auto sign = [&](llmq::CPQSignerJournal& journal, const PaymentAuditShareTranscript& report) {
         return profile::SignPaymentAudit(journal, fixture.master, fixture.authority,
             fixture.audit, report, path, fixture.outer);
     };
-    const auto before_seal{sign(audit)};
-    BOOST_CHECK(before_seal.outcome == Outcome::BRANCH_CONFLICT && !before_seal.body);
-    const auto& seal{audit.statement.seal_statement};
-    const auto& genesis{fixture.authority.tree.genesis_hash};
-    const FinalChainLockRecordMetadata sealed{GetLogicalChainLockId(genesis, seal), uint256{98}, seal};
-    const auto accepted{llmq::test::HiddenSlotJournalTestAccess::Record(journal, genesis, fixture.authority.operator_id, sealed)};
-    BOOST_REQUIRE(accepted.outcome == Outcome::CERTIFICATE_RECORDED);
+    std::optional<crypto::Body> before;
+    {
+        llmq::CPQSignerJournal journal{db};
+        const auto before_seal{sign(journal, audit)};
+        BOOST_CHECK(before_seal.outcome == Outcome::BRANCH_CONFLICT && !before_seal.body);
+        const auto accepted{llmq::test::HiddenSlotJournalTestAccess::Record(journal, genesis, fixture.authority.operator_id, sealed)};
+        BOOST_REQUIRE(accepted.outcome == Outcome::CERTIFICATE_RECORDED);
+        const auto first{sign(journal, audit)};
+        BOOST_REQUIRE(first.outcome == Outcome::STORED && first.body);
+        before = first.body;
+        const auto binding{profile::MakeBinding(fixture.authority, fixture.audit, audit).value()};
+        BOOST_CHECK(profile::VerifyFull(binding, {*first.body, path, fixture.outer}));
+    }
+    llmq::CPQSignerJournal reopened{db};
+    const auto replay{sign(reopened, audit)};
+    BOOST_CHECK(replay.outcome == Outcome::REPLAY && replay.body == before);
     auto wrong_seal{audit};
     wrong_seal.statement.seal_statement.block_hash = uint256{77};
-    BOOST_CHECK(sign(wrong_seal).outcome == Outcome::BRANCH_CONFLICT);
-    const auto first{sign(audit)};
-    BOOST_REQUIRE(first.outcome == Outcome::STORED && first.body);
-    const auto binding{profile::MakeBinding(fixture.authority, fixture.audit, audit).value()};
-    BOOST_CHECK(profile::VerifyFull(binding, {*first.body, path, fixture.outer}));
-    BOOST_CHECK(sign(audit).body == first.body);
+    BOOST_CHECK(sign(reopened, wrong_seal).outcome == Outcome::BRANCH_CONFLICT);
     auto changed{audit};
     changed.reporter_observed_members[0] ^= 1;
-    const auto refused{sign(changed)};
+    const auto refused{sign(reopened, changed)};
     BOOST_CHECK(refused.outcome == Outcome::CONFLICT && !refused.body);
+    auto replacement_path{fixture.outer};
+    replacement_path.front().begin()[0] ^= 1;
+    auto rerooted{fixture.authority};
+    rerooted.outer_root = OuterRoot(rerooted.tree, rerooted.epoch, fixture.tree->Root(), replacement_path);
+    const auto replaced{profile::SignPaymentAudit(reopened, fixture.master, rerooted,
+        fixture.audit, audit, path, replacement_path)};
+    BOOST_CHECK(replaced.outcome == Outcome::CONFLICT && !replaced.body);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

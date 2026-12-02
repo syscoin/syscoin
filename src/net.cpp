@@ -10,6 +10,7 @@
 #include <net.h>
 
 #include <llmq/pq_chainlock_types.h> // SYSCOIN: ChainLock share relay state.
+#include <llmq/pq_chainlock_relay.h> // SYSCOIN: already-ready live share batches.
 
 #include <addrdb.h>
 #include <addrman.h>
@@ -1676,7 +1677,40 @@ std::pair<size_t, bool> CConnman::SocketSendData(CNode& node) const
     std::optional<bool> expected_more;
 
     while (true) {
-        if (it != node.vSendMsg.end()) {
+        if (it != node.vSendMsg.end() && it->m_forwarded_chainlock_share) {
+            // SYSCOIN: group only adjacent forwarded shares already waiting for this socket.
+            // A local share, repair or another command ends the group immediately.
+            if (std::get<0>(node.m_transport->GetBytesToSend(true)).empty()) {
+                std::array<std::span<const uint8_t>, llmq::pq::MAX_LIVE_SHARE_BATCH> shares;
+                size_t count{0};
+                size_t usage{0};
+                for (auto next{it}; next != node.vSendMsg.end() && count < shares.size(); ++next) {
+                    if (!next->m_forwarded_chainlock_share || next->m_type != NetMsgType::PQCLSHARE ||
+                        next->data.size() < 32 || it->data.size() < 32 ||
+                        !std::equal(it->data.begin(), it->data.begin() + 32, next->data.begin())) break;
+                    shares[count++] = next->data;
+                    usage += next->GetMemoryUsage();
+                }
+                CSerializedNetMsg batch;
+                if (count > 1) {
+                    batch.data = llmq::pq::EncodeLiveShareBatch(std::span{shares}.first(count));
+                    batch.m_type = NetMsgType::PQCLBATCH;
+                }
+                if (batch.data.empty()) {
+                    count = 1;
+                    usage = it->GetMemoryUsage();
+                }
+                auto& outgoing{count == 1 ? *it : batch};
+                // The transport takes the payload. Save a copy only when recording wire traffic.
+                const bool capture{gArgs.GetBoolArg("-capturemessages", false)};
+                const auto captured{capture ? outgoing.Copy() : CSerializedNetMsg{}};
+                if (node.m_transport->SetMessageToSend(outgoing)) {
+                    if (capture) CaptureMessage(node.addr, captured.m_type, captured.data, false);
+                    node.m_send_memusage -= usage;
+                    std::advance(it, count);
+                }
+            }
+        } else if (it != node.vSendMsg.end()) {
             // If possible, move one message from the send queue to the transport. This fails when
             // there is an existing message still being sent, or (for v2 transports) when the
             // handshake has not yet completed.
@@ -4383,6 +4417,12 @@ struct CNode::ChainLockShareRelayState {
     // evict an outstanding outgoing offer published by the scheduler.
     std::array<Offers, 2> sent{};
     std::array<Requests, 2> received{};
+    struct Possession {
+        uint256 statement;
+        MemberBits members{};
+        std::chrono::steady_clock::time_point expires{};
+    };
+    std::array<Possession, 2> possession{};
 
     template<typename Entry>
     static Entry* Find(std::array<Entry, 2>& entries, const uint256& id)
@@ -4417,6 +4457,21 @@ struct CNode::ChainLockShareRelayState {
 
 CNode::~CNode() = default;
 
+void CNode::SetVerifiedMasternode(const uint256& identity, const uint256& key_hash,
+                                  uint32_t version, const CService& service)
+{
+    LOCK(cs_mnauth);
+    if (verifiedProRegTxHash != identity || verifiedGlobalKeyHash != key_hash || verifiedGlobalKeyVersion != version) {
+        // SYSCOIN: a new authenticated session must advertise its own holdings.
+        LOCK(m_chainlock_share_relay_mutex);
+        m_chainlock_share_relay.reset();
+    }
+    verifiedProRegTxHash = identity;
+    verifiedGlobalKeyHash = key_hash;
+    verifiedGlobalKeyVersion = version;
+    verifiedMasternodeService = service;
+}
+
 void CNode::SetChainLockRelayAvailability(const llmq::pq::ChainLockRelayAvailability& availability)
 {
     LOCK(m_chainlock_share_relay_mutex);
@@ -4425,7 +4480,7 @@ void CNode::SetChainLockRelayAvailability(const llmq::pq::ChainLockRelayAvailabi
 }
 
 bool CNode::OfferDescriptorShare(const uint256& other_statement, const uint256& roster_id,
-                                 const llmq::pq::ChainLockShareRef& ref, bool fallback_only)
+                                 const llmq::pq::ChainLockShareRef& ref, bool fallback_only, uint8_t leaf, bool* pair_known)
 {
     const auto signer{ref.GetSignerPosition()};
     LOCK(m_chainlock_share_relay_mutex);
@@ -4434,6 +4489,10 @@ bool CNode::OfferDescriptorShare(const uint256& other_statement, const uint256& 
     const auto it{std::find(availability.roster_ids.begin(), availability.roster_ids.end(), roster_id)};
     if (it == availability.roster_ids.end() ||
         !llmq::pq::IsQuorumMemberSet(availability.members[it - availability.roster_ids.begin()], signer->member_index)) return false;
+    const size_t slot{static_cast<size_t>(it - availability.roster_ids.begin())};
+    if (pair_known) *pair_known = leaf < scheduled_wots::hidden::AUTHORIZED_SLOTS &&
+        (leaf == scheduled_wots::hidden::AUTHORIZED_SLOTS - 1 ||
+         (availability.pair_indices[slot] == leaf / 2 && llmq::pq::IsQuorumMemberSet(availability.pair_members[slot], signer->member_index)));
     auto& offers{ChainLockShareRelayState::ForStatement(m_chainlock_share_relay->sent, ref.statement_logical_id, other_statement)};
     if (llmq::pq::IsQuorumMemberSet(offers.repaired[signer->quorum_slot], signer->member_index)) return false;
     llmq::pq::SetQuorumMember(offers.offered[signer->quorum_slot], signer->member_index);
@@ -4463,6 +4522,31 @@ bool CNode::HasShareRepair(const llmq::pq::ChainLockShareRef& ref) const
 {
     LOCK(m_chainlock_share_relay_mutex);
     return m_chainlock_share_relay && m_chainlock_share_relay->Repairable(ref, true);
+}
+
+void CNode::RememberSharePossession(const uint256& other_statement, const llmq::pq::ChainLockShareRef& ref)
+{
+    const auto signer{ref.GetSignerPosition()};
+    if (!signer) return;
+    LOCK(m_chainlock_share_relay_mutex);
+    if (!m_chainlock_share_relay) m_chainlock_share_relay = std::make_unique<ChainLockShareRelayState>();
+    auto& known{ChainLockShareRelayState::ForStatement(m_chainlock_share_relay->possession, ref.statement_logical_id, other_statement)};
+    const auto now{SteadyClock::now()};
+    if (now >= known.expires) {
+        known.members = {};
+        known.expires = now + 15s;
+    }
+    llmq::pq::SetQuorumMember(known.members[signer->quorum_slot], signer->member_index);
+}
+
+bool CNode::HasSharePossession(const llmq::pq::ChainLockShareRef& ref) const
+{
+    const auto signer{ref.GetSignerPosition()};
+    LOCK(m_chainlock_share_relay_mutex);
+    if (!signer || !m_chainlock_share_relay) return false;
+    const auto* known{ChainLockShareRelayState::Find(m_chainlock_share_relay->possession, ref.statement_logical_id)};
+    return known && SteadyClock::now() < known->expires &&
+           llmq::pq::IsQuorumMemberSet(known->members[signer->quorum_slot], signer->member_index);
 }
 
 bool CNode::TakeShareRepair(const llmq::pq::ChainLockShareRef& ref, bool allow_fallback)
@@ -4560,7 +4644,7 @@ void CConnman::PushMessage(CNode* pnode, CSerializedNetMsg&& msg)
     AssertLockNotHeld(m_total_bytes_sent_mutex);
     size_t nMessageSize = msg.data.size();
     LogPrint(BCLog::NET, "sending %s (%d bytes) peer=%d\n", msg.m_type, nMessageSize, pnode->GetId());
-    if (gArgs.GetBoolArg("-capturemessages", false)) {
+    if (!msg.m_forwarded_chainlock_share && gArgs.GetBoolArg("-capturemessages", false)) {
         CaptureMessage(pnode->addr, msg.m_type, msg.data, /*is_incoming=*/false);
     }
 

@@ -281,6 +281,8 @@ extern const char *CLANN;
 extern const char *GETCLDATA;
 extern const char *CLNOTFOUND;
 extern const char *PQCLSHARE;
+extern const char *PQCLBATCH;
+extern const char *PQCLACK;
 extern const char *PQPOSEHAVE;
 extern const char *PQPOSERESP;
 extern const char *PQPOSESHARE;

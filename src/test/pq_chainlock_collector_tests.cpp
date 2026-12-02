@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <type_traits>
 #include <utility>
@@ -119,7 +120,7 @@ struct CollectorFixture {
     ChainLockStatement statement;
     std::array<FrozenQuorumRoster, ACTIVE_QUORUMS> rosters;
     RosterAuthorizationVerificationContext authorization;
-    std::optional<scheduled_wots::SecretKey> member_secret_key;
+    std::optional<test::HiddenTestKey> member_secret_key;
     ChildKeyProof member_key_proof;
 };
 
@@ -132,17 +133,15 @@ std::unique_ptr<CollectorFixture> MakeFixture()
     fixture->statement.previous_chainlock_hash = NonNullHash(7099);
     fixture->statement.payment_probation_state_hash = NonNullHash(7098);
 
-    scheduled_wots::KeyGenerationSeed seed{};
-    for (std::size_t i{0}; i < seed.size(); ++i) seed[i] = i + 1;
-    fixture->member_secret_key = scheduled_wots::GenerateSecretKey(seed);
-    BOOST_REQUIRE(fixture->member_secret_key);
-    scheduled_wots::PublicKey member_public_key{};
-    BOOST_REQUIRE(fixture->member_secret_key->GetPublicKey(member_public_key));
-
     const auto active_epochs{
         ActiveEpochsAtHeight(fixture->schedule, fixture->statement.height)};
     BOOST_REQUIRE(active_epochs);
     const uint32_t first_epoch{active_epochs->front().epoch};
+    test::HiddenTestKey::Hash seed{};
+    std::iota(seed.begin(), seed.end(), uint8_t{1});
+    fixture->member_secret_key = test::HiddenTestKey::Create(fixture->genesis_hash, NonNullHash(10'000), first_epoch, seed);
+    BOOST_REQUIRE(fixture->member_secret_key);
+    const auto& member_public_key = fixture->member_secret_key->epoch_tree.Root();
     fixture->statement.roster_beacons.active = ReadyBundle(first_epoch);
     BindRecoverySource(fixture->statement.roster_beacons.active);
     fixture->statement.roster_beacons.next.epoch =
@@ -230,19 +229,9 @@ ChainLockShare SignFirstShare(const CollectorFixture& fixture,
     share.transcript = BuildChainLockShareTranscript(
         shell, fixture.rosters[0].descriptor, 0,
         fixture.rosters[0].members[0].pro_tx_hash);
-    const uint256 share_hash{GetChainLockShareHash(
-        fixture.genesis_hash, share.transcript)};
-    scheduled_wots::Message message;
-    std::copy(share_hash.begin(), share_hash.end(), message.begin());
-    const auto scheduled_leaf{ChainLockLeafIndex(
-        fixture.schedule, fixture.rosters[0].descriptor.epoch,
-        fixture.statement.height)};
-    BOOST_REQUIRE(scheduled_leaf);
     BOOST_REQUIRE(fixture.member_secret_key);
-    BOOST_REQUIRE(scheduled_wots::SignDeterministic(
-        *fixture.member_secret_key, leaf_override.value_or(*scheduled_leaf), message,
-        share.authenticated_signature.signature));
-    share.authenticated_signature.key_proof = fixture.member_key_proof;
+    BOOST_REQUIRE(fixture.member_secret_key->SignForRoster(fixture.genesis_hash, fixture.rosters[0], fixture.schedule,
+        share.transcript, fixture.member_key_proof.siblings, share.authenticated_signature, leaf_override));
     return share;
 }
 
@@ -323,10 +312,10 @@ BOOST_AUTO_TEST_CASE(prepared_context_is_exact_reusable_and_owned)
         ChainLockVerificationError::INVALID_AUTHORIZATION);
 
     auto bad_proof{share};
-    bad_proof.authenticated_signature.key_proof.siblings[0].begin()[0] ^= 1;
-    expect_rejection(
-        bad_proof, *context,
-        ChainLockVerificationError::INVALID_CHILD_PROOF);
+    bad_proof.authenticated_signature.outer[0].begin()[0] ^= 1;
+    auto bad_opening{PrepareChainLockShareVerification(bad_proof, *context, &verification_error)};
+    BOOST_REQUIRE(bad_opening);
+    BOOST_CHECK(!(*bad_opening)());
 
     auto invalid_authorization{fixture->authorization};
     invalid_authorization.admission =
@@ -471,7 +460,7 @@ BOOST_AUTO_TEST_CASE(cloned_signer_cannot_add_quorum_weight)
     BOOST_CHECK_EQUAL(collector->ShareCounts()[0], 1);
 
     auto alternate_witness{share};
-    alternate_witness.authenticated_signature.signature[0] ^= 1;
+    alternate_witness.authenticated_signature.body[0] ^= 1;
     BOOST_CHECK(collector->AddVerifiedShare(alternate_witness, &error) ==
                 ShareCollectionResult::DUPLICATE);
     BOOST_CHECK(error == ShareCollectionError::DUPLICATE);
@@ -565,9 +554,9 @@ BOOST_AUTO_TEST_CASE(compact_share_round_trip_binds_exact_context_and_position)
     const auto moved_share{
         ExpandCompactChainLockShare(moved_signer, *context)};
     BOOST_REQUIRE(moved_share);
-    BOOST_CHECK(!PrepareChainLockShareVerification(
-        *moved_share, *context, &error));
-    BOOST_CHECK(error != ChainLockVerificationError::NONE);
+    auto moved_check{PrepareChainLockShareVerification(*moved_share, *context, &error)};
+    BOOST_REQUIRE(moved_check);
+    BOOST_CHECK(!(*moved_check)());
 
     auto invalid_position{decoded};
     invalid_position.signer_position =
@@ -610,13 +599,19 @@ BOOST_AUTO_TEST_CASE(descriptor_share_bootstraps_before_finality_and_repairs_fro
     BOOST_CHECK(!cache.Snapshot());
     BOOST_CHECK(!cache.ExpandShare(wire, *context));
     const auto id{GetRelayRosterId(context->GenesisHash(), context->Rosters()[0].descriptor)};
-    ChildRelayDescriptor descriptor{fixture->member_key_proof, {}};
-    BOOST_REQUIRE(fixture->member_secret_key->GetSubtreeRoots(descriptor.subtree_roots));
+    ChildRelayDescriptor descriptor{fixture->member_secret_key->epoch_tree.Pairs(), fixture->member_key_proof.siblings};
     auto damaged{descriptor};
-    damaged.subtree_roots[0][0] ^= 1;
+    damaged.pairs[0][0] ^= 1;
     BOOST_CHECK(cache.Accept(id, 0, damaged) == RelayDescriptorAdmission::INVALID);
     BOOST_CHECK(!cache.ExpandShare(wire, *context));
     BOOST_REQUIRE(cache.Accept(id, 0, descriptor) == RelayDescriptorAdmission::ACCEPTED);
+    BOOST_CHECK(!cache.ExpandShare(wire, *context));
+    auto wrong_sibling{full->authenticated_signature.inner.front()};
+    wrong_sibling[0] ^= 1;
+    BOOST_CHECK(!cache.ExpandShare(wire, *context, wrong_sibling));
+    BOOST_CHECK(!IsQuorumMemberSet(cache.Availability(true).pair_members[0], 0));
+    BOOST_REQUIRE(cache.ExpandShare(wire, *context, full->authenticated_signature.inner.front()) == full);
+    BOOST_REQUIRE(IsQuorumMemberSet(cache.Availability(true).pair_members[0], 0));
     BOOST_CHECK(cache.ExpandShare(wire, *context) == full);
     BOOST_CHECK(cache.Availability().roster_ids[0].IsNull());
     BOOST_CHECK(IsQuorumMemberSet(cache.Availability(true).members[0], 0));
@@ -632,11 +627,7 @@ BOOST_AUTO_TEST_CASE(descriptor_share_bootstraps_before_finality_and_repairs_fro
     BOOST_CHECK(!collector->GetVerifiedShare(wire));
     auto damaged_wire{wire};
     damaged_wire.signature[12] ^= 1;
-    const auto invalid_full{cache.ExpandShare(damaged_wire, *context)};
-    BOOST_REQUIRE(invalid_full);
-    const auto invalid_share{ExpandCompactChainLockShare(*invalid_full, *context)};
-    BOOST_REQUIRE(invalid_share);
-    BOOST_CHECK(collector->AddVerifiedShare(*invalid_share) == ShareCollectionResult::REJECTED);
+    BOOST_CHECK(!cache.ExpandShare(damaged_wire, *context));
     BOOST_CHECK(!collector->GetVerifiedShare(wire));
     BOOST_REQUIRE(collector->AddVerifiedShare(share) == ShareCollectionResult::ACCEPTED);
     BOOST_CHECK(collector->GetVerifiedShare(wire) == full);
@@ -696,8 +687,7 @@ BOOST_AUTO_TEST_CASE(partial_certificate_pins_verified_shares_and_expands_only_r
     const auto cold{cache.Snapshot(&offer)};
     BOOST_REQUIRE(cold);
     BOOST_CHECK(!plan->CanUseCompact(*cold));
-    ChildRelayDescriptor descriptor{fixture->member_key_proof, {}};
-    BOOST_REQUIRE(fixture->member_secret_key->GetSubtreeRoots(descriptor.subtree_roots));
+    ChildRelayDescriptor descriptor{fixture->member_secret_key->epoch_tree.Pairs(), fixture->member_key_proof.siblings};
     const auto id{GetRelayRosterId(context->GenesisHash(), context->Rosters()[0].descriptor)};
     BOOST_REQUIRE(cache.Accept(id, 0, descriptor) == RelayDescriptorAdmission::ACCEPTED);
     const auto warm{cache.Snapshot(&offer)};
@@ -706,22 +696,23 @@ BOOST_AUTO_TEST_CASE(partial_certificate_pins_verified_shares_and_expands_only_r
     BOOST_CHECK(plan->CanUseCompact(*warm));
     cache.SetPreparedRosters(nullptr);
     for (const bool compact : {false, true}) {
+        const auto needed{compact ? warm->NeededSiblings(plan->Missing()) : ChainLockSignerBitmaps{}};
         std::vector<unsigned char> bytes;
         CVectorWriter writer{SER_NETWORK, 0, bytes, 0};
-        BOOST_REQUIRE(WritePartialChainLockSignatures(writer, full, plan->Missing(), compact));
-        BOOST_CHECK_EQUAL(bytes.size(), compact ? sizeof(scheduled_wots::CompactSignature) : AuthenticatedChildSignature::WIRE_SIZE);
+        BOOST_REQUIRE(WritePartialChainLockSignatures(writer, full, plan->Missing(), compact, needed));
+        BOOST_CHECK_EQUAL(bytes.size(), compact ? sizeof(scheduled_wots::hidden::Body) + 32 : AuthenticatedChildSignature::WIRE_SIZE);
         CDataStream body{bytes, SER_NETWORK, 0};
         FinalChainLock reconstructed;
-        BOOST_REQUIRE(plan->Reconstruct(body, compact ? warm.get() : nullptr, reconstructed));
+        BOOST_REQUIRE(plan->Reconstruct(body, compact ? warm.get() : nullptr, reconstructed, needed));
         BOOST_CHECK(body.empty());
         BOOST_CHECK(reconstructed == full);
 
         bytes.back() ^= 1;
         CDataStream altered{bytes, SER_NETWORK, 0};
-        BOOST_CHECK(!plan->Reconstruct(altered, compact ? warm.get() : nullptr, reconstructed));
+        BOOST_CHECK(!plan->Reconstruct(altered, compact ? warm.get() : nullptr, reconstructed, needed));
         bytes.pop_back();
         CDataStream short_body{bytes, SER_NETWORK, 0};
-        BOOST_CHECK(!plan->Reconstruct(short_body, compact ? warm.get() : nullptr, reconstructed));
+        BOOST_CHECK(!plan->Reconstruct(short_body, compact ? warm.get() : nullptr, reconstructed, needed));
     }
 }
 
@@ -762,7 +753,7 @@ BOOST_AUTO_TEST_CASE(partial_certificate_uses_canonical_wire_order_and_exact_off
     BOOST_CHECK(body.empty());
 
     auto alternative{full};
-    alternative.signatures[0].signature.back() ^= 1; // A locally held slot.
+    alternative.signatures[0].body.back() ^= 1; // A locally held slot.
     offer.witness_id = alternative.GetWitnessId(context->GenesisHash());
     const auto alternate_plan{receiver->GetPartialRelayPlan(offer)};
     BOOST_REQUIRE(alternate_plan);
@@ -790,7 +781,7 @@ BOOST_AUTO_TEST_CASE(pending_reservation_deduplicates_before_crypto)
     BOOST_CHECK(!collector->ReserveShareVerification(share, &error));
     BOOST_CHECK(error == ShareCollectionError::DUPLICATE);
     auto alternate_witness{share};
-    alternate_witness.authenticated_signature.signature[0] ^= 1;
+    alternate_witness.authenticated_signature.body[0] ^= 1;
     BOOST_CHECK(!collector->ReserveShareVerification(
         alternate_witness, &error));
     BOOST_CHECK(error == ShareCollectionError::DUPLICATE);
@@ -813,7 +804,7 @@ BOOST_AUTO_TEST_CASE(failed_reservation_releases_slot_for_valid_retry)
 
     const ChainLockShare valid{SignFirstShare(*fixture)};
     auto invalid_signature{valid};
-    invalid_signature.authenticated_signature.signature.back() ^= 1;
+    invalid_signature.authenticated_signature.body.back() ^= 1;
     ShareCollectionError error{ShareCollectionError::NONE};
     auto reservation{
         collector->ReserveShareVerification(invalid_signature, &error)};
@@ -826,7 +817,7 @@ BOOST_AUTO_TEST_CASE(failed_reservation_releases_slot_for_valid_retry)
     BOOST_CHECK_EQUAL(collector->ShareCounts()[0], 0U);
 
     auto invalid_proof{valid};
-    invalid_proof.authenticated_signature.key_proof.siblings[0]
+    invalid_proof.authenticated_signature.outer[0]
         .begin()[0] ^= 1;
     auto proof_reservation{collector->ReserveShareVerification(
         invalid_proof, &error)};
@@ -841,7 +832,7 @@ BOOST_AUTO_TEST_CASE(failed_reservation_releases_slot_for_valid_retry)
     BOOST_CHECK(collector->CompleteShareVerification(
                     std::move(*proof_reservation), &error) ==
                 ShareCollectionResult::REJECTED);
-    BOOST_CHECK(error == ShareCollectionError::INVALID_CHILD_PROOF);
+    BOOST_CHECK(error == ShareCollectionError::INVALID_SIGNATURE);
     BOOST_CHECK_EQUAL(collector->ShareCounts()[0], 0U);
 
     auto valid_reservation{
@@ -937,7 +928,7 @@ BOOST_AUTO_TEST_CASE(rejects_wrong_statement_member_and_signature)
     BOOST_CHECK(error == ShareCollectionError::INVALID_MEMBER);
 
     auto wrong_signature{valid};
-    wrong_signature.authenticated_signature.signature.back() ^= 1;
+    wrong_signature.authenticated_signature.body.back() ^= 1;
     BOOST_CHECK(collector->AddVerifiedShare(wrong_signature, &error) ==
                 ShareCollectionResult::REJECTED);
     BOOST_CHECK(error == ShareCollectionError::INVALID_SIGNATURE);
@@ -961,7 +952,7 @@ BOOST_AUTO_TEST_CASE(invalid_impersonation_does_not_reserve_signer_slot)
     BOOST_REQUIRE(collector);
     const ChainLockShare valid{SignFirstShare(*fixture)};
     auto invalid{valid};
-    invalid.authenticated_signature.signature.back() ^= 1;
+    invalid.authenticated_signature.body.back() ^= 1;
     ShareCollectionError error{ShareCollectionError::NONE};
 
     BOOST_CHECK(collector->AddVerifiedShare(invalid, &error) ==
@@ -1006,11 +997,11 @@ BOOST_AUTO_TEST_CASE(finalizes_exact_lowest_three_ready_quorums_canonically)
     BOOST_CHECK(final->IsStructurallyValid());
     BOOST_CHECK_EQUAL(final->selected_quorum_mask, 0b1110);
     BOOST_CHECK_EQUAL(final->signatures.size(), FINAL_SIGNATURE_COUNT);
-    BOOST_CHECK_EQUAL(final->signatures[0].signature[0], 0xb1);
+    BOOST_CHECK_EQUAL(final->signatures[0].body[0], 0xb1);
     BOOST_CHECK_EQUAL(
-        final->signatures[QUORUM_THRESHOLD].signature[0], 0xc2);
+        final->signatures[QUORUM_THRESHOLD].body[0], 0xc2);
     BOOST_CHECK_EQUAL(
-        final->signatures[2 * QUORUM_THRESHOLD].signature[0], 0xd3);
+        final->signatures[2 * QUORUM_THRESHOLD].body[0], 0xd3);
     BOOST_CHECK(!final->SignatureOffset(0, 0));
     BOOST_CHECK_EQUAL(*final->SignatureOffset(3, QUORUM_THRESHOLD - 1),
                       FINAL_SIGNATURE_COUNT - 1);
@@ -1326,6 +1317,36 @@ BOOST_AUTO_TEST_CASE(partial_download_attempt_fallback_and_cancellation)
         const auto again{live.PrepareDataRequest(peer, id, {}, plan)};
         BOOST_CHECK(again && again->encoding == ChainLockDataRequest::FULL);
     }
+}
+
+BOOST_AUTO_TEST_CASE(live_batch_preserves_order_and_each_share_encoding)
+{
+    std::vector<uint8_t> warm(DescriptorChainLockShare::WIRE_SIZE, 0x11);
+    auto first{warm};
+    first.resize(DescriptorChainLockShare::WITH_SIBLING_SIZE, 0x22);
+    auto cold{warm};
+    cold.resize(CompactChainLockShare::WIRE_SIZE, 0x33);
+    ++first[32];
+    ++cold[33];
+    const std::array<std::span<const uint8_t>, 3> mixed{warm, first, cold};
+    auto encoded{EncodeLiveShareBatch(mixed)};
+    const auto decoded{DecodeLiveShareBatch(encoded)};
+    BOOST_REQUIRE(decoded);
+    BOOST_CHECK(*decoded == (std::deque<std::vector<uint8_t>>{warm, first, cold}));
+    encoded.pop_back();
+    BOOST_CHECK(!DecodeLiveShareBatch(encoded));
+    encoded = EncodeLiveShareBatch(mixed);
+    encoded.push_back(0);
+    BOOST_CHECK(!DecodeLiveShareBatch(encoded));
+    encoded = EncodeLiveShareBatch(mixed);
+    encoded[33] = 3;
+    BOOST_CHECK(!DecodeLiveShareBatch(encoded));
+    ++cold[0];
+    BOOST_CHECK(EncodeLiveShareBatch(mixed).empty());
+    std::array<std::span<const uint8_t>, MAX_LIVE_SHARE_BATCH> ready;
+    ready.fill(first);
+    BOOST_CHECK_EQUAL(EncodeLiveShareBatch(ready).size() + 24, 5073U);
+    BOOST_CHECK(EncodeLiveShareBatch(std::span{ready}.first(1)).empty());
 }
 
 BOOST_AUTO_TEST_SUITE_END()

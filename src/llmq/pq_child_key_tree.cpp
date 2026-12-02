@@ -8,6 +8,8 @@
 #include <crypto/scheduled_wots/hidden_slots.h>
 #include <hash.h>
 #include <llmq/pq_child_key_derivation.h>
+#include <random.h>
+#include <tinyformat.h>
 #include <span.h>
 #include <streams.h>
 #include <util/fs_helpers.h>
@@ -205,7 +207,7 @@ std::optional<ChildKeyTreeConfig> ChildKeyTreeConfig::FromCommitment(
     const uint256& genesis_hash,
     const ChildKeyTreeCommitment& commitment) noexcept
 {
-    if (genesis_hash.IsNull() || commitment.profile != CHILD_SCHEDULED_WOTS_SHAKE_128_V1 ||
+    if (genesis_hash.IsNull() || commitment.profile != CHILD_HIDDEN_SLOT_WOTS_V1 ||
         !commitment.IsStructurallyValid()) {
         return std::nullopt;
     }
@@ -339,8 +341,7 @@ std::optional<ChildKeyProof> ChildKeyTree::GetConsensusProof(
     const ChildPublicKey& public_key,
     uint32_t epoch) const
 {
-    if (m_config.profile != CHILD_SCHEDULED_WOTS_SHAKE_128_V1 ||
-        m_config.depth != CHILD_KEY_TREE_DEPTH) return std::nullopt;
+    if (m_config.depth != CHILD_KEY_TREE_DEPTH) return std::nullopt;
     auto variable{GetProof(public_key, epoch)};
     if (!variable || variable->siblings.size() != CHILD_KEY_TREE_DEPTH) {
         return std::nullopt;
@@ -358,6 +359,12 @@ std::optional<ChildKeyProof> ChildKeyTree::GetConsensusProof(
         : std::nullopt;
 }
 
+fs::path ChildKeyTreeCachePath(const fs::path& directory, const ChildKeyTreeCommitment& commitment)
+{
+    return directory / fs::u8path(strprintf("%s-%u-%s.dat", commitment.tree_id.ToString(),
+                                            commitment.generation, commitment.root.ToString()));
+}
+
 bool ChildKeyTree::Save(const fs::path& path) const noexcept
 {
     if (!m_config.IsValid() ||
@@ -365,10 +372,12 @@ bool ChildKeyTree::Save(const fs::path& path) const noexcept
         m_nodes.front().IsNull()) {
         return false;
     }
-    fs::path temporary{path};
-    temporary += ".new";
+    fs::path temporary;
     try {
-        CAutoFile file{fsbridge::fopen(temporary, "wb"), CLIENT_VERSION};
+        if (!path.parent_path().empty()) fs::create_directories(path.parent_path());
+        // Registration RPCs and the signing daemon may publish the same tree concurrently.
+        temporary = fs::path{path.parent_path()} / fs::u8path(GetRandHash().ToString() + ".new");
+        CAutoFile file{fsbridge::fopen(temporary, "wbx"), CLIENT_VERSION};
         if (file.IsNull()) return false;
         const uint32_t node_count{static_cast<uint32_t>(m_nodes.size())};
         const uint256 checksum{
@@ -448,17 +457,23 @@ bool VerifyChildKeyTreeProof(const ChildKeyTreeConfig& config,
                              uint32_t epoch,
                              const ChildKeyTreeProof& proof) noexcept
 {
+    return VerifyChildKeyTreePath(config, expected_root, epoch, proof.public_key, proof.siblings);
+}
+
+bool VerifyChildKeyTreePath(const ChildKeyTreeConfig& config, const uint256& expected_root, uint32_t epoch,
+                            const ChildPublicKey& public_key, std::span<const uint256> siblings) noexcept
+{
     const auto index{config.IndexForEpoch(epoch)};
     if (!index || expected_root.IsNull() ||
-        proof.siblings.size() != config.depth) {
+        siblings.size() != config.depth) {
         return false;
     }
     try {
         uint256 current{GetChildKeyTreeLeafHash(config, epoch,
-                                                proof.public_key)};
+                                                public_key)};
         std::size_t path{*index};
         for (uint16_t level{1}; level <= config.depth; ++level) {
-            const uint256& sibling{proof.siblings[level - 1]};
+            const uint256& sibling{siblings[level - 1]};
             current = (path & 1U) != 0
                 ? GetChildKeyTreeNodeHash(config, level, sibling, current)
                 : GetChildKeyTreeNodeHash(config, level, current, sibling);
@@ -482,23 +497,7 @@ bool VerifyCommittedChildKeyProof(
         !proof.IsStructurallyValid()) {
         return false;
     }
-    try {
-        const auto index{config->IndexForEpoch(epoch)};
-        if (!index) return false;
-        uint256 current{
-            GetChildKeyTreeLeafHash(*config, epoch, proof.public_key)};
-        std::size_t path{*index};
-        for (uint16_t level{1}; level <= CHILD_KEY_TREE_DEPTH; ++level) {
-            const uint256& sibling{proof.siblings[level - 1]};
-            current = (path & 1U) != 0
-                ? GetChildKeyTreeNodeHash(*config, level, sibling, current)
-                : GetChildKeyTreeNodeHash(*config, level, current, sibling);
-            path >>= 1;
-        }
-        return current == commitment.root;
-    } catch (...) {
-        return false;
-    }
+    return VerifyChildKeyTreePath(*config, commitment.root, epoch, proof.public_key, proof.siblings);
 }
 
 } // namespace llmq::pq

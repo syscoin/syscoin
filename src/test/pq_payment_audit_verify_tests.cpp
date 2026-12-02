@@ -12,6 +12,7 @@
 #include <crypto/scheduled_wots/scheduled_wots.h>
 #include <streams.h>
 #include <test/pq_test_util.h>
+#include <masternode/pq_operatorkeys.h>
 #include <test/util/setup_common.h>
 #include <version.h>
 
@@ -302,7 +303,7 @@ std::unique_ptr<AuditVerificationFixture> MakeFixture()
         fixture->genesis_hash, fixture->seal.statement.height,
         fixture->seal.statement.block_hash, descriptors);
     for (auto& signature : fixture->seal.signatures) {
-        signature.key_proof.public_key[0] = 1;
+        signature.body[0] = 1;
     }
 
     PaymentAuditCommitment commitment;
@@ -346,9 +347,8 @@ std::unique_ptr<AuditVerificationFixture> MakeFixture()
                 1 + slot * QUORUM_SIZE + member)};
             PaymentAuditReportWitness witness;
             SetFirstMembers(witness.observed_members, QUORUM_MIN_VALID);
-            witness.authenticated_signature.key_proof =
-                authorization.proof;
-            witness.authenticated_signature.signature[0] =
+            witness.authenticated_signature.outer = authorization.proof.siblings;
+            witness.authenticated_signature.body[0] =
                 static_cast<uint8_t>(member);
             fixture->audit.report_witnesses.push_back(
                 std::move(witness));
@@ -389,14 +389,9 @@ std::unique_ptr<ResponseVerificationFixture> MakeResponseFixture()
     fixture->statement.btcc_advance = BTCCAdvance::ADVANCE;
     fixture->statement.payment_probation_state_hash = NonNullHash(40'006);
 
-    scheduled_wots::KeyGenerationSeed seed{};
-    for (std::size_t byte{0}; byte < seed.size(); ++byte) {
-        seed[byte] = static_cast<uint8_t>(byte + 9);
-    }
-    auto secret_key{scheduled_wots::GenerateSecretKey(seed)};
-    BOOST_REQUIRE(secret_key);
-    scheduled_wots::PublicKey public_key{};
-    BOOST_REQUIRE(secret_key->GetPublicKey(public_key));
+    hidden_slot::crypto::Hash master{};
+    for (size_t i = 0; i < master.size(); ++i) master[i] = i + 9;
+    std::optional<test::HiddenTestKey> subject_key;
 
     const auto active_epochs{ActiveEpochsAtHeight(
         fixture->schedule.chainlock, fixture->statement.height)};
@@ -450,7 +445,9 @@ std::unique_ptr<ResponseVerificationFixture> MakeResponseFixture()
             if (!frozen.eligible) continue;
             ChildPublicKey child_key{UniqueChildKey(slot, member)};
             if (slot == ACTIVE_QUORUMS - 1 && member == 0) {
-                child_key = public_key;
+                subject_key = test::HiddenTestKey::Create(fixture->genesis_hash, frozen.pro_tx_hash, descriptor.epoch, master);
+                BOOST_REQUIRE(subject_key);
+                child_key = subject_key->epoch_tree.Root();
             }
             const auto authorization{test::MakeSyntheticChildAuthorization(
                 fixture->genesis_hash, frozen.pro_tx_hash,
@@ -486,19 +483,11 @@ std::unique_ptr<ResponseVerificationFixture> MakeResponseFixture()
     fixture->response.response.transcript = BuildChainLockShareTranscript(
         shell, subject.descriptor, 0,
         subject.members[0].pro_tx_hash);
-    fixture->response.response.authenticated_signature.key_proof =
-        subject_key_proof;
-    const uint256 share_hash{GetChainLockShareHash(
-        fixture->genesis_hash, fixture->response.response.transcript)};
-    scheduled_wots::Message message;
-    std::copy(share_hash.begin(), share_hash.end(), message.begin());
-    const auto leaf_index{ChainLockLeafIndex(
-        fixture->schedule.chainlock, subject.descriptor.epoch,
-        fixture->statement.height)};
-    BOOST_REQUIRE(leaf_index);
-    BOOST_REQUIRE(scheduled_wots::SignDeterministic(
-        *secret_key, *leaf_index, message,
-        fixture->response.response.authenticated_signature.signature));
+    const auto authority{hidden_slot::FrozenAuthority::FromRoster(fixture->genesis_hash, subject, 0)};
+    BOOST_REQUIRE(authority);
+    const auto binding{hidden_slot::MakeBinding(*authority, fixture->schedule.chainlock, fixture->response.response.transcript)};
+    BOOST_REQUIRE(binding);
+    BOOST_REQUIRE(subject_key->SignProof(*binding, subject_key_proof.siblings, fixture->response.response.authenticated_signature));
     BOOST_REQUIRE(fixture->response.IsStructurallyValid());
 
     fixture->expected.epoch = fixture->response.epoch;
@@ -620,12 +609,13 @@ BOOST_AUTO_TEST_CASE(final_preparation_reuses_verified_seal_rosters)
 
     auto bad_proof{fixture->audit};
     bad_proof.report_witnesses[0]
-        .authenticated_signature.key_proof.siblings[0]
+        .authenticated_signature.outer[0]
         .begin()[0] ^= 1;
-    BOOST_CHECK(!PrepareFinalPaymentAuditVerification(
+    const auto invalid_proof{PrepareFinalPaymentAuditVerification(
         fixture->schedule, bad_proof, roster_set,
-        fixture->authorization, &error));
-    BOOST_CHECK(error == PaymentAuditVerificationError::INVALID_CHILD_PROOF);
+        fixture->authorization, &error)};
+    BOOST_REQUIRE(invalid_proof);
+    BOOST_CHECK(!invalid_proof->checks.front()());
     BOOST_CHECK_EQUAL(GetQuorumRootTaggedHashCountForTesting(),
                       rejection_hashes_before);
 
@@ -794,18 +784,19 @@ BOOST_AUTO_TEST_CASE(preparation_rejects_wrong_seal_context_and_membership)
 
     auto wrong_proof{MakeFixture()};
     wrong_proof->audit.report_witnesses[0]
-        .authenticated_signature.key_proof.siblings[0]
+        .authenticated_signature.outer[0]
         .begin()[0] ^= 1;
     auto wrong_proof_rosters{VerifiedRosterSet::Create(
         wrong_proof->genesis_hash,
         std::make_shared<const FrozenQuorumRosters>(wrong_proof->rosters),
         &roster_error)};
     BOOST_REQUIRE(wrong_proof_rosters);
-    BOOST_CHECK(!PrepareFinalPaymentAuditVerification(
+    const auto invalid_proof{PrepareFinalPaymentAuditVerification(
         wrong_proof->schedule, wrong_proof->audit,
         std::move(wrong_proof_rosters), wrong_proof->authorization,
-        &error));
-    BOOST_CHECK(error == PaymentAuditVerificationError::INVALID_CHILD_PROOF);
+        &error)};
+    BOOST_REQUIRE(invalid_proof);
+    BOOST_CHECK(!invalid_proof->checks.front()());
 }
 
 BOOST_AUTO_TEST_CASE(full_verifier_reports_invalid_signature_after_preflight)
@@ -855,13 +846,13 @@ BOOST_AUTO_TEST_CASE(response_prepared_context_is_exact)
         fixture->expected, *fixture->context, mismatched_final));
 
     auto bad_proof{fixture->response};
-    bad_proof.response.authenticated_signature.key_proof.siblings[0]
+    bad_proof.response.authenticated_signature.outer[0]
         .begin()[0] ^= 1;
-    BOOST_CHECK(!PreparePaymentAuditResponseVerification(
+    const auto invalid_proof{PreparePaymentAuditResponseVerification(
         bad_proof, fixture->expected, *fixture->context,
-        &prepared_error));
-    BOOST_CHECK(prepared_error ==
-                PaymentAuditVerificationError::INVALID_CHILD_PROOF);
+        &prepared_error)};
+    BOOST_REQUIRE(invalid_proof);
+    BOOST_CHECK(!(*invalid_proof)());
 
     auto alternate_statement{fixture->statement};
     alternate_statement.payment_probation_state_hash = NonNullHash(49'001);
@@ -949,16 +940,16 @@ BOOST_AUTO_TEST_CASE(verified_archive_capability_survives_restart)
 BOOST_AUTO_TEST_CASE(real_scheduled_wots_share_verifies_and_enters_collector)
 {
     auto fixture{MakeFixture()};
-    scheduled_wots::KeyGenerationSeed seed{};
-    for (std::size_t i{0}; i < seed.size(); ++i) {
-        seed[i] = static_cast<uint8_t>(i + 1);
-    }
-    auto secret_key{scheduled_wots::GenerateSecretKey(seed)};
-    BOOST_REQUIRE(secret_key);
-    scheduled_wots::PublicKey public_key{};
-    BOOST_REQUIRE(secret_key->GetPublicKey(public_key));
-
+    hidden_slot::crypto::Hash master{};
+    for (size_t i = 0; i < master.size(); ++i) master[i] = i + 1;
     const auto& member{fixture->rosters[0].members[0]};
+    const auto real_key{test::HiddenTestKey::Create(fixture->genesis_hash, member.pro_tx_hash,
+                                                    fixture->rosters[0].descriptor.epoch, master)};
+    BOOST_REQUIRE(real_key);
+    auto global_key{slhdsa::GenerateSecretKey(slhdsa::KeyGenerationSeed{})};
+    BOOST_REQUIRE(global_key);
+    LocalOperatorKeyManager keys{std::move(*global_key), ChainLockMasterSeed{master}};
+    const auto& public_key{real_key->epoch_tree.Root()};
     auto authorization{test::MakeSyntheticChildAuthorization(
         fixture->genesis_hash, member.pro_tx_hash,
         fixture->rosters[0].descriptor.epoch,
@@ -984,19 +975,16 @@ BOOST_AUTO_TEST_CASE(real_scheduled_wots_share_verifies_and_enters_collector)
         fixture->audit.report_witnesses[0].observed_members,
         fixture->rosters[0].descriptor, 0,
         member.pro_tx_hash);
-    share.authenticated_signature.key_proof = authorization.proof;
-    const uint256 share_hash{GetPaymentAuditShareHash(
-        fixture->genesis_hash, share.transcript)};
-    scheduled_wots::Message message;
-    std::copy(share_hash.begin(), share_hash.end(), message.begin());
-    const auto leaf_index{PaymentAuditLeafIndex(
-        fixture->schedule, share.transcript.statement.commitment.subject_epoch,
-        share.transcript.statement.commitment.seal_height,
-        share.transcript.quorum_epoch)};
+    const auto authority{hidden_slot::FrozenAuthority::FromRoster(fixture->genesis_hash, fixture->rosters[0], 0)};
+    BOOST_REQUIRE(authority);
+    const auto sign_share = [&](PaymentAuditShare& candidate, std::optional<uint8_t> slot = {}) {
+        const auto binding{hidden_slot::MakeBinding(*authority, fixture->schedule, candidate.transcript)};
+        return binding && real_key->SignProof(*binding, authorization.proof.siblings, candidate.authenticated_signature, slot);
+    };
+    const auto leaf_index{PaymentAuditLeafIndex(fixture->schedule, share.transcript.statement.commitment.subject_epoch,
+        share.transcript.statement.commitment.seal_height, share.transcript.quorum_epoch)};
     BOOST_REQUIRE(leaf_index);
-    BOOST_REQUIRE(scheduled_wots::SignDeterministic(
-        *secret_key, *leaf_index, message,
-        share.authenticated_signature.signature));
+    BOOST_REQUIRE(sign_share(share));
     BOOST_REQUIRE(share.IsStructurallyValid());
 
     PaymentAuditVerificationError verification_error{
@@ -1036,13 +1024,13 @@ BOOST_AUTO_TEST_CASE(real_scheduled_wots_share_verifies_and_enters_collector)
     BOOST_CHECK((*prepared_check)());
 
     auto bad_proof{share};
-    bad_proof.authenticated_signature.key_proof.siblings[0].begin()[0] ^= 1;
+    bad_proof.authenticated_signature.outer[0].begin()[0] ^= 1;
     PaymentAuditVerificationError prepared_error{
         PaymentAuditVerificationError::NONE};
-    BOOST_CHECK(!PreparePaymentAuditShareVerification(
-        bad_proof, *prepared_context, &prepared_error));
-    BOOST_CHECK(prepared_error ==
-                PaymentAuditVerificationError::INVALID_CHILD_PROOF);
+    const auto invalid_proof{PreparePaymentAuditShareVerification(
+        bad_proof, *prepared_context, &prepared_error)};
+    BOOST_REQUIRE(invalid_proof);
+    BOOST_CHECK(!(*invalid_proof)());
 
     ShareCollectionError staged_error{ShareCollectionError::NONE};
     auto staged_collector{PaymentAuditCollector::Create(prepared_context)};
@@ -1093,7 +1081,7 @@ BOOST_AUTO_TEST_CASE(real_scheduled_wots_share_verifies_and_enters_collector)
     auto retry_collector{PaymentAuditCollector::Create(prepared_context)};
     BOOST_REQUIRE(retry_collector);
     auto invalid_signature{share};
-    invalid_signature.authenticated_signature.signature.back() ^= 1;
+    invalid_signature.authenticated_signature.body.back() ^= 1;
     auto invalid_reservation{retry_collector->ReserveShareVerification(
         invalid_signature, &staged_error)};
     BOOST_REQUIRE(invalid_reservation);
@@ -1117,7 +1105,7 @@ BOOST_AUTO_TEST_CASE(real_scheduled_wots_share_verifies_and_enters_collector)
     BOOST_CHECK(retry_collector->CompleteShareVerification(
                     std::move(*proof_reservation), &staged_error) ==
                 ShareCollectionResult::REJECTED);
-    BOOST_CHECK(staged_error == ShareCollectionError::INVALID_CHILD_PROOF);
+    BOOST_CHECK(staged_error == ShareCollectionError::INVALID_SIGNATURE);
     BOOST_CHECK_EQUAL(retry_collector->ShareCounts()[0], 0U);
 
     auto valid_reservation{retry_collector->ReserveShareVerification(
@@ -1194,13 +1182,7 @@ BOOST_AUTO_TEST_CASE(real_scheduled_wots_share_verifies_and_enters_collector)
     auto alternate_report{share};
     alternate_report.transcript.reporter_observed_members[0] &=
         static_cast<uint8_t>(~uint8_t{1});
-    const uint256 alternate_report_hash{GetPaymentAuditShareHash(
-        fixture->genesis_hash, alternate_report.transcript)};
-    std::copy(alternate_report_hash.begin(), alternate_report_hash.end(),
-              message.begin());
-    BOOST_REQUIRE(scheduled_wots::SignDeterministic(
-        *secret_key, *leaf_index, message,
-        alternate_report.authenticated_signature.signature));
+    BOOST_REQUIRE(sign_share(alternate_report));
     auto alternate_report_check{PreparePaymentAuditShareVerification(
         alternate_report, *prepared_context, &verification_error)};
     BOOST_REQUIRE(alternate_report_check);
@@ -1209,12 +1191,7 @@ BOOST_AUTO_TEST_CASE(real_scheduled_wots_share_verifies_and_enters_collector)
     auto alternate_share{share};
     alternate_share.transcript.statement.commitment.subject_descriptor_hash
         .begin()[0] ^= 1;
-    const uint256 alternate_hash{GetPaymentAuditShareHash(
-        fixture->genesis_hash, alternate_share.transcript)};
-    std::copy(alternate_hash.begin(), alternate_hash.end(), message.begin());
-    BOOST_REQUIRE(scheduled_wots::SignDeterministic(
-        *secret_key, *leaf_index, message,
-        alternate_share.authenticated_signature.signature));
+    BOOST_REQUIRE(sign_share(alternate_share));
     BOOST_CHECK(!PreparePaymentAuditShareVerification(
         alternate_share, *prepared_context, &verification_error));
     BOOST_CHECK(verification_error ==
@@ -1242,11 +1219,8 @@ BOOST_AUTO_TEST_CASE(real_scheduled_wots_share_verifies_and_enters_collector)
     BOOST_REQUIRE(alias_safe_check);
     BOOST_CHECK((*alias_safe_check)());
 
-    std::copy(share_hash.begin(), share_hash.end(), message.begin());
     auto wrong_scheduled_leaf{share};
-    BOOST_REQUIRE(scheduled_wots::SignDeterministic(
-        *secret_key, static_cast<uint8_t>(*leaf_index - 1), message,
-        wrong_scheduled_leaf.authenticated_signature.signature));
+    BOOST_REQUIRE(sign_share(wrong_scheduled_leaf, static_cast<uint8_t>(*leaf_index - 1)));
     const auto wrong_leaf_check{PreparePaymentAuditShareVerification(
         wrong_scheduled_leaf, *prepared_context, &verification_error)};
     BOOST_REQUIRE(wrong_leaf_check);
@@ -1325,7 +1299,7 @@ BOOST_AUTO_TEST_CASE(real_scheduled_wots_share_verifies_and_enters_collector)
     BOOST_CHECK_EQUAL(GetQuorumRootTaggedHashCountForTesting(),
                       shared_context_hashes_before);
     BOOST_REQUIRE(seal_signer.Sign(
-        *seal_context, 0, 0, *secret_key, authorization.proof,
+        *seal_context, 0, 0, keys, real_key->epoch_tree, authorization.proof,
         std::nullopt).share);
     const auto seal_lock{success_journal.GetBranchLock(
         fixture->genesis_hash, member.pro_tx_hash,
@@ -1339,7 +1313,7 @@ BOOST_AUTO_TEST_CASE(real_scheduled_wots_share_verifies_and_enters_collector)
     BOOST_CHECK(!success_signer.Sign(
         *signer_context,
         fixture->audit.report_witnesses[0].observed_members,
-        0, 0, *secret_key, authorization.proof, std::nullopt,
+        0, 0, keys, real_key->epoch_tree, authorization.proof, std::nullopt,
         &signing_error).share);
     BOOST_CHECK(signing_error == ChainLockSigningError::JOURNAL_CONFLICT);
     auto wrong_seal_lock{*seal_lock};
@@ -1347,7 +1321,7 @@ BOOST_AUTO_TEST_CASE(real_scheduled_wots_share_verifies_and_enters_collector)
     BOOST_CHECK(!success_signer.Sign(
         *signer_context,
         fixture->audit.report_witnesses[0].observed_members,
-        0, 0, *secret_key, authorization.proof, wrong_seal_lock,
+        0, 0, keys, real_key->epoch_tree, authorization.proof, wrong_seal_lock,
         &signing_error).share);
     BOOST_CHECK(signing_error == ChainLockSigningError::JOURNAL_CONFLICT);
 
@@ -1356,7 +1330,7 @@ BOOST_AUTO_TEST_CASE(real_scheduled_wots_share_verifies_and_enters_collector)
     BOOST_CHECK(!success_signer.Sign(
         *signer_context,
         fixture->audit.report_witnesses[0].observed_members,
-        0, 0, *secret_key, authorization.proof, seal_lock,
+        0, 0, keys, real_key->epoch_tree, authorization.proof, seal_lock,
         &signing_error).share);
     BOOST_CHECK(signing_error == ChainLockSigningError::JOURNAL_CONFLICT);
     const auto reconciled{
@@ -1374,7 +1348,7 @@ BOOST_AUTO_TEST_CASE(real_scheduled_wots_share_verifies_and_enters_collector)
     const auto signed_audit{success_signer.Sign(
         *signer_context,
         fixture->audit.report_witnesses[0].observed_members,
-        0, 0, *secret_key, authorization.proof, accepted_seal,
+        0, 0, keys, real_key->epoch_tree, authorization.proof, accepted_seal,
         &signing_error)};
     BOOST_REQUIRE(signed_audit.share);
     BOOST_CHECK(!signed_audit.replayed);
@@ -1385,7 +1359,7 @@ BOOST_AUTO_TEST_CASE(real_scheduled_wots_share_verifies_and_enters_collector)
     const auto signed_replay{success_signer.Sign(
         *signer_context,
         fixture->audit.report_witnesses[0].observed_members,
-        0, 0, *secret_key, authorization.proof, accepted_seal,
+        0, 0, keys, real_key->epoch_tree, authorization.proof, accepted_seal,
         &signing_error)};
     BOOST_REQUIRE(signed_replay.share);
     BOOST_CHECK(signed_replay.replayed);
@@ -1395,7 +1369,7 @@ BOOST_AUTO_TEST_CASE(real_scheduled_wots_share_verifies_and_enters_collector)
         fixture->audit.report_witnesses[0].observed_members};
     competing_report_bitmap[0] ^= 1;
     BOOST_CHECK(!success_signer.Sign(
-        *signer_context, competing_report_bitmap, 0, 0, *secret_key,
+        *signer_context, competing_report_bitmap, 0, 0, keys, real_key->epoch_tree,
         authorization.proof, accepted_seal, &signing_error).share);
     BOOST_CHECK(signing_error == ChainLockSigningError::JOURNAL_CONFLICT);
 
@@ -1408,7 +1382,7 @@ BOOST_AUTO_TEST_CASE(real_scheduled_wots_share_verifies_and_enters_collector)
         *signer_context,
         fixture->audit.report_witnesses[0].observed_members,
         3, 0,
-        *secret_key, authorization.proof, std::nullopt,
+        keys, real_key->epoch_tree, authorization.proof, std::nullopt,
         &signing_error).share);
     BOOST_CHECK(signing_error == ChainLockSigningError::INACTIVE_QUORUM);
     BOOST_CHECK(!journal.GetBranchLock(
@@ -1447,7 +1421,7 @@ BOOST_AUTO_TEST_CASE(real_scheduled_wots_share_verifies_and_enters_collector)
         *skipped_context,
         fixture->audit.report_witnesses[0].observed_members,
         0, 0,
-        *secret_key, authorization.proof, std::nullopt,
+        keys, real_key->epoch_tree, authorization.proof, std::nullopt,
         &signing_error).share);
     BOOST_CHECK(signing_error == ChainLockSigningError::INELIGIBLE_HEIGHT);
     BOOST_CHECK(!journal.GetBranchLock(
@@ -1460,7 +1434,7 @@ BOOST_AUTO_TEST_CASE(real_scheduled_wots_share_verifies_and_enters_collector)
     BOOST_CHECK(!wrong_genesis_signer.Sign(
         *signer_context,
         fixture->audit.report_witnesses[0].observed_members,
-        0, 0, *secret_key, authorization.proof, std::nullopt,
+        0, 0, keys, real_key->epoch_tree, authorization.proof, std::nullopt,
         &signing_error).share);
     BOOST_CHECK(signing_error == ChainLockSigningError::INVALID_CONTEXT);
 
@@ -1474,7 +1448,7 @@ BOOST_AUTO_TEST_CASE(real_scheduled_wots_share_verifies_and_enters_collector)
     BOOST_CHECK(!wrong_schedule_signer.Sign(
         *signer_context,
         fixture->audit.report_witnesses[0].observed_members,
-        0, 0, *secret_key, authorization.proof, std::nullopt,
+        0, 0, keys, real_key->epoch_tree, authorization.proof, std::nullopt,
         &signing_error).share);
     BOOST_CHECK(signing_error == ChainLockSigningError::INVALID_CONTEXT);
     BOOST_CHECK(!journal.GetBranchLock(
@@ -1485,16 +1459,16 @@ BOOST_AUTO_TEST_CASE(real_scheduled_wots_share_verifies_and_enters_collector)
 BOOST_AUTO_TEST_CASE(delayed_delivery_replays_journaled_audit_share_without_resigning)
 {
     auto fixture{MakeFixture()};
-    scheduled_wots::KeyGenerationSeed seed{};
-    for (std::size_t i{0}; i < seed.size(); ++i) {
-        seed[i] = static_cast<uint8_t>(i + 1);
-    }
-    auto secret_key{scheduled_wots::GenerateSecretKey(seed)};
-    BOOST_REQUIRE(secret_key);
-    scheduled_wots::PublicKey public_key{};
-    BOOST_REQUIRE(secret_key->GetPublicKey(public_key));
-
+    hidden_slot::crypto::Hash master{};
+    for (size_t i = 0; i < master.size(); ++i) master[i] = i + 1;
     const auto& member{fixture->rosters[0].members[0]};
+    const auto real_key{test::HiddenTestKey::Create(fixture->genesis_hash, member.pro_tx_hash,
+                                                    fixture->rosters[0].descriptor.epoch, master)};
+    BOOST_REQUIRE(real_key);
+    auto global_key{slhdsa::GenerateSecretKey(slhdsa::KeyGenerationSeed{})};
+    BOOST_REQUIRE(global_key);
+    LocalOperatorKeyManager keys{std::move(*global_key), ChainLockMasterSeed{master}};
+    const auto& public_key{real_key->epoch_tree.Root()};
     const auto authorization{test::MakeSyntheticChildAuthorization(
         fixture->genesis_hash, member.pro_tx_hash,
         fixture->rosters[0].descriptor.epoch, public_key, 90'002)};
@@ -1544,7 +1518,7 @@ BOOST_AUTO_TEST_CASE(delayed_delivery_replays_journaled_audit_share_without_resi
             fixture->genesis_hash, member.pro_tx_hash,
             fixture->schedule, journal};
         const auto signed_share{signer.Sign(
-            *context, observed, 0, 0, *secret_key,
+            *context, observed, 0, 0, keys, real_key->epoch_tree,
             authorization.proof, accepted_seal)};
         BOOST_REQUIRE(signed_share.share);
         BOOST_CHECK(!signed_share.replayed);
@@ -1568,7 +1542,7 @@ BOOST_AUTO_TEST_CASE(delayed_delivery_replays_journaled_audit_share_without_resi
         fixture->genesis_hash, member.pro_tx_hash,
         fixture->schedule, restarted_journal};
     const auto replay{replay_signer.Sign(
-        *context, observed, 0, 0, *secret_key,
+        *context, observed, 0, 0, keys, real_key->epoch_tree,
         authorization.proof, accepted_seal)};
     BOOST_REQUIRE(replay.share);
     BOOST_REQUIRE(replay.replayed);
@@ -1603,7 +1577,7 @@ BOOST_AUTO_TEST_CASE(delayed_delivery_replays_journaled_audit_share_without_resi
     competing_observed[0] ^= 1;
     ChainLockSigningError signing_error{ChainLockSigningError::NONE};
     BOOST_CHECK(!replay_signer.Sign(
-        *context, competing_observed, 0, 0, *secret_key,
+        *context, competing_observed, 0, 0, keys, real_key->epoch_tree,
         authorization.proof, accepted_seal, &signing_error).share);
     BOOST_CHECK(signing_error == ChainLockSigningError::JOURNAL_CONFLICT);
 }

@@ -95,10 +95,10 @@ void InitializeFinalChainLockFixture()
     SetFirstMembers(chainlock.signer_bitmaps[3], QUORUM_THRESHOLD);
     chainlock.signatures.resize(FINAL_SIGNATURE_COUNT);
     for (std::size_t index{0}; index < chainlock.signatures.size(); ++index) {
-        chainlock.signatures[index].key_proof.public_key[0] = 1;
-        chainlock.signatures[index].signature[0] =
+
+        chainlock.signatures[index].body[0] =
             static_cast<std::uint8_t>(index);
-        chainlock.signatures[index].signature[1] =
+        chainlock.signatures[index].body[1] =
             static_cast<std::uint8_t>(index >> 8);
     }
     Assert(chainlock.IsStructurallyValid());
@@ -213,10 +213,10 @@ void InitializeFinalPaymentAuditFixture()
          index < audit.report_witnesses.size(); ++index) {
         auto& witness{audit.report_witnesses[index]};
         SetFirstMembers(witness.observed_members, QUORUM_MIN_VALID);
-        witness.authenticated_signature.key_proof.public_key[0] = 1;
-        witness.authenticated_signature.signature[0] =
+
+        witness.authenticated_signature.body[0] =
             static_cast<std::uint8_t>(index);
-        witness.authenticated_signature.signature[1] =
+        witness.authenticated_signature.body[1] =
             static_cast<std::uint8_t>(index >> 8);
     }
     Assert(audit.IsStructurallyValid());
@@ -295,7 +295,7 @@ CompactChainLockShare ValidCompactChainLockShare()
     CompactChainLockShare share;
     share.statement_logical_id = NonNullHash(400);
     share.signer_position = 0;
-    share.authenticated_signature.key_proof.public_key[0] = 1;
+
     return share;
 }
 
@@ -396,7 +396,7 @@ void DecodeCompactChainLockShareSemanticBoundary(
     }
     }
     if (provider.ConsumeBool()) {
-        share.authenticated_signature.key_proof = {};
+        share.authenticated_signature.outer = {};
     }
     DecodeCompactChainLockShare(EncodeCompactChainLockShare(share));
 }

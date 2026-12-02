@@ -3,6 +3,8 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <llmq/pq_payment_audit_signer.h>
+#include <llmq/pq_hidden_slot_signer.h>
+#include <masternode/pq_operatorkeys.h>
 
 #include <hash.h>
 
@@ -58,14 +60,15 @@ PaymentAuditSigningResult PaymentAuditShareSigner::Sign(
     const QuorumBitmap& reporter_observed_members,
     uint8_t quorum_slot,
     uint16_t member_index,
-    const scheduled_wots::SecretKey& child_secret_key,
+    const LocalOperatorKeyManager& keys,
+    const scheduled_wots::hidden::EpochTree& epoch_tree,
     const ChildKeyProof& child_key_proof,
     const std::optional<PQSignerBranchLock>& expected_accepted_certificate,
     ChainLockSigningError* error)
 {
     SetError(error, ChainLockSigningError::NONE);
     if (m_genesis_hash.IsNull() || m_local_pro_tx_hash.IsNull() ||
-        !child_secret_key.IsValid()) {
+        !keys.IsValid()) {
         return Failure(error, ChainLockSigningError::INVALID_ARGUMENT);
     }
     if (!m_schedule.IsValid()) {
@@ -116,12 +119,9 @@ PaymentAuditSigningResult PaymentAuditShareSigner::Sign(
     if (!member.eligible || !member.child_root) {
         return Failure(error, ChainLockSigningError::INVALID_MEMBER);
     }
-    ChildPublicKey derived_public_key{};
-    if (!child_secret_key.GetPublicKey(derived_public_key) ||
-        !VerifyCommittedChildKeyProof(
-            m_genesis_hash, member.child_root->commitment,
-            roster.descriptor.epoch, child_key_proof) ||
-        derived_public_key != child_key_proof.public_key) {
+    const auto authority{hidden_slot::FrozenAuthority::FromRoster(m_genesis_hash, roster, member_index)};
+    const auto inner{epoch_tree.Path(*leaf_index)};
+    if (!authority || !inner || epoch_tree.Root() != child_key_proof.public_key) {
         return Failure(error, ChainLockSigningError::SECRET_KEY_MISMATCH);
     }
 
@@ -129,19 +129,6 @@ PaymentAuditSigningResult PaymentAuditShareSigner::Sign(
     share.transcript = BuildPaymentAuditShareTranscript(
         statement, reporter_observed_members, roster.descriptor,
         member_index, member.pro_tx_hash);
-    share.authenticated_signature.key_proof = child_key_proof;
-    const uint256 message_hash{
-        GetPaymentAuditShareHash(m_genesis_hash, share.transcript)};
-    const PQSignerJournalKey journal_key{
-        .genesis_hash = m_genesis_hash,
-        .child_profile = statement.commitment.child_profile,
-        .pro_tx_hash = m_local_pro_tx_hash,
-        .quorum_epoch = roster.descriptor.epoch,
-        .child_key_hash = ::Hash(child_key_proof.public_key),
-        .leaf_index = *leaf_index,
-        .purpose = PQSignerPurpose::PAYMENT_AUDIT,
-        .absolute_height = statement.commitment.seal_height,
-    };
     const auto& seal_statement{statement.seal_statement};
     const PQSignerBranchLock seal_lock{
         seal_statement.height,
@@ -151,46 +138,14 @@ PaymentAuditSigningResult PaymentAuditShareSigner::Sign(
         *expected_accepted_certificate != seal_lock) {
         return Failure(error, ChainLockSigningError::JOURNAL_CONFLICT);
     }
-    const PQSignerJournalResult reservation{m_journal.ReservePaymentAudit(
-        journal_key, message_hash, *expected_accepted_certificate)};
-    if (reservation.outcome == PQSignerJournalOutcome::REPLAY) {
-        if (!reservation.signature) {
-            return Failure(error, ChainLockSigningError::JOURNAL_FAILURE);
-        }
-        std::copy(reservation.signature->begin(),
-                  reservation.signature->end(),
-                  share.authenticated_signature.signature.begin());
-        return {.share = std::move(share), .replayed = true};
+    const auto result{hidden_slot::SignPaymentAudit(m_journal, keys.m_chainlock_master_seed, *authority,
+        m_schedule, share.transcript, *inner, child_key_proof.siblings)};
+    if (!result.body) {
+        return Failure(error, result.outcome == PQSignerJournalOutcome::INVALID_ARGUMENT
+            ? ChainLockSigningError::SECRET_KEY_MISMATCH : MapJournalError(result.outcome));
     }
-    if (reservation.outcome != PQSignerJournalOutcome::RESERVED) {
-        return Failure(error, MapJournalError(reservation.outcome));
-    }
-
-    scheduled_wots::Message message;
-    std::copy(message_hash.begin(), message_hash.end(), message.begin());
-    if (!scheduled_wots::SignDeterministic(
-            child_secret_key, *leaf_index, message,
-            share.authenticated_signature.signature)) {
-        return Failure(error, ChainLockSigningError::SIGNING_FAILURE);
-    }
-    PQChildSignature journal_signature;
-    std::copy(share.authenticated_signature.signature.begin(),
-              share.authenticated_signature.signature.end(),
-              journal_signature.begin());
-    const PQSignerJournalResult stored{m_journal.StoreSignature(
-        journal_key, message_hash, journal_signature)};
-    if (stored.outcome != PQSignerJournalOutcome::STORED &&
-        stored.outcome != PQSignerJournalOutcome::REPLAY) {
-        return Failure(error, MapJournalError(stored.outcome));
-    }
-    if (stored.outcome == PQSignerJournalOutcome::REPLAY) {
-        if (!stored.signature) {
-            return Failure(error, ChainLockSigningError::JOURNAL_FAILURE);
-        }
-        std::copy(stored.signature->begin(), stored.signature->end(),
-                  share.authenticated_signature.signature.begin());
-    }
-    return {.share = std::move(share), .replayed = false};
+    share.authenticated_signature = {*result.body, *inner, child_key_proof.siblings};
+    return {.share = std::move(share), .replayed = result.outcome == PQSignerJournalOutcome::REPLAY};
 }
 
 } // namespace llmq::pq

@@ -5,7 +5,7 @@
 #ifndef SYSCOIN_LLMQ_PQ_SIGNER_JOURNAL_H
 #define SYSCOIN_LLMQ_PQ_SIGNER_JOURNAL_H
 
-#include <crypto/scheduled_wots/scheduled_wots.h>
+#include <crypto/scheduled_wots/hidden_slots.h>
 #include <dbwrapper.h>
 #include <serialize.h>
 #include <sync.h>
@@ -34,11 +34,11 @@ class HiddenSlotJournalTestAccess;
 }
 
 inline constexpr std::size_t PQ_CHILD_SIGNATURE_SIZE{
-    scheduled_wots::SIGNATURE_SIZE};
+    sizeof(scheduled_wots::hidden::Body)};
 inline constexpr std::uint16_t PQ_CHILD_USAGE_CAP{
-    scheduled_wots::AUTHORIZED_LEAF_COUNT};
+    scheduled_wots::hidden::AUTHORIZED_SLOTS};
 
-using PQChildSignature = std::array<unsigned char, PQ_CHILD_SIGNATURE_SIZE>;
+using PQChildSignature = scheduled_wots::hidden::Body;
 
 enum class PQSignerPurpose : std::uint8_t {
     CHAINLOCK = 1,

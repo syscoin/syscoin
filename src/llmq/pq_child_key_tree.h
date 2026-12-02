@@ -29,6 +29,10 @@ inline constexpr std::string_view CHILD_KEY_TREE_LEAF_DOMAIN{
 inline constexpr std::string_view CHILD_KEY_TREE_NODE_DOMAIN{
     "SYS_PQ_CHILD_TREE_NODE_V1"};
 
+inline constexpr char CHILD_KEY_TREE_CACHE_DIRECTORY[]{"llmq/pq-child-key-trees"};
+[[nodiscard]] fs::path ChildKeyTreeCachePath(const fs::path& directory,
+                                             const ChildKeyTreeCommitment& commitment);
+
 /** Production worker policy: one thread when topology is unknown, otherwise
  * no more than the reported hardware concurrency or the fixed safety cap. */
 [[nodiscard]] std::size_t DefaultChildKeyTreeWorkerCount() noexcept;
@@ -40,7 +44,7 @@ struct ChildKeyTreeConfig {
     uint32_t generation{0};
     uint32_t first_epoch{0};
     uint16_t depth{0};
-    uint16_t profile{CHILD_SCHEDULED_WOTS_SHAKE_128_V1};
+    uint16_t profile{CHILD_HIDDEN_SLOT_WOTS_V1};
 
     [[nodiscard]] bool IsValid() const noexcept;
     [[nodiscard]] std::size_t LeafCount() const noexcept;
@@ -122,6 +126,11 @@ private:
     const uint256& expected_root,
     uint32_t epoch,
     const ChildKeyTreeProof& proof) noexcept;
+
+/** Check a fixed or variable depth path without allocating a copy. */
+[[nodiscard]] bool VerifyChildKeyTreePath(
+    const ChildKeyTreeConfig& config, const uint256& expected_root, uint32_t epoch,
+    const ChildPublicKey& public_key, std::span<const uint256> siblings) noexcept;
 
 [[nodiscard]] bool VerifyCommittedChildKeyProof(
     const uint256& genesis_hash,

@@ -36,7 +36,7 @@ struct SchemaValue
 {
     std::uint32_t version{CPQSignerJournal::DB_FORMAT_VERSION};
     std::uint32_t guard{SCHEMA_GUARD};
-    std::uint16_t child_profile{pq::CHILD_SCHEDULED_WOTS_SHAKE_128_V1};
+    std::uint16_t child_profile{pq::CHILD_HIDDEN_SLOT_WOTS_V1};
     std::uint16_t usage_cap{PQ_CHILD_USAGE_CAP};
     std::uint32_t signature_size{PQ_CHILD_SIGNATURE_SIZE};
 
@@ -305,7 +305,7 @@ void CPQSignerJournal::NotifyFailure()
 CPQSignerJournal::CPQSignerJournal(const fs::path& path, std::size_t cache_bytes,
                                  FailureCallback on_failure) :
     CPQSignerJournal(path, cache_bytes, std::move(on_failure),
-                     pq::CHILD_SCHEDULED_WOTS_SHAKE_128_V1)
+                     pq::CHILD_HIDDEN_SLOT_WOTS_V1)
 {
 }
 

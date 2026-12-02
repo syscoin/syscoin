@@ -84,7 +84,7 @@ llmq::PQSignerJournalKey MakeKey()
 {
     return {
         .genesis_hash = uint256{1},
-        .child_profile = llmq::pq::CHILD_SCHEDULED_WOTS_SHAKE_128_V1,
+        .child_profile = llmq::pq::CHILD_HIDDEN_SLOT_WOTS_V1,
         .pro_tx_hash = uint256{2},
         .quorum_epoch = 17,
         .child_key_hash = uint256{3},
@@ -181,10 +181,7 @@ llmq::pq::FinalChainLock MakeCertificate(
     SetFirstMembers(chainlock.signer_bitmaps[1], llmq::pq::QUORUM_THRESHOLD);
     SetFirstMembers(chainlock.signer_bitmaps[3], llmq::pq::QUORUM_THRESHOLD);
     chainlock.signatures.resize(llmq::pq::FINAL_SIGNATURE_COUNT);
-    for (auto& authenticated : chainlock.signatures) {
-        authenticated.key_proof.public_key[0] = 1;
-    }
-    chainlock.signatures[0].signature[0] = witness_salt;
+    chainlock.signatures[0].body[0] = witness_salt;
     return chainlock;
 }
 
@@ -763,7 +760,7 @@ BOOST_AUTO_TEST_CASE(certificate_marker_detects_conflicting_durable_restore)
     const auto certificate{
         MakeCertificate(key.absolute_height, MakeHash(70'000), 21)};
     auto conflicting_witness{certificate};
-    conflicting_witness.signatures[0].signature[0] = 22;
+    conflicting_witness.signatures[0].body[0] = 22;
 
     llmq::CPQSignerJournal journal{path};
     CheckOutcome(
@@ -1050,7 +1047,7 @@ BOOST_AUTO_TEST_CASE(all_key_dimensions_are_isolated)
                  llmq::PQSignerJournalOutcome::RESERVED);
 
     other = base;
-    other.child_profile = 2;
+    other.child_profile = llmq::pq::CHILD_SCHEDULED_WOTS_SHAKE_128_V1;
     CheckOutcome(ReserveSlot(journal, other, message_hash),
                  llmq::PQSignerJournalOutcome::INVALID_ARGUMENT);
 

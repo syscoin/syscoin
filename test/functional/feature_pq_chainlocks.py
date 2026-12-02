@@ -47,6 +47,7 @@ from test_framework.messages import (
     msg_getpqpose,
     msg_inv,
     msg_pqclshare,
+    msg_pqclbatch,
     msg_pqposecert,
     ser_uint256,
     uint256_from_compact,
@@ -66,16 +67,17 @@ from test_framework.util import (
 
 
 CHAINLOCK_VERSION = 1
-CHILD_PROFILE = 1
+CHILD_PROFILE = 2
 QUORUM_SIZE = 400
 QUORUM_THRESHOLD = 267
 QUORUM_MIN_VALID = 300
 ACTIVE_QUORUMS = 4
 REQUIRED_QUORUMS = 3
-CHILD_SIGNATURE_SIZE = 704
+CHILD_SIGNATURE_SIZE = 592
+INNER_PATH_SIZE = 8 * 32
 CHILD_KEY_TREE_DEPTH = 16
-CHILD_KEY_PROOF_SIZE = 32 + CHILD_KEY_TREE_DEPTH * 32
-AUTHENTICATED_CHILD_SIGNATURE_SIZE = CHILD_KEY_PROOF_SIZE + CHILD_SIGNATURE_SIZE
+OUTER_PATH_SIZE = CHILD_KEY_TREE_DEPTH * 32
+AUTHENTICATED_CHILD_SIGNATURE_SIZE = CHILD_SIGNATURE_SIZE + INNER_PATH_SIZE + OUTER_PATH_SIZE
 FINAL_SIGNATURE_COUNT = REQUIRED_QUORUMS * QUORUM_THRESHOLD
 BITMAP_SIZE = QUORUM_SIZE // 8
 BTCC_RECEIPT_STATE_SIZE = 108
@@ -87,11 +89,11 @@ CHAINLOCK_STATEMENT_WIRE_SIZE = 1_721
 FINAL_CHAINLOCK_FIXED_WIRE_SIZE = (
     CHAINLOCK_STATEMENT_WIRE_SIZE + 1 + ACTIVE_QUORUMS * BITMAP_SIZE + 2
 )
-PQCLSHARE_WIRE_SIZE = 1_282
+PQCLSHARE_WIRE_SIZE = 34 + AUTHENTICATED_CHILD_SIGNATURE_SIZE
 WARM_PQCLSHARE_WIRE_SIZE = 626
-SELF_CONTAINED_CHAINLOCK_SHARE_WIRE_SIZE = 3_039
-FINAL_CHAINLOCK_WIRE_SIZE = 1_001_572
-FINAL_PAYMENT_AUDIT_WIRE_SIZE = 1_041_971
+SELF_CONTAINED_CHAINLOCK_SHARE_WIRE_SIZE = 3_151
+FINAL_CHAINLOCK_WIRE_SIZE = FINAL_CHAINLOCK_FIXED_WIRE_SIZE + FINAL_SIGNATURE_COUNT * AUTHENTICATED_CHILD_SIGNATURE_SIZE
+FINAL_PAYMENT_AUDIT_WIRE_SIZE = 1_131_683
 PAYMENT_AUDIT_RECEIPT_WIRE_SIZE = 405
 PAYMENT_AUDIT_RECEIPT_VERSION = 1
 PAYMENT_PROBATION_STATE_VERSION = 1
@@ -304,14 +306,9 @@ def empty_payment_probation_state_hash():
 
 
 def serialize_authenticated_child_signature(signature_byte=0):
-    # A non-zero public key is the only structural proof requirement. The
-    # private-anchor fixture intentionally reaches context-unavailable before
-    # cryptographic verification, so zero siblings/signature are sufficient.
-    return (
-        b"\x01" + bytes(31)
-        + bytes(CHILD_KEY_TREE_DEPTH * 32)
-        + bytes([signature_byte]) * CHILD_SIGNATURE_SIZE
-    )
+    # The context-unavailable fixture parses fixed-width bytes. The signed
+    # daemon fixture separately exercises complete frozen-root verification.
+    return bytes([signature_byte]) * CHILD_SIGNATURE_SIZE + bytes(INNER_PATH_SIZE + OUTER_PATH_SIZE)
 
 
 def serialize_statement(height, block_hash, previous_height, previous_hash,
@@ -393,11 +390,9 @@ def serialize_final_chainlock(statement, signature_byte=0):
     return payload
 
 
-def warm_share_payload(share):
-    offset = 34 + CHILD_KEY_PROOF_SIZE
-    payload = share[:34] + share[offset:offset + 592]
-    assert_equal(len(payload), WARM_PQCLSHARE_WIRE_SIZE)
-    return payload
+def warm_share_payload(share, with_sibling=False):
+    size = CHILD_SIGNATURE_SIZE + (32 if with_sibling else 0)
+    return share[:34 + size]
 
 
 def share_position_mask(share):
@@ -408,12 +403,21 @@ def share_position_mask(share):
     return bytes(mask)
 
 
-def compact_chainlock_payload(certificate):
-    compact = bytearray(certificate[:FINAL_CHAINLOCK_FIXED_WIRE_SIZE])
-    for start in range(FINAL_CHAINLOCK_FIXED_WIRE_SIZE, len(certificate), AUTHENTICATED_CHILD_SIGNATURE_SIZE):
-        offset = start + CHILD_KEY_PROOF_SIZE
-        compact.extend(certificate[offset:offset + 592])
-    assert_equal(len(compact), 476_116)
+def compact_chainlock_payload(certificate, request):
+    needed = request.needed_siblings or bytes(ACTIVE_QUORUMS * BITMAP_SIZE)
+    bitmap_start = CHAINLOCK_STATEMENT_WIRE_SIZE + 1
+    selected = certificate[bitmap_start:bitmap_start + ACTIVE_QUORUMS * BITMAP_SIZE]
+    assert all(n & s == n for n, s in zip(needed, selected))
+    compact = bytearray(ser_uint256(request.witness_id) + struct.pack("<Q", request.attempt_id)
+                        + certificate[:FINAL_CHAINLOCK_FIXED_WIRE_SIZE])
+    start = FINAL_CHAINLOCK_FIXED_WIRE_SIZE
+    for pos in range(ACTIVE_QUORUMS * QUORUM_SIZE):
+        bit = 1 << (pos % 8)
+        if selected[pos // 8] & bit:
+            size = CHILD_SIGNATURE_SIZE + (32 if needed[pos // 8] & bit else 0)
+            compact.extend(certificate[start:start + size])
+            start += AUTHENTICATED_CHILD_SIGNATURE_SIZE
+    assert_equal(start, len(certificate))
     return bytes(compact)
 
 
@@ -459,7 +463,7 @@ def send_chainlock_descriptors(peer, descriptors):
             member = struct.unpack_from("<H", descriptor, 32)[0]
             advertised[roster_ids.index(roster) * BITMAP_SIZE + member // 8] |= 1 << (member % 8)
             peer.descriptors[(roster, member)] = descriptor
-        peer.send_message(msg_clcache(rosters + advertised))
+        peer.send_message(msg_clcache(rosters + advertised + bytes(ACTIVE_QUORUMS * (1 + BITMAP_SIZE))))
     peer.wait_until(lambda: peer.rosters == rosters and all(
         have & want == want for have, want in zip(peer.remote_members, advertised)), timeout=180)
 
@@ -475,7 +479,8 @@ class ChainLockRelayPeer(P2PInterface):
 
     def on_clcache(self, message):
         self.rosters = message.payload[:ACTIVE_QUORUMS * 32]
-        self.remote_members = message.payload[ACTIVE_QUORUMS * 32:]
+        self.remote_members = message.payload[ACTIVE_QUORUMS * 32:ACTIVE_QUORUMS * (32 + BITMAP_SIZE)]
+        assert_equal(len(message.payload), ACTIVE_QUORUMS * (32 + 2 * BITMAP_SIZE + 1))
 
     def on_getcldesc(self, message):
         roster, mask = message.payload[:32], message.payload[32:]
@@ -495,7 +500,9 @@ class ChainLockRelayPeer(P2PInterface):
             (available_byte & signers_byte) == signers_byte
             for available_byte, signers_byte in zip(self.members, message.signer_bitmaps))
         encoding = msg_getcldata.COMPACT if available else msg_getcldata.FULL
-        self.send_message(msg_getcldata(message.logical_id, message.witness_id, encoding, self.message_count["clann"]))
+        self.last_request = msg_getcldata(message.logical_id, message.witness_id, encoding, self.message_count["clann"],
+                                          needed_siblings=message.signer_bitmaps if available else b"")
+        self.send_message(self.last_request)
 
 
 class PaymentAuditDependencyPeer(P2PInterface):
@@ -951,9 +958,9 @@ class PQChainLocksTest(SyscoinTestFramework):
 
         wrong_format = "pq-clsig-full-request-compact-response"
         provider = self.authenticate_peer(self.connect_peer(wrong_format), wrong_format, 0x105)
-        self.request_chainlock(provider, requested_certificate)
+        request = self.request_chainlock(provider, requested_certificate)
         with node.assert_debug_log(["wrong-chainlock-response-format"]):
-            provider.send_message(msg_cmpclsig(compact_chainlock_payload(requested_certificate)))
+            provider.send_message(msg_cmpclsig(compact_chainlock_payload(requested_certificate, request)))
             provider.wait_for_disconnect(timeout=30)
         self.assert_no_chainlock_rpcs(node)
 
@@ -997,10 +1004,10 @@ class PQChainLocksTest(SyscoinTestFramework):
         offset += certificate_size
         relay_descriptors = []
         for share in shares:
-            proof = share[34:34 + CHILD_KEY_PROOF_SIZE]
-            roots = body[offset:offset + 128 * 16]
-            offset += 128 * 16
-            relay_descriptors.append(proof + roots)
+            outer = share[34 + CHILD_SIGNATURE_SIZE + INNER_PATH_SIZE:]
+            roots = body[offset:offset + 118 * 32]
+            offset += 118 * 32
+            relay_descriptors.append(roots + outer)
         assert_equal(offset, len(body))
         assert_equal(len(certificate), FINAL_CHAINLOCK_WIRE_SIZE)
         return {
@@ -1631,7 +1638,7 @@ class PQChainLocksTest(SyscoinTestFramework):
         assert_equal(cold.message_count["cmpclsig"], 0)
         warm.send_message(msg_getclsig())
         warm.wait_until(lambda: warm.message_count["cmpclsig"] >= 1, timeout=60)
-        assert_equal(warm.last_message["cmpclsig"].payload, compact_chainlock_payload(certificate))
+        assert_equal(warm.last_message["cmpclsig"].payload, compact_chainlock_payload(certificate, warm.last_request))
         assert_equal(warm.message_count["clsig"], 0)
         announcement = chainlock_announcement(int(self.nodes[0].getblockhash(0), 16), certificate)
         assert_equal(warm.last_message["clann"].serialize(), announcement.serialize())
@@ -1670,7 +1677,7 @@ class PQChainLocksTest(SyscoinTestFramework):
         warm.send_and_ping(msg_cldesc(descriptor))
         send_chainlock_descriptors(warm, descriptors[:2])
         assert_equal(warm.descriptor_requests.count((descriptor[:32], member)), 1)
-        cold.send_and_ping(msg_clcache(cold.rosters + bytes(missing)))
+        cold.send_and_ping(msg_clcache(cold.rosters + bytes(missing) + bytes(ACTIVE_QUORUMS * (1 + BITMAP_SIZE))))
         assert_equal(cold.message_count["cldesc"], 0)
 
         # Upload credits belong to each descriptor on this connection. Its
@@ -1756,8 +1763,9 @@ class PQChainLocksTest(SyscoinTestFramework):
         # third selected quorum one share short and must not publish a winner.
         for start in range(1, FINAL_SIGNATURE_COUNT - 1, 100):
             end = min(start + 100, FINAL_SIGNATURE_COUNT - 1)
-            for share in bundle["shares"][start:end]:
-                sender.send_message(msg_pqclshare(share))
+            for i in range(start, end, 8):
+                ready = bundle["shares"][i:min(i + 8, end)]
+                sender.send_message(msg_pqclbatch.from_shares(ready) if len(ready) > 1 else msg_pqclshare(ready[0]))
             sender.sync_with_ping(timeout=240)
         assert sender.is_connected
         assert observer.is_connected
@@ -1770,7 +1778,7 @@ class PQChainLocksTest(SyscoinTestFramework):
         else:
             with node.assert_debug_log(
                     ["accepted PQ ChainLock"], timeout=1200):
-                sender.send_message(msg_pqclshare(warm_share_payload(bundle["shares"][-1])))
+                sender.send_message(msg_pqclshare(warm_share_payload(bundle["shares"][-1], with_sibling=True)))
         # Finality changes the active identity view and deliberately retires
         # stale authenticated test peers. Exact post-restart retrieval below
         # proves certificate serving without depending on that connection.
@@ -1862,8 +1870,6 @@ class PQChainLocksTest(SyscoinTestFramework):
         node = self.nodes[0]
         last = bundle["shares"][-1]
         expected_mask = share_position_mask(last)
-        tail = warm_share_payload(last)[34:]
-
         def request_from(marker, identity):
             peer = self.authenticate_peer(self.connect_peer(marker, peer=ChainLockRelayPeer()),
                                           marker, identity)
@@ -1875,6 +1881,7 @@ class PQChainLocksTest(SyscoinTestFramework):
         # The receiver gets one whole retry. A late miss for the earlier
         # attempt must leave that retry open.
         first, request = request_from("pq-partial-retry", 0xc601)
+        tail = warm_share_payload(last, with_sibling=any(request.needed_siblings))[34:]
         damaged = tail[:-1] + bytes([tail[-1] ^ 1])
         first.send_message(msg_partclsig(request.logical_id, request.witness_id, request.attempt_id, damaged))
         first.wait_until(lambda: first.last_message["getcldata"].encoding == msg_getcldata.FULL)
@@ -1882,7 +1889,7 @@ class PQChainLocksTest(SyscoinTestFramework):
         assert_equal((retry.logical_id, retry.witness_id), (request.logical_id, request.witness_id))
         assert retry.attempt_id != request.attempt_id
         first.send_and_ping(msg_clnotfound(request.logical_id, request.witness_id, request.encoding,
-                                           request.attempt_id, missing=request.missing))
+                                           request.attempt_id, missing=request.missing, needed_siblings=request.needed_siblings))
         self.assert_no_chainlock_rpcs(node)
         # Keep the slow supplier connected. Wait for its full repair to expire
         # before handing the partial download to a different supplier.
@@ -1899,10 +1906,11 @@ class PQChainLocksTest(SyscoinTestFramework):
         finally:
             node.setmocktime(0)
 
-        # The replacement supplier returns only the last 592-byte signature.
+        # The replacement supplier returns the last body and its requested sibling.
         # The authenticated local 800 and this reply must rebuild the exact
         # original certificate before durable publication.
         with node.assert_debug_log(["accepted PQ ChainLock"], timeout=1200):
+            tail = warm_share_payload(last, with_sibling=any(request.needed_siblings))[34:]
             second.send_message(msg_partclsig(request.logical_id, request.witness_id, request.attempt_id, tail))
 
     def generate_payment_audit_fixture(self, authorizer, delayed):
@@ -2022,7 +2030,7 @@ class PQChainLocksTest(SyscoinTestFramework):
                     late = "CLSIG %064x at %d deferred/rejected: pq-clsig-predecessor-mismatch" % (
                         delayed["logical_hash"], CURRENT_CATCHUP_TIP_HEIGHT)
                     with node.assert_debug_log([late]):
-                        pending.send_and_ping(msg_cmpclsig(compact_chainlock_payload(delayed["certificate"])))
+                        pending.send_and_ping(msg_cmpclsig(compact_chainlock_payload(delayed["certificate"], request)))
                     assert pending.is_connected
                     assert_equal(node.getbestchainlock()["witnessid"], "%064x" % artifact["witness_hash"])
                     pending.peer_disconnect()
@@ -2846,7 +2854,7 @@ class PQChainLocksTest(SyscoinTestFramework):
         send_chainlock_descriptors(partial, descriptors[:-1])
         certificate = catchup["certificate"]
         request = self.request_chainlock(partial, certificate)
-        partial.send_and_ping(msg_clnotfound(request.logical_id, request.witness_id, request.encoding, request.attempt_id))
+        partial.send_and_ping(msg_clnotfound(request.logical_id, request.witness_id, request.encoding, request.attempt_id, missing=request.missing, needed_siblings=request.needed_siblings))
         assert partial.is_connected
         assert_equal(node.getbestchainlock()["height"], FIRST_ELIGIBLE_TARGET_HEIGHT)
 
@@ -2860,10 +2868,10 @@ class PQChainLocksTest(SyscoinTestFramework):
         # Agree on the logical statement and all 801 signers, but advertise a
         # different witness. The reconstructed certificate is still refused.
         alternate = provider_for("pq-side-compact-wrong-witness", 0xc503)
-        self.request_chainlock(alternate, certificate, encoding=msg_getcldata.COMPACT,
+        alternate_request = self.request_chainlock(alternate, certificate, encoding=msg_getcldata.COMPACT,
                                witness_id=catchup["witness_hash"] ^ 1)
         with node.assert_debug_log(["wrong-chainlock-response-witness"]):
-            alternate.send_message(msg_cmpclsig(compact_chainlock_payload(certificate)))
+            alternate.send_message(msg_cmpclsig(compact_chainlock_payload(certificate, alternate_request)))
             alternate.wait_for_disconnect(timeout=30)
         assert_equal(node.getbestchainlock()["height"], FIRST_ELIGIBLE_TARGET_HEIGHT)
 
@@ -2873,11 +2881,11 @@ class PQChainLocksTest(SyscoinTestFramework):
         # The same certificate and format were requested earlier. A miss for
         # that attempt must leave the current certificate download open.
         provider.send_and_ping(msg_clnotfound(prior_request.logical_id, prior_request.witness_id,
-                                              prior_request.encoding, prior_request.attempt_id))
+                                              prior_request.encoding, prior_request.attempt_id, missing=prior_request.missing, needed_siblings=prior_request.needed_siblings))
         with node.assert_debug_log(["accepted PQ ChainLock"], timeout=1200):
             # This side-branch switch exercises the actual compact receive path,
             # including canonical verification and finality enforcement.
-            provider.send_message(msg_cmpclsig(compact_chainlock_payload(catchup["certificate"])))
+            provider.send_message(msg_cmpclsig(compact_chainlock_payload(catchup["certificate"], current_request)))
 
         expected_logical = "%064x" % catchup["logical_hash"]
         self.wait_until(

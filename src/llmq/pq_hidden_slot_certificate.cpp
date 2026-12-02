@@ -84,12 +84,6 @@ std::optional<FullCertificate> Decode(const uint256& genesis, const ChainLockSch
 }
 } // namespace
 
-bool FullCertificate::IsStructurallyValid() const
-{
-    return statement.IsStructurallyValid(crypto::PROFILE_ID) && IsSelectedQuorumMask(selected_quorum_mask) &&
-           AreChainLockSignerBitmapsValid(selected_quorum_mask, signer_bitmaps) && signatures.size() == FINAL_SIGNATURE_COUNT;
-}
-
 bool CompactRequest::IsStructurallyValid() const
 {
     if (!offer.IsStructurallyValid()) return false;

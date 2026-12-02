@@ -154,8 +154,8 @@ ChainLockShare ResponseShare(int32_t height,
                   NonNullHash(branch_salt + 6)};
     statement.btcc_advance = BTCCAdvance::ADVANCE;
     statement.payment_probation_state_hash = NonNullHash(branch_salt + 7);
-    share.authenticated_signature.key_proof.public_key[0] = 1;
-    share.authenticated_signature.signature[0] =
+
+    share.authenticated_signature.body[0] =
         static_cast<uint8_t>(member % 255 + 1);
     BOOST_REQUIRE(share.IsStructurallyValid());
     return share;

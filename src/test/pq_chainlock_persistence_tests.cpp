@@ -158,7 +158,8 @@ PreparedChainLockContextPtr MakeStatementBoundDurableContext(
 {
     auto rosters{std::make_unique<FrozenQuorumRosters>()};
     std::array<QuorumDescriptor, ACTIVE_QUORUMS> descriptors;
-    std::size_t signature_index{0};
+    std::vector<test::SparseHiddenTestKey> signers;
+    signers.reserve(FINAL_SIGNATURE_COUNT);
     for (std::size_t slot{0}; slot < ACTIVE_QUORUMS; ++slot) {
         auto& roster{(*rosters)[slot]};
         auto& descriptor{roster.descriptor};
@@ -190,17 +191,16 @@ PreparedChainLockContextPtr MakeStatementBoundDurableContext(
                 public_key[1 + byte] =
                     static_cast<uint8_t>(identity >> (8 * byte));
             }
-            const auto child{test::MakeSyntheticChildAuthorization(
-                genesis_hash, frozen.pro_tx_hash, descriptor.epoch,
-                public_key, identity)};
-            frozen.child_root = child.record;
-            if ((chainlock.selected_quorum_mask &
-                 (uint8_t{1} << slot)) != 0 &&
-                member < QUORUM_THRESHOLD) {
-                BOOST_REQUIRE(signature_index <
-                              chainlock.signatures.size());
-                chainlock.signatures[signature_index++].key_proof =
-                    child.proof;
+            if (chainlock.SignatureOffset(slot, member).has_value()) {
+                const auto leaf = ChainLockLeafIndex(schedule, descriptor.epoch, chainlock.statement.height);
+                BOOST_REQUIRE(leaf);
+                auto key = test::SparseHiddenTestKey::Create(genesis_hash, frozen.pro_tx_hash,
+                    descriptor.epoch, identity, {*leaf});
+                frozen.child_root = key.authorization.record;
+                signers.emplace_back(std::move(key));
+            } else {
+                frozen.child_root = test::MakeSyntheticChildAuthorization(
+                    genesis_hash, frozen.pro_tx_hash, descriptor.epoch, public_key, identity).record;
             }
         }
         descriptor.member_root =
@@ -209,16 +209,28 @@ PreparedChainLockContextPtr MakeStatementBoundDurableContext(
             ComputeQuorumChildKeyRoot(genesis_hash, roster);
         descriptors[slot] = descriptor;
     }
-    BOOST_REQUIRE_EQUAL(signature_index, FINAL_SIGNATURE_COUNT);
+    BOOST_REQUIRE_EQUAL(signers.size(), FINAL_SIGNATURE_COUNT);
     chainlock.statement.quorum_context_hash = GetQuorumContextHash(
         genesis_hash, chainlock.statement.height,
         chainlock.statement.block_hash, descriptors);
+    std::size_t index = 0;
+    for (const auto& roster : *rosters) {
+        const auto slot = &roster - rosters->data();
+        for (uint16_t member = 0; member < QUORUM_SIZE; ++member) {
+            if (!chainlock.SignatureOffset(slot, member).has_value()) continue;
+            const auto transcript = BuildChainLockShareTranscript(chainlock, roster.descriptor,
+                member, roster.members[member].pro_tx_hash);
+            chainlock.signatures[index] = signers.at(index).Sign(genesis_hash, roster, schedule, transcript);
+            ++index;
+        }
+    }
     ChainLockVerificationError error{ChainLockVerificationError::NONE};
     auto roster_set{ChainLockStoreTestContextFactory::CreateCanonicalRosterSet(
         genesis_hash, FrozenQuorumRostersPtr{std::move(rosters)}, &error)};
     BOOST_REQUIRE(roster_set);
     return ChainLockStoreTestContextFactory::Create(
-        schedule, chainlock.statement, std::move(roster_set));
+        schedule, chainlock.statement, std::move(roster_set),
+        GetNormalRosterAuthorizationMask(chainlock.statement.roster_transition).value_or(0b1111));
 }
 
 RosterBeaconSeed MakeInitializationPendingSeed(
@@ -373,13 +385,10 @@ FinalChainLock MakeChainLock(int32_t height,
     chainlock.statement.payment_probation_state_hash = NonNullHash(30'000);
     chainlock.selected_quorum_mask = 0b0111;
     chainlock.signatures.resize(FINAL_SIGNATURE_COUNT);
-    for (auto& authenticated : chainlock.signatures) {
-        authenticated.key_proof.public_key[0] = 1;
-    }
     for (std::size_t slot{0}; slot < REQUIRED_QUORUMS; ++slot) {
         SetFirstMembers(chainlock.signer_bitmaps[slot], QUORUM_THRESHOLD);
     }
-    chainlock.signatures.front().signature.front() = static_cast<uint8_t>(salt);
+    chainlock.signatures.front().body.front() = static_cast<uint8_t>(salt);
     return chainlock;
 }
 
@@ -522,6 +531,31 @@ void SetExactRecoveryTransitionFromPrior(
     SetExactRosterAuthorizationStateHash(
         chainlock, genesis_hash, &prior);
     BOOST_REQUIRE(chainlock.IsStructurallyValid());
+}
+
+// The seals in these disk tests span a roster boundary. Construct their
+// actual four signing epochs before deriving the durable context and proofs.
+void SetScheduledSealWindow(FinalChainLock& seal, const uint256& genesis,
+                            const ChainLockScheduleConfig& schedule, const FinalChainLock& prior)
+{
+    SetExactContinuation(seal, genesis, prior);
+    const auto active = ActiveEpochsAtHeight(schedule, seal.statement.height);
+    BOOST_REQUIRE(active);
+    auto& window = seal.statement.roster_beacons;
+    if (active->back().epoch == window.active.seeds.back().epoch) return;
+    BOOST_REQUIRE_EQUAL(active->back().epoch, window.next.epoch);
+    BOOST_REQUIRE(window.next.state == RosterBeaconState::PENDING);
+    for (std::size_t slot = 0; slot + 1 < ACTIVE_QUORUMS; ++slot) {
+        window.active.seeds[slot] = window.active.seeds[slot + 1];
+    }
+    auto ready = window.next;
+    ready.state = RosterBeaconState::READY;
+    ready.future_btc_hash = NonNullHash(630'000 + ready.epoch);
+    window.active.seeds.back() = ready;
+    // Observe the next epoch in the same rotation, as the live transition permits.
+    ++window.next.epoch;
+    seal.statement.roster_transition = RosterAuthorizationTransitionKind::ROTATE;
+    SetExactRosterAuthorizationStateHash(seal, genesis, &prior);
 }
 
 void SetExactPostRecoveryRotation(FinalChainLock& chainlock,
@@ -3881,11 +3915,12 @@ BOOST_AUTO_TEST_CASE(
                         : persistence.PersistRecoveryCatchupBest(candidate, context);
                 };
                 auto bad_child_proof{recovered};
-                bad_child_proof.signatures.front().key_proof.siblings.front() =
+                bad_child_proof.signatures.front().outer.front() =
                     NonNullHash(84'054);
-                BOOST_CHECK(!PrepareFinalChainLockVerification(
-                    bad_child_proof, *recovery_context, &verification_error));
-                BOOST_CHECK(verification_error == ChainLockVerificationError::INVALID_CHILD_PROOF);
+                auto invalid_proof = PrepareFinalChainLockVerification(
+                    bad_child_proof, *recovery_context, &verification_error);
+                BOOST_REQUIRE(invalid_proof);
+                BOOST_CHECK(!VerifyScheduledWOTSChecks(std::move(invalid_proof->checks)));
                 check_uncommitted();
 
                 for (unsigned mutation{0}; mutation < 5; ++mutation) {
@@ -6328,6 +6363,8 @@ BOOST_AUTO_TEST_CASE(
         865, config.activation_predecessor_height,
         NonNullHash(config.activation_predecessor_height), 229)};
     SetExactInitialization(initialized, genesis, 229);
+    auto observed = MakeChainLock(870, 865, initialized.statement.block_hash, 228);
+    SetExactRecoveryObservation(observed, genesis, initialized);
     auto first{MakeChainLock(
         first_schedule->seal_height,
         first_schedule->seal_height -
@@ -6335,15 +6372,13 @@ BOOST_AUTO_TEST_CASE(
         NonNullHash(first_schedule->seal_height -
                     config.chainlock_schedule.chainlock_period),
         230)};
-    SetExactContinuation(first, genesis, initialized);
+    SetScheduledSealWindow(first, genesis, config.chainlock_schedule, observed);
     const auto first_context{MakeStatementBoundDurableContext(
         genesis, config.chainlock_schedule, first)};
     BOOST_REQUIRE(first_context);
-    constexpr uint8_t all_rosters_mask{
-        static_cast<uint8_t>((uint16_t{1} << ACTIVE_QUORUMS) - 1)};
     const auto first_capsule{
         PaymentAuditSealContextCapsuleTestAccess::Make(
-            genesis, config, first_epoch, first, all_rosters_mask)};
+            genesis, config, first_epoch, first, first_context->AuthorizationMask())};
     constexpr uint32_t second_epoch{first_epoch + 1};
     const auto second_schedule{
         BuildPaymentAuditEpochSchedule(schedule_config, second_epoch)};
@@ -6357,13 +6392,13 @@ BOOST_AUTO_TEST_CASE(
         NonNullHash(second_schedule->seal_height -
                     config.chainlock_schedule.chainlock_period),
         231)};
-    SetExactContinuation(second, genesis, first);
+    SetScheduledSealWindow(second, genesis, config.chainlock_schedule, first);
     const auto second_context{MakeStatementBoundDurableContext(
         genesis, config.chainlock_schedule, second)};
     BOOST_REQUIRE(second_context);
     const auto second_capsule{
         PaymentAuditSealContextCapsuleTestAccess::Make(
-            genesis, config, second_epoch, second, all_rosters_mask)};
+            genesis, config, second_epoch, second, second_context->AuthorizationMask())};
 
     ReceiptArchiveRosterAuthorization first_authorization;
     {
@@ -6372,6 +6407,7 @@ BOOST_AUTO_TEST_CASE(
         ChainLockPersistenceError error{
             ChainLockPersistenceError::NONE};
         BOOST_REQUIRE(persistence.PersistInitializedBest(initialized));
+        BOOST_REQUIRE(persistence.PersistBest(observed));
         const bool persisted{persistence.PersistCatchupBestWithContext(
             first, first_context, &error, first_capsule)};
         BOOST_TEST_CONTEXT("persistence error " <<
@@ -6580,8 +6616,6 @@ BOOST_AUTO_TEST_CASE(payment_audit_seal_capsule_requires_exact_roster_record)
     const auto schedule{
         BuildPaymentAuditEpochSchedule(schedule_config, epoch)};
     BOOST_REQUIRE(schedule);
-    constexpr uint8_t all_rosters_mask{
-        static_cast<uint8_t>((uint16_t{1} << ACTIVE_QUORUMS) - 1)};
 
     for (std::size_t index{0}; index < mutations.size(); ++index) {
         const fs::path path{
@@ -6594,6 +6628,8 @@ BOOST_AUTO_TEST_CASE(payment_audit_seal_capsule_requires_exact_roster_record)
             NonNullHash(config.activation_predecessor_height),
             240 + index)};
         SetExactInitialization(initialized, genesis, 240 + index);
+        auto observed = MakeChainLock(870, 865, initialized.statement.block_hash, 238 + index);
+        SetExactRecoveryObservation(observed, genesis, initialized);
         auto seal{MakeChainLock(
             schedule->seal_height,
             schedule->seal_height -
@@ -6601,13 +6637,13 @@ BOOST_AUTO_TEST_CASE(payment_audit_seal_capsule_requires_exact_roster_record)
             NonNullHash(schedule->seal_height -
                         config.chainlock_schedule.chainlock_period),
             250 + index)};
-        SetExactContinuation(seal, genesis, initialized);
+        SetScheduledSealWindow(seal, genesis, config.chainlock_schedule, observed);
         const auto seal_context{MakeStatementBoundDurableContext(
             genesis, config.chainlock_schedule, seal)};
         BOOST_REQUIRE(seal_context);
         const auto capsule{
             PaymentAuditSealContextCapsuleTestAccess::Make(
-                genesis, config, epoch, seal, all_rosters_mask)};
+                genesis, config, epoch, seal, seal_context->AuthorizationMask())};
 
         auto first_successor{MakeChainLock(
             seal.statement.height +
@@ -6628,6 +6664,7 @@ BOOST_AUTO_TEST_CASE(payment_audit_seal_capsule_requires_exact_roster_record)
                 DiskParams(path), genesis, config};
             BOOST_REQUIRE(
                 persistence.PersistInitializedBest(initialized));
+            BOOST_REQUIRE(persistence.PersistBest(observed));
             BOOST_REQUIRE(persistence.PersistCatchupBestWithContext(
                 seal, seal_context, nullptr, capsule));
             BOOST_REQUIRE(persistence.PersistBest(first_successor));

@@ -3,6 +3,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <masternode/pq_operatorkeys.h>
+#include <llmq/pq_hidden_slot_tree.h>
 
 #include <crypto/hmac_sha256.h>
 #include <hash.h>
@@ -277,27 +278,33 @@ bool LocalOperatorKeyManager::SignGovernanceProposalVote(
         signature);
 }
 
-std::optional<scheduled_wots::SecretKey>
-LocalOperatorKeyManager::DeriveCommittedChildKey(
-    const uint256& genesis_hash,
-    const uint256& tree_id,
-    uint32_t generation,
-    uint32_t epoch) const noexcept
+std::optional<scheduled_wots::hidden::EpochTree> LocalOperatorKeyManager::BuildHiddenEpochTree(
+    const uint256& genesis, const uint256& pro_tx_hash,
+    const ChildKeyTreeCommitment& commitment, uint32_t epoch) const
 {
-    if (!IsValid()) return std::nullopt;
-    return DeriveCommittedChildSecretKey(
-        m_chainlock_master_seed, genesis_hash, tree_id, generation, epoch);
+    if (!IsValid() || !commitment.CoversEpoch(epoch) || genesis.IsNull() ||
+        commitment.profile != scheduled_wots::hidden::PROFILE_ID ||
+        GetChildKeyTreeId(genesis, pro_tx_hash, commitment.generation, commitment.first_epoch) != commitment.tree_id) {
+        return std::nullopt;
+    }
+    scheduled_wots::hidden::Context context{};
+    std::copy(genesis.begin(), genesis.end(), context.genesis.begin());
+    std::copy(pro_tx_hash.begin(), pro_tx_hash.end(), context.operator_id.begin());
+    std::copy(commitment.tree_id.begin(), commitment.tree_id.end(), context.tree_id.begin());
+    context.generation = commitment.generation;
+    context.epoch = epoch;
+    return scheduled_wots::hidden::EpochTree::Build(m_chainlock_master_seed, context);
 }
 
 std::optional<ChildKeyTree>
 LocalOperatorKeyManager::BuildCommittedChildKeyTree(
-    const ChildKeyTreeConfig& config,
+    const uint256& pro_tx_hash, const ChildKeyTreeConfig& config,
     std::size_t worker_count,
     const std::atomic<bool>* cancel) const
 {
     if (!IsValid()) return std::nullopt;
-    return ChildKeyTree::Build(
-        m_chainlock_master_seed, config, worker_count, cancel);
+    return hidden_slot::BuildRegistrationTree(
+        m_chainlock_master_seed, pro_tx_hash, config, worker_count, cancel);
 }
 
 } // namespace llmq::pq

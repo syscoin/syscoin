@@ -143,7 +143,7 @@ struct PaymentAuditResponse {
                            const PaymentAuditResponse&) = default;
 };
 
-static_assert(PaymentAuditResponse::WIRE_SIZE == 3'078);
+static_assert(PaymentAuditResponse::WIRE_SIZE == 3'190);
 
 struct PaymentAuditScheduleConfig {
     ChainLockScheduleConfig chainlock;
@@ -319,7 +319,7 @@ struct PaymentAuditCommitment {
         sizeof(uint32_t) + 2 * 32 + BITMAP_SIZE + 32};
 
     uint16_t version{PAYMENT_AUDIT_VERSION};
-    uint16_t child_profile{CHILD_SCHEDULED_WOTS_SHAKE_128_V1};
+    uint16_t child_profile{CHILD_HIDDEN_SLOT_WOTS_V1};
     PaymentAuditSeed seed;
     uint8_t selected_row{0};
     int32_t response_height{-1};
@@ -352,7 +352,7 @@ struct PaymentAuditCommitment {
         });
     }
 
-    [[nodiscard]] bool IsStructurallyValid(uint16_t expected_child_profile = CHILD_SCHEDULED_WOTS_SHAKE_128_V1) const noexcept;
+    [[nodiscard]] bool IsStructurallyValid(uint16_t expected_child_profile = CHILD_HIDDEN_SLOT_WOTS_V1) const noexcept;
     friend bool operator==(const PaymentAuditCommitment&,
                            const PaymentAuditCommitment&) = default;
 };
@@ -379,7 +379,7 @@ struct PaymentAuditStatement {
         });
     }
 
-    [[nodiscard]] bool IsStructurallyValid(uint16_t expected_child_profile = CHILD_SCHEDULED_WOTS_SHAKE_128_V1) const noexcept;
+    [[nodiscard]] bool IsStructurallyValid(uint16_t expected_child_profile = CHILD_HIDDEN_SLOT_WOTS_V1) const noexcept;
     friend bool operator==(const PaymentAuditStatement&,
                            const PaymentAuditStatement&) = default;
 };
@@ -409,7 +409,7 @@ struct PaymentAuditShareTranscript {
         });
     }
 
-    [[nodiscard]] bool IsStructurallyValid(uint16_t expected_child_profile = CHILD_SCHEDULED_WOTS_SHAKE_128_V1) const noexcept;
+    [[nodiscard]] bool IsStructurallyValid(uint16_t expected_child_profile = CHILD_HIDDEN_SLOT_WOTS_V1) const noexcept;
     friend bool operator==(const PaymentAuditShareTranscript&,
                            const PaymentAuditShareTranscript&) = default;
 };
@@ -439,7 +439,7 @@ struct PaymentAuditShare {
                            const PaymentAuditShare&) = default;
 };
 
-static_assert(PaymentAuditShare::WIRE_SIZE == 3'438);
+static_assert(PaymentAuditShare::WIRE_SIZE == 3'550);
 
 /** One signer-bound report, aligned with signer_bitmaps canonical order. */
 struct PaymentAuditReportWitness {
@@ -460,7 +460,7 @@ struct PaymentAuditReportWitness {
                            const PaymentAuditReportWitness&) = default;
 };
 
-static_assert(PaymentAuditReportWitness::WIRE_SIZE == 1'298);
+static_assert(PaymentAuditReportWitness::WIRE_SIZE == 1'410);
 
 struct FinalPaymentAudit {
     static constexpr std::size_t WIRE_SIZE{
@@ -512,7 +512,7 @@ struct FinalPaymentAudit {
                            const FinalPaymentAudit&) = default;
 };
 
-static_assert(FinalPaymentAudit::WIRE_SIZE == 1'041'971);
+static_assert(FinalPaymentAudit::WIRE_SIZE == 1'131'683);
 static_assert(FinalPaymentAudit::WIRE_SIZE <
               MAX_PAYMENT_AUDIT_CERTIFICATE_SIZE);
 

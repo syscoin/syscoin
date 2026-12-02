@@ -36,35 +36,24 @@ std::optional<std::size_t> FindQuorumSlot(
 
 std::optional<ScheduledWOTSCheck> PrepareSignatureCheck(
     const uint256& genesis_hash,
+    const PaymentAuditScheduleConfig& schedule,
     uint8_t leaf_index,
     const PaymentAuditShareTranscript& transcript,
     const AuthenticatedChildSignature& authenticated,
-    const FrozenQuorumMember& member,
-    uint32_t quorum_epoch,
+    const FrozenQuorumRoster& roster,
     PaymentAuditVerificationError* error)
 {
-    if (!member.eligible || !member.child_root ||
-        member.pro_tx_hash != transcript.member_pro_tx_hash) {
+    const auto authority{hidden_slot::FrozenAuthority::FromRoster(genesis_hash, roster, transcript.member_index)};
+    if (!authority || authority->operator_id != transcript.member_pro_tx_hash) {
         SetError(error, PaymentAuditVerificationError::INVALID_SIGNER);
         return std::nullopt;
     }
-    if (!VerifyCommittedChildKeyProof(
-            genesis_hash, member.child_root->commitment, quorum_epoch,
-            authenticated.key_proof)) {
+    const auto binding{hidden_slot::MakeBinding(*authority, schedule, transcript)};
+    if (!binding || binding->Slot() != leaf_index) {
         SetError(error, PaymentAuditVerificationError::INVALID_CHILD_PROOF);
         return std::nullopt;
     }
-    scheduled_wots::PublicKey public_key{
-        authenticated.key_proof.public_key};
-    const uint256 share_hash{
-        GetPaymentAuditShareHash(genesis_hash, transcript)};
-    scheduled_wots::Message message;
-    std::copy(share_hash.begin(), share_hash.end(), message.begin());
-    scheduled_wots::Signature signature;
-    std::copy(authenticated.signature.begin(), authenticated.signature.end(),
-              signature.begin());
-    return ScheduledWOTSCheck{std::move(public_key), leaf_index,
-                              std::move(message), std::move(signature)};
+    return ScheduledWOTSCheck{*binding, authenticated};
 }
 
 bool ValidatePaymentAuditResponseEnvelope(
@@ -325,9 +314,9 @@ PreparePaymentAuditShareVerificationInternal(
         return std::nullopt;
     }
     return PrepareSignatureCheck(
-        genesis_hash, *leaf_index, share.transcript,
+        genesis_hash, schedule, *leaf_index, share.transcript,
         share.authenticated_signature,
-        roster.members[member_index], roster.descriptor.epoch, error);
+        roster, error);
 }
 
 } // namespace
@@ -394,9 +383,9 @@ PrepareFinalPaymentAuditVerificationInternal(
                 static_cast<uint16_t>(member_index),
                 roster.members[member_index].pro_tx_hash)};
             auto check{PrepareSignatureCheck(
-                genesis_hash, *leaf_index, transcript,
+                genesis_hash, schedule, *leaf_index, transcript,
                 witness.authenticated_signature,
-                roster.members[member_index], roster.descriptor.epoch, error)};
+                roster, error)};
             if (!check) return std::nullopt;
             prepared.checks.push_back(std::move(*check));
             ++report_index;

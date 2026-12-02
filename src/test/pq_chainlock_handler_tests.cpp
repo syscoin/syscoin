@@ -244,8 +244,8 @@ llmq::pq::FinalPaymentAudit MakePaymentAuditCandidate(
              ++reporter) {
             PaymentAuditReportWitness witness;
             SetFirstMembers(witness.observed_members, observed_count);
-            witness.authenticated_signature.key_proof.public_key[0] = 1;
-            witness.authenticated_signature.signature[0] =
+
+            witness.authenticated_signature.body[0] =
                 static_cast<uint8_t>(salt + slot + reporter);
             audit.report_witnesses.push_back(std::move(witness));
         }
@@ -315,14 +315,11 @@ llmq::pq::FinalChainLock MakeCatchupChainLock(
         previous_height, previous_hash, NonNullHash(26'000 + salt)};
     chainlock.selected_quorum_mask = 0b0111;
     chainlock.signatures.resize(llmq::pq::FINAL_SIGNATURE_COUNT);
-    for (auto& authenticated : chainlock.signatures) {
-        authenticated.key_proof.public_key[0] = 1;
-    }
     for (std::size_t slot{0}; slot < llmq::pq::REQUIRED_QUORUMS; ++slot) {
         SetFirstMembers(chainlock.signer_bitmaps[slot],
                         llmq::pq::QUORUM_THRESHOLD);
     }
-    chainlock.signatures.front().signature.front() =
+    chainlock.signatures.front().body.front() =
         static_cast<uint8_t>(salt);
     return chainlock;
 }
@@ -3436,8 +3433,8 @@ struct LatePaymentAuditPresealSetup : TestingSetup {
     llmq::pq::ChainLockFinalityStoreConfig config;
     llmq::pq::QuorumBuildConfig quorum_config;
     llmq::pq::FrozenQuorumRosterCachePtr signing_roster_cache;
-    std::vector<std::optional<scheduled_wots::SecretKey>> signing_keys;
-    std::vector<scheduled_wots::PublicKey> signing_public_keys;
+    mutable std::mutex signing_keys_mutex;
+    mutable std::map<std::pair<uint32_t, std::size_t>, llmq::pq::test::SparseHiddenTestKey> signing_keys;
     const bool signed_terminal;
     const bool invalid_terminal_signature;
     const bool signed_historical_base;
@@ -3472,7 +3469,6 @@ struct LatePaymentAuditPresealSetup : TestingSetup {
         CreateHandler();
         config = *Assert(Access::Config(*handler));
         quorum_config = *Assert(Access::QuorumConfig(*handler));
-        if (signed_terminal) PrepareSigningKeys();
         InstallRosterCache();
         BOOST_REQUIRE(deterministicMNManager);
         probation_hash = deterministicMNManager->EmptyPaymentProbationStateHash();
@@ -3639,36 +3635,25 @@ struct LatePaymentAuditPresealSetup : TestingSetup {
         BOOST_REQUIRE(Access::QuorumConfig(*handler));
     }
 
-    void PrepareSigningKeys()
+    const llmq::pq::test::SparseHiddenTestKey& SigningKey(std::size_t tag, uint32_t epoch) const
     {
-        signing_keys.resize(llmq::pq::QUORUM_SIZE);
-        signing_public_keys.resize(signing_keys.size());
-        std::vector<std::future<bool>> workers;
-        constexpr std::size_t WORKERS{8};
-        for (std::size_t worker{0}; worker < WORKERS; ++worker) {
-            workers.push_back(std::async(std::launch::async, [&, worker] {
-                for (std::size_t tag{worker}; tag < signing_keys.size(); tag += WORKERS) {
-                    scheduled_wots::KeyGenerationSeed seed{};
-                    for (std::size_t byte{0}; byte < seed.size(); ++byte) {
-                        seed[byte] = static_cast<uint8_t>(
-                            ((uint64_t{tag + 1} >> ((byte % 8) * 8)) ^ (0x63U + 29U * byte)));
-                    }
-                    auto key{scheduled_wots::GenerateSecretKey(seed)};
-                    if (!key || !key->GetPublicKey(signing_public_keys[tag])) return false;
-                    signing_keys[tag] = std::move(*key);
-                }
-                return true;
-            }));
+        using namespace llmq::pq;
+        std::lock_guard lock{signing_keys_mutex};
+        const auto index = std::pair{epoch, tag};
+        const auto existing = signing_keys.find(index);
+        if (existing != signing_keys.end()) return existing->second;
+        std::set<uint8_t> slots;
+        const PaymentAuditScheduleConfig schedule{config.chainlock_schedule, config.btcc_schedule};
+        const uint32_t terminal_subject = 5;
+        const auto terminal = BuildPaymentAuditEpochSchedule(schedule, terminal_subject).value();
+        if (auto slot = PaymentAuditLeafIndex(schedule, terminal_subject, terminal.seal_height, epoch)) slots.insert(*slot);
+        if (signed_historical_base) {
+            const auto base_height = historical_base_before_terminal
+                ? CARRIERS.back() - static_cast<int32_t>(PQ_BTCC_NEVM_LAG) : CARRIERS.back();
+            if (auto slot = ChainLockLeafIndex(config.chainlock_schedule, epoch, base_height)) slots.insert(*slot);
         }
-        for (auto& worker : workers) BOOST_REQUIRE(worker.get());
-    }
-
-    llmq::pq::test::SyntheticChildAuthorization SignedChildAuthorization(
-        std::size_t tag, uint32_t epoch) const
-    {
-        return llmq::pq::test::MakeSyntheticChildAuthorization(
-            genesis, NonNullHash(1'220'000 + tag), epoch,
-            signing_public_keys.at(tag), (uint64_t{epoch} << 32) | (tag + 1));
+        return signing_keys.emplace(index, test::SparseHiddenTestKey::Create(genesis, NonNullHash(1'220'000 + tag),
+            epoch, (uint64_t{epoch} << 32) | (tag + 1), slots)).first->second;
     }
 
     void SignTerminalAudit(llmq::pq::FinalPaymentAudit& audit)
@@ -3698,21 +3683,15 @@ struct LatePaymentAuditPresealSetup : TestingSetup {
             for (uint16_t member{0}; member < QUORUM_THRESHOLD; ++member) {
                 const auto& frozen{roster.members[member]};
                 std::size_t tag{0};
-                while (tag < signing_keys.size() && NonNullHash(1'220'000 + tag) != frozen.pro_tx_hash) ++tag;
-                BOOST_REQUIRE_LT(tag, signing_keys.size());
-                const auto child{SignedChildAuthorization(tag, roster.descriptor.epoch)};
+                while (tag < QUORUM_SIZE && NonNullHash(1'220'000 + tag) != frozen.pro_tx_hash) ++tag;
+                BOOST_REQUIRE_LT(tag, QUORUM_SIZE);
+                const auto& key = SigningKey(tag, roster.descriptor.epoch);
+                const auto& child = key.authorization;
                 BOOST_REQUIRE(frozen.child_root && *frozen.child_root == child.record);
                 auto& witness{audit.report_witnesses.at(offset++)};
-                witness.authenticated_signature.key_proof = child.proof;
                 const auto transcript{BuildPaymentAuditShareTranscript(audit.statement,
                     witness.observed_members, roster.descriptor, member, frozen.pro_tx_hash)};
-                const auto hash{GetPaymentAuditShareHash(genesis, transcript)};
-                scheduled_wots::Message message;
-                std::copy(hash.begin(), hash.end(), message.begin());
-                // Each operator signs a distinct scheduled audit leaf in
-                // each selected slot; every one of the 801 signatures is real.
-                BOOST_REQUIRE(scheduled_wots::SignDeterministic(
-                    *signing_keys[tag], *leaf, message, witness.authenticated_signature.signature));
+                witness.authenticated_signature = key.Sign(genesis, roster, schedule, transcript);
             }
         }
         BOOST_REQUIRE_EQUAL(offset, PAYMENT_AUDIT_SIGNATURE_COUNT);
@@ -3764,19 +3743,15 @@ struct LatePaymentAuditPresealSetup : TestingSetup {
             for (uint16_t member{0}; member < QUORUM_THRESHOLD; ++member) {
                 const auto& frozen{roster.members[member]};
                 std::size_t tag{0};
-                while (tag < signing_keys.size() && NonNullHash(1'220'000 + tag) != frozen.pro_tx_hash) ++tag;
-                BOOST_REQUIRE_LT(tag, signing_keys.size());
-                const auto child{SignedChildAuthorization(tag, roster.descriptor.epoch)};
+                while (tag < QUORUM_SIZE && NonNullHash(1'220'000 + tag) != frozen.pro_tx_hash) ++tag;
+                BOOST_REQUIRE_LT(tag, QUORUM_SIZE);
+                const auto& key = SigningKey(tag, roster.descriptor.epoch);
+                const auto& child = key.authorization;
                 BOOST_REQUIRE(frozen.child_root && *frozen.child_root == child.record);
                 auto& witness{historical_base.signatures.at(offset++)};
-                witness.key_proof = child.proof;
                 const auto transcript{BuildChainLockShareTranscript(
                     historical_base, roster.descriptor, member, frozen.pro_tx_hash)};
-                const auto hash{GetChainLockShareHash(genesis, transcript)};
-                scheduled_wots::Message message;
-                std::copy(hash.begin(), hash.end(), message.begin());
-                BOOST_REQUIRE(scheduled_wots::SignDeterministic(
-                    *signing_keys[tag], *leaf, message, witness.signature));
+                witness = key.Sign(genesis, roster, config.chainlock_schedule, transcript);
             }
         }
         BOOST_REQUIRE_EQUAL(offset, FINAL_SIGNATURE_COUNT);
@@ -3816,12 +3791,12 @@ struct LatePaymentAuditPresealSetup : TestingSetup {
             key.schedule = OperatorKeyScheduleState::FromView(*view);
             if (signed_terminal) {
                 key.global_key.child_key_commitment =
-                    SignedChildAuthorization(tag, key.schedule.first_mutable_epoch).record.commitment;
+                    SigningKey(tag, key.schedule.first_mutable_epoch).authorization.record.commitment;
             }
             for (uint32_t epoch{key.schedule.first_retained_frozen_epoch};
                  epoch < key.schedule.first_mutable_epoch; ++epoch) {
                 key.frozen_child_roots.push_back(signed_terminal
-                    ? SignedChildAuthorization(tag, epoch).record
+                    ? SigningKey(tag, epoch).authorization.record
                     : FrozenChildRootRecord{key.pro_tx_hash, 1, epoch, key.global_key.child_key_commitment});
             }
             BOOST_REQUIRE(key.IsStructurallyValid());
@@ -3935,7 +3910,7 @@ struct LatePaymentAuditPresealSetup : TestingSetup {
             if (invalid_terminal_signature) {
                 // Commit the corrupted witness ID into the carrier below,
                 // so rejection cannot be explained by a mismatching ID.
-                audit.report_witnesses.front().authenticated_signature.signature[0] ^= 1;
+                audit.report_witnesses.front().authenticated_signature.body[0] ^= 1;
             }
         }
         BOOST_REQUIRE(audit.IsStructurallyValid());
@@ -10707,7 +10682,7 @@ BOOST_FIXTURE_TEST_CASE(
 
     const llmq::PQSignerJournalKey reserved_key{
         .genesis_hash = genesis,
-        .child_profile = CHILD_SCHEDULED_WOTS_SHAKE_128_V1,
+        .child_profile = CHILD_HIDDEN_SLOT_WOTS_V1,
         .pro_tx_hash = pro_tx_hash,
         .quorum_epoch = 17,
         .child_key_hash = NonNullHash(921'002),
@@ -12014,8 +11989,8 @@ BOOST_FIXTURE_TEST_CASE(published_rotate_fallback_survives_real_mnauth_and_tip_c
     ChainLockShare own;
     own.transcript = BuildChainLockShareTranscript(local_candidate, local_roster.descriptor,
         static_cast<uint16_t>(std::distance(local_roster.members.begin(), local_member)), local);
-    own.authenticated_signature.key_proof.public_key[0] = 1;
-    own.authenticated_signature.signature[0] = 1;
+
+    own.authenticated_signature.body[0] = 1;
     Access::CacheLocalRelayShare(*handler, own);
     Access::StartRelayFallback(*handler, candidates, 0);
     Access::RelayLocalShares(*handler);
@@ -12357,8 +12332,8 @@ BOOST_FIXTURE_TEST_CASE(chainlock_fallback_relays_only_local_cached_shares_after
     // the production cache rejects shares attributed to another operator.
     ChainLockShare own;
     own.transcript = BuildChainLockShareTranscript(certificate, roster.descriptor, 0, local);
-    own.authenticated_signature.key_proof.public_key[0] = 1;
-    own.authenticated_signature.signature[0] = 42;
+
+    own.authenticated_signature.body[0] = 42;
     BOOST_REQUIRE(own.IsStructurallyValid());
     auto remote{own};
     remote.transcript = BuildChainLockShareTranscript(certificate, roster.descriptor, 1, roster.members[1].pro_tx_hash);
@@ -12400,14 +12375,16 @@ BOOST_FIXTURE_TEST_CASE(chainlock_fallback_relays_only_local_cached_shares_after
         BOOST_REQUIRE(expanded); BOOST_CHECK(*expanded == own);
     };
     const auto warm_bytes{drain(ready)};
-    BOOST_REQUIRE_EQUAL(warm_bytes.size(), CMessageHeader::HEADER_SIZE + DescriptorChainLockShare::WIRE_SIZE);
+    BOOST_REQUIRE_EQUAL(warm_bytes.size(), CMessageHeader::HEADER_SIZE + DescriptorChainLockShare::WITH_SIBLING_SIZE);
     CDataStream warm_stream{std::vector<unsigned char>{warm_bytes.begin() + CMessageHeader::HEADER_SIZE, warm_bytes.end()},
                             SER_NETWORK, PROTOCOL_VERSION};
     DescriptorChainLockShare warm;
-    warm_stream >> warm;
+    scheduled_wots::hidden::Hash first_sibling;
+    warm_stream >> warm >> first_sibling;
+    BOOST_CHECK(warm_stream.empty());
     BOOST_CHECK(warm.statement_logical_id == context->StatementLogicalId());
     BOOST_CHECK_EQUAL(warm.signer_position, 0U);
-    BOOST_CHECK(std::equal(warm.signature.begin(), warm.signature.end(), own.authenticated_signature.signature.begin()));
+    BOOST_CHECK(std::equal(warm.signature.begin(), warm.signature.end(), own.authenticated_signature.body.begin()));
     // Credits are per connection and exact statement, independent of the order of live variants.
     BOOST_CHECK(!ready_last->HasShareRepair(warm));
     ChainLockShareRef other{warm};
@@ -12422,6 +12399,10 @@ BOOST_FIXTURE_TEST_CASE(chainlock_fallback_relays_only_local_cached_shares_after
     stale.statement_logical_id.begin()[1] ^= 1;
     BOOST_CHECK(ready->RequestShareRepair({}, stale, miss_time));
     // A BTCC preseal suppresses fallback-only fanout without spending its repair credit.
+    ready->RememberSharePossession(other.statement_logical_id, warm);
+    BOOST_CHECK(ready->HasSharePossession(warm));
+    BOOST_CHECK(!ready_last->HasSharePossession(warm));
+    BOOST_CHECK(!ready->HasSharePossession(other));
     BOOST_CHECK(ready->HasShareRepair(warm));
     BOOST_CHECK(!ready->TakeShareRepair(warm, false));
     BOOST_CHECK(ready->HasShareRepair(warm));
@@ -12433,7 +12414,10 @@ BOOST_FIXTURE_TEST_CASE(chainlock_fallback_relays_only_local_cached_shares_after
     delayed->SetMNAuthPending(CMNAuthPendingPhase::COMPLETE, std::numeric_limits<int64_t>::max());
     unauth->SetVerifiedMasternode(extras[2], NonNullHash(889), 1);
     Access::RelayLocalShares(*handler);
-    for (auto* peer : {delayed, ready, unauth, ready_last}) check_share(peer);
+    for (auto* peer : {delayed, unauth, ready_last}) check_share(peer);
+    BOOST_CHECK(drain(ready).empty());
+    ready->SetVerifiedMasternode(extras[1], NonNullHash(890), 2);
+    BOOST_CHECK(!ready->HasSharePossession(warm));
     BOOST_CHECK(drain(inbound).empty()); BOOST_CHECK(drain(normal_peer).empty());
     BOOST_CHECK(Access::RelayContextState(*handler) == stable);
     Access::CompleteRelayCollector(*handler);
@@ -13623,7 +13607,7 @@ void PQAuthorizationBasePathSetup::CheckHistoricalPrefix(bool reauthorize_after_
         const auto original_journal{Access::ExchangeSignerJournal(*handler, std::move(journal))};
         const llmq::PQSignerJournalKey key{
             .genesis_hash = genesis,
-            .child_profile = CHILD_SCHEDULED_WOTS_SHAKE_128_V1,
+            .child_profile = CHILD_HIDDEN_SLOT_WOTS_V1,
             .pro_tx_hash = NonNullHash(949'100),
             .quorum_epoch = *epoch,
             .child_key_hash = NonNullHash(949'101),

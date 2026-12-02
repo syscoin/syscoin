@@ -175,13 +175,10 @@ FinalChainLock MakeChainLock(int32_t height,
         NonNullHash(40'000 + salt);
     chainlock.selected_quorum_mask = 0b0111;
     chainlock.signatures.resize(FINAL_SIGNATURE_COUNT);
-    for (auto& authenticated : chainlock.signatures) {
-        authenticated.key_proof.public_key[0] = 1;
-    }
     for (std::size_t slot{0}; slot < REQUIRED_QUORUMS; ++slot) {
         SetFirstMembers(chainlock.signer_bitmaps[slot], QUORUM_THRESHOLD);
     }
-    chainlock.signatures[0].signature[0] = static_cast<uint8_t>(salt);
+    chainlock.signatures[0].body[0] = static_cast<uint8_t>(salt);
     return chainlock;
 }
 
@@ -1227,7 +1224,7 @@ BOOST_AUTO_TEST_CASE(witness_dedup_does_not_suppress_an_alternate_witness)
     ChainLockFinalityStore store{genesis, MakeConfig(), context};
     const auto bad_witness{MakeChainLock(865, 864, NonNullHash(864), 3)};
     auto good_witness{bad_witness};
-    good_witness.signatures.back().signature[0] ^= 1;
+    good_witness.signatures.back().body[0] ^= 1;
     BOOST_REQUIRE(bad_witness.GetLogicalId(genesis) == good_witness.GetLogicalId(genesis));
     BOOST_REQUIRE(bad_witness.GetWitnessId(genesis) != good_witness.GetWitnessId(genesis));
 

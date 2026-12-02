@@ -273,7 +273,11 @@ bool ShouldProcessPQCertificateAnnouncement(
 bool ChainLockDataRequest::IsValid() const
 {
     if (logical_id.IsNull() || witness_id.IsNull() || encoding > PARTIAL_COMPACT || attempt_id == 0) return false;
+    if (!IsCompact() && needed_siblings != decltype(needed_siblings){}) return false;
     if (!IsPartial()) return missing == decltype(missing){};
+    for (size_t slot{0}; slot < llmq::pq::ACTIVE_QUORUMS; ++slot) {
+        if (!llmq::pq::IsQuorumBitmapSubset(needed_siblings[slot], missing[slot])) return false;
+    }
     size_t count{0};
     for (const auto& bitmap : missing) count += llmq::pq::CountSet(bitmap);
     return count > 0 && count < llmq::pq::FINAL_SIGNATURE_COUNT;
@@ -1096,6 +1100,10 @@ std::optional<ChainLockDataRequest> ChainLockRequestTracker::PrepareDataRequest(
         }
         ChainLockDataRequest data{logical_id, request.offer->witness_id, encoding, request.attempt_id};
         if (request.partial_plan) data.missing = request.partial_plan->Missing();
+        if (request.relay_snapshot) {
+            request.needed_siblings = request.relay_snapshot->NeededSiblings(request.partial_plan ? data.missing : request.offer->signer_bitmaps);
+            data.needed_siblings = request.needed_siblings;
+        }
         return data;
     }
     return std::nullopt;
@@ -1115,6 +1123,7 @@ std::optional<ChainLockDataRequest> ChainLockRequestTracker::RetryFullAfterParti
         request.full_only_repair = true;
         request.attempt_id = 0;
         request.partial_plan.reset();
+        request.needed_siblings = {};
         request.relay_snapshot.reset();
         return PrepareDataRequest(peer, logical_id, {});
     }
@@ -1293,6 +1302,7 @@ bool ChainLockRequestTracker::ReceivedUnavailable(NodeId peer, const ChainLockDa
     if (!request || request->attempt_id != reply.attempt_id ||
         request->logical_id != reply.logical_id || !request->offer ||
         request->offer->witness_id != reply.witness_id || request->Encoding() != reply.encoding ||
+        request->needed_siblings != reply.needed_siblings ||
         (request->partial_plan && request->partial_plan->Missing() != reply.missing)) {
         return ConsumeCancelled(peer, reply.logical_id, now, reply.IsPartial(), reply.encoding, &reply.witness_id, reply.attempt_id);
     }
@@ -8774,7 +8784,7 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
             ProcessPQCertificateAnnouncement(pfrom, *peer, CInv{MSG_CLSIG, offer.logical_id}, &offer);
         } else if (msg_type == NetMsgType::GETCLDATA || msg_type == NetMsgType::CLNOTFOUND) {
             ChainLockDataRequest request;
-            if (vRecv.size() != request.WIRE_SIZE && vRecv.size() != request.PARTIAL_WIRE_SIZE) {
+            if (vRecv.size() != request.WIRE_SIZE && vRecv.size() != request.PARTIAL_WIRE_SIZE && vRecv.size() != request.PARTIAL_COMPACT_WIRE_SIZE) {
                 Misbehaving(*peer, 100, "bad-chainlock-request-size");
                 return;
             }
@@ -8821,14 +8831,21 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
                     relay.upload_deadline = now + ChainLockDescriptorDownloads::TIMEOUT;
                 }
             } else {
-                constexpr std::size_t size{llmq::pq::ACTIVE_QUORUMS * (uint256::size() + llmq::pq::BITMAP_SIZE)};
+                constexpr std::size_t size{llmq::pq::ChainLockRelayAvailability::WIRE_SIZE};
                 if (vRecv.size() != size) {
                     Misbehaving(*peer, 100, "bad-clcache-size");
                     return;
                 }
                 auto& relay{peer->m_chainlock_relay};
-                vRecv >> relay.remote;
-                pfrom.SetChainLockRelayAvailability(relay.remote);
+                llmq::pq::ChainLockRelayAvailability advertised;
+                try {
+                    vRecv >> advertised;
+                } catch (const std::ios_base::failure&) {
+                    Misbehaving(*peer, 100, "invalid-clcache-availability");
+                    return;
+                }
+                relay.remote = advertised;
+                pfrom.SetChainLockRelayAvailability(advertised);
             }
         }
         return;
@@ -9292,7 +9309,23 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
             &pfrom, msg_type, vRecv, m_chainman,
             m_mnauth_async, *this);
         return;
-    } else if(msg_type == NetMsgType::PQCLSHARE ||
+    } else if (msg_type == NetMsgType::PQCLBATCH) {
+        // SYSCOIN: accept a whole bounded frame only from authenticated PQ peers.
+        if (!m_chainman.IsPQParticipationAllowed() || !SupportsPQChainLocks(pfrom.GetCommonVersion())) return;
+        const auto source{pfrom.GetVerifiedProRegTxHash()};
+        if (source.IsNull()) {
+            Misbehaving(*peer, 100, "unauthenticated-pq-clbatch");
+            return;
+        }
+        if (!peer->m_pending_chainlock_shares.empty() || !llmq::chainLocksHandler) return;
+        auto entries{llmq::pq::DecodeLiveShareBatch(MakeUCharSpan(vRecv))};
+        if (!entries) {
+            Misbehaving(*peer, 100, "invalid-pq-clbatch");
+            return;
+        }
+        peer->m_pending_chainlock_shares = std::move(*entries);
+        peer->m_chainlock_batch_source = source;
+    } else if(msg_type == NetMsgType::PQCLSHARE || msg_type == NetMsgType::PQCLACK ||
               msg_type == NetMsgType::PQPOSECERT ||
               msg_type == NetMsgType::PQPOSEHAVE ||
               msg_type == NetMsgType::PQPOSERESP ||
@@ -9394,7 +9427,20 @@ bool PeerManagerImpl::ProcessMessages(CNode* pfrom, std::atomic<bool>& interrupt
     // Don't bother if send buffer is too full to respond anyway
     if (pfrom->fPauseSend) return false;
 
-    auto poll_result{pfrom->PollMessage()};
+    // SYSCOIN: each entry gets its own scheduling turn and the ordinary message exception boundary.
+    if (!peer->m_pending_chainlock_shares.empty() && peer->m_chainlock_batch_source != pfrom->GetVerifiedProRegTxHash()) {
+        peer->m_pending_chainlock_shares.clear();
+    }
+    const bool from_batch{!peer->m_pending_chainlock_shares.empty()};
+    auto poll_result{[&]() EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex) -> std::optional<std::pair<CNetMessage, bool>> {
+        if (!from_batch) return pfrom->PollMessage();
+        CNetMessage msg{CDataStream{peer->m_pending_chainlock_shares.front(), SER_NETWORK, pfrom->GetCommonVersion()}};
+        peer->m_pending_chainlock_shares.pop_front();
+        msg.m_type = NetMsgType::PQCLSHARE;
+        msg.m_time = GetTime<std::chrono::microseconds>();
+        msg.m_message_size = msg.m_recv.size();
+        return std::pair{std::move(msg), true};
+    }()};
     if (!poll_result) {
         // No message to process
         return false;
@@ -9412,7 +9458,7 @@ bool PeerManagerImpl::ProcessMessages(CNode* pfrom, std::atomic<bool>& interrupt
         msg.m_recv.data()
     );
 
-    if (m_opts.capture_messages) {
+    if (!from_batch && m_opts.capture_messages) {
         CaptureMessage(pfrom->addr, msg.m_type, MakeUCharSpan(msg.m_recv), /*is_incoming=*/true);
     }
 
@@ -9443,7 +9489,7 @@ bool PeerManagerImpl::ProcessMessages(CNode* pfrom, std::atomic<bool>& interrupt
         LogPrint(BCLog::NET, "%s(%s, %u bytes): Unknown exception caught\n", __func__, SanitizeString(msg.m_type), msg.m_message_size);
     }
 
-    return fMoreWork;
+    return fMoreWork || !peer->m_pending_chainlock_shares.empty(); // SYSCOIN: a complete received frame is ready to drain.
 }
 
 void PeerManagerImpl::ConsiderEviction(CNode& pto, Peer& peer, std::chrono::seconds time_in_seconds)
@@ -9857,7 +9903,7 @@ void PeerManagerImpl::MaybeSendChainLockDescriptors(
     if (local.roster_ids[0].IsNull()) return;
     const CNetMsgMaker maker{node.GetCommonVersion()};
     if (now >= relay.renew_subscription || local.roster_ids != relay.advertised.roster_ids ||
-        (now >= relay.next_advertisement && local.members != relay.advertised.members)) {
+        (now >= relay.next_advertisement && local != relay.advertised)) {
         // Advertise authenticated holdings. Only GETCLDESC requests bodies.
         m_connman.PushMessage(&node, maker.Make(NetMsgType::CLCACHE, local));
         relay.advertised = local;
@@ -10112,6 +10158,12 @@ void PeerManagerImpl::ProcessChainLockDataRequest(CNode& node, Peer& peer, const
         Misbehaving(peer, 100, "bad-chainlock-partial-mask");
         return;
     }
+    for (size_t slot{0}; slot < llmq::pq::ACTIVE_QUORUMS; ++slot) {
+        if (!llmq::pq::IsQuorumBitmapSubset(request.needed_siblings[slot], full->signer_bitmaps[slot])) {
+            Misbehaving(peer, 100, "bad-chainlock-sibling-mask");
+            return;
+        }
+    }
     // The message loop processes one request at a time and pauses reads on a
     // full send buffer. Charge the reconnect-resistant credit before copying
     // or encoding any certificate bytes.
@@ -10128,23 +10180,25 @@ void PeerManagerImpl::ProcessChainLockDataRequest(CNode& node, Peer& peer, const
         response = maker.Make(NetMsgType::PARTCLSIG, request.logical_id, request.witness_id, request.attempt_id);
         size_t missing_count{0};
         for (const auto& bitmap : request.missing) missing_count += llmq::pq::CountSet(bitmap);
-        const size_t width{request.IsCompact() ? sizeof(scheduled_wots::CompactSignature)
+        const size_t width{request.IsCompact() ? sizeof(scheduled_wots::hidden::Body)
                                                : llmq::pq::AuthenticatedChildSignature::WIRE_SIZE};
-        response.data.reserve(response.data.size() + missing_count * width);
+        size_t sibling_count{0};
+        for (const auto& bits : request.needed_siblings) sibling_count += llmq::pq::CountSet(bits);
+        response.data.reserve(response.data.size() + missing_count * width + sibling_count * sizeof(scheduled_wots::hidden::Hash));
         CVectorWriter writer{SER_NETWORK, node.GetCommonVersion(), response.data, response.data.size()};
-        if (!llmq::pq::WritePartialChainLockSignatures(writer, *full, request.missing, request.IsCompact())) {
+        if (!llmq::pq::WritePartialChainLockSignatures(writer, *full, request.missing, request.IsCompact(), request.needed_siblings)) {
             report_missing();
             return;
         }
     } else if (request.encoding == ChainLockDataRequest::FULL) {
         response = maker.Make(NetMsgType::CLSIG, *full);
     } else {
-        const auto compact{llmq::pq::CompactFinalChainLock::FromFull(*full)};
+        const auto compact{llmq::pq::CompactFinalChainLock::FromFull(*full, request.needed_siblings)};
         if (!compact) {
             report_missing();
             return;
         }
-        response = maker.Make(NetMsgType::CMPCLSIG, *compact);
+        response = maker.Make(NetMsgType::CMPCLSIG, request.witness_id, request.attempt_id, *compact);
     }
     {
         LOCK(peer.m_pq_certificate_mutex);
@@ -10175,7 +10229,17 @@ void PeerManagerImpl::ProcessChainLockReply(CNode& node, Peer& peer, CDataStream
             ReceivedChainLockFailure(node.GetId(), request->logical_id);
         }
     };
-    if (payload.size() != (compact ? llmq::pq::CompactFinalChainLock::WIRE_SIZE : llmq::pq::FinalChainLock::WIRE_SIZE)) {
+    uint256 compact_witness;
+    uint64_t compact_attempt{0};
+    if (compact) {
+        const size_t prefix{uint256::size() + sizeof(compact_attempt)};
+        const size_t minimum{prefix + llmq::pq::CompactFinalChainLock::WIRE_SIZE};
+        if (payload.size() < minimum || payload.size() > minimum + llmq::pq::FINAL_SIGNATURE_COUNT * sizeof(scheduled_wots::hidden::Hash)) {
+            reject("bad-cmpclsig-size");
+            return;
+        }
+        payload >> compact_witness >> compact_attempt;
+    } else if (payload.size() != llmq::pq::FinalChainLock::WIRE_SIZE) {
         reject(compact ? "bad-cmpclsig-size" : "bad-pq-clsig-size");
         return;
     }
@@ -10195,11 +10259,16 @@ void PeerManagerImpl::ProcessChainLockReply(CNode& node, Peer& peer, CDataStream
     const auto id{llmq::pq::GetLogicalChainLockId(m_chainparams.GetConsensus().hashGenesisBlock, statement)};
     const auto take_cancelled = [&] {
         LOCK(cs_main);
-        return m_clsig_requests.TakeCancelled(node.GetId(), id, GetTime<std::chrono::microseconds>(), compact);
+        return m_clsig_requests.TakeCancelled(node.GetId(), id, GetTime<std::chrono::microseconds>(), compact, compact ? &compact_witness : nullptr, compact ? std::optional<uint64_t>{compact_attempt} : std::nullopt);
     };
     if (!request || !request->offer || request->logical_id != id || request->partial_plan ||
-        (request->relay_snapshot != nullptr) != compact) {
+        (request->relay_snapshot != nullptr) != compact ||
+        (compact && (compact_attempt != request->attempt_id || compact_witness != request->offer->witness_id))) {
         if (take_cancelled()) return;
+        // A late payload can outlive the bounded cancellation history. Its
+        // explicit attempt can never satisfy or cancel a newer compact request.
+        if (compact && compact_attempt && request && request->logical_id == id &&
+            compact_attempt < request->attempt_id) return;
         if (!request) reject(compact ? "unexpected-cmpclsig" : "unsolicited-pq-clsig");
         else if (request->logical_id != id) reject(compact ? "unexpected-cmpclsig" : "wrong-pq-clsig-response");
         else reject("wrong-chainlock-response-format");
@@ -10211,7 +10280,7 @@ void PeerManagerImpl::ProcessChainLockReply(CNode& node, Peer& peer, CDataStream
     }
     llmq::pq::CompactFinalChainLock wire;
     try {
-        wire = llmq::pq::ReadCompactFinalChainLock(payload, payload.size());
+        wire = llmq::pq::ReadCompactFinalChainLock(payload, payload.size(), request->needed_siblings);
     } catch (const std::ios_base::failure&) {
         reject("bad-cmpclsig-encoding");
         return;
@@ -10276,16 +10345,18 @@ void PeerManagerImpl::ProcessPartialChainLockReply(CNode& node, Peer& peer, CDat
         ReceivedResponse(peer_id, logical_id);
         return;
     }
-    const size_t width{request->relay_snapshot ? sizeof(scheduled_wots::CompactSignature)
+    const size_t width{request->relay_snapshot ? sizeof(scheduled_wots::hidden::Body)
                                               : llmq::pq::AuthenticatedChildSignature::WIRE_SIZE};
-    if (payload.size() != request->partial_plan->MissingCount() * width) {
+    size_t siblings{0};
+    for (const auto& bits : request->needed_siblings) siblings += llmq::pq::CountSet(bits);
+    if (payload.size() != request->partial_plan->MissingCount() * width + siblings * sizeof(scheduled_wots::hidden::Hash)) {
         Misbehaving(peer, 100, "bad-partclsig-size");
         LOCK(cs_main);
         ReceivedChainLockFailure(peer_id, logical_id);
         return;
     }
     llmq::pq::FinalChainLock full;
-    if (!request->partial_plan->Reconstruct(payload, request->relay_snapshot.get(), full)) {
+    if (!request->partial_plan->Reconstruct(payload, request->relay_snapshot.get(), full, request->needed_siblings)) {
         // A locally verified signature can have different bytes from the offered
         // witness. Fetch its whole encoding once before assigning any blame.
         std::optional<ChainLockDataRequest> retry;

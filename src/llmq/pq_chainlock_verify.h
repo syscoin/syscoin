@@ -8,6 +8,7 @@
 #include <checkqueue.h>
 #include <crypto/scheduled_wots/scheduled_wots.h>
 #include <llmq/pq_child_key_tree.h>
+#include <llmq/pq_hidden_slot_proof.h>
 #include <llmq/pq_chainlock_schedule.h>
 #include <llmq/pq_chainlock_types.h>
 #include <llmq/pq_roster_beacon.h>
@@ -447,26 +448,21 @@ using PreparedChainLockContextPtr =
 /** One self-contained scheduled-WOTS verification job. */
 class ScheduledWOTSCheck {
 public:
-    ScheduledWOTSCheck(scheduled_wots::PublicKey public_key,
-                       uint8_t leaf_index,
-                       scheduled_wots::Message message,
-                       scheduled_wots::Signature signature);
+    ScheduledWOTSCheck(hidden_slot::ShareBinding binding, AuthenticatedChildSignature proof);
 
     [[nodiscard]] bool operator()() const;
 
-    [[nodiscard]] const scheduled_wots::PublicKey& GetPublicKey() const noexcept;
-    [[nodiscard]] uint8_t GetLeafIndex() const noexcept { return m_leaf_index; }
-    [[nodiscard]] const scheduled_wots::Message& GetMessageBytes() const noexcept;
-    [[nodiscard]] const scheduled_wots::Signature& GetSignature() const noexcept;
+    [[nodiscard]] const hidden_slot::ShareBinding& GetBinding() const noexcept { return m_binding; }
+    [[nodiscard]] uint8_t GetLeafIndex() const noexcept { return m_binding.Slot(); }
+    [[nodiscard]] const scheduled_wots::hidden::Hash& GetMessageBytes() const noexcept { return m_binding.Message(); }
+    [[nodiscard]] const AuthenticatedChildSignature& GetProof() const noexcept { return m_proof; }
 
 private:
     void UseSuccessCache(ScheduledWOTSSuccessCache* cache) noexcept;
     void AccumulateResult(std::atomic<bool>* result) noexcept;
 
-    scheduled_wots::PublicKey m_public_key;
-    uint8_t m_leaf_index{0};
-    scheduled_wots::Message m_message;
-    scheduled_wots::Signature m_signature;
+    hidden_slot::ShareBinding m_binding;
+    AuthenticatedChildSignature m_proof;
     uint256 m_success_cache_key;
     uint256 m_success_cache_signature_hash;
     ScheduledWOTSSuccessCache* m_success_cache{nullptr};
@@ -566,6 +562,9 @@ public:
     [[nodiscard]] bool VerifyChecks(std::vector<ScheduledWOTSCheck>&& checks)
         EXCLUSIVE_LOCKS_REQUIRED(!m_preflight_mutex);
 
+    /** Only yields a leaf from the exact proof and frozen signing context already verified. */
+    [[nodiscard]] std::optional<scheduled_wots::hidden::Hash> GetVerifiedLeaf(
+        const hidden_slot::ShareBinding& binding, const AuthenticatedChildSignature& proof) const;
     [[nodiscard]] uint64_t GetSuccessCacheMissCountForTesting() const;
 
 private:

@@ -19813,10 +19813,7 @@ static void CheckPreimportDurableSideBranchBoundary(
         ? deterministicMNManager->EmptyPaymentProbationStateHash() : GetRandHash();
     winner.selected_quorum_mask = 0b0111;
     winner.signatures.resize(llmq::pq::FINAL_SIGNATURE_COUNT);
-    for (auto& signature : winner.signatures) {
-        signature.key_proof.public_key[0] = 1;
-    }
-    winner.signatures.front().signature.front() = 1;
+    winner.signatures.front().body.front() = 1;
     for (std::size_t slot{0}; slot < llmq::pq::REQUIRED_QUORUMS; ++slot) {
         for (std::size_t member{0};
              member < llmq::pq::QUORUM_THRESHOLD; ++member) {

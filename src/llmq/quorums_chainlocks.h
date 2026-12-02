@@ -2104,7 +2104,7 @@ private:
                                  !m_btcc_preseal_mutex,
                                  !m_needed_btcc_certificate_mutex,
                                  !m_pending_btcc_receipt_mutex);
-    void ProcessChainLockShare(CNode* from, CDataStream& payload)
+    void ProcessChainLockShare(CNode* from, CDataStream& payload, bool acknowledgement = false)
         EXCLUSIVE_LOCKS_REQUIRED(!cs_main,
                                  !m_share_lifecycle_mutex,
                                  !m_context_build_mutex,

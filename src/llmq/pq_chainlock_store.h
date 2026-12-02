@@ -400,7 +400,7 @@ struct FinalChainLockRecordMetadata {
      */
     [[nodiscard]] bool IsInternallyConsistent(
         const uint256& genesis_hash,
-        uint16_t expected_child_profile = CHILD_SCHEDULED_WOTS_SHAKE_128_V1) const;
+        uint16_t expected_child_profile = CHILD_HIDDEN_SLOT_WOTS_V1) const;
 
     [[nodiscard]] RosterAuthorizationBaseIdentity AuthorizationBase() const
         noexcept

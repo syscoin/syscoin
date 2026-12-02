@@ -20,8 +20,7 @@ SignResult SignBoundShare(CPQSignerJournal& journal, const crypto::Hash& master,
     const auto leaf{crypto::PublicLeaf(master, context, slot)};
     if (!leaf) return {Outcome::INVALID_ARGUMENT, std::nullopt};
     const auto epoch_root{crypto::RootFromPath(context, slot, *leaf, inner)};
-    if (!epoch_root || !VerifyChildKeyTreeProof(authority.tree, authority.outer_root, authority.epoch,
-            ChildKeyTreeProof{*epoch_root, {outer.begin(), outer.end()}})) {
+    if (!epoch_root || !VerifyChildKeyTreePath(authority.tree, authority.outer_root, authority.epoch, *epoch_root, outer)) {
         return {Outcome::INVALID_ARGUMENT, std::nullopt};
     }
 
@@ -37,14 +36,8 @@ SignResult SignBoundShare(CPQSignerJournal& journal, const crypto::Hash& master,
 
     if (reservation.outcome == Outcome::REPLAY) {
         if (!reservation.signature) return {Outcome::CORRUPT, std::nullopt};
-        crypto::Body body;
-        const auto& stored{*reservation.signature};
-        // The prototype journal uses the existing fixed-width disk field. Its
-        // unused suffix is canonical zero padding and never goes on the wire.
-        static_assert(std::tuple_size_v<crypto::Body> <= std::tuple_size_v<PQChildSignature>);
-        std::copy_n(stored.begin(), body.size(), body.begin());
-        if (!std::all_of(stored.begin() + body.size(), stored.end(), [](auto byte) { return byte == 0; }) ||
-            crypto::RecoverLeaf(context, slot, binding.OuterRoot(), binding.Message(), body) != leaf) {
+        const auto& body{*reservation.signature};
+        if (crypto::RecoverLeaf(context, slot, binding.OuterRoot(), binding.Message(), body) != leaf) {
             return {Outcome::CORRUPT, std::nullopt};
         }
         return {Outcome::REPLAY, body};
@@ -52,9 +45,7 @@ SignResult SignBoundShare(CPQSignerJournal& journal, const crypto::Hash& master,
     if (reservation.outcome != Outcome::RESERVED) return {reservation.outcome, std::nullopt};
     const auto body{crypto::Sign(master, context, slot, binding.OuterRoot(), binding.Message())};
     if (!body) return {Outcome::CONSUMED, std::nullopt};
-    PQChildSignature record{};
-    std::copy(body->begin(), body->end(), record.begin());
-    const auto stored{journal.StoreSignature(key, replay_hash, record)};
+    const auto stored{journal.StoreSignature(key, replay_hash, *body)};
     if (stored.outcome != Outcome::STORED) return {stored.outcome, std::nullopt};
     return {Outcome::STORED, body};
 }

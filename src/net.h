@@ -146,11 +146,13 @@ struct CSerializedNetMsg {
         CSerializedNetMsg copy;
         copy.data = data;
         copy.m_type = m_type;
+        copy.m_forwarded_chainlock_share = m_forwarded_chainlock_share;
         return copy;
     }
 
     std::vector<unsigned char> data;
     std::string m_type;
+    bool m_forwarded_chainlock_share{false}; // SYSCOIN: only forwarded live shares may share a network frame.
 
     /** Compute total memory usage of this object (own memory + any dynamic memory). */
     size_t GetMemoryUsage() const noexcept;
@@ -1122,11 +1124,14 @@ public:
     void SetChainLockRelayAvailability(const llmq::pq::ChainLockRelayAvailability& availability)
         EXCLUSIVE_LOCKS_REQUIRED(!m_chainlock_share_relay_mutex);
     bool OfferDescriptorShare(const uint256& other_statement, const uint256& roster_id,
-                              const llmq::pq::ChainLockShareRef& ref, bool fallback_only)
+                              const llmq::pq::ChainLockShareRef& ref, bool fallback_only, uint8_t leaf = 255, bool* pair_known = nullptr)
         EXCLUSIVE_LOCKS_REQUIRED(!m_chainlock_share_relay_mutex);
     bool RequestShareRepair(const uint256& other_statement, const llmq::pq::ChainLockShareRef& ref,
                             std::chrono::steady_clock::time_point now) EXCLUSIVE_LOCKS_REQUIRED(!m_chainlock_share_relay_mutex);
     bool HasShareRepair(const llmq::pq::ChainLockShareRef& ref) const EXCLUSIVE_LOCKS_REQUIRED(!m_chainlock_share_relay_mutex);
+    void RememberSharePossession(const uint256& other_statement, const llmq::pq::ChainLockShareRef& ref)
+        EXCLUSIVE_LOCKS_REQUIRED(!m_chainlock_share_relay_mutex);
+    bool HasSharePossession(const llmq::pq::ChainLockShareRef& ref) const EXCLUSIVE_LOCKS_REQUIRED(!m_chainlock_share_relay_mutex);
     bool TakeShareRepair(const llmq::pq::ChainLockShareRef& ref, bool allow_fallback)
         EXCLUSIVE_LOCKS_REQUIRED(!m_chainlock_share_relay_mutex);
     // SYSCOIN END: Per-peer ChainLock share offers and repair requests.
@@ -1154,13 +1159,7 @@ public:
     void SetVerifiedMasternode(const uint256& pro_tx_hash,
                                const uint256& global_key_hash,
                                uint32_t global_key_version,
-                               const CService& service = {}) EXCLUSIVE_LOCKS_REQUIRED(!cs_mnauth) {
-        LOCK(cs_mnauth);
-        verifiedProRegTxHash = pro_tx_hash;
-        verifiedGlobalKeyHash = global_key_hash;
-        verifiedGlobalKeyVersion = global_key_version;
-        verifiedMasternodeService = service;
-    }
+                               const CService& service = {}) EXCLUSIVE_LOCKS_REQUIRED(!cs_mnauth, !m_chainlock_share_relay_mutex);
     std::string ConnectionTypeAsString() const { return ::ConnectionTypeAsString(m_conn_type); }
 
     /** A ping-pong round trip has completed successfully. Update latest and minimum ping times. */

@@ -127,16 +127,20 @@ struct ChainLockDataRequest {
     static constexpr uint8_t FULL{0}, COMPACT{1}, PARTIAL_FULL{2}, PARTIAL_COMPACT{3};
     static constexpr size_t WIRE_SIZE{2 * uint256::size() + sizeof(uint8_t) + sizeof(uint64_t)};
     static constexpr size_t PARTIAL_WIRE_SIZE{WIRE_SIZE + llmq::pq::ACTIVE_QUORUMS * llmq::pq::BITMAP_SIZE};
+    static constexpr size_t PARTIAL_COMPACT_WIRE_SIZE{PARTIAL_WIRE_SIZE + llmq::pq::ACTIVE_QUORUMS * llmq::pq::BITMAP_SIZE};
     uint256 logical_id, witness_id;
     uint8_t encoding{FULL};
     uint64_t attempt_id{0};
     std::array<llmq::pq::QuorumBitmap, llmq::pq::ACTIVE_QUORUMS> missing{};
+
+    llmq::pq::ChainLockSignerBitmaps needed_siblings{};
 
     SERIALIZE_METHODS(ChainLockDataRequest, obj) {
         READWRITE(obj.logical_id, obj.witness_id, obj.encoding, obj.attempt_id);
         if (obj.IsPartial()) {
             for (auto& bitmap : obj.missing) READWRITE(bitmap);
         }
+        if (obj.IsCompact()) for (auto& bitmap : obj.needed_siblings) READWRITE(bitmap);
     }
     [[nodiscard]] bool IsPartial() const { return encoding == PARTIAL_FULL || encoding == PARTIAL_COMPACT; }
     [[nodiscard]] bool IsCompact() const { return encoding == COMPACT || encoding == PARTIAL_COMPACT; }
@@ -323,6 +327,7 @@ public:
         std::shared_ptr<const llmq::pq::PartialChainLockPlan> partial_plan{};
         /** A prior partial leaves the supplier one whole FULL repair grant. */
         bool full_only_repair{false};
+        llmq::pq::ChainLockSignerBitmaps needed_siblings{};
         [[nodiscard]] uint8_t Encoding() const;
 
         friend bool operator==(const InFlight&, const InFlight&) = default;
@@ -335,6 +340,7 @@ public:
         std::chrono::microseconds expiry{0};
         uint64_t attempt_id;
         bool full_only_repair{false};
+        llmq::pq::ChainLockSignerBitmaps needed_siblings{};
     };
 
     [[nodiscard]] bool Announce(
@@ -786,6 +792,9 @@ struct Peer {
         std::chrono::microseconds next_advertisement{0};
         std::chrono::microseconds renew_subscription{0};
     } m_chainlock_relay GUARDED_BY(NetEventsInterface::g_msgproc_mutex);
+    // SYSCOIN: drain one verified-frame entry per normal peer-processing turn.
+    std::deque<std::vector<uint8_t>> m_pending_chainlock_shares GUARDED_BY(NetEventsInterface::g_msgproc_mutex);
+    uint256 m_chainlock_batch_source GUARDED_BY(NetEventsInterface::g_msgproc_mutex);
     // SYSCOIN: end per-peer ChainLock descriptor relay state.
 
     // SYSCOIN: Bind bounded governance page and upload leases to each peer

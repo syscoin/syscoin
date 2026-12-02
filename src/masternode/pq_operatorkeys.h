@@ -7,6 +7,7 @@
 
 #include <crypto/slhdsa/slhdsa.h>
 #include <crypto/scheduled_wots/scheduled_wots.h>
+#include <crypto/scheduled_wots/hidden_slots.h>
 #include <llmq/pq_child_key_derivation.h>
 #include <llmq/pq_child_key_tree.h>
 
@@ -56,20 +57,21 @@ public:
         const uint256& authorization_hash,
         GlobalSignature& signature) const noexcept;
 
-    [[nodiscard]] std::optional<scheduled_wots::SecretKey>
-    DeriveCommittedChildKey(const uint256& genesis_hash,
-                            const uint256& tree_id,
-                            uint32_t generation,
-                            uint32_t epoch) const noexcept;
+    [[nodiscard]] std::optional<scheduled_wots::hidden::EpochTree> BuildHiddenEpochTree(
+        const uint256& genesis, const uint256& pro_tx_hash,
+        const ChildKeyTreeCommitment& commitment, uint32_t epoch) const;
 
     /** Expensive setup operation; callers must run it outside consensus and
      * network-processing paths. The resulting cache contains public data. */
     [[nodiscard]] std::optional<ChildKeyTree> BuildCommittedChildKeyTree(
-        const ChildKeyTreeConfig& config,
+        const uint256& pro_tx_hash, const ChildKeyTreeConfig& config,
         std::size_t worker_count,
         const std::atomic<bool>* cancel = nullptr) const;
 
 private:
+    // Only prepared, journal-backed signers may use the long-lived master.
+    friend class ChainLockShareSigner;
+    friend class PaymentAuditShareSigner;
     slhdsa::SecretKey m_global_secret_key;
     GlobalPublicKey m_global_public_key{};
     ChainLockMasterSeed m_chainlock_master_seed{};

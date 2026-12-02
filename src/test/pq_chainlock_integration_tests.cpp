@@ -212,7 +212,7 @@ bool ParallelFor(std::size_t count, Function&& function)
 }
 
 void FillKeySeed(std::size_t key_index,
-                 scheduled_wots::KeyGenerationSeed& seed)
+                 test::HiddenTestKey::Hash& seed)
 {
     const uint64_t seed_index{static_cast<uint64_t>(key_index) + 1};
     for (std::size_t byte{0}; byte < seed.size(); ++byte) {
@@ -238,9 +238,9 @@ struct FullDimensionFixture {
     QuorumBuildConfig config{BuildConfig()};
     std::unique_ptr<IndexChain> chain{
         std::make_unique<IndexChain>(TARGET_HEIGHT)};
-    std::vector<scheduled_wots::PublicKey> public_keys{
+    std::vector<ChildPublicKey> public_keys{
         CHILD_KEY_COUNT};
-    std::vector<std::optional<scheduled_wots::SecretKey>> secret_keys{
+    std::vector<std::optional<test::HiddenTestKey>> secret_keys{
         CHILD_KEY_COUNT};
     std::map<uint256, std::size_t> member_indices;
     FrozenQuorumRostersPtr rosters;
@@ -286,7 +286,7 @@ OperatorKeyState MakeOperatorState(
             return MakeAuthorization(
                 fixture, pro_tx_hash, epoch, member_index);
         }
-        scheduled_wots::PublicKey public_key{};
+        ChildPublicKey public_key{};
         const uint256 material{NonNullHash(
             static_cast<uint64_t>(epoch) * QUORUM_SIZE + member_index + 1,
             0x524f4f54)};
@@ -327,14 +327,13 @@ bool GenerateMemberKeys(
     }
     return ParallelFor(key_epochs * QUORUM_MIN_VALID, [&](std::size_t key_index) {
         if (fixture.secret_keys[key_index]) return true;
-        scheduled_wots::KeyGenerationSeed seed{};
+        test::HiddenTestKey::Hash seed{};
         FillKeySeed(key_index, seed);
-        auto secret_key{scheduled_wots::GenerateSecretKey(seed)};
+        auto secret_key{test::HiddenTestKey::Create(fixture.genesis_hash, NonNullHash(10'000 + key_index % QUORUM_MIN_VALID),
+            static_cast<uint32_t>(key_index / QUORUM_MIN_VALID), seed)};
         memory_cleanse(seed.data(), seed.size());
-        if (!secret_key ||
-            !secret_key->GetPublicKey(fixture.public_keys[key_index])) {
-            return false;
-        }
+        if (!secret_key) return false;
+        fixture.public_keys[key_index] = secret_key->epoch_tree.Root();
         fixture.secret_keys[key_index] = std::move(*secret_key);
         return true;
     });
@@ -547,20 +546,10 @@ bool BuildAndSignShares(FullDimensionFixture& fixture)
             *member.child_root != authorization.record) {
             return false;
         }
-        share.authenticated_signature.key_proof =
-            std::move(authorization.proof);
-
-        const uint256 share_hash{GetChainLockShareHash(
-            fixture.genesis_hash, share.transcript)};
-        scheduled_wots::Message message;
-        std::copy(share_hash.begin(), share_hash.end(), message.begin());
-        const auto leaf_index{ChainLockLeafIndex(
-            fixture.config.schedule, roster.descriptor.epoch,
-            fixture.statement.height)};
-        return leaf_index && fixture.secret_keys[position.key_index] &&
-            scheduled_wots::SignDeterministic(
-            *fixture.secret_keys[position.key_index], *leaf_index, message,
-            share.authenticated_signature.signature);
+        const auto& key = fixture.secret_keys[position.key_index];
+        return key && key->SignForRoster(fixture.genesis_hash, roster,
+            fixture.config.schedule, share.transcript,
+            authorization.proof.siblings, share.authenticated_signature);
     });
 }
 
@@ -670,23 +659,10 @@ bool BuildAndSignPaymentAuditShares(
             *member.child_root != authorization.record) {
             return false;
         }
-        share.authenticated_signature.key_proof =
-            std::move(authorization.proof);
-
-        const uint256 share_hash{GetPaymentAuditShareHash(
-            fixture.genesis_hash, share.transcript)};
-        scheduled_wots::Message message;
-        std::copy(share_hash.begin(), share_hash.end(), message.begin());
-        const PaymentAuditScheduleConfig schedule{
-            fixture.config.schedule,
-            BTCCScheduleConfig{.candidate_origin = BTCC_CANDIDATE_ORIGIN}};
-        const auto leaf_index{PaymentAuditLeafIndex(
-            schedule, statement.commitment.subject_epoch,
-            statement.commitment.seal_height, roster.descriptor.epoch)};
-        return leaf_index && fixture.secret_keys[position.key_index] &&
-            scheduled_wots::SignDeterministic(
-            *fixture.secret_keys[position.key_index], *leaf_index, message,
-            share.authenticated_signature.signature);
+        const auto& key = fixture.secret_keys[position.key_index];
+        return key && key->SignForRoster(fixture.genesis_hash, roster,
+            PaymentAuditScheduleConfig{fixture.config.schedule, BTCCScheduleConfig{.candidate_origin = BTCC_CANDIDATE_ORIGIN}}, share.transcript,
+            authorization.proof.siblings, share.authenticated_signature);
     });
 }
 
@@ -803,7 +779,8 @@ void CheckPinnedRequestLifetime(const ChainLockRelayCache& cache, const ChainLoc
 }
 
 void CheckCompactRelay(const FullDimensionFixture& fixture, const VerifiedRosterSetPtr& rosters,
-                       const FinalChainLock& full, ChainLockRelayCache& receiver,
+                       const FinalChainLock& full, const PreparedChainLockContext& context,
+                       ChainLockRelayCache& receiver,
                        FinalChainLock& altered)
 {
     const auto& schedule{fixture.config.schedule};
@@ -817,7 +794,7 @@ void CheckCompactRelay(const FullDimensionFixture& fixture, const VerifiedRoster
     BOOST_REQUIRE(announcement.IsStructurallyValid());
     BOOST_CHECK(!cold_snapshot->Covers(announcement));
     // The sender needs only the stored certificate, even before either cache has a descriptor.
-    auto compact{CompactFinalChainLock::FromFull(full)};
+    auto compact{CompactFinalChainLock::FromFull(full, full.signer_bitmaps)};
     BOOST_REQUIRE(compact);
     BOOST_CHECK(!cold_snapshot->Expand(schedule, *compact, altered));
     std::shared_ptr<const ChainLockRelaySnapshot> missing_snapshot;
@@ -834,7 +811,8 @@ void CheckCompactRelay(const FullDimensionFixture& fixture, const VerifiedRoster
             transcript.quorum_epoch, fixture.member_indices.at(transcript.member_pro_tx_hash))]};
         BOOST_REQUIRE(secret);
         sender.RememberLocal(fixture.genesis_hash, roster, member,
-                             share.authenticated_signature.key_proof, *secret);
+                             ChildKeyProof{secret->epoch_tree.Root(), share.authenticated_signature.outer},
+                             secret->epoch_tree);
         if (index == 0) {
             // The first signer can produce its descriptor before the new roster is installed.
             BOOST_CHECK(!sender.Get(id, member));
@@ -849,10 +827,10 @@ void CheckCompactRelay(const FullDimensionFixture& fixture, const VerifiedRoster
             BOOST_CHECK(receiver.Accept(cold.roster_ids[1], member, *descriptor) ==
                         RelayDescriptorAdmission::INVALID);
             auto bad{*descriptor};
-            bad.key_proof.siblings.front().begin()[0] ^= 1;
+            bad.outer.front().begin()[0] ^= 1;
             BOOST_CHECK(receiver.Accept(id, member, bad) == RelayDescriptorAdmission::INVALID);
             bad = *descriptor;
-            bad.subtree_roots.back().back() ^= 1;
+            bad.pairs.back().back() ^= 1;
             BOOST_CHECK(receiver.Accept(id, member, bad) == RelayDescriptorAdmission::INVALID);
             BOOST_CHECK(receiver.Availability() == cold);
         }
@@ -865,15 +843,16 @@ void CheckCompactRelay(const FullDimensionFixture& fixture, const VerifiedRoster
         BOOST_REQUIRE(receiver.Accept(id, member, *descriptor) == RelayDescriptorAdmission::ACCEPTED);
         if (index == 0) {
             auto duplicate{*descriptor};
-            duplicate.subtree_roots.front().front() ^= 1;
+            duplicate.pairs.front().front() ^= 1;
             BOOST_CHECK(receiver.Accept(id, member, duplicate) == RelayDescriptorAdmission::ALREADY_KNOWN);
             BOOST_CHECK(receiver.Get(id, member) == descriptor);
         }
     }
-    const auto warm_snapshot{receiver.Snapshot()};
+    const auto warm_snapshot{receiver.Snapshot(&announcement, &schedule)};
     BOOST_REQUIRE(warm_snapshot);
     const auto warm{warm_snapshot->Availability()};
     BOOST_REQUIRE(warm.members == full.signer_bitmaps);
+    BOOST_CHECK(warm_snapshot->NeededSiblings(full.signer_bitmaps) == full.signer_bitmaps);
     // An in-flight request retains exactly the entries it advertised, even as fresh ones arrive.
     BOOST_REQUIRE(missing_snapshot);
     const auto& last_signer{fixture.shares.back().transcript};
@@ -905,14 +884,28 @@ void CheckCompactRelay(const FullDimensionFixture& fixture, const VerifiedRoster
 
     DataStream stream;
     stream << *compact;
-    auto wire{ReadCompactFinalChainLock(stream, stream.size())};
+    auto wire{ReadCompactFinalChainLock(stream, stream.size(), full.signer_bitmaps)};
     BOOST_REQUIRE(warm_snapshot->Expand(schedule, wire, altered));
     BOOST_CHECK(altered == full);
     BOOST_CHECK(altered.GetWitnessId(fixture.genesis_hash) == full.GetWitnessId(fixture.genesis_hash));
 
-    // The public cache provides paths. A modified sibling must still face the normal verifier.
+    receiver.RememberVerifiedCertificate(full, context);
+    const auto paired_snapshot{receiver.Snapshot(&announcement, &schedule)};
+    BOOST_REQUIRE(paired_snapshot);
+    BOOST_CHECK(paired_snapshot->NeededSiblings(full.signer_bitmaps) == ChainLockSignerBitmaps{});
+    const auto body_only{CompactFinalChainLock::FromFull(full)};
+    BOOST_REQUIRE(body_only);
+    BOOST_REQUIRE(paired_snapshot->Expand(schedule, *body_only, altered));
+    BOOST_CHECK(altered == full);
+
+    auto bad_sibling{wire};
+    bad_sibling.siblings.front().back() ^= 1;
+    BOOST_CHECK(!warm_snapshot->Expand(schedule, bad_sibling, altered));
     wire.signatures.front().back() ^= 1;
-    BOOST_REQUIRE(warm_snapshot->Expand(schedule, wire, altered));
+    BOOST_CHECK(!warm_snapshot->Expand(schedule, wire, altered));
+    // Exercise the independent self-contained certificate verifier with the same changed body.
+    altered = full;
+    altered.signatures.front().body.back() ^= 1;
     BOOST_CHECK(altered.GetLogicalId(fixture.genesis_hash) == full.GetLogicalId(fixture.genesis_hash));
     BOOST_CHECK(altered.GetWitnessId(fixture.genesis_hash) != full.GetWitnessId(fixture.genesis_hash));
 }
@@ -1045,7 +1038,7 @@ BOOST_AUTO_TEST_CASE(full_dimension_builder_collector_wire_and_verifier)
         fixture->genesis_hash, fixture->config.schedule));
 
     auto changed_certificate{decoded};
-    changed_certificate.signatures.front().signature.front() ^= uint8_t{1};
+    changed_certificate.signatures.front().body.front() ^= uint8_t{1};
     BOOST_CHECK(!llmq::CanReuseRetainedChainLockVerification(
         retained, changed_certificate, *collector_context,
         fixture->genesis_hash, fixture->config.schedule));
@@ -1119,7 +1112,7 @@ BOOST_AUTO_TEST_CASE(full_dimension_builder_collector_wire_and_verifier)
     BOOST_CHECK(verification_error == ChainLockVerificationError::NONE);
     ChainLockRelayCache receiver_cache;
     FinalChainLock corrupted;
-    CheckCompactRelay(*fixture, roster_set, decoded, receiver_cache, corrupted);
+    CheckCompactRelay(*fixture, roster_set, decoded, *collector_context, receiver_cache, corrupted);
     const auto requested_snapshot{receiver_cache.Snapshot()};
     BOOST_REQUIRE(requested_snapshot);
     const auto warm_availability{requested_snapshot->Availability()};
@@ -1336,7 +1329,7 @@ BOOST_AUTO_TEST_CASE(full_dimension_builder_collector_wire_and_verifier)
     BOOST_CHECK(audit_error == PaymentAuditVerificationError::NONE);
     auto corrupted_audit{decoded_audit};
     corrupted_audit.report_witnesses.front()
-        .authenticated_signature.signature.front() ^= uint8_t{1};
+        .authenticated_signature.body.front() ^= uint8_t{1};
     BOOST_CHECK(full_audit_path(
         &corrupted_audit, fixture->genesis_hash, audit_schedule,
         audit_collector_context->RosterSetPtr(), AUTHORIZATION_MASK,
@@ -1384,7 +1377,7 @@ BOOST_AUTO_TEST_CASE(full_dimension_builder_collector_wire_and_verifier)
     receiver_cache.SetRosters(later_roster_set);
     const auto later_snapshot{receiver_cache.Snapshot()};
     BOOST_REQUIRE(later_snapshot);
-    const auto delayed_response{CompactFinalChainLock::FromFull(decoded)};
+    const auto delayed_response{CompactFinalChainLock::FromFull(decoded, requested_snapshot->NeededSiblings(decoded.signer_bitmaps))};
     BOOST_REQUIRE(delayed_response);
     FinalChainLock restored;
     BOOST_CHECK(!later_snapshot->Expand(fixture->config.schedule, *delayed_response, restored));

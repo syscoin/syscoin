@@ -264,8 +264,7 @@ FinalPaymentAudit Audit(uint32_t epoch, uint8_t mask, uint64_t salt)
              ++reporter) {
             PaymentAuditReportWitness witness;
             SetFirstMembers(witness.observed_members, QUORUM_MIN_VALID);
-            witness.authenticated_signature.key_proof.public_key[0] = 1;
-            witness.authenticated_signature.signature[0] =
+            witness.authenticated_signature.body[0] =
                 static_cast<uint8_t>(salt + slot + reporter);
             audit.report_witnesses.push_back(std::move(witness));
         }
@@ -472,7 +471,7 @@ BOOST_AUTO_TEST_CASE(archive_bounds_live_candidates_by_missing_quorum)
 
     auto replacement{candidates[0]};
     replacement.report_witnesses[0]
-        .authenticated_signature.signature[1] ^= 1;
+        .authenticated_signature.body[1] ^= 1;
     BOOST_REQUIRE(replacement.IsStructurallyValid());
     const uint256 replaced_id{
         candidates[0].GetWitnessId(genesis_hash)};
@@ -568,7 +567,7 @@ BOOST_AUTO_TEST_CASE(candidate_snapshot_is_coherent_ordered_and_revisioned)
 
     auto rejected{early_slot};
     rejected.report_witnesses[0]
-        .authenticated_signature.signature[2] ^= 1;
+        .authenticated_signature.body[2] ^= 1;
     BOOST_REQUIRE(rejected.IsStructurallyValid());
     BOOST_CHECK(store.AcceptVerified(Verified(rejected)) ==
                 PaymentAuditStoreResult::LIVE_CANDIDATE_SLOT_FULL);
@@ -1434,7 +1433,7 @@ BOOST_AUTO_TEST_CASE(recovery_admission_rejects_invalid_or_mismatched_bytes)
         case 4: invalid_identity.carrier_height = audit.statement.commitment.seal_height - 1; break;
         case 5: invalid_audit.report_witnesses.clear(); break;
         case 6: invalid_identity = RecoveryIdentity(NonNullHash(99), audit, 52'002); break;
-        case 7: invalid_audit.report_witnesses.front().authenticated_signature.signature[0] ^= 1; break;
+        case 7: invalid_audit.report_witnesses.front().authenticated_signature.body[0] ^= 1; break;
         }
         BOOST_CHECK(store.Persist(VerifiedRecovery(invalid_identity, invalid_audit)) ==
                     PaymentAuditRecoveryStoreResult::INVALID);

@@ -3833,26 +3833,9 @@ bool CChainLocksHandler::ConsumeStartupChainLockSlots(
                 !member.child_root) {
                 continue;
             }
-            if (roster.descriptor.profile == scheduled_wots::hidden::PROFILE_ID) {
-                const auto authority{pq::hidden_slot::FrozenAuthority::FromRoster(m_genesis_hash, roster, member_index)};
-                if (!authority) return false;
-                keys.push_back(pq::hidden_slot::JournalKey(*authority, *leaf_index, statement.height));
-                continue;
-            }
-            auto signing_material{GetActiveMasternodeChildSigningMaterial(
-                m_genesis_hash, local_pro_tx_hash, *member.child_root)};
-            if (!signing_material) return false;
-            keys.push_back(PQSignerJournalKey{
-                .genesis_hash = m_genesis_hash,
-                .child_profile = statement.child_profile,
-                .pro_tx_hash = local_pro_tx_hash,
-                .quorum_epoch = roster.descriptor.epoch,
-                .child_key_hash =
-                    ::Hash(signing_material->key_proof.public_key),
-                .leaf_index = *leaf_index,
-                .purpose = PQSignerPurpose::CHAINLOCK,
-                .absolute_height = statement.height,
-            });
+            const auto authority{pq::hidden_slot::FrozenAuthority::FromRoster(m_genesis_hash, roster, member_index)};
+            if (!authority) return false;
+            keys.push_back(pq::hidden_slot::JournalKey(*authority, *leaf_index, statement.height));
         }
     }
     if (!m_signer_journal->ConsumeIfAbsent(keys)) return false;
@@ -3905,26 +3888,9 @@ bool CChainLocksHandler::ConsumeStartupPaymentAuditSlots(
                 !member.child_root) {
                 continue;
             }
-            if (roster.descriptor.profile == scheduled_wots::hidden::PROFILE_ID) {
-                const auto authority{pq::hidden_slot::FrozenAuthority::FromRoster(m_genesis_hash, roster, member_index)};
-                if (!authority) return false;
-                keys.push_back(pq::hidden_slot::JournalKey(*authority, *leaf_index, statement.commitment.seal_height));
-                continue;
-            }
-            auto signing_material{GetActiveMasternodeChildSigningMaterial(
-                m_genesis_hash, local_pro_tx_hash, *member.child_root)};
-            if (!signing_material) return false;
-            keys.push_back(PQSignerJournalKey{
-                .genesis_hash = m_genesis_hash,
-                .child_profile = statement.commitment.child_profile,
-                .pro_tx_hash = local_pro_tx_hash,
-                .quorum_epoch = roster.descriptor.epoch,
-                .child_key_hash =
-                    ::Hash(signing_material->key_proof.public_key),
-                .leaf_index = *leaf_index,
-                .purpose = PQSignerPurpose::PAYMENT_AUDIT,
-                .absolute_height = statement.commitment.seal_height,
-            });
+            const auto authority{pq::hidden_slot::FrozenAuthority::FromRoster(m_genesis_hash, roster, member_index)};
+            if (!authority) return false;
+            keys.push_back(pq::hidden_slot::JournalKey(*authority, *leaf_index, statement.commitment.seal_height));
         }
     }
     if (!m_signer_journal->ConsumeIfAbsent(keys)) return false;
@@ -4229,7 +4195,7 @@ pq::RelayDescriptorAdmission CChainLocksHandler::AcceptRelayDescriptor(
 
 std::shared_ptr<const pq::ChainLockRelaySnapshot> CChainLocksHandler::GetRelaySnapshot(const pq::ChainLockAnnouncement* offer) const
 {
-    return m_chainlock_relay_cache.Snapshot(offer);
+    return m_chainlock_relay_cache.Snapshot(offer, m_config ? &m_config->chainlock_schedule : nullptr);
 }
 
 std::shared_ptr<const pq::PartialChainLockPlan> CChainLocksHandler::GetPartialRelayPlan(
@@ -17764,7 +17730,7 @@ void CChainLocksHandler::SendRequestedChainLockShare(
 }
 
 void CChainLocksHandler::ProcessChainLockShare(CNode* from,
-                                               CDataStream& payload)
+                                               CDataStream& payload, bool acknowledgement)
 {
     const uint64_t admission_generation{GetShareAdmissionGeneration()};
     if (admission_generation == 0) return;
@@ -17785,7 +17751,12 @@ void CChainLocksHandler::ProcessChainLockShare(CNode* from,
     }
     const auto size{payload.size()};
     const bool repair{size == pq::ChainLockShareRef::WIRE_SIZE};
-    const bool descriptor_share{size == pq::DescriptorChainLockShare::WIRE_SIZE};
+    if (acknowledgement && !repair) {
+        punish(100, "bad-pq-clack-size");
+        return;
+    }
+    const bool has_sibling{size == pq::DescriptorChainLockShare::WITH_SIBLING_SIZE};
+    const bool descriptor_share{has_sibling || size == pq::DescriptorChainLockShare::WIRE_SIZE};
     if (!repair && !descriptor_share && size != pq::CompactChainLockShare::WIRE_SIZE) {
         punish(100, "bad-pq-clshare-size");
         return;
@@ -17793,12 +17764,14 @@ void CChainLocksHandler::ProcessChainLockShare(CNode* from,
 
     pq::ChainLockShareRef ref;
     pq::DescriptorChainLockShare warm;
+    std::optional<scheduled_wots::hidden::Hash> warm_sibling;
     pq::CompactChainLockShare full;
     try {
         if (repair) {
             payload >> ref;
         } else if (descriptor_share) {
             payload >> warm;
+            if (has_sibling) payload >> warm_sibling.emplace();
             ref = warm;
         } else {
             payload >> full;
@@ -17821,12 +17794,19 @@ void CChainLocksHandler::ProcessChainLockShare(CNode* from,
     if (!signer || !(prepared_context->AuthorizationMask() & (1U << signer->quorum_slot)) ||
         !pq::IsQuorumMemberSet(prepared_context->Rosters()[signer->quorum_slot].descriptor.valid_members,
                               signer->member_index)) return;
+    if (acknowledgement) {
+        if (prepared_context->Rosters()[signer->quorum_slot].members[signer->member_index].pro_tx_hash ==
+            contexts->relay_plan->local_pro_tx_hash) {
+            from->RememberSharePossession(contexts->OtherStatementId(current->variant_index), ref);
+        }
+        return;
+    }
     if (repair) {
         SendRequestedChainLockShare(*from, ref, contexts, current->variant_index, admission_generation);
         return;
     }
     if (descriptor_share) {
-        auto restored{m_chainlock_relay_cache.ExpandShare(warm, *prepared_context)};
+        auto restored{m_chainlock_relay_cache.ExpandShare(warm, *prepared_context, warm_sibling)};
         if (!restored) {
             // A report can race a roster change or cache reset. Request one
             // descriptor-independent copy over the same authenticated link.
@@ -17858,6 +17838,20 @@ void CChainLocksHandler::ProcessChainLockShare(CNode* from,
         !IsShareAdmissionGenerationCurrent(admission_generation)) {
         return;
     }
+    // A first acceptance, including a relayed copy, establishes local possession.
+    // Send only to the originating signer, which is the peer that retries its own shares.
+    if (peer_identity == share.transcript.member_pro_tx_hash && !from->HasSharePossession(ref)) {
+        bool held{collection.result == pq::ShareCollectionResult::ACCEPTED};
+        if (!held && collection.result == pq::ShareCollectionResult::DUPLICATE) {
+            LOCK(m_collector_mutex);
+            held = m_current_signing_contexts == contexts && m_collectors[current->variant_index] &&
+                   m_collectors[current->variant_index]->GetVerifiedShare(ref).has_value();
+        }
+        if (held) {
+            from->RememberSharePossession(contexts->OtherStatementId(current->variant_index), ref);
+            m_connman.PushMessage(from, CNetMsgMaker(from->GetCommonVersion()).Make(NetMsgType::PQCLACK, ref));
+        }
+    }
     if (collection.result != pq::ShareCollectionResult::ACCEPTED) {
         if (collection.error == pq::ShareCollectionError::LOCAL_ERROR) {
             return;
@@ -17871,6 +17865,7 @@ void CChainLocksHandler::ProcessChainLockShare(CNode* from,
         }
         return;
     }
+    if (!descriptor_share) m_chainlock_relay_cache.RememberVerifiedShare(full, *prepared_context, &m_verifier);
     const auto collection_is_current = [&]() {
         if (!IsShareAdmissionGenerationCurrent(admission_generation) ||
             !IsCurrentSigningSource(contexts->source)) {
@@ -19607,9 +19602,9 @@ void CChainLocksHandler::ProcessMessage(CNode* from,
         }
         return;
     }
-    if (command == NetMsgType::PQCLSHARE) {
+    if (command == NetMsgType::PQCLSHARE || command == NetMsgType::PQCLACK) {
         if (!m_share_admission_gate.IsOpen()) return;
-        ProcessChainLockShare(from, payload);
+        ProcessChainLockShare(from, payload, command == NetMsgType::PQCLACK);
         return;
     }
     if (command == NetMsgType::PQPOSECERT) {
@@ -20689,18 +20684,22 @@ bool CChainLocksHandler::ProcessNewChainLockInternal(
         return true;
     }
 
+    pq::PreparedChainLockContextPtr warm_context;
     {
         LOCK(m_persisted_mutex);
         const auto accepted_best{m_store->GetBestRecord()};
         if (accepted_best &&
             accepted_best->metadata.witness_id == witness_id) {
             if (accepted_best->verification_context) {
+                warm_context = accepted_best->verification_context;
                 m_chainlock_relay_cache.SetRosters(accepted_best->verification_context->RosterSetPtr());
             }
             m_threshold_attested_enforcement_witness =
                 historical_admission ? witness_id : uint256{};
         }
     }
+
+    if (warm_context) m_chainlock_relay_cache.RememberVerifiedCertificate(chainlock, *warm_context, &m_verifier);
 
     // Only a fully verified certificate that crossed the durable-accept fsync
     // may create the immutable accepted row used by payment-audit signing. A
@@ -21603,6 +21602,8 @@ void CChainLocksHandler::RelayChainLockShare(
     const auto roster_id{pq::GetRelayRosterId(prepared_context->GenesisHash(),
                                               prepared_context->Rosters()[position->quorum_slot].descriptor)};
     const auto warm{pq::DescriptorChainLockShare::FromFull(*compact)};
+    const auto leaf{pq::ChainLockLeafIndex(prepared_context->Schedule(), share.transcript.quorum_epoch, prepared_context->Statement().height)};
+    if (!leaf) return;
 
     PQRelayIdentityGate relay_gate{excluded_identity};
     m_connman.ForEachNode([&](CNode* node) {
@@ -21624,12 +21625,18 @@ void CChainLocksHandler::RelayChainLockShare(
                               : relay_plan->relay_members.contains(identity))) {
             return;
         }
+        if (node->HasSharePossession(*compact)) return;
         const CNetMsgMaker maker{node->GetCommonVersion()};
-        if (node->OfferDescriptorShare(signing_contexts->OtherStatementId(variant_index), roster_id, *compact, fallback_only)) {
-            m_connman.PushMessage(node, maker.Make(NetMsgType::PQCLSHARE, warm));
+        bool pair_known{false};
+        CSerializedNetMsg message;
+        if (node->OfferDescriptorShare(signing_contexts->OtherStatementId(variant_index), roster_id, *compact, fallback_only, *leaf, &pair_known)) {
+            message = pair_known ? maker.Make(NetMsgType::PQCLSHARE, warm)
+                                 : maker.Make(NetMsgType::PQCLSHARE, warm, compact->authenticated_signature.inner.front());
         } else {
-            m_connman.PushMessage(node, maker.Make(NetMsgType::PQCLSHARE, *compact));
+            message = maker.Make(NetMsgType::PQCLSHARE, *compact);
         }
+        message.m_forwarded_chainlock_share = share.transcript.member_pro_tx_hash != relay_plan->local_pro_tx_hash;
+        m_connman.PushMessage(node, std::move(message));
     });
 }
 
@@ -21877,7 +21884,7 @@ void CChainLocksHandler::MaybeCreateAndSignChainLock()
             if (!exact_signing_capability_is_current()) return;
             m_chainlock_relay_cache.RememberLocal(
                 m_genesis_hash, roster.descriptor, static_cast<uint16_t>(member_index),
-                signing_material->key_proof, *signing_material->secret_key);
+                signing_material->key_proof, *signing_material->epoch_tree);
             const auto expected_branch_lock{m_signer_journal->GetBranchLock(
                 m_genesis_hash, local_pro_tx_hash,
                 candidate_branch_lock.height)};
@@ -21901,7 +21908,7 @@ void CChainLocksHandler::MaybeCreateAndSignChainLock()
                 *signing_context,
                 static_cast<uint8_t>(slot),
                 static_cast<uint16_t>(member_index),
-                *signing_material->secret_key,
+                *signing_material->active_key_manager, *signing_material->epoch_tree,
                 signing_material->key_proof,
                 expected_branch_lock,
                 &signing_error)};
@@ -22196,7 +22203,7 @@ void CChainLocksHandler::MaybeCreateAndSignPaymentAudit()
                 *signing_context, reporter_observed_members,
                 static_cast<uint8_t>(slot),
                 static_cast<uint16_t>(member_index),
-                *signing_material->secret_key,
+                *signing_material->active_key_manager, *signing_material->epoch_tree,
                 signing_material->key_proof,
                 expected_accepted_certificate, &signing_error)};
             if (!signed_share.share) {

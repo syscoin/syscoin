@@ -55,13 +55,6 @@ LocalOperatorKeyManager DeterministicManager(uint8_t seed_offset = 0xa0)
     return LocalOperatorKeyManager{DeterministicGlobalKey(), std::move(seed)};
 }
 
-ChildPublicKey ChildPublicKeyOf(const scheduled_wots::SecretKey& key)
-{
-    ChildPublicKey public_key{};
-    BOOST_REQUIRE(key.GetPublicKey(public_key));
-    return public_key;
-}
-
 ChildKeyTreeCommitment Commitment(uint8_t tag)
 {
     ChildKeyTreeCommitment commitment;
@@ -495,62 +488,43 @@ BOOST_AUTO_TEST_CASE(committed_child_kdf_is_deterministic_and_tree_bound)
     auto first_manager = DeterministicManager();
     auto second_manager = DeterministicManager();
     const uint256 genesis = NonNullHash(1);
-    const uint256 tree_id = NonNullHash(2);
-
-    auto first = first_manager.DeriveCommittedChildKey(
-        genesis, tree_id, /*generation=*/1, /*epoch=*/9);
-    auto second = second_manager.DeriveCommittedChildKey(
-        genesis, tree_id, /*generation=*/1, /*epoch=*/9);
-    BOOST_REQUIRE(first);
-    BOOST_REQUIRE(second);
-    BOOST_CHECK(ChildPublicKeyOf(*first) == ChildPublicKeyOf(*second));
-
-    auto changed_genesis = first_manager.DeriveCommittedChildKey(
-        NonNullHash(3), tree_id, 1, 9);
-    auto changed_identity = first_manager.DeriveCommittedChildKey(
-        genesis, NonNullHash(4), 1, 9);
-    auto changed_generation = first_manager.DeriveCommittedChildKey(
-        genesis, tree_id, 2, 9);
-    auto changed_epoch = first_manager.DeriveCommittedChildKey(
-        genesis, tree_id, 1, 10);
-    auto changed_master_seed = DeterministicManager(0xb0)
-                                   .DeriveCommittedChildKey(
-                                       genesis, tree_id, 1, 9);
-    BOOST_REQUIRE(changed_genesis);
-    BOOST_REQUIRE(changed_identity);
-    BOOST_REQUIRE(changed_generation);
-    BOOST_REQUIRE(changed_epoch);
-    BOOST_REQUIRE(changed_master_seed);
-    const auto expected{ChildPublicKeyOf(*first)};
-    ChainLockMasterSeed seed{};
-    for (std::size_t i{0}; i < seed.size(); ++i) {
-        seed[i] = static_cast<uint8_t>(0xa0 + i);
-    }
-    const auto public_only = DeriveCommittedChildPublicKey(
-        seed, genesis, tree_id, 1, 9);
-    BOOST_REQUIRE(public_only);
-    BOOST_CHECK(*public_only == expected);
-
-    ChainLockMasterSeed imported{};
-    BOOST_CHECK(ImportChainLockMasterSeed(seed, imported));
-    BOOST_CHECK(imported == seed);
-    ChainLockMasterSeed zero_seed{};
-    BOOST_CHECK(!ImportChainLockMasterSeed(zero_seed, imported));
-    BOOST_CHECK(std::all_of(imported.begin(), imported.end(),
-                            [](uint8_t byte) { return byte == 0; }));
-    BOOST_CHECK(expected != ChildPublicKeyOf(*changed_genesis));
-    BOOST_CHECK(expected != ChildPublicKeyOf(*changed_identity));
-    BOOST_CHECK(expected != ChildPublicKeyOf(*changed_generation));
-    BOOST_CHECK(expected != ChildPublicKeyOf(*changed_epoch));
-    BOOST_CHECK(expected != ChildPublicKeyOf(*changed_master_seed));
-
-    uint256 null_hash;
-    BOOST_CHECK(!first_manager.DeriveCommittedChildKey(
-        null_hash, tree_id, 1, 9));
-    BOOST_CHECK(!first_manager.DeriveCommittedChildKey(
-        genesis, null_hash, 1, 9));
-    BOOST_CHECK(!first_manager.DeriveCommittedChildKey(
-        genesis, tree_id, 0, 9));
+    const uint256 operator_id = NonNullHash(2);
+    const auto commitment_for = [](const uint256& network, const uint256& id, uint32_t generation) {
+        ChildKeyTreeCommitment commitment;
+        commitment.generation = generation;
+        commitment.tree_id = GetChildKeyTreeId(network, id, generation, 0).value();
+        commitment.root = NonNullHash(3);
+        return commitment;
+    };
+    const auto original{commitment_for(genesis, operator_id, 1)};
+    const auto first{first_manager.BuildHiddenEpochTree(genesis, operator_id, original, 9)};
+    const auto second{second_manager.BuildHiddenEpochTree(genesis, operator_id, original, 9)};
+    BOOST_REQUIRE(first && second);
+    BOOST_CHECK(first->Root() == second->Root());
+    const auto other_network{NonNullHash(4)};
+    const auto other_id{NonNullHash(5)};
+    const auto network{first_manager.BuildHiddenEpochTree(other_network, operator_id,
+        commitment_for(other_network, operator_id, 1), 9)};
+    const auto identity{first_manager.BuildHiddenEpochTree(genesis, other_id,
+        commitment_for(genesis, other_id, 1), 9)};
+    const auto generation{first_manager.BuildHiddenEpochTree(genesis, operator_id,
+        commitment_for(genesis, operator_id, 2), 9)};
+    const auto epoch{first_manager.BuildHiddenEpochTree(genesis, operator_id, original, 10)};
+    const auto master{DeterministicManager(0xb0).BuildHiddenEpochTree(genesis, operator_id, original, 9)};
+    BOOST_REQUIRE(network && identity && generation && epoch && master);
+    BOOST_CHECK(first->Root() != network->Root());
+    BOOST_CHECK(first->Root() != identity->Root());
+    BOOST_CHECK(first->Root() != generation->Root());
+    BOOST_CHECK(first->Root() != epoch->Root());
+    BOOST_CHECK(first->Root() != master->Root());
+    BOOST_CHECK(!first_manager.BuildHiddenEpochTree(other_network, operator_id, original, 9));
+    BOOST_CHECK(!first_manager.BuildHiddenEpochTree(genesis, other_id, original, 9));
+    BOOST_CHECK(!first_manager.BuildHiddenEpochTree(genesis, operator_id, original, CHILD_KEY_TREE_LEAF_COUNT));
+    ChainLockMasterSeed seed{}, imported{};
+    seed.front() = 1;
+    BOOST_CHECK(ImportChainLockMasterSeed(seed, imported) && imported == seed);
+    BOOST_CHECK(!ImportChainLockMasterSeed(ChainLockMasterSeed{}, imported));
+    BOOST_CHECK(imported == ChainLockMasterSeed{});
 }
 
 BOOST_AUTO_TEST_SUITE_END()

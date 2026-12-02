@@ -110,10 +110,10 @@ FinalChainLock ValidChainLock()
     SetFirstMembers(chainlock.signer_bitmaps[1], QUORUM_THRESHOLD);
     SetFirstMembers(chainlock.signer_bitmaps[3], QUORUM_THRESHOLD);
     for (std::size_t sig{0}; sig < chainlock.signatures.size(); ++sig) {
-        chainlock.signatures[sig].key_proof.public_key[0] = 1;
-        chainlock.signatures[sig].signature[0] =
+
+        chainlock.signatures[sig].body[0] =
             static_cast<uint8_t>(sig);
-        chainlock.signatures[sig].signature[1] =
+        chainlock.signatures[sig].body[1] =
             static_cast<uint8_t>(sig >> 8);
     }
     return chainlock;
@@ -325,8 +325,8 @@ BOOST_AUTO_TEST_CASE(chainlock_share_exact_geometry_and_roundtrip)
 {
     ChainLockShare share;
     share.transcript = ValidTranscript();
-    share.authenticated_signature.key_proof.public_key[0] = 1;
-    share.authenticated_signature.signature[0] = 1;
+
+    share.authenticated_signature.body[0] = 1;
     BOOST_REQUIRE(share.IsStructurallyValid());
     BOOST_CHECK_EQUAL(&share.GetStatement(), &share.transcript.statement);
 
@@ -364,10 +364,10 @@ BOOST_AUTO_TEST_CASE(chainlock_share_transcript_canonical_vector)
 
     BOOST_CHECK_EQUAL(
         Hash(encoded).ToString(),
-        "d9c6e5e7a8a27d4bcc7697d71b8cd9066db0529857b8dbc9190cd718fee98ceb");
+        "96d68c6a2d83636345f26d571a20bc54fd4209f701a2d0cc48ea80e83575c392");
     BOOST_CHECK_EQUAL(
         GetChainLockShareHash(genesis_hash, transcript).ToString(),
-        "d86da46889b7fc417e05be38002633e6a095fe0b8c86fb7d15e5d5d44d21bc69");
+        "e1972c617f06368d3c3d70a7116943d42e5c5327f49fd35b2d55e9743462bee6");
 }
 
 BOOST_AUTO_TEST_CASE(final_chainlock_exact_geometry_and_roundtrip)
@@ -420,8 +420,8 @@ BOOST_AUTO_TEST_CASE(compact_final_chainlock_has_canonical_header_and_exact_witn
 {
     auto full{ValidChainLock()};
     for (std::size_t i{0}; i < full.signatures.size(); ++i) {
-        full.signatures[i].signature.front() = static_cast<uint8_t>(i);
-        full.signatures[i].signature[sizeof(scheduled_wots::CompactSignature) - 1] =
+        full.signatures[i].body.front() = static_cast<uint8_t>(i);
+        full.signatures[i].body[sizeof(scheduled_wots::CompactSignature) - 1] =
             static_cast<uint8_t>(i >> 8);
     }
     auto compact{CompactFinalChainLock::FromFull(full)};
@@ -433,7 +433,7 @@ BOOST_AUTO_TEST_CASE(compact_final_chainlock_has_canonical_header_and_exact_witn
     BOOST_REQUIRE_EQUAL(compact->signatures.size(), FINAL_SIGNATURE_COUNT);
     for (std::size_t i{0}; i < compact->signatures.size(); ++i) {
         const auto& prefix{compact->signatures[i]};
-        BOOST_CHECK(std::equal(prefix.begin(), prefix.end(), full.signatures[i].signature.begin()));
+        BOOST_CHECK(std::equal(prefix.begin(), prefix.end(), full.signatures[i].body.begin()));
     }
 
     DataStream encoded;
@@ -445,19 +445,29 @@ BOOST_AUTO_TEST_CASE(compact_final_chainlock_has_canonical_header_and_exact_witn
     BOOST_CHECK(encoded.empty());
 
     compact->signer_bitmaps[2][0] = 1;
-    encoded << *compact;
-    BOOST_CHECK_THROW(ReadCompactFinalChainLock(encoded, encoded.size()), std::ios_base::failure);
-    full.signatures.back().key_proof.public_key.fill(0);
+    BOOST_CHECK_THROW(encoded << *compact, std::ios_base::failure);
+    ChainLockSignerBitmaps needed{};
+    SetQuorumMember(needed[0], 0);
+    full.signatures.front().inner.front()[0] = 0x73;
+    const auto adaptive{CompactFinalChainLock::FromFull(full, needed)};
+    BOOST_REQUIRE(adaptive);
+    DataStream with_sibling;
+    with_sibling << *adaptive;
+    BOOST_REQUIRE_EQUAL(with_sibling.size(), CompactFinalChainLock::WIRE_SIZE + 32U);
+    BOOST_CHECK_EQUAL(adaptive->siblings.at(0).front(), 0x73);
+    BOOST_CHECK_THROW(ReadCompactFinalChainLock(with_sibling, with_sibling.size()), std::ios_base::failure);
+    BOOST_CHECK(ReadCompactFinalChainLock(with_sibling, with_sibling.size(), needed) == *adaptive);
+
+    full.selected_quorum_mask = 0;
     BOOST_CHECK(!CompactFinalChainLock::FromFull(full));
 }
 
 BOOST_AUTO_TEST_CASE(child_relay_descriptor_wire_roundtrip)
 {
     ChildRelayDescriptor descriptor;
-    descriptor.key_proof.public_key.front() = 0x42;
-    descriptor.key_proof.siblings.back() = uint256{3};
-    descriptor.subtree_roots.front().front() = 0x11;
-    descriptor.subtree_roots.back().back() = 0x99;
+    descriptor.outer.back() = uint256{3};
+    descriptor.pairs.front().front() = 0x11;
+    descriptor.pairs.back().back() = 0x99;
     DataStream wire;
     wire << descriptor;
     BOOST_REQUIRE_EQUAL(wire.size(), ChildRelayDescriptor::WIRE_SIZE);
@@ -559,7 +569,7 @@ BOOST_AUTO_TEST_CASE(logical_and_witness_ids_are_separated)
         second.signer_bitmaps[0][member / 8] |=
             static_cast<uint8_t>(uint8_t{1} << (member % 8));
     }
-    second.signatures[0].signature[0] ^= 1;
+    second.signatures[0].body[0] ^= 1;
 
     BOOST_REQUIRE(first.IsStructurallyValid());
     BOOST_REQUIRE(second.IsStructurallyValid());
@@ -631,7 +641,7 @@ BOOST_AUTO_TEST_CASE(chainlock_announcement_wire_identifies_exact_witness)
     BOOST_CHECK(wire.empty());
 
     // Changing only the witness cannot be detected by the logical ID.
-    certificate.signatures.back().signature[0] ^= 1;
+    certificate.signatures.back().body[0] ^= 1;
     auto alternate{ChainLockAnnouncement::FromFull(
         certificate, certificate.GetLogicalId(genesis), certificate.GetWitnessId(genesis))};
     BOOST_CHECK(alternate.logical_id == offer.logical_id);

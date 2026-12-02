@@ -19,6 +19,7 @@
 #include <streams.h>
 #include <support/cleanse.h>
 #include <test/pq_test_util.h>
+#include <llmq/pq_hidden_slot_signer.h>
 #include <util/readwritefile.h>
 #include <util/strencodings.h>
 #include <util/translation.h>
@@ -333,7 +334,7 @@ bool ParallelFor(std::size_t count, Function&& function)
 }
 
 void FillKeySeed(std::size_t key_index,
-                 scheduled_wots::KeyGenerationSeed& seed)
+                 test::HiddenTestKey::Hash& seed)
 {
     const uint64_t seed_index{static_cast<uint64_t>(key_index) + 1};
     for (std::size_t byte{0}; byte < seed.size(); ++byte) {
@@ -398,8 +399,8 @@ struct FullDimensionFixture {
 
     GeneratorArguments args;
     IndexChain chain;
-    std::vector<scheduled_wots::PublicKey> public_keys;
-    std::vector<std::shared_ptr<const scheduled_wots::SecretKey>> secret_keys;
+    std::vector<ChildPublicKey> public_keys;
+    std::vector<std::shared_ptr<const test::HiddenTestKey>> secret_keys;
     std::map<uint256, std::size_t> member_indices;
     test::QuorumSnapshotFixture snapshot_fixture;
     FrozenQuorumRostersPtr rosters;
@@ -461,8 +462,8 @@ struct PaymentAuditFixture {
 
     PaymentAuditArguments args;
     IndexChain chain;
-    std::vector<scheduled_wots::PublicKey> public_keys;
-    std::vector<std::shared_ptr<const scheduled_wots::SecretKey>> secret_keys;
+    std::vector<ChildPublicKey> public_keys;
+    std::vector<std::shared_ptr<const test::HiddenTestKey>> secret_keys;
     std::map<uint256, std::size_t> member_indices;
     test::QuorumSnapshotFixture snapshot_fixture;
 };
@@ -487,7 +488,7 @@ struct PaymentAuditPostArguments {
 
 test::SyntheticChildAuthorization MakeAuthorization(
     const uint256& genesis_hash,
-    const std::vector<scheduled_wots::PublicKey>& public_keys,
+    const std::vector<ChildPublicKey>& public_keys,
     const uint256& pro_tx_hash,
     uint32_t epoch,
     std::size_t member_index)
@@ -502,7 +503,7 @@ test::SyntheticChildAuthorization MakeAuthorization(
 OperatorKeyState MakeOperatorState(
     const uint256& genesis_hash,
     const QuorumBuildConfig& build_config,
-    const std::vector<scheduled_wots::PublicKey>& public_keys,
+    const std::vector<ChildPublicKey>& public_keys,
     const uint256& pro_tx_hash,
     uint32_t epoch,
     int32_t snapshot_height,
@@ -520,7 +521,7 @@ OperatorKeyState MakeOperatorState(
                 genesis_hash, public_keys, pro_tx_hash, epoch,
                 member_index);
         }
-        scheduled_wots::PublicKey public_key{};
+        ChildPublicKey public_key{};
         const uint256 material{NonNullHash(
             static_cast<uint64_t>(epoch) * QUORUM_SIZE + member_index + 1,
             0x524f4f54)};
@@ -551,8 +552,9 @@ OperatorKeyState MakeOperatorState(
 }
 
 bool GenerateMemberKeys(
-    std::vector<scheduled_wots::PublicKey>& public_keys,
-    std::vector<std::shared_ptr<const scheduled_wots::SecretKey>>& secret_keys,
+    const uint256& genesis_hash,
+    std::vector<ChildPublicKey>& public_keys,
+    std::vector<std::shared_ptr<const test::HiddenTestKey>>& secret_keys,
     std::map<uint256, std::size_t>& member_indices,
     std::size_t key_epochs = MAX_FIXTURE_EPOCHS,
     std::size_t first_key_epoch = 0)
@@ -568,27 +570,26 @@ bool GenerateMemberKeys(
     // Long history regressions sign many independent scheduled leaves. Keep
     // their immutable public authentication trees instead of rebuilding all
     // child keys for every certificate; signature generation stays unchanged.
-    static std::vector<std::shared_ptr<const scheduled_wots::SecretKey>>
-        cached_keys(CHILD_KEY_COUNT);
+    static std::map<uint256, std::vector<std::shared_ptr<const test::HiddenTestKey>>> per_network;
+    auto& cached_keys = per_network.try_emplace(genesis_hash, CHILD_KEY_COUNT).first->second;
     const std::size_t key_count{key_epochs * QUORUM_MIN_VALID};
     const std::size_t first_key{first_key_epoch * QUORUM_MIN_VALID};
     if (!ParallelFor(key_count - first_key, [&](std::size_t index) {
         const std::size_t key_index{first_key + index};
         if (cached_keys[key_index]) return true;
-        scheduled_wots::KeyGenerationSeed seed{};
+        test::HiddenTestKey::Hash seed{};
         FillKeySeed(key_index, seed);
-        auto secret_key{scheduled_wots::GenerateSecretKey(seed)};
+        auto secret_key{test::HiddenTestKey::Create(genesis_hash, NonNullHash(10'000 + key_index % QUORUM_MIN_VALID),
+            static_cast<uint32_t>(key_index / QUORUM_MIN_VALID), seed)};
         memory_cleanse(seed.data(), seed.size());
         if (!secret_key) return false;
         cached_keys[key_index] =
-            std::make_shared<scheduled_wots::SecretKey>(std::move(*secret_key));
+            std::make_shared<test::HiddenTestKey>(std::move(*secret_key));
         return true;
     })) return false;
     secret_keys = cached_keys;
     for (std::size_t key_index{first_key}; key_index < key_count; ++key_index) {
-        if (!secret_keys[key_index]->GetPublicKey(public_keys[key_index])) {
-            return false;
-        }
+        public_keys[key_index] = secret_keys[key_index]->epoch_tree.Root();
     }
     return true;
 }
@@ -599,7 +600,7 @@ bool GenerateMemberKeys(FullDimensionFixture& fixture,
     const auto active{ActiveEpochsAtHeight(
         fixture.args.build_config.schedule, fixture.args.target_height)};
     if (!active) return false;
-    return GenerateMemberKeys(fixture.public_keys, fixture.secret_keys,
+    return GenerateMemberKeys(fixture.args.genesis_hash, fixture.public_keys, fixture.secret_keys,
         fixture.member_indices,
         static_cast<std::size_t>(active->back().epoch) + 1 +
             (retain_epoch_snapshots ? 1 : 0),
@@ -1012,19 +1013,10 @@ std::optional<FinalChainLock> SignAndVerifyChainLock(
                 *member.child_root != authorization.record) {
                 return false;
             }
-            share.authenticated_signature.key_proof =
-                std::move(authorization.proof);
-            const uint256 share_hash{GetChainLockShareHash(
-                fixture.args.genesis_hash, share.transcript)};
-            scheduled_wots::Message message;
-            std::copy(share_hash.begin(), share_hash.end(), message.begin());
-            const auto leaf_index{ChainLockLeafIndex(
-                fixture.args.build_config.schedule,
-                roster.descriptor.epoch, statement.height)};
-            return leaf_index && fixture.secret_keys[position.key_index] &&
-                scheduled_wots::SignDeterministic(
-                *fixture.secret_keys[position.key_index], *leaf_index, message,
-                share.authenticated_signature.signature);
+            const auto& key = fixture.secret_keys[position.key_index];
+            return key && key->SignForRoster(fixture.args.genesis_hash, roster,
+                fixture.args.build_config.schedule, share.transcript,
+                authorization.proof.siblings, share.authenticated_signature);
         })) {
         return std::nullopt;
     }
@@ -1089,21 +1081,10 @@ std::optional<FinalPaymentAudit> SignAndVerifyPaymentAudit(
             *member.child_root != authorization.record) {
             return false;
         }
-        share.authenticated_signature.key_proof =
-            std::move(authorization.proof);
-        const uint256 share_hash{GetPaymentAuditShareHash(
-            fixture.args.genesis_hash, share.transcript)};
-        scheduled_wots::Message message;
-        std::copy(share_hash.begin(), share_hash.end(), message.begin());
-        const PaymentAuditScheduleConfig schedule{
-            fixture.args.build_config.schedule, fixture.args.btcc_config};
-        const auto leaf_index{PaymentAuditLeafIndex(
-            schedule, statement.commitment.subject_epoch,
-            statement.commitment.seal_height, roster.descriptor.epoch)};
-        return leaf_index && fixture.secret_keys[position.key_index] &&
-            scheduled_wots::SignDeterministic(
-            *fixture.secret_keys[position.key_index], *leaf_index, message,
-            share.authenticated_signature.signature);
+        const auto& key = fixture.secret_keys[position.key_index];
+        return key && key->SignForRoster(fixture.args.genesis_hash, roster,
+            PaymentAuditScheduleConfig{fixture.args.build_config.schedule, fixture.args.btcc_config}, share.transcript,
+            authorization.proof.siblings, share.authenticated_signature);
     })) {
         return std::nullopt;
     }
@@ -1594,20 +1575,10 @@ bool BuildAndSignShares(FullDimensionFixture& fixture)
             *member.child_root != authorization.record) {
             return false;
         }
-        share.authenticated_signature.key_proof =
-            std::move(authorization.proof);
-
-        const uint256 share_hash{GetChainLockShareHash(
-            fixture.args.genesis_hash, share.transcript)};
-        scheduled_wots::Message message;
-        std::copy(share_hash.begin(), share_hash.end(), message.begin());
-        const auto leaf_index{ChainLockLeafIndex(
-            fixture.args.build_config.schedule,
-            roster.descriptor.epoch, fixture.statement.height)};
-        return leaf_index && fixture.secret_keys[position.key_index] &&
-            scheduled_wots::SignDeterministic(
-            *fixture.secret_keys[position.key_index], *leaf_index, message,
-            share.authenticated_signature.signature);
+        const auto& key = fixture.secret_keys[position.key_index];
+        return key && key->SignForRoster(fixture.args.genesis_hash, roster,
+            fixture.args.build_config.schedule, share.transcript,
+            authorization.proof.siblings, share.authenticated_signature);
     });
 }
 
@@ -1623,7 +1594,7 @@ uint256 BundleChecksum(Span<const uint8_t> body)
 bool WriteShareBundle(const fs::path& path,
                       const FullDimensionFixture& fixture,
                       const FinalChainLock& chainlock,
-                      const std::vector<std::shared_ptr<const scheduled_wots::SecretKey>>& keys,
+                      const std::vector<std::shared_ptr<const test::HiddenTestKey>>& keys,
                       std::string& error)
 {
     if (fixture.member_indices.size() < 2 ||
@@ -1672,12 +1643,11 @@ bool WriteShareBundle(const fs::path& path,
         const auto& transcript{share.transcript};
         const auto key_index{ChildKeyIndex(transcript.quorum_epoch, fixture.member_indices.at(transcript.member_pro_tx_hash))};
         const auto& key{keys.at(key_index)};
-        scheduled_wots::SubtreeRoots roots;
-        if (!key || !key->GetSubtreeRoots(roots)) {
+        if (!key) {
             error = "unable to export signer's public relay descriptor";
             return false;
         }
-        for (const auto& root : roots) body << root;
+        for (const auto& root : key->epoch_tree.Pairs()) body << root;
     }
     if (body.size() + uint256::size() > MAX_SHARE_BUNDLE_BYTES) {
         error = "share fixture exceeds size cap";
@@ -2657,7 +2627,7 @@ int GeneratePaymentAuditPrefix(const PaymentAuditArguments& args)
         // it rotates into the active roster window.
         fixture->snapshot_fixture.snapshots.resize(args.epoch_count + 1);
     }
-    if (!GenerateMemberKeys(fixture->public_keys, fixture->secret_keys,
+    if (!GenerateMemberKeys(fixture->args.genesis_hash, fixture->public_keys, fixture->secret_keys,
                             fixture->member_indices,
                             fixture->snapshot_fixture.snapshots.size()) ||
         !PopulatePaymentAuditSnapshots(*fixture)) {
@@ -2843,7 +2813,7 @@ int GeneratePaymentAudit(const PaymentAuditArguments& args)
         schedule->carrier_start_height +
         static_cast<int32_t>(2 * PQ_CL_PERIOD)};
     auto fixture{std::make_unique<PaymentAuditFixture>(args, max_tip)};
-    if (!GenerateMemberKeys(fixture->public_keys, fixture->secret_keys,
+    if (!GenerateMemberKeys(fixture->args.genesis_hash, fixture->public_keys, fixture->secret_keys,
                             fixture->member_indices) ||
         !PopulatePaymentAuditSnapshots(*fixture)) {
         throw std::runtime_error(
@@ -3088,7 +3058,7 @@ int GeneratePaymentAuditPost(const PaymentAuditPostArguments& args)
     fixture_args.authorizer = args.authorizer;
     auto fixture{std::make_unique<PaymentAuditFixture>(
         std::move(fixture_args), args.target_height)};
-    if (!GenerateMemberKeys(fixture->public_keys, fixture->secret_keys,
+    if (!GenerateMemberKeys(fixture->args.genesis_hash, fixture->public_keys, fixture->secret_keys,
                             fixture->member_indices) ||
         !PopulatePaymentAuditSnapshots(*fixture) ||
         !fixture->chain.SetExactHash(args.cursor.sys_height,
@@ -3235,8 +3205,8 @@ int Generate(const GeneratorArguments& args, bool retain_epoch_snapshots = false
 
 struct CatchupFixtureState {
     test::QuorumSnapshotFixture fixture;
-    std::vector<scheduled_wots::PublicKey> public_keys;
-    std::vector<std::shared_ptr<const scheduled_wots::SecretKey>> secret_keys;
+    std::vector<ChildPublicKey> public_keys;
+    std::vector<std::shared_ptr<const test::HiddenTestKey>> secret_keys;
     std::map<uint256, std::size_t> member_indices;
     uint32_t first_epoch{0};
     uint32_t last_epoch{0};
@@ -3250,7 +3220,7 @@ std::optional<CatchupFixtureState>& CachedCatchupFixture()
 
 std::map<uint32_t, test::SyntheticChildAuthorization> CatchupAuthorizations(
     const uint256& genesis_hash,
-    const std::vector<scheduled_wots::PublicKey>& public_keys,
+    const std::vector<ChildPublicKey>& public_keys,
     std::size_t member_index, uint32_t first_epoch, uint32_t last_epoch)
 {
     const uint256 pro_tx_hash{NonNullHash(10'000 + member_index)};
@@ -3341,6 +3311,7 @@ void PrepareCatchupOperator(
         master_seed[i] = static_cast<uint8_t>(0xa1 + i);
     }
     const std::string master_seed_hex{HexStr(master_seed)};
+    const auto fixture_master = master_seed;
     LocalOperatorKeyManager key_manager{
         std::move(*global_key), std::move(master_seed)};
     const uint256 pro_tx_hash{NonNullHash(10'000)};
@@ -3372,12 +3343,11 @@ void PrepareCatchupOperator(
     }
     std::map<uint32_t, ChildPublicKey> live_keys;
     for (uint32_t epoch{first_epoch}; epoch <= last_epoch; ++epoch) {
-        auto child{key_manager.DeriveCommittedChildKey(
-            fixture.genesis_hash, *tree_id, commitment.generation, epoch)};
-        ChildPublicKey public_key{};
-        if (!child || !child->GetPublicKey(public_key)) {
-            throw std::runtime_error("unable to derive catch-up operator child");
-        }
+        // The registration tree is still being built, so derive its epoch
+        // directly from the independently generated master before its root exists.
+        const auto child = test::HiddenTestKey::Create(fixture.genesis_hash, pro_tx_hash, epoch, fixture_master);
+        if (!child) throw std::runtime_error("unable to derive catch-up operator child");
+        const auto public_key = child->epoch_tree.Root();
         live_keys.emplace(epoch, public_key);
         nodes[leaf_base + epoch] = GetChildKeyTreeLeafHash(
             config, epoch, public_key);
@@ -3564,7 +3534,7 @@ int VerifyCatchupOperatorJournal(int argc, char* argv[])
         .memory_only = false, .wipe_data = false, .obfuscate = false}};
     const auto expected_schema{std::make_tuple(
         llmq::CPQSignerJournal::DB_FORMAT_VERSION, uint32_t{0x50514a31},
-        uint16_t{CHILD_SCHEDULED_WOTS_SHAKE_128_V1},
+        uint16_t{CHILD_HIDDEN_SLOT_WOTS_V1},
         uint16_t{llmq::PQ_CHILD_USAGE_CAP},
         uint32_t{llmq::PQ_CHILD_SIGNATURE_SIZE})};
     auto schema{expected_schema};
@@ -3614,27 +3584,23 @@ int VerifyCatchupOperatorJournal(int argc, char* argv[])
         const auto& share{captured->second};
         const auto expected_leaf{ChainLockLeafIndex(
             schedule, logical.quorum_epoch, target_height)};
-        const auto public_key{DeriveCommittedChildPublicKey(
-            seed, genesis_hash, commitment.tree_id, commitment.generation,
-            logical.quorum_epoch)};
-        const auto proof{public_key ? tree->GetConsensusProof(
-            *public_key, logical.quorum_epoch) : std::nullopt};
-        if (version != llmq::CPQSignerJournal::DB_FORMAT_VERSION ||
+        const hidden_slot::FrozenAuthority authority{*config, commitment.root, pro_tx_hash, logical.quorum_epoch,
+            share.transcript.quorum_base_hash, share.transcript.member_index, commitment.profile};
+        const auto binding = hidden_slot::MakeBinding(authority, schedule, share.transcript);
+        const auto saved_tree = test::HiddenTestKey::Create(genesis_hash, pro_tx_hash, logical.quorum_epoch, seed);
+        const auto proof = saved_tree ? tree->GetConsensusProof(saved_tree->epoch_tree.Root(), logical.quorum_epoch) : std::nullopt;
+        const auto& full = share.authenticated_signature;
+        if (!binding || version != llmq::CPQSignerJournal::DB_FORMAT_VERSION ||
             std::get<1>(physical) != version || guard != 0x534c5431 ||
-            std::get<2>(physical) != llmq::PQSignerJournalLeafKey{logical} ||
-            state != 2 || logical.child_profile != CHILD_SCHEDULED_WOTS_SHAKE_128_V1 ||
-            logical.purpose != llmq::PQSignerPurpose::CHAINLOCK ||
+            std::get<2>(physical) != llmq::PQSignerJournalLeafKey{logical} || state != 2 ||
+            logical != hidden_slot::JournalKey(authority, binding->Slot(), target_height) ||
             logical.quorum_epoch < first_epoch || logical.quorum_epoch > last_epoch ||
-            !expected_leaf || logical.leaf_index != *expected_leaf ||
-            !public_key || logical.child_key_hash != ::Hash(*public_key) ||
-            message_hash != GetChainLockShareHash(genesis_hash, share.transcript) ||
-            signature != share.authenticated_signature.signature || !proof ||
-            *proof != share.authenticated_signature.key_proof ||
-            !VerifyCommittedChildKeyProof(
-                genesis_hash, commitment, logical.quorum_epoch, *proof) ||
-            !scheduled_wots::Verify(*public_key, logical.leaf_index,
-                std::span<const uint8_t>{message_hash.begin(), message_hash.size()},
-                signature) ||
+            !expected_leaf || logical.leaf_index != *expected_leaf || !proof || proof->siblings != full.outer ||
+            message_hash != TaggedHash("SYS_PQ_HIDDEN_SLOT_REPLAY_V1", logical.genesis_hash, logical,
+                                       authority.outer_root, binding->Message()) ||
+            !std::equal(full.body.begin(), full.body.end(), signature.begin()) ||
+            !std::all_of(signature.begin() + full.body.size(), signature.end(), [](uint8_t b) { return b == 0; }) ||
+            !hidden_slot::VerifyFull(*binding, full) ||
             !signed_epochs.insert(logical.quorum_epoch).second) {
             throw std::runtime_error("operator journal slot lacks a valid durable signature");
         }
@@ -3700,11 +3666,11 @@ int GenerateCatchupSnapshots(
         last->back().epoch + 1 != epochs) {
         throw std::runtime_error("invalid catch-up snapshot epoch window");
     }
-    std::vector<scheduled_wots::PublicKey> public_keys(CHILD_KEY_COUNT);
-    std::vector<std::shared_ptr<const scheduled_wots::SecretKey>>
+    std::vector<ChildPublicKey> public_keys(CHILD_KEY_COUNT);
+    std::vector<std::shared_ptr<const test::HiddenTestKey>>
         secret_keys(CHILD_KEY_COUNT);
     std::map<uint256, std::size_t> member_indices;
-    if (!GenerateMemberKeys(public_keys, secret_keys, member_indices, epochs)) {
+    if (!GenerateMemberKeys(fixture.genesis_hash, public_keys, secret_keys, member_indices, epochs)) {
         throw std::runtime_error("unable to derive catch-up snapshot keys");
     }
     const auto add_snapshot = [&](uint32_t epoch, int32_t height,
@@ -4018,16 +3984,10 @@ int CompleteCatchupChainLock(int argc, char* argv[])
             auto& share{fixture->shares[position.share_index]};
             share.transcript = BuildChainLockShareTranscript(
                 shell, roster.descriptor, position.member_index, member.pro_tx_hash);
-            share.authenticated_signature.key_proof = child.proof;
-            const uint256 hash{GetChainLockShareHash(snapshots.genesis_hash, share.transcript)};
-            scheduled_wots::Message message;
-            std::copy(hash.begin(), hash.end(), message.begin());
-            const auto leaf{ChainLockLeafIndex(
-                snapshots.build_config.schedule, roster.descriptor.epoch, statement.height)};
             const auto& key{cached.secret_keys.at(
                 ChildKeyIndex(roster.descriptor.epoch, position.operator_index))};
-            return leaf && key && scheduled_wots::SignDeterministic(
-                *key, *leaf, message, share.authenticated_signature.signature);
+            return key && key->SignForRoster(snapshots.genesis_hash, roster, snapshots.build_config.schedule,
+                share.transcript, child.proof.siblings, share.authenticated_signature);
         })) {
         throw std::runtime_error("unable to sign catch-up helper shares");
     }
