@@ -3,6 +3,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <llmq/pq_recovery_refresh.h>
+#include <llmq/pq_coinbase.h>
 
 #include <arith_uint256.h>
 #include <auxpow.h>
@@ -25,7 +26,6 @@ namespace {
 constexpr uint64_t GROUP_BLOCKS{ACTIVE_QUORUMS * PQ_EPOCH_BLOCKS};
 constexpr uint64_t MAX_GROUP{(std::numeric_limits<uint32_t>::max() -
                             (ACTIVE_QUORUMS - 1)) / ACTIVE_QUORUMS};
-constexpr uint8_t WORK_MAGIC[]{'p', 'q', 'r', 'w'};
 
 bool HasWorkDepth(const CBlockIndex& start, const CBlockIndex& end,
                   uint32_t minimum_blocks) noexcept
@@ -302,23 +302,11 @@ bool ExtractRecoveryRefreshWorkCommitment(
     for (const auto& output : block.vtx.front()->vout) {
         std::vector<uint8_t> data;
         if (!GetSyscoinData(output.scriptPubKey, data)) continue;
-        const auto found{std::search(data.begin(), data.end(), std::begin(WORK_MAGIC), std::end(WORK_MAGIC))};
-        if (found == data.end()) continue;
-        if (commitment || std::search(found + sizeof(WORK_MAGIC), data.end(),
-                std::begin(WORK_MAGIC), std::end(WORK_MAGIC)) != data.end()) return false;
-        const auto offset{static_cast<std::size_t>(found - data.begin()) + sizeof(WORK_MAGIC)};
-        try {
-            SpanReader reader{SER_NETWORK, PROTOCOL_VERSION, Span{data}.subspan(offset)};
-            uint32_t size{0};
-            reader >> size;
-            if (size == 0 || size > RECOVERY_REFRESH_MAX_COMMITMENT_BYTES || size > reader.size()) return false;
-            auto decoded{DecodeRecoveryRefreshWorkCommitment(
-                Span{data}.subspan(offset + sizeof(size), size))};
-            if (!decoded) return false;
-            commitment = std::move(decoded);
-        } catch (const std::exception&) {
-            return false;
-        }
+        const auto frames{ReadCoinbaseFrames(data)};
+        if (!frames.recovery) continue;
+        if (commitment) return false;
+        commitment = DecodeRecoveryRefreshWorkCommitment(*frames.recovery);
+        if (!commitment) return false;
     }
     return true;
 }
@@ -327,18 +315,9 @@ bool AppendRecoveryRefreshWorkCommitment(
     std::vector<uint8_t>& coinbase_extra, const RecoveryRefreshWorkCommitment& commitment)
 {
     auto payload{EncodeRecoveryRefreshWorkCommitment(commitment)};
-    // A valid parent proof can contain a receipt tag in its opaque coinbase.
-    // The existing tail scanner would reject G at a non-receipt height, so
-    // omit that optional sample instead of stalling mining.
-    if (!payload || std::search(payload->begin(), payload->end(),
-            std::begin(WORK_MAGIC), std::end(WORK_MAGIC)) != payload->end() ||
-        std::search(payload->begin(), payload->end(),
-            std::begin(BTCC_RECEIPT_MAGIC_BYTES),
-            std::end(BTCC_RECEIPT_MAGIC_BYTES)) != payload->end() ||
-        std::search(coinbase_extra.begin(), coinbase_extra.end(),
-            std::begin(WORK_MAGIC), std::end(WORK_MAGIC)) != coinbase_extra.end()) return false;
+    if (!payload || !CanAppendRecoveryFrame(coinbase_extra)) return false;
     CDataStream frame{SER_NETWORK, PROTOCOL_VERSION};
-    frame << WORK_MAGIC << static_cast<uint32_t>(payload->size());
+    frame << RECOVERY_WORK_MAGIC << static_cast<uint32_t>(payload->size());
     const auto bytes{MakeUCharSpan(frame)};
     coinbase_extra.insert(coinbase_extra.end(), bytes.begin(), bytes.end());
     coinbase_extra.insert(coinbase_extra.end(), payload->begin(), payload->end());

@@ -3,6 +3,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <llmq/pq_payment_audit.h>
+#include <llmq/pq_coinbase.h>
 #include <llmq/pq_roster_beacon.h>
 
 #include <primitives/block.h>
@@ -768,60 +769,6 @@ std::optional<PaymentAuditReceiptState> ApplyPaymentAuditReceipt(
 
 } // namespace llmq::pq
 
-namespace {
-
-struct PaymentAuditTailLayout {
-    std::size_t audit_marker_offset{0};
-    std::size_t btcc_marker_offset{0};
-};
-
-std::optional<PaymentAuditTailLayout> LocatePaymentAuditTail(
-    const std::vector<unsigned char>& data)
-{
-    constexpr std::size_t AUDIT_SEGMENT_SIZE{
-        sizeof(PAYMENT_AUDIT_RECEIPT_MAGIC_BYTES) +
-        llmq::pq::PaymentAuditReceipt::WIRE_SIZE};
-    constexpr std::size_t BTCC_SEGMENT_SIZE{
-        sizeof(BTCC_RECEIPT_MAGIC_BYTES) +
-        llmq::pq::BTCCReceipt::WIRE_SIZE};
-    constexpr std::size_t BTCPREV_SEGMENT_SIZE{
-        sizeof(BTCPREV_MAGIC_BYTES) + 32};
-
-    std::optional<PaymentAuditTailLayout> found;
-    for (const std::size_t trailing_btcprev :
-         {std::size_t{0}, BTCPREV_SEGMENT_SIZE}) {
-        const std::size_t suffix_size{
-            AUDIT_SEGMENT_SIZE + BTCC_SEGMENT_SIZE +
-            trailing_btcprev};
-        if (data.size() < suffix_size) continue;
-        const std::size_t audit_offset{data.size() - suffix_size};
-        const std::size_t btcc_offset{
-            audit_offset + AUDIT_SEGMENT_SIZE};
-        if (!std::equal(
-                std::begin(PAYMENT_AUDIT_RECEIPT_MAGIC_BYTES),
-                std::end(PAYMENT_AUDIT_RECEIPT_MAGIC_BYTES),
-                data.begin() + audit_offset) ||
-            !std::equal(std::begin(BTCC_RECEIPT_MAGIC_BYTES),
-                        std::end(BTCC_RECEIPT_MAGIC_BYTES),
-                        data.begin() + btcc_offset)) {
-            continue;
-        }
-        if (trailing_btcprev != 0 &&
-            !std::equal(std::begin(BTCPREV_MAGIC_BYTES),
-                        std::end(BTCPREV_MAGIC_BYTES),
-                        data.end() - BTCPREV_SEGMENT_SIZE)) {
-            continue;
-        }
-        // Two syntactically valid suffix starts would give the same bytes
-        // competing consensus interpretations.
-        if (found) return std::nullopt;
-        found = PaymentAuditTailLayout{audit_offset, btcc_offset};
-    }
-    return found;
-}
-
-} // namespace
-
 bool ExtractPaymentAuditReceipt(
     const CBlock& block, llmq::pq::PaymentAuditReceipt& receipt)
 {
@@ -830,20 +777,13 @@ bool ExtractPaymentAuditReceipt(
     int output_index{-1};
     if (!GetSyscoinData(*block.vtx[0], data, output_index)) return false;
 
-    const auto layout{LocatePaymentAuditTail(data)};
-    if (!layout) return false;
-    // The following fixed suffix is part of the audit carrier grammar, not
-    // opaque trailing bytes. Reuse the BTCC decoder so its optional-BTCPREV
-    // and ambiguity rules stay identical.
+    const auto frames{llmq::pq::ReadCoinbaseFrames(data)};
+    if (!frames.payment_audit || frames.payment_audit->empty()) return false;
     llmq::pq::BTCCReceipt ignored_btcc;
     if (!ExtractBTCCReceipt(block, ignored_btcc)) return false;
 
     try {
-        const Span<const unsigned char> payload{
-            data.data() + layout->audit_marker_offset +
-                sizeof(PAYMENT_AUDIT_RECEIPT_MAGIC_BYTES),
-            llmq::pq::PaymentAuditReceipt::WIRE_SIZE};
-        SpanReader reader{SER_NETWORK, PROTOCOL_VERSION, payload};
+        SpanReader reader{SER_NETWORK, PROTOCOL_VERSION, *frames.payment_audit};
         reader >> receipt;
         return reader.empty() && receipt.IsStructurallyValid();
     } catch (const std::exception&) {
@@ -857,33 +797,9 @@ bool HasPaymentAuditReceiptCommitment(const CBlock& block)
     std::vector<unsigned char> data;
     int output_index{-1};
     if (!GetSyscoinData(*block.vtx[0], data, output_index)) return false;
-    constexpr std::size_t AUDIT_SEGMENT_SIZE{
-        sizeof(PAYMENT_AUDIT_RECEIPT_MAGIC_BYTES) +
-        llmq::pq::PaymentAuditReceipt::WIRE_SIZE};
-    constexpr std::size_t BTCC_SEGMENT_SIZE{
-        sizeof(BTCC_RECEIPT_MAGIC_BYTES) +
-        llmq::pq::BTCCReceipt::WIRE_SIZE};
-    constexpr std::size_t BTCPREV_SEGMENT_SIZE{
-        sizeof(BTCPREV_MAGIC_BYTES) + 32};
-    constexpr std::size_t MIN_TAIL_SIZE{
-        AUDIT_SEGMENT_SIZE + BTCC_SEGMENT_SIZE};
-    constexpr std::size_t MAX_TAIL_SIZE{
-        MIN_TAIL_SIZE + BTCPREV_SEGMENT_SIZE};
-    if (data.size() < MIN_TAIL_SIZE) return false;
-    const std::size_t first_offset{
-        data.size() > MAX_TAIL_SIZE ? data.size() - MAX_TAIL_SIZE : 0};
-    const std::size_t last_offset{data.size() - MIN_TAIL_SIZE};
-    for (std::size_t offset{first_offset}; offset <= last_offset; ++offset) {
-        const std::size_t btcc_offset{offset + AUDIT_SEGMENT_SIZE};
-        if (std::equal(
-                std::begin(PAYMENT_AUDIT_RECEIPT_MAGIC_BYTES),
-                std::end(PAYMENT_AUDIT_RECEIPT_MAGIC_BYTES),
-                data.begin() + offset) &&
-            std::equal(std::begin(BTCC_RECEIPT_MAGIC_BYTES),
-                       std::end(BTCC_RECEIPT_MAGIC_BYTES),
-                       data.begin() + btcc_offset)) {
-            return true;
-        }
-    }
-    return false;
+    const auto frames{llmq::pq::ReadCoinbaseFrames(data)};
+    if (!frames.payment_audit || !frames.btcc || frames.btcc->empty()) return false;
+    // The disabled-deployment check reserves only the existing bounded tail.
+    const size_t trailing{static_cast<size_t>(data.data() + data.size() - frames.btcc->end())};
+    return trailing <= sizeof(BTCPREV_MAGIC_BYTES) + uint256::size();
 }

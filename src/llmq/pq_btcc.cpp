@@ -3,6 +3,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <llmq/pq_btcc.h>
+#include <llmq/pq_coinbase.h>
 #include <llmq/pq_roster_beacon.h>
 
 #include <chain.h>
@@ -95,36 +96,18 @@ bool ExtractBTCCReceipt(const CBlock& block, llmq::pq::BTCCReceipt& receipt)
     int output_index{-1};
     if (!GetSyscoinData(*block.vtx[0], data, output_index)) return false;
 
-    constexpr std::size_t TRAILING_BTCPREV_SIZE{
-        sizeof(BTCPREV_MAGIC_BYTES) + 32};
-    constexpr std::size_t MAX_RECEIPT_TAIL{
-        llmq::pq::BTCCReceipt::WIRE_SIZE + TRAILING_BTCPREV_SIZE};
-    return ExtractUniqueTaggedTailObject(
-        data, BTCC_RECEIPT_MAGIC_BYTES, MAX_RECEIPT_TAIL, receipt,
-        [=](Span<const unsigned char> payload,
-            llmq::pq::BTCCReceipt& candidate) {
-            if (payload.size() == MAX_RECEIPT_TAIL) {
-                const Span<const unsigned char> trailing{
-                    payload.subspan(llmq::pq::BTCCReceipt::WIRE_SIZE)};
-                if (trailing.size() != TRAILING_BTCPREV_SIZE ||
-                    !std::equal(std::begin(BTCPREV_MAGIC_BYTES),
-                                std::end(BTCPREV_MAGIC_BYTES),
-                                trailing.begin())) {
-                    return false;
-                }
-                payload = payload.first(llmq::pq::BTCCReceipt::WIRE_SIZE);
-            }
-            if (payload.size() != llmq::pq::BTCCReceipt::WIRE_SIZE) {
-                return false;
-            }
-            try {
-                SpanReader reader{SER_NETWORK, PROTOCOL_VERSION, payload};
-                reader >> candidate;
-                return reader.empty() && candidate.IsStructurallyValid();
-            } catch (const std::exception&) {
-                return false;
-            }
-        });
+    const auto frames{llmq::pq::ReadCoinbaseFrames(data)};
+    if (!frames.btcc || frames.btcc->empty() || !frames.receipt_tail_complete) return false;
+    try {
+        SpanReader reader{SER_NETWORK, PROTOCOL_VERSION, *frames.btcc};
+        llmq::pq::BTCCReceipt candidate;
+        reader >> candidate;
+        if (!reader.empty() || !candidate.IsStructurallyValid()) return false;
+        receipt = std::move(candidate);
+        return true;
+    } catch (const std::exception&) {
+        return false;
+    }
 }
 
 bool HasBTCCReceiptCommitment(const CBlock& block)
@@ -133,17 +116,7 @@ bool HasBTCCReceiptCommitment(const CBlock& block)
     std::vector<unsigned char> data;
     int output_index{-1};
     if (!GetSyscoinData(*block.vtx[0], data, output_index)) return false;
-    constexpr std::size_t TRAILING_BTCPREV_SIZE{
-        sizeof(BTCPREV_MAGIC_BYTES) + 32};
-    constexpr std::size_t MAX_RECEIPT_TAIL{
-        sizeof(BTCC_RECEIPT_MAGIC_BYTES) +
-        llmq::pq::BTCCReceipt::WIRE_SIZE + TRAILING_BTCPREV_SIZE};
-    const auto begin{data.size() > MAX_RECEIPT_TAIL
-                         ? data.end() - MAX_RECEIPT_TAIL
-                         : data.begin()};
-    return std::search(begin, data.end(),
-                       std::begin(BTCC_RECEIPT_MAGIC_BYTES),
-                       std::end(BTCC_RECEIPT_MAGIC_BYTES)) != data.end();
+    return llmq::pq::ReadCoinbaseFrames(data).btcc.has_value();
 }
 
 namespace llmq::pq {

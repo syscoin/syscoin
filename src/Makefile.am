@@ -526,6 +526,8 @@ libsyscoin_node_a_SOURCES = \
   llmq/pq_chainlock_persistence.h \
   llmq/pq_chainlock_test_fixture.cpp \
   llmq/pq_chainlock_test_fixture.h \
+  llmq/pq_coinbase.cpp \
+  llmq/pq_coinbase.h \
   llmq/pq_btcc.cpp \
   llmq/pq_btcc.h \
   llmq/pq_payment_audit.cpp \

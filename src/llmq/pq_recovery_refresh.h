@@ -134,8 +134,7 @@ EncodeRecoveryRefreshWorkCommitment(const RecoveryRefreshWorkCommitment& commitm
 // A missing tag is a valid block with no work sample, not an alternate seed.
 [[nodiscard]] bool ExtractRecoveryRefreshWorkCommitment(
     const CBlock& block, std::optional<RecoveryRefreshWorkCommitment>& commitment);
-// Producer-only framing checks may refuse a valid sample that collides with
-// existing coinbase receipt tags. Failure leaves coinbase_extra unchanged.
+// Append at the beginning of the extra push or after a complete NEVM header.
 [[nodiscard]] bool AppendRecoveryRefreshWorkCommitment(
     std::vector<uint8_t>& coinbase_extra,
     const RecoveryRefreshWorkCommitment& commitment);

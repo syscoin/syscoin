@@ -360,15 +360,14 @@ BOOST_AUTO_TEST_CASE(commitment_framing_is_bounded_unique_and_optional)
     BOOST_CHECK(!decoded);
 }
 
-BOOST_AUTO_TEST_CASE(producer_omits_valid_proof_that_collides_with_receipt_tail)
+BOOST_AUTO_TEST_CASE(coinbase_frames_preserve_opaque_nevm_hashes_and_recovery_proofs)
 {
     const auto& consensus{Params().GetConsensus()};
     WorkBranch branch{consensus};
-    const auto ordinary_commitment{branch.commitment};
     BOOST_REQUIRE(!IsBTCCReceiptCarrierHeight(branch.btcc, branch.coordinates.carrier_height));
     const auto entropy_hash{branch.entropy_header.GetHash()};
     branch.commitment.parent_work_hash = SetValidAuxpow(
-        branch.entropy_header, consensus, 0, {'b', 't', 'c', 'r'});
+        branch.entropy_header, consensus, 0, {'b', 't', 'c', 'r', 'p', 'q', 'r', 'w'});
     branch.commitment.proof = Encode(*branch.entropy_header.auxpow);
     BOOST_REQUIRE_EQUAL(branch.entropy_header.GetHash(), entropy_hash);
     BOOST_REQUIRE(CheckProofOfWork(branch.entropy_header.auxpow->getParentBlockHash(),
@@ -377,30 +376,35 @@ BOOST_AUTO_TEST_CASE(producer_omits_valid_proof_that_collides_with_receipt_tail)
         entropy_hash, branch.entropy_header.GetChainId(), consensus));
     BOOST_REQUIRE(branch.Verify(consensus));
 
-    const auto payload{EncodeRecoveryRefreshWorkCommitment(branch.commitment)};
-    BOOST_REQUIRE(payload);
-    std::vector<uint8_t> raw_frame{'p', 'q', 'r', 'w'};
-    const auto size{Encode(static_cast<uint32_t>(payload->size()))};
-    raw_frame.insert(raw_frame.end(), size.begin(), size.end());
-    raw_frame.insert(raw_frame.end(), payload->begin(), payload->end());
-    const auto raw_carrier{CoinbaseBlock(raw_frame)};
+    CNEVMHeader nevm;
+    const std::vector<uint8_t> markers{'b', 't', 'c', 'r', 'p', 'q', 'r', 'w'};
+    std::copy(markers.begin(), markers.end(), nevm.nReceiptRoot.begin());
+    std::vector<uint8_t> extra{'n', 'e', 'v', 'm'};
+    const auto header{Encode(nevm)};
+    extra.insert(extra.end(), header.begin(), header.end());
     std::optional<RecoveryRefreshWorkCommitment> decoded;
-    BOOST_REQUIRE(ExtractRecoveryRefreshWorkCommitment(raw_carrier, decoded));
-    BOOST_CHECK(decoded == branch.commitment);
-    BOOST_REQUIRE(HasBTCCReceiptCommitment(raw_carrier));
-
-    const std::vector<uint8_t> original_extra{1, 2, 3};
-    auto extra{original_extra};
-    BOOST_CHECK(!AppendRecoveryRefreshWorkCommitment(extra, branch.commitment));
-    BOOST_CHECK(extra == original_extra);
-    const auto without_sample{CoinbaseBlock(extra)};
-    BOOST_CHECK(!HasBTCCReceiptCommitment(without_sample));
-    BOOST_CHECK(ExtractRecoveryRefreshWorkCommitment(without_sample, decoded));
+    const auto nevm_only{CoinbaseBlock(extra)};
+    BOOST_CHECK(!HasBTCCReceiptCommitment(nevm_only));
+    BOOST_CHECK(ExtractRecoveryRefreshWorkCommitment(nevm_only, decoded));
     BOOST_CHECK(!decoded);
 
-    BOOST_REQUIRE(AppendRecoveryRefreshWorkCommitment(extra, ordinary_commitment));
-    BOOST_CHECK(ExtractRecoveryRefreshWorkCommitment(CoinbaseBlock(extra), decoded));
-    BOOST_CHECK(decoded == ordinary_commitment);
+    BOOST_REQUIRE(AppendRecoveryRefreshWorkCommitment(extra, branch.commitment));
+    const auto carrier{CoinbaseBlock(extra)};
+    BOOST_CHECK(!HasBTCCReceiptCommitment(carrier));
+    BOOST_REQUIRE(ExtractRecoveryRefreshWorkCommitment(carrier, decoded));
+    BOOST_CHECK(decoded == branch.commitment);
+
+    const auto receipt{Encode(BTCCReceipt{})};
+    extra.insert(extra.end(), std::begin(BTCC_RECEIPT_MAGIC_BYTES), std::end(BTCC_RECEIPT_MAGIC_BYTES));
+    extra.insert(extra.end(), receipt.begin(), receipt.end());
+    extra.insert(extra.end(), std::begin(BTCPREV_MAGIC_BYTES), std::end(BTCPREV_MAGIC_BYTES));
+    extra.insert(extra.end(), nevm.nReceiptRoot.begin(), nevm.nReceiptRoot.end());
+    const auto with_receipt{CoinbaseBlock(extra)};
+    BTCCReceipt btcc;
+    BOOST_CHECK(HasBTCCReceiptCommitment(with_receipt));
+    BOOST_CHECK(ExtractBTCCReceipt(with_receipt, btcc));
+    BOOST_REQUIRE(ExtractRecoveryRefreshWorkCommitment(with_receipt, decoded));
+    BOOST_CHECK(decoded == branch.commitment);
 }
 
 BOOST_AUTO_TEST_CASE(proof_is_bound_to_f_and_g_not_a_mutable_local_wrapper)

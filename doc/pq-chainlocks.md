@@ -979,6 +979,10 @@ future availability. Censorship of honest renewals affects the ready population.
 
 `G_q` may carry one canonical bounded `pqrw` commitment containing an AuxPoW
 proof binding the exact child block `F_q`, validated at `F_q`'s child difficulty.
+The coinbase extra push carries the optional NEVM header,
+recovery proof, payment-audit receipt, BTCC receipt, then BTCPREV. Each field
+starts at the end of its predecessor. The recovery frame has a four-byte
+little-endian payload length. Hashes and proof bytes may contain any marker.
 This is a merged-work sample over `F_q`, not necessarily its accepted
 BTCPREV/Nexus wrapper and not an authenticated Bitcoin parent or tip.
 The seed binds the domain, genesis, group, `S_q` hash, sorted universe root,

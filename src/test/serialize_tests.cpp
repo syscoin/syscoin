@@ -14,6 +14,7 @@
 #include <streams.h>
 #include <test/util/setup_common.h>
 #include <util/strencodings.h>
+#include <validation.h>
 
 #include <stdint.h>
 #include <array>
@@ -549,7 +550,22 @@ BOOST_AUTO_TEST_CASE(payment_audit_and_btcc_use_one_canonical_coinbase_suffix)
     const auto btcprev_bytes{MakeUCharSpan(btcprev_stream)};
     payload.insert(payload.end(), btcprev_bytes.begin(), btcprev_bytes.end());
 
-    const CBlock canonical{BuildCoinbaseOnlyBlockWithPayload(payload)};
+    // The miner pushes Syscoin extra data after a separate witness commitment.
+    CNEVMHeader nevm;
+    std::copy(std::begin(BTCC_RECEIPT_MAGIC_BYTES), std::end(BTCC_RECEIPT_MAGIC_BYTES), nevm.nBlockHash.begin());
+    DataStream prefix;
+    prefix << NEVM_MAGIC_BYTES << nevm;
+    const auto nevm_bytes{MakeUCharSpan(prefix)};
+    payload.insert(payload.begin(), nevm_bytes.begin(), nevm_bytes.end());
+    CBlock canonical{BuildCoinbaseOnlyBlockWithPayload(payload)};
+    CMutableTransaction coinbase{*canonical.vtx.front()};
+    std::vector<uint8_t> witness(36);
+    witness[0] = 0xaa;
+    witness[1] = 0x21;
+    witness[2] = 0xa9;
+    witness[3] = 0xed;
+    coinbase.vout.front().scriptPubKey = CScript{} << OP_RETURN << witness << payload;
+    canonical.vtx.front() = MakeTransactionRef(coinbase);
     llmq::pq::PaymentAuditReceipt decoded_audit;
     llmq::pq::BTCCReceipt decoded_btcc;
     BOOST_CHECK(HasPaymentAuditReceiptCommitment(canonical));
@@ -563,6 +579,9 @@ BOOST_AUTO_TEST_CASE(payment_audit_and_btcc_use_one_canonical_coinbase_suffix)
     truncated_payload.pop_back();
     const CBlock truncated{
         BuildCoinbaseOnlyBlockWithPayload(truncated_payload)};
+    auto opaque_tail{payload};
+    opaque_tail.push_back(0);
+    BOOST_CHECK(!HasPaymentAuditReceiptCommitment(BuildCoinbaseOnlyBlockWithPayload(opaque_tail)));
     BOOST_CHECK(!ExtractPaymentAuditReceipt(truncated, decoded_audit));
     BOOST_CHECK(!ExtractBTCCReceipt(truncated, decoded_btcc));
 

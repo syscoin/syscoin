@@ -220,7 +220,7 @@ enum class BTCCValidationError : uint8_t {
     const CBlock& block, uint256& btc_prev_hash);
 [[nodiscard]] bool ExtractBTCCReceipt(
     const CBlock& block, llmq::pq::BTCCReceipt& receipt);
-/** True when the reserved receipt marker occurs in the bounded coinbase tail. */
+/** True when the BTCC frame marker occurs at its coinbase field boundary. */
 [[nodiscard]] bool HasBTCCReceiptCommitment(const CBlock& block);
 
 #endif // SYSCOIN_LLMQ_PQ_BTCC_H
