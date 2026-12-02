@@ -230,8 +230,9 @@ protx_generate_voting_key
 protx_update_owner "proTxHash" "ownerAddress" "feeSourceAddress" "votingAddress"
 ```
 
-Every action by an enrolled owner supplies the current SLH public key. Nodes
-reconstruct the owner P2MR root, compare it with the parent record, and verify the signature over
+Every action by an enrolled owner supplies the leaf version and the current
+public key. Nodes reconstruct the owner P2MR root for that leaf, compare it
+with the parent record, and use the shared P2MR signature verifier to check
 the action, the sentry, the current version and the successor commitment. The
 same state transition installs the successor and increments the owner version.
 This applies to registrar updates, collateral rollover, and installation,
@@ -471,13 +472,19 @@ increments its branch-local version and records the activation height. Repeating
 the same key is a no-op. Operator service changes, rotation, and revocation do
 not erase or replace this independent owner authority.
 
-A funding vote carries the delegate's 32-byte public key in its version 2
-authorization envelope (7,962 bytes). At admission and revalidation a node
-reconstructs the voting-role P2MR policy from the genesis hash and supplied key,
+A funding vote carries one leaf-version byte followed by the delegate's
+32-byte public key in its 7,963-byte authorization envelope. Governance format
+1 identifies the operator with signer type 0 and the delegated voter with type 1.
+At admission and revalidation a node reconstructs the voting-role P2MR policy
+from the genesis hash, leaf version and supplied key,
 checks its root against the registration, and verifies the SLH
 signature. That first funding vote publicly exposes the delegate key for the
 rest of its registration. Trigger and other operator-authorized messages keep
-the 7,930-byte version 1 envelope.
+the 7,930-byte operator envelope.
+
+The supported detached owner and voting leaf is `0xc2` (SLH-DSA-SHAKE-128s).
+The signed transcript includes this byte. An unrecognized leaf version fails
+authorization. Registration and unopened successor records store the root.
 Funding signatures bind the network, masternode, voting-key version, proposal
 vote, and signing block under their own domain. ECDSA funding signatures and
 operator-key fallbacks are not accepted after activation. Reconciliation must
@@ -687,16 +694,16 @@ keyVersion, publicKey, completeChildCommitment, transactionInputsHash
 ```
 
 An `INITIAL` transaction uses the owner authority from the previous
-deterministic-masternode snapshot. Payload version 1 carries a canonical
-65-byte compact ECDSA signature for an unmigrated owner. Payload version 2
-carries the owner version, the incumbent's 32-byte public key, the next
-32-byte commitment and a 7,856-byte SLH signature. The distinct
-version-1 transcript is:
+deterministic-masternode snapshot. Payload format 1 identifies the owner
+authority with a separate byte. Owner type 0 carries a canonical 65-byte
+compact ECDSA signature. Owner type 1 carries the current owner key version,
+leaf version, 32-byte public key, successor commitment, derivation nonce
+and 7,856-byte SLH signature. The ECDSA owner signs:
 
 ```text
 SYS_PQ_GLOBAL_OWNER_REGISTER_V1,
 genesisHash,
-transactionVersion, payloadVersion, operation,
+transactionVersion, payloadVersion, ownerType, operation,
 proTxHash,
 recordVersion, profile, keyVersion, publicKey, completeChildCommitment,
 activatedHeight,
@@ -705,13 +712,13 @@ transactionInputsHash
 
 The owner signature bytes are excluded from the digest. `INITIAL` requires a
 current-owner signature plus the independent new-global-key SLH-DSA proof of
-possession. Version 1 requires a recoverable compact signature with header 27
-through 34. Enrolled owners use version 2 for both operations. Its
-`SYS_PQ_GLOBAL_OWNER_REGISTER_V2` digest binds the operation, owner version,
+possession. The ECDSA owner requires a recoverable compact signature with header 27
+through 34. Enrolled owners use the P2MR owner type for both operations. Its
+`SYS_PQ_GLOBAL_P2MR_OWNER_REGISTER_V1` digest binds the operation, owner version,
 commitment to the supplied opening and next owner commitment. An INITIAL
 recovery advances the revoked global version by exactly one. ROTATE also
 requires a signature from the current global key. A legacy owner that has yet
-to enroll retains the version 1 operator-authorized rotation rule.
+to enroll retains its operator-authorized rotation rule.
 
 Rotation additionally binds the complete old record and is signed by the old
 global key. A key-only rotation preserves the child commitment. A root-changing

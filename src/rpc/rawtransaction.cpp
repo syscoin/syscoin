@@ -192,6 +192,7 @@ static std::vector<RPCResult> DecodeTxDoc(const std::string& txid_field_doc)
             {RPCResult::Type::STR_HEX, "pqVotingCommitment", /*optional=*/true, "Raw P2MR voting address witness program, or zero when unset"},
             {RPCResult::Type::STR_HEX, "pqOwnerCommitment", /*optional=*/true, "Raw successor P2MR owner address witness program, or zero when unset"},
             {RPCResult::Type::STR_HEX, "pqOwnerDerivationNonce", /*optional=*/true, "Public derivation nonce for the successor owner, or zero for a transfer"},
+            {RPCResult::Type::NUM, "pqOwnerLeafVersion", /*optional=*/true, "Leaf version in the incumbent P2MR owner opening"},
             {RPCResult::Type::STR_HEX, "pqOwnerOpening", /*optional=*/true, "Incumbent PQ owner public key authorizing the update"},
             {RPCResult::Type::NUM, "ownerKeyVersion", /*optional=*/true, "Authorizing PQ owner key version, or zero for the legacy owner"},
             // SYSCOIN END: Registrar JSON has voting keys, not an NEVM address.

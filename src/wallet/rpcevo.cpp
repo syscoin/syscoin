@@ -538,6 +538,7 @@ static void SignRegistrarOwner(CWallet& wallet, const CDeterministicMNState& sta
         if (!wallet.PrepareOwnerKey(state.pqOwnerKey.commitment, payload.proTxHash, state.pqOwnerKey.key_version, state.pqOwnerKey.derivation_nonce, signer, error)) {
             throw JSONRPCError(RPC_WALLET_ERROR, error);
         }
+        payload.pqOwnerLeafVersion = p2mr::SLH_LEAF_VERSION;
         payload.pqOwnerOpening = signer.opening;
         SelectOwnerSuccessor(signer, state.pqOwnerKey.commitment, payload.pqOwnerCommitment, payload.pqOwnerDerivationNonce);
         if (llmq::pq::VotingAuthorityCommitment(Params().GetConsensus().hashGenesisBlock, signer.opening) == state.pqVotingKey.commitment) {
@@ -805,8 +806,9 @@ static void SignHiddenGlobalOwner(CWallet& wallet, const CDeterministicMN& dmn,
                                   const llmq::pq::GlobalPublicKey& explicit_successor = {})
 {
     const auto& state{*dmn.pdmnState};
-    payload.version = llmq::pq::PQ_GLOBAL_KEY_PQ_OWNER_PAYLOAD_VERSION;
+    payload.owner_type = llmq::pq::GlobalKeyOwner::P2MR;
     payload.owner_key_version = state.pqOwnerKey.key_version;
+    payload.owner_leaf_version = p2mr::SLH_LEAF_VERSION;
     payload.pq_owner_authorization = {};
     if (prepare_only) {
         payload.owner_opening = OwnerRequestPlaceholder();
@@ -1611,11 +1613,11 @@ static CheckedOperatorRegistration CheckOperatorRegistrationRequest(
         }
         const auto& owner{result.dmn->pdmnState->pqOwnerKey};
         if (owner.HasActiveKey()) {
-            if (payload.version != llmq::pq::PQ_GLOBAL_KEY_PQ_OWNER_PAYLOAD_VERSION ||
+            if (payload.owner_type != llmq::pq::GlobalKeyOwner::P2MR ||
                 payload.owner_key_version != owner.key_version) {
                 throw JSONRPCError(RPC_INVALID_PARAMETER, "Operator request has stale owner authority");
             }
-        } else if (payload.version != llmq::pq::PQ_GLOBAL_KEY_PAYLOAD_VERSION) {
+        } else if (payload.owner_type != llmq::pq::GlobalKeyOwner::ECDSA) {
             throw JSONRPCError(RPC_INVALID_PARAMETER, "Operator request has stale owner authority");
         }
         llmq::pq::PQRegistryReadView snapshot;
@@ -1727,7 +1729,7 @@ static RPCHelpMan protx_register_operator_sign()
                 if (!request.params[1].isNull() && !request.params[1].get_str().empty()) successor = ParseAuthorityAddress(request.params[1].get_str());
                 SignHiddenGlobalOwner(*wallet, *registration.dmn, registration.payload, false, successor);
                 CDataStream response{SER_NETWORK, PROTOCOL_VERSION};
-                response << registration.payload.owner_opening << registration.payload.next_owner_commitment << registration.payload.next_owner_nonce << registration.payload.pq_owner_authorization;
+                response << registration.payload.owner_leaf_version << registration.payload.owner_opening << registration.payload.next_owner_commitment << registration.payload.next_owner_nonce << registration.payload.pq_owner_authorization;
                 return HexStr(response);
             }
             if (!request.params[1].isNull() && !request.params[1].get_str().empty()) throw JSONRPCError(RPC_INVALID_PARAMETER, "A successor owner address requires an enrolled PQ owner");
@@ -1774,14 +1776,14 @@ static RPCHelpMan protx_register_operator_submit()
             }
             const auto& encoded{request.params[1].get_str()};
             const bool pq{registration.dmn->pdmnState->pqOwnerKey.HasActiveKey()};
-            const size_t expected{pq ? slhdsa::SIGNATURE_SIZE + 2 * slhdsa::PUBLIC_KEY_SIZE + uint256::size() : llmq::pq::COMPACT_ECDSA_SIGNATURE_SIZE};
+            const size_t expected{pq ? sizeof(uint8_t) + slhdsa::SIGNATURE_SIZE + 2 * slhdsa::PUBLIC_KEY_SIZE + uint256::size() : llmq::pq::COMPACT_ECDSA_SIGNATURE_SIZE};
             if (encoded.size() != expected * 2 || !IsHex(encoded)) {
                 throw JSONRPCError(RPC_INVALID_PARAMETER, "Wrong owner authorization size or encoding");
             }
             const auto signature{ParseHex(encoded)};
             if (pq) {
                 CDataStream response{signature, SER_NETWORK, PROTOCOL_VERSION};
-                response >> registration.payload.owner_opening >> registration.payload.next_owner_commitment >> registration.payload.next_owner_nonce >> registration.payload.pq_owner_authorization;
+                response >> registration.payload.owner_leaf_version >> registration.payload.owner_opening >> registration.payload.next_owner_commitment >> registration.payload.next_owner_nonce >> registration.payload.pq_owner_authorization;
             } else {
                 std::copy(signature.begin(), signature.end(), registration.payload.owner_authorization.begin());
             }
@@ -1906,7 +1908,7 @@ static RPCHelpMan MakeRegisterOperatorRPC(bool prepare_only)
 
             llmq::pq::GlobalKeyTxPayload payload;
             if (dmn->pdmnState->pqOwnerKey.HasActiveKey()) {
-                payload.version = llmq::pq::PQ_GLOBAL_KEY_PQ_OWNER_PAYLOAD_VERSION;
+                payload.owner_type = llmq::pq::GlobalKeyOwner::P2MR;
                 payload.owner_key_version = dmn->pdmnState->pqOwnerKey.key_version;
             }
             payload.operation = llmq::pq::GlobalKeyOperation::INITIAL;

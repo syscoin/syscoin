@@ -33,6 +33,7 @@
 #include <memory>
 #include <set>
 #include <span>
+#include <utility>
 #include <vector>
 
 using namespace llmq::pq;
@@ -443,8 +444,9 @@ BOOST_FIXTURE_TEST_CASE(
     authorization.signed_block_hash = branch[1].GetBlockHash();
     authorization.pro_tx_hash = pro_tx_hash;
     authorization.global_key_version = voting_key.key_version;
-    authorization.version = GOVERNANCE_FUNDING_AUTHORIZATION_VERSION;
+    authorization.signer_type = GovernanceSigner::FUNDING_VOTER;
     authorization.voting_public_key = voting_public;
+    authorization.voting_leaf_version = p2mr::SLH_LEAF_VERSION;
     const auto digest{GetGovernanceFundingAuthorizationHash(
         genesis, voting_key, authorization, vote.GetSignatureHash())};
     BOOST_REQUIRE(digest);
@@ -474,11 +476,30 @@ BOOST_FIXTURE_TEST_CASE(
     GovernanceAuthorization decoded;
     BOOST_REQUIRE(DecodeGovernanceAuthorization(encoded, decoded));
     BOOST_CHECK(decoded == authorization);
+    BOOST_REQUIRE_EQUAL(encoded.at(0), GOVERNANCE_AUTHORIZATION_VERSION);
+    BOOST_REQUIRE_EQUAL(encoded.at(1), static_cast<uint8_t>(GovernanceSigner::FUNDING_VOTER));
+    for (const auto& [format, signer] : {std::pair{2U, 0U}, std::pair{1U, 0U}, std::pair{1U, 2U}}) {
+        auto wrong_header = encoded;
+        wrong_header[0] = format;
+        wrong_header[1] = signer;
+        BOOST_CHECK(!DecodeGovernanceAuthorization(wrong_header, decoded));
+    }
     auto wrong_opening = authorization;
+    for (const uint8_t version : {0x00, 0xc0, 0xc3, 0xc4}) {
+        wrong_opening.voting_leaf_version = version;
+        BOOST_CHECK(!GetGovernanceFundingAuthorizationHash(genesis, voting_key, wrong_opening, vote.GetSignatureHash()));
+        BOOST_CHECK(!VerifyGovernanceFundingAuthorization(genesis, voting_key, wrong_opening, vote.GetSignatureHash()));
+        auto wrong_wire = encoded;
+        constexpr std::size_t opening_version_offset{sizeof(uint16_t) + sizeof(int32_t) + 2 * uint256::size() + sizeof(uint32_t)};
+        BOOST_REQUIRE_EQUAL(wrong_wire.at(opening_version_offset), p2mr::SLH_LEAF_VERSION);
+        wrong_wire[opening_version_offset] = version;
+        BOOST_CHECK(!DecodeGovernanceAuthorization(wrong_wire, decoded));
+    }
+    wrong_opening = authorization;
     wrong_opening.voting_public_key = operator_key.public_key;
     BOOST_CHECK(!GetGovernanceFundingAuthorizationHash(genesis, voting_key, wrong_opening, vote.GetSignatureHash()));
     BOOST_CHECK(!GovernanceAuthorizationMatchesCurrentVotingKey(genesis, wrong_opening, voting_key));
-    wrong_opening.version = GOVERNANCE_AUTHORIZATION_VERSION;
+    wrong_opening.signer_type = GovernanceSigner::OPERATOR;
     BOOST_CHECK(!wrong_opening.IsStructurallyValid());
     wrong_opening.voting_public_key = {};
     BOOST_CHECK(!VerifyGovernanceFundingAuthorization(genesis, voting_key, wrong_opening, vote.GetSignatureHash()));
@@ -1401,8 +1422,9 @@ BOOST_FIXTURE_TEST_CASE(
         authorization.pro_tx_hash = pro_tx_hash;
         authorization.global_key_version = signing_key.key_version;
         if (object_type == GOVERNANCE_OBJECT_PROPOSAL) {
-            authorization.version = GOVERNANCE_FUNDING_AUTHORIZATION_VERSION;
+            authorization.signer_type = GovernanceSigner::FUNDING_VOTER;
             authorization.voting_public_key = signing_key.public_key;
+            authorization.voting_leaf_version = p2mr::SLH_LEAF_VERSION;
         }
         // Reconciliation handles previously admitted signatures and repeats
         // only their exact branch/current-key checks, as on cache startup.

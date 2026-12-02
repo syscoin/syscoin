@@ -165,7 +165,7 @@ bool GetProviderPayload(const CTransaction& tx,
 uint256 GetProUpRegOwnerAuthorizationHash(const uint256& genesis_hash, const CProUpRegTx& payload)
 {
     CHashWriter writer{SER_GETHASH, 0};
-    writer << std::string{"SYS_PQ_OWNER_REGISTRAR_V2"} << genesis_hash
+    writer << std::string{"SYS_PQ_OWNER_REGISTRAR_V1"} << genesis_hash
            << CProUpRegTx::SPECIALTX_TYPE << ::SerializeHash(payload);
     return writer.GetHash();
 }
@@ -760,10 +760,10 @@ bool CheckProUpRegTx(const CTransaction& tx, const CBlockIndex* pindexPrev, TxVa
             const auto& genesis = Params().GetConsensus().hashGenesisBlock;
             if (owner.HasActiveKey()) {
                 if (llmq::pq::IsNullOwnerPublicKey(ptx.pqOwnerOpening) ||
-                    llmq::pq::OwnerAuthorityCommitment(genesis, ptx.pqOwnerOpening) != owner.commitment) {
+                    llmq::pq::OwnerAuthorityCommitment(genesis, ptx.pqOwnerOpening, ptx.pqOwnerLeafVersion) != owner.commitment) {
                     return FormatSyscoinErrorMessage(state, "bad-protx-pq-owner-opening", fJustCheck);
                 }
-                const auto opened_voter = llmq::pq::VotingAuthorityCommitment(genesis, ptx.pqOwnerOpening);
+                const auto opened_voter = llmq::pq::VotingAuthorityCommitment(genesis, ptx.pqOwnerOpening, ptx.pqOwnerLeafVersion);
                 if (opened_voter == ptx.pqVotingCommitment) {
                     return FormatSyscoinErrorMessage(state, "bad-protx-pq-voting-reuse", fJustCheck);
                 }
@@ -793,7 +793,7 @@ bool CheckProUpRegTx(const CTransaction& tx, const CBlockIndex* pindexPrev, TxVa
             if (ShouldCheckProviderAuthorization(registrar_era, check_sigs, validation_context)) {
                 if (owner.HasActiveKey()) {
                     constexpr auto context{llmq::pq::PQ_OWNER_UPDATE_CONTEXT};
-                    if (!p2mr::VerifySignature(p2mr::SLH_LEAF_VERSION, ptx.pqOwnerOpening, digest,
+                    if (!p2mr::VerifySignature(ptx.pqOwnerLeafVersion, ptx.pqOwnerOpening, digest,
                             {reinterpret_cast<const uint8_t*>(context.data()), context.size()}, ptx.vchSig)) {
                         return FormatSyscoinErrorMessage(state, "bad-protx-pq-owner-sig", fJustCheck);
                     }
@@ -968,7 +968,8 @@ bool CProUpRegTx::IsTriviallyValid(TxValidationState& state, bool) const
     if (nVersion == PQ_VERSION && p2mr::MatchesAuthority(scriptPayout, pqOwnerCommitment, pqVotingCommitment)) {
         return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-payee-reuse");
     }
-    if (nVersion == PQ_VERSION && ((ownerKeyVersion == 0) != llmq::pq::IsNullOwnerPublicKey(pqOwnerOpening))) {
+    if (nVersion == PQ_VERSION && ((ownerKeyVersion == 0) != llmq::pq::IsNullOwnerPublicKey(pqOwnerOpening) ||
+        (ownerKeyVersion == 0 ? pqOwnerLeafVersion != 0 : !p2mr::IsSupportedSignatureLeaf(pqOwnerLeafVersion)))) {
         return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-pq-owner-opening");
     }
     return true;

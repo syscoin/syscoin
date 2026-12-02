@@ -26,8 +26,8 @@ struct VotingKeyRecord;
 inline constexpr uint16_t PROVIDER_SERVICE_AUTH_VERSION{1};
 inline constexpr uint16_t PROVIDER_REVOKE_AUTH_VERSION{1};
 inline constexpr uint16_t MNAUTH_TRANSCRIPT_VERSION{1};
-inline constexpr uint16_t GOVERNANCE_AUTHORIZATION_VERSION{1};
-inline constexpr uint16_t GOVERNANCE_FUNDING_AUTHORIZATION_VERSION{2};
+inline constexpr uint8_t GOVERNANCE_AUTHORIZATION_VERSION{1};
+enum class GovernanceSigner : uint8_t { OPERATOR = 0, FUNDING_VOTER = 1 };
 inline constexpr uint16_t MAX_PROVIDER_REVOCATION_REASON{3};
 inline constexpr std::size_t MAX_PROVIDER_PAYOUT_SCRIPT_SIZE{10'000};
 inline constexpr std::size_t NEVM_ADDRESS_SIZE{20};
@@ -110,27 +110,31 @@ enum class GovernanceAuthPurpose : uint8_t {
  */
 struct GovernanceAuthorization {
     static constexpr std::size_t WIRE_SIZE{
-        sizeof(uint16_t) + sizeof(int32_t) + 32 * 2 +
+        2 * sizeof(uint8_t) + sizeof(int32_t) + 32 * 2 +
         sizeof(uint32_t) + GLOBAL_SIGNATURE_SIZE};
 
-    static constexpr std::size_t FUNDING_WIRE_SIZE{WIRE_SIZE + GLOBAL_PUBLIC_KEY_SIZE};
+    static constexpr std::size_t FUNDING_WIRE_SIZE{WIRE_SIZE + sizeof(uint8_t) + GLOBAL_PUBLIC_KEY_SIZE};
 
-    uint16_t version{GOVERNANCE_AUTHORIZATION_VERSION};
+    uint8_t version{GOVERNANCE_AUTHORIZATION_VERSION};
+    GovernanceSigner signer_type{GovernanceSigner::OPERATOR};
     int32_t signed_height{-1};
     uint256 signed_block_hash;
     uint256 pro_tx_hash;
     uint32_t global_key_version{0};
+    uint8_t voting_leaf_version{0};
     GlobalPublicKey voting_public_key{};
     GlobalSignature signature{};
 
     SERIALIZE_METHODS(GovernanceAuthorization, obj)
     {
-        READWRITE(obj.version, obj.signed_height, obj.signed_block_hash,
+        uint8_t signer_type{static_cast<uint8_t>(obj.signer_type)};
+        READWRITE(obj.version, signer_type, obj.signed_height, obj.signed_block_hash,
                   obj.pro_tx_hash, obj.global_key_version);
-        if (obj.version == GOVERNANCE_FUNDING_AUTHORIZATION_VERSION) {
-            READWRITE(obj.voting_public_key);
+        SER_READ(obj, obj.signer_type = static_cast<GovernanceSigner>(signer_type));
+        if (obj.signer_type == GovernanceSigner::FUNDING_VOTER) {
+            READWRITE(obj.voting_leaf_version, obj.voting_public_key);
         } else {
-            SER_READ(obj, obj.voting_public_key = {});
+            SER_READ(obj, obj.voting_leaf_version = 0; obj.voting_public_key = {});
         }
         READWRITE(obj.signature);
     }
@@ -142,7 +146,7 @@ struct GovernanceAuthorization {
 };
 
 static_assert(GovernanceAuthorization::WIRE_SIZE == 7'930);
-static_assert(GovernanceAuthorization::FUNDING_WIRE_SIZE == 7'962);
+static_assert(GovernanceAuthorization::FUNDING_WIRE_SIZE == 7'963);
 
 /** Exact fixed-size codec for the legacy vector-valued signature field. */
 [[nodiscard]] bool EncodeGovernanceAuthorization(

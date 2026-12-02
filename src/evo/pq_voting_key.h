@@ -25,14 +25,10 @@ namespace llmq::pq {
 
 /** Commitment recorded at delegation. A funding vote supplies the opening key. */
 [[nodiscard]] inline GlobalPublicKey VotingAuthorityCommitment(const uint256& genesis,
-                                                               const GlobalPublicKey& public_key)
+                                                               const GlobalPublicKey& public_key,
+                                                               uint8_t leaf_version = p2mr::SLH_LEAF_VERSION)
 {
-    if (genesis.IsNull() || IsNullVotingPublicKey(public_key)) return {};
-    constexpr auto role{p2mr::Role::VOTING};
-    const uint256 digest{p2mr::AuthorityRoot(genesis, p2mr::KeyCommitment(genesis, public_key, role), role)};
-    GlobalPublicKey commitment{};
-    std::copy(digest.begin(), digest.end(), commitment.begin());
-    return commitment;
+    return p2mr::OpenAuthority(genesis, public_key, p2mr::Role::VOTING, leaf_version);
 }
 
 /** Owner-delegated funding authority, independent of the operator key lifecycle. */

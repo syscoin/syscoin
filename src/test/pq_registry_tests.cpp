@@ -4262,8 +4262,9 @@ BOOST_AUTO_TEST_CASE(direct_validation_matches_single_transaction_block_checks)
     CMutableTransaction reused_outgoing_key{*valid};
     GlobalKeyTxPayload rotation;
     BOOST_REQUIRE(GetTxPayload(*valid, rotation));
-    rotation.version = PQ_GLOBAL_KEY_PQ_OWNER_PAYLOAD_VERSION;
+    rotation.owner_type = GlobalKeyOwner::P2MR;
     rotation.owner_key_version = 1;
+    rotation.owner_leaf_version = p2mr::SLH_LEAF_VERSION;
     rotation.owner_opening.fill(0x65);
     rotation.next_owner_commitment = OwnerAuthorityCommitment(genesis, current.public_key);
     rotation.pq_owner_authorization.front() = 1;

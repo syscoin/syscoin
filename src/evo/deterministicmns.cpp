@@ -306,8 +306,8 @@ llmq::pq::PQRegistryCallbacks MakePQRegistryCallbacks(
                 llmq::pq::GetGlobalOwnerRegistrationAuthorizationHash(
                     genesis_hash, payload);
             return dmn != nullptr && actual_authorization_hash && !llmq::pq::GlobalAuthorityError(genesis_hash, payload, *dmn->pdmnState) &&
-                   (payload.version != llmq::pq::PQ_GLOBAL_KEY_PQ_OWNER_PAYLOAD_VERSION ||
-                    llmq::pq::VotingAuthorityCommitment(genesis_hash, payload.owner_opening) != dmn->pdmnState->pqVotingKey.commitment) &&
+                   (payload.owner_type != llmq::pq::GlobalKeyOwner::P2MR ||
+                    llmq::pq::VotingAuthorityCommitment(genesis_hash, payload.owner_opening, payload.owner_leaf_version) != dmn->pdmnState->pqVotingKey.commitment) &&
                    *actual_authorization_hash == expected_authorization_hash &&
                    llmq::pq::VerifyGlobalOwnerRegistrationAuthorization(
                        genesis_hash, payload, dmn->pdmnState->keyIDOwner, dmn->pdmnState->pqOwnerKey);
@@ -3319,7 +3319,7 @@ bool CDeterministicMNManager::BuildNewListFromBlock(const CBlock& block, const C
             new_operator_keys.emplace(payload.pro_tx_hash, payload.candidate.public_key);
             // Enrollment also closes the legacy operator-only rotation path.
             ++owner_consumer_counts[payload.pro_tx_hash];
-            if (payload.version == llmq::pq::PQ_GLOBAL_KEY_PQ_OWNER_PAYLOAD_VERSION) owner_transitions.insert(payload.pro_tx_hash);
+            if (payload.owner_type == llmq::pq::GlobalKeyOwner::P2MR) owner_transitions.insert(payload.pro_tx_hash);
         }
     }
     for (const auto& pro_tx_hash : owner_transitions) {
@@ -3554,7 +3554,7 @@ bool CDeterministicMNManager::BuildNewListFromBlock(const CBlock& block, const C
                 const auto old_dmn = oldList.GetMN(payload.pro_tx_hash);
                 if (!old_dmn) return _state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-protx-hash");
                 const auto& owner = old_dmn->pdmnState->pqOwnerKey;
-                if (owner.HasActiveKey() != (payload.version == llmq::pq::PQ_GLOBAL_KEY_PQ_OWNER_PAYLOAD_VERSION)) {
+                if (owner.HasActiveKey() != (payload.owner_type == llmq::pq::GlobalKeyOwner::P2MR)) {
                     return _state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-protx-pq-owner-version");
                 }
                 if (const auto* error = GlobalCollateralError(view, old_dmn->collateralOutpoint, payload, validation_context)) {
@@ -3565,10 +3565,10 @@ bool CDeterministicMNManager::BuildNewListFromBlock(const CBlock& block, const C
                 }
                 if (!owner.HasActiveKey()) break;
                 if (payload.owner_key_version != owner.key_version ||
-                    llmq::pq::OwnerAuthorityCommitment(Params().GetConsensus().hashGenesisBlock, payload.owner_opening) != owner.commitment) {
+                    llmq::pq::OwnerAuthorityCommitment(Params().GetConsensus().hashGenesisBlock, payload.owner_opening, payload.owner_leaf_version) != owner.commitment) {
                     return _state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-protx-pq-owner-opening");
                 }
-                if (llmq::pq::VotingAuthorityCommitment(Params().GetConsensus().hashGenesisBlock, payload.owner_opening) ==
+                if (llmq::pq::VotingAuthorityCommitment(Params().GetConsensus().hashGenesisBlock, payload.owner_opening, payload.owner_leaf_version) ==
                     dmn->pdmnState->pqVotingKey.commitment) {
                     return _state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-protx-pq-voting-reuse");
                 }

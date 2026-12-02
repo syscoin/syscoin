@@ -126,10 +126,15 @@ class PQOwnerKeyTest(PQOperatorLifecycleTest):
         assert_equal(node.protx_operator_key_info(mn["protx_hash"])["keyVersion"], 1)
 
     def assert_owner_nonce_bound(self, request, signature):
-        # Hosted owner approval encodes opening, successor commitment, derivation nonce, and signature.
+        # Hosted owner approval encodes the leaf version, opening, successor commitment, derivation nonce, and signature.
         changed = bytearray.fromhex(signature)
-        assert_equal(len(changed), 32 * 3 + 7856)
-        changed[64] ^= 1
+        assert_equal(len(changed), 1 + 32 * 3 + 7856)
+        assert_equal(changed[0], 0xc2)
+        changed[0] = 0xc4
+        assert_raises_rpc_error(-8, "Invalid owner authorization",
+                                self.provider.protx_register_operator_submit, request, changed.hex(), False)
+        changed[0] = 0xc2
+        changed[65] ^= 1
         assert_raises_rpc_error(-8, "Invalid owner authorization",
                                 self.provider.protx_register_operator_submit, request, changed.hex(), False)
 

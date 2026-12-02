@@ -424,7 +424,7 @@ BOOST_AUTO_TEST_CASE(pq_owner_keys_roles_and_domains)
     BOOST_CHECK((WALLET_FLAG_PQ_OWNER_KEYS >> 32) != 0);
     const uint256 digest{GetRandHash()};
     slhdsa::Signature signature;
-    for (const std::string_view context : {"SYS_PQ_OWNER_UPDATE_V1", "SYS_PQ_GLOBAL_OWNER_REGISTER_V2"}) {
+    for (const std::string_view context : {"SYS_PQ_OWNER_UPDATE_V1", "SYS_PQ_GLOBAL_P2MR_OWNER_REGISTER_V1"}) {
         BOOST_REQUIRE(m_wallet.SignOwnerAuthorization(owner, digest, context, signature, error));
         const std::span<const uint8_t> context_bytes{reinterpret_cast<const uint8_t*>(context.data()), context.size()};
         BOOST_CHECK(slhdsa::Verify(owner, std::span{digest.begin(), digest.size()}, context_bytes, signature));

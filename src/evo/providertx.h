@@ -233,6 +233,7 @@ public:
     CKeyID keyIDVoting;
     llmq::pq::GlobalPublicKey pqVotingCommitment{};
     /** Opens the incumbent owner only when authorizing an update. */
+    uint8_t pqOwnerLeafVersion{0};
     llmq::pq::GlobalPublicKey pqOwnerOpening{};
     /** An enrolled owner authorizes a fresh successor commitment. */
     llmq::pq::GlobalPublicKey pqOwnerCommitment{};
@@ -268,14 +269,20 @@ public:
                 obj.inputsHash
         );
         if (obj.nVersion == PQ_VERSION) {
-            READWRITE(obj.pqVotingCommitment, obj.pqOwnerOpening, obj.pqOwnerCommitment, obj.ownerKeyVersion);
+            READWRITE(obj.pqVotingCommitment, obj.ownerKeyVersion);
+            if (obj.ownerKeyVersion != 0) {
+                READWRITE(obj.pqOwnerLeafVersion, obj.pqOwnerOpening);
+            } else {
+                SER_READ(obj, obj.pqOwnerLeafVersion = 0; obj.pqOwnerOpening = {});
+            }
+            READWRITE(obj.pqOwnerCommitment);
             if (obj.ownerKeyVersion != 0) {
                 READWRITE(obj.pqOwnerDerivationNonce);
             } else {
                 SER_READ(obj, obj.pqOwnerDerivationNonce.SetNull());
             }
         } else {
-            SER_READ(obj, obj.pqVotingCommitment = {}; obj.pqOwnerCommitment = {}; obj.pqOwnerOpening = {}; obj.ownerKeyVersion = 0; obj.pqOwnerDerivationNonce.SetNull());
+            SER_READ(obj, obj.pqVotingCommitment = {}; obj.pqOwnerCommitment = {}; obj.pqOwnerLeafVersion = 0; obj.pqOwnerOpening = {}; obj.ownerKeyVersion = 0; obj.pqOwnerDerivationNonce.SetNull());
         }
         if (!(s.GetType() & SER_GETHASH)) {
             READWRITE(
@@ -302,7 +309,10 @@ public:
             obj.pushKV("votingAddress", llmq::pq::IsNullVotingPublicKey(pqVotingCommitment) ? std::string{} : EncodeP2MRAddress(pqVotingCommitment));
             obj.pushKV("pqVotingCommitment", HexStr(pqVotingCommitment));
             obj.pushKV("pqOwnerCommitment", HexStr(pqOwnerCommitment));
-            if (ownerKeyVersion != 0) obj.pushKV("pqOwnerOpening", HexStr(pqOwnerOpening));
+            if (ownerKeyVersion != 0) {
+                obj.pushKV("pqOwnerLeafVersion", pqOwnerLeafVersion);
+                obj.pushKV("pqOwnerOpening", HexStr(pqOwnerOpening));
+            }
             obj.pushKV("ownerKeyVersion", ownerKeyVersion);
             if (ownerKeyVersion != 0) obj.pushKV("pqOwnerDerivationNonce", pqOwnerDerivationNonce.GetHex());
         } else {

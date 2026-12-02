@@ -1815,8 +1815,9 @@ static void CheckEmptyPQPaymentRegistration(bool start_empty)
     registration.vin.emplace_back(COutPoint{MakeSnapshotKey(94'001), 0});
     registration.vout.emplace_back(1, CScript{} << OP_TRUE);
     llmq::pq::GlobalKeyTxPayload payload;
-    payload.version = llmq::pq::PQ_GLOBAL_KEY_PQ_OWNER_PAYLOAD_VERSION;
+    payload.owner_type = llmq::pq::GlobalKeyOwner::P2MR;
     payload.owner_key_version = 1;
+    payload.owner_leaf_version = p2mr::SLH_LEAF_VERSION;
     payload.owner_opening = pq_owner_public;
     payload.next_owner_commitment.fill(0x76);
     payload.operation = llmq::pq::GlobalKeyOperation::INITIAL;

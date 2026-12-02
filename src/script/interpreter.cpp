@@ -1985,7 +1985,7 @@ static bool VerifyWitnessProgram(const CScriptWitness& witness, int witversion, 
                         return set_error(serror, SCRIPT_ERR_DISCOURAGE_UPGRADABLE_TAPROOT_VERSION);
                     return set_success(serror);
                 }
-                if (leaf_version == p2mr::SLH_LEAF_VERSION) {
+                if (p2mr::IsSupportedSignatureLeaf(leaf_version)) {
                     if (execdata.m_annex_present || stack.size() != 2 || stack.front().size() != slhdsa::SIGNATURE_SIZE ||
                         !p2mr::CheckSpendLeaf(script, control, stack.back())) return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
                     execdata.m_codeseparator_pos = std::numeric_limits<uint32_t>::max();

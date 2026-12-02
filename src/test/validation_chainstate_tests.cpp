@@ -7015,8 +7015,9 @@ static void CheckGovernancePQOrphanAdmission(
             authorization.global_key_version = 1;
             const bool funding{purpose == GovernanceAuthPurpose::PROPOSAL_FUNDING_VOTE};
             if (funding) {
-                authorization.version = GOVERNANCE_FUNDING_AUTHORIZATION_VERSION;
+                authorization.signer_type = GovernanceSigner::FUNDING_VOTER;
                 authorization.voting_public_key = voting_public;
+                authorization.voting_leaf_version = p2mr::SLH_LEAF_VERSION;
             }
             const auto digest{funding
                 ? GetGovernanceFundingAuthorizationHash(
@@ -7299,8 +7300,9 @@ static void CheckGovernancePQOrphanAdmission(
                 authorization.pro_tx_hash = pro_tx_hash;
                 authorization.global_key_version = 1;
                 if (voting_authority) {
-                    authorization.version = GOVERNANCE_FUNDING_AUTHORIZATION_VERSION;
+                    authorization.signer_type = GovernanceSigner::FUNDING_VOTER;
                     authorization.voting_public_key = voting_public;
+                    authorization.voting_leaf_version = p2mr::SLH_LEAF_VERSION;
                 }
                 const auto digest{voting_authority
                     ? GetGovernanceFundingAuthorizationHash(

@@ -27,8 +27,8 @@ class CDeterministicMNState;
 namespace llmq::pq {
 
 inline constexpr int32_t PQ_GLOBAL_KEY_TX_VERSION{SYSCOIN_TX_VERSION_PQ_GLOBAL_KEY};
-inline constexpr uint16_t PQ_GLOBAL_KEY_PAYLOAD_VERSION{1};
-inline constexpr uint16_t PQ_GLOBAL_KEY_PQ_OWNER_PAYLOAD_VERSION{2};
+inline constexpr uint8_t PQ_GLOBAL_KEY_PAYLOAD_VERSION{1};
+enum class GlobalKeyOwner : uint8_t { ECDSA = 0, P2MR = 1 };
 inline constexpr int32_t PQ_RECOVERY_READINESS_TX_VERSION{SYSCOIN_TX_VERSION_PQ_RECOVERY_READINESS};
 inline constexpr std::size_t COMPACT_ECDSA_SIGNATURE_SIZE{65};
 inline constexpr std::string_view PQ_GLOBAL_OWNER_REGISTER_DOMAIN{
@@ -52,15 +52,16 @@ enum class GlobalKeyOperation : uint8_t {
 struct GlobalKeyTxPayload {
     static constexpr int32_t SPECIALTX_TYPE{PQ_GLOBAL_KEY_TX_VERSION};
     static constexpr std::size_t WIRE_SIZE{
-        sizeof(uint16_t) + sizeof(uint8_t) + 32 +
+        3 * sizeof(uint8_t) + 32 +
         sizeof(uint16_t) * 2 + sizeof(uint32_t) * 2 + GLOBAL_PUBLIC_KEY_SIZE +
         ChildKeyTreeCommitment::WIRE_SIZE + 32 +
         COMPACT_ECDSA_SIGNATURE_SIZE + GLOBAL_SIGNATURE_SIZE};
 
     static constexpr std::size_t PQ_OWNER_WIRE_SIZE{
-        WIRE_SIZE - COMPACT_ECDSA_SIGNATURE_SIZE + sizeof(uint32_t) + 2 * GLOBAL_PUBLIC_KEY_SIZE + uint256::size() + GLOBAL_SIGNATURE_SIZE};
+        WIRE_SIZE - COMPACT_ECDSA_SIGNATURE_SIZE + sizeof(uint32_t) + sizeof(uint8_t) + 2 * GLOBAL_PUBLIC_KEY_SIZE + uint256::size() + GLOBAL_SIGNATURE_SIZE};
 
-    uint16_t version{PQ_GLOBAL_KEY_PAYLOAD_VERSION};
+    uint8_t version{PQ_GLOBAL_KEY_PAYLOAD_VERSION};
+    GlobalKeyOwner owner_type{GlobalKeyOwner::ECDSA};
     GlobalKeyOperation operation{GlobalKeyOperation::INITIAL};
     uint256 pro_tx_hash;
     GlobalKeyRecord candidate;
@@ -69,6 +70,7 @@ struct GlobalKeyTxPayload {
     CompactECDSAOwnerSignature owner_authorization{};
     /** Enrolled owners approve all root installations and atomically rotate their own authority. */
     uint32_t owner_key_version{0};
+    uint8_t owner_leaf_version{0};
     GlobalPublicKey owner_opening{};
     GlobalPublicKey next_owner_commitment{};
     uint256 next_owner_nonce;
@@ -82,14 +84,16 @@ struct GlobalKeyTxPayload {
             throw std::ios_base::failure("non-canonical PQ global-key payload");
         });
         uint8_t operation{static_cast<uint8_t>(obj.operation)};
-        READWRITE(obj.version, operation, obj.pro_tx_hash, obj.candidate,
+        uint8_t owner_type{static_cast<uint8_t>(obj.owner_type)};
+        READWRITE(obj.version, owner_type, operation, obj.pro_tx_hash, obj.candidate,
                   obj.transaction_inputs_hash);
-        if (obj.version == PQ_GLOBAL_KEY_PQ_OWNER_PAYLOAD_VERSION) {
-            READWRITE(obj.owner_key_version, obj.owner_opening, obj.next_owner_commitment, obj.next_owner_nonce, obj.pq_owner_authorization);
+        SER_READ(obj, obj.owner_type = static_cast<GlobalKeyOwner>(owner_type));
+        if (obj.owner_type == GlobalKeyOwner::P2MR) {
+            READWRITE(obj.owner_key_version, obj.owner_leaf_version, obj.owner_opening, obj.next_owner_commitment, obj.next_owner_nonce, obj.pq_owner_authorization);
             SER_READ(obj, obj.owner_authorization = {});
         } else {
             READWRITE(obj.owner_authorization);
-            SER_READ(obj, obj.owner_key_version = 0; obj.owner_opening = {}; obj.next_owner_commitment = {}; obj.next_owner_nonce.SetNull(); obj.pq_owner_authorization = {});
+            SER_READ(obj, obj.owner_key_version = 0; obj.owner_leaf_version = 0; obj.owner_opening = {}; obj.next_owner_commitment = {}; obj.next_owner_nonce.SetNull(); obj.pq_owner_authorization = {});
         }
         READWRITE(obj.authorization);
         SER_READ(obj, obj.operation = static_cast<GlobalKeyOperation>(operation));
@@ -125,7 +129,7 @@ GetGlobalOwnerRegistrationAuthorizationHash(
     const OwnerKeyRecord& previous_owner);
 
 static_assert(GlobalKeyTxPayload::WIRE_SIZE == 8'112);
-static_assert(GlobalKeyTxPayload::PQ_OWNER_WIRE_SIZE == 16'003);
+static_assert(GlobalKeyTxPayload::PQ_OWNER_WIRE_SIZE == 16'004);
 
 struct RecoveryReadinessTxPayload {
     static constexpr int32_t SPECIALTX_TYPE{PQ_RECOVERY_READINESS_TX_VERSION};

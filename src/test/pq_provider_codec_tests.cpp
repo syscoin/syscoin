@@ -95,7 +95,7 @@ BOOST_AUTO_TEST_CASE(post_anchor_registrar_codecs_omit_legacy_operator_key)
     legacy_update.nVersion = CProUpRegTx::BASIC_BLS_VERSION;
     BOOST_REQUIRE(legacy_update.pubKeyOperator.SetBytes(operator_key));
     BOOST_CHECK_EQUAL(WireSize(pq_update) + CLegacyBLSPublicKey::SERIALIZED_SIZE,
-                      WireSize(legacy_update) + 3 * llmq::pq::GLOBAL_PUBLIC_KEY_SIZE + sizeof(uint32_t));
+                      WireSize(legacy_update) + 2 * llmq::pq::GLOBAL_PUBLIC_KEY_SIZE + sizeof(uint32_t));
 }
 
 BOOST_AUTO_TEST_CASE(pq_voting_provider_fields_preserve_legacy_bytes_and_bind_authorization)
@@ -183,6 +183,7 @@ BOOST_AUTO_TEST_CASE(pq_voting_provider_roundtrip_and_truncation)
     update.pqVotingCommitment.fill(0x61);
     update.pqOwnerCommitment.fill(0x62);
     update.ownerKeyVersion = 7;
+    update.pqOwnerLeafVersion = p2mr::SLH_LEAF_VERSION;
     update.pqOwnerDerivationNonce = uint256::ONEV;
     update.pqOwnerOpening.fill(0x63);
     const auto check = []<typename Payload>(const Payload& payload) {
@@ -194,6 +195,7 @@ BOOST_AUTO_TEST_CASE(pq_voting_provider_roundtrip_and_truncation)
         BOOST_CHECK(decoded.pqVotingCommitment == payload.pqVotingCommitment);
         BOOST_CHECK(decoded.pqOwnerCommitment == payload.pqOwnerCommitment);
         if constexpr (std::is_same_v<Payload, CProUpRegTx>) {
+            BOOST_CHECK_EQUAL(decoded.pqOwnerLeafVersion, payload.pqOwnerLeafVersion);
             BOOST_CHECK(decoded.pqOwnerOpening == payload.pqOwnerOpening);
             BOOST_CHECK(decoded.pqOwnerDerivationNonce == payload.pqOwnerDerivationNonce);
         }

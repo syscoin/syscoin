@@ -888,6 +888,7 @@ BOOST_AUTO_TEST_CASE(pq_collateral_rollover_authenticates_and_rebinds_exact_outp
     payload.nMode = CProUpRegTx::COLLATERAL_ROLLOVER;
     payload.proTxHash = pro_tx_hash;
     payload.ownerKeyVersion = original->pqOwnerKey.key_version;
+    payload.pqOwnerLeafVersion = p2mr::SLH_LEAF_VERSION;
     payload.pqOwnerOpening = owner_public;
     payload.pqOwnerCommitment.fill(0x70);
     payload.keyIDVoting = original->keyIDVoting;
@@ -1164,6 +1165,7 @@ BOOST_AUTO_TEST_CASE(pq_owner_migration_and_rotation_require_current_authority)
     parent_list.UpdateMN(pro_tx_hash, owner_state);
     deterministicMNManager->m_evoDb->WriteCache(parent_hash, parent_list);
     payload.ownerKeyVersion = 1;
+    payload.pqOwnerLeafVersion = p2mr::SLH_LEAF_VERSION;
     payload.pqOwnerOpening = owner_public;
     payload.pqOwnerCommitment = llmq::pq::OwnerAuthorityCommitment(genesis, successor_public);
     digest = GetProUpRegOwnerAuthorizationHash(Params().GetConsensus().hashGenesisBlock, payload);
@@ -1206,6 +1208,12 @@ BOOST_AUTO_TEST_CASE(pq_owner_migration_and_rotation_require_current_authority)
     changed = payload;
     changed.ownerKeyVersion = 2;
     check(changed, false, "bad-protx-pq-owner-version");
+    for (const uint8_t version : {0x00, 0xc0, 0xc3, 0xc4}) {
+        changed = payload;
+        changed.pqOwnerLeafVersion = version;
+        BOOST_CHECK(GetProUpRegOwnerAuthorizationHash(genesis, changed) != digest);
+        check(changed, false, "bad-protx-pq-owner-opening");
+    }
     changed = payload;
     changed.scriptPayout = GetScriptForDestination(WitnessV0KeyHash{NonNullKeyID(73)});
     check(changed, false, "bad-protx-pq-owner-sig");
@@ -1265,14 +1273,16 @@ BOOST_AUTO_TEST_CASE(global_and_registrar_cannot_consume_the_same_owner_in_one_b
     BOOST_REQUIRE(GetTxPayload(CTransaction{registrar}, update));
     update.pqOwnerOpening = incumbent;
     update.ownerKeyVersion = 1;
+    update.pqOwnerLeafVersion = p2mr::SLH_LEAF_VERSION;
     update.pqOwnerCommitment.fill(0x53);
     SetTxPayload(registrar, update);
     const auto registrar_tx = MakeTransactionRef(registrar);
     CMutableTransaction global{RegistryTransactions().front()};
     GlobalKeyTxPayload install;
     BOOST_REQUIRE(GetTxPayload(CTransaction{global}, install));
-    install.version = PQ_GLOBAL_KEY_PQ_OWNER_PAYLOAD_VERSION;
+    install.owner_type = GlobalKeyOwner::P2MR;
     install.owner_key_version = 1;
+    install.owner_leaf_version = p2mr::SLH_LEAF_VERSION;
     install.owner_opening = incumbent;
     install.next_owner_commitment.fill(0x52);
     install.next_owner_nonce = uint256{52};
@@ -1304,8 +1314,9 @@ BOOST_AUTO_TEST_CASE(global_and_registrar_cannot_consume_the_same_owner_in_one_b
     parent.UpdateMN(pro_tx_hash, legacy_state);
     deterministicMNManager->m_evoDb->WriteCache(parent_hash, parent);
     auto legacy_install = install;
-    legacy_install.version = PQ_GLOBAL_KEY_PAYLOAD_VERSION;
+    legacy_install.owner_type = GlobalKeyOwner::ECDSA;
     legacy_install.owner_key_version = 0;
+    legacy_install.owner_leaf_version = 0;
     legacy_install.owner_opening = {};
     legacy_install.next_owner_commitment = {};
     legacy_install.next_owner_nonce.SetNull();
@@ -1314,6 +1325,7 @@ BOOST_AUTO_TEST_CASE(global_and_registrar_cannot_consume_the_same_owner_in_one_b
     SetTxPayload(legacy_tx, legacy_install);
     auto enrollment = registrar;
     update.ownerKeyVersion = 0;
+    update.pqOwnerLeafVersion = 0;
     update.pqOwnerOpening = {};
     SetTxPayload(enrollment, update);
     CBlock legacy_block;
@@ -1425,8 +1437,9 @@ BOOST_AUTO_TEST_CASE(global_update_rejects_publishing_the_collateral_key)
     GlobalKeyTxPayload payload;
     BOOST_REQUIRE(GetTxPayload(CTransaction{tx}, payload));
     const auto legacy_payload{payload};
-    payload.version = PQ_GLOBAL_KEY_PQ_OWNER_PAYLOAD_VERSION;
+    payload.owner_type = GlobalKeyOwner::P2MR;
     payload.owner_key_version = 1;
+    payload.owner_leaf_version = p2mr::SLH_LEAF_VERSION;
     payload.owner_opening.fill(0x41);
     payload.next_owner_commitment.fill(0x42);
     payload.owner_authorization = {};

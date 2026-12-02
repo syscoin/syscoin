@@ -12,6 +12,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 using namespace llmq::pq;
@@ -177,14 +178,15 @@ BOOST_AUTO_TEST_CASE(global_transcript_binds_complete_candidate)
                                     changed.transaction_inputs_hash));
 }
 
-BOOST_AUTO_TEST_CASE(pq_owner_registration_has_distinct_wire_version_and_no_legacy_fallback)
+BOOST_AUTO_TEST_CASE(pq_owner_registration_has_distinct_authority_type_and_no_legacy_fallback)
 {
     const auto genesis = NonNullHash(31);
     auto payload = ValidGlobal(GlobalKeyOperation::INITIAL);
     const auto legacy_payload = payload;
-    payload.version = PQ_GLOBAL_KEY_PQ_OWNER_PAYLOAD_VERSION;
+    payload.owner_type = GlobalKeyOwner::P2MR;
     payload.owner_authorization = {};
     payload.owner_key_version = 2;
+    payload.owner_leaf_version = p2mr::SLH_LEAF_VERSION;
     slhdsa::KeyGenerationSeed seed{};
     seed.fill(0x71);
     auto owner = slhdsa::GenerateSecretKey(seed);
@@ -212,10 +214,25 @@ BOOST_AUTO_TEST_CASE(pq_owner_registration_has_distinct_wire_version_and_no_lega
     GlobalKeyTxPayload decoded;
     BOOST_REQUIRE(DecodeGlobalKeyTxPayload(encoded, decoded));
     BOOST_CHECK(decoded == payload);
+    BOOST_REQUIRE_EQUAL(encoded.at(0), PQ_GLOBAL_KEY_PAYLOAD_VERSION);
+    BOOST_REQUIRE_EQUAL(encoded.at(1), static_cast<uint8_t>(GlobalKeyOwner::P2MR));
+    for (const auto& [format, owner_type] : {std::pair{2U, 0U}, std::pair{1U, 0U}, std::pair{1U, 2U}}) {
+        auto wrong_header = encoded;
+        wrong_header[0] = format;
+        wrong_header[1] = owner_type;
+        BOOST_CHECK(!DecodeGlobalKeyTxPayload(wrong_header, decoded));
+    }
     BOOST_CHECK(std::search(encoded.begin(), encoded.end(), successor.begin(), successor.end()) == encoded.end());
     BOOST_CHECK(VerifyGlobalOwnerRegistrationAuthorization(genesis, payload, CKeyID{}, owner_record));
     BOOST_CHECK(!VerifyGlobalOwnerRegistrationAuthorization(genesis, legacy_payload, CKeyID{}, owner_record));
     BOOST_CHECK(!VerifyGlobalOwnerRegistrationAuthorization(genesis, payload, CKeyID{}, OwnerKeyRecord{}));
+    for (const uint8_t version : {0x00, 0xc0, 0xc3, 0xc4}) {
+        auto different_leaf = payload;
+        different_leaf.owner_leaf_version = version;
+        BOOST_CHECK(!different_leaf.IsTriviallyValid(GlobalKeyTxPayload::SPECIALTX_TYPE));
+        BOOST_CHECK(!GetGlobalOwnerRegistrationAuthorizationHash(genesis, different_leaf));
+        BOOST_CHECK(!VerifyGlobalOwnerRegistrationAuthorization(genesis, different_leaf, CKeyID{}, owner_record));
+    }
     auto previous_version = owner_record;
     --previous_version.key_version;
     BOOST_CHECK(!VerifyGlobalOwnerRegistrationAuthorization(genesis, payload, CKeyID{}, previous_version));

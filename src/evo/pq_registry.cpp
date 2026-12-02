@@ -866,7 +866,7 @@ bool ApplyDecodedUpdate(
             GetGlobalOwnerRegistrationAuthorizationHash(
                 genesis_hash, *global)};
         if (!owner_hash ||
-            (global->version == PQ_GLOBAL_KEY_PQ_OWNER_PAYLOAD_VERSION && state.has_global_key &&
+            (global->owner_type == GlobalKeyOwner::P2MR && state.has_global_key &&
              global->next_owner_commitment == OwnerAuthorityCommitment(genesis_hash, state.global_key.public_key))) {
             return SetError(
                 error, PQRegistryResult::INVALID_GLOBAL_KEY_PAYLOAD,

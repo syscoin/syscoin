@@ -19,6 +19,10 @@ namespace p2mr {
 
 // BIP 360 native witness v2, with a Syscoin-specific SLH-DSA leaf version.
 inline constexpr uint8_t SLH_LEAF_VERSION{0xc2};
+[[nodiscard]] constexpr bool IsSupportedSignatureLeaf(uint8_t leaf_version) noexcept
+{
+    return leaf_version == SLH_LEAF_VERSION;
+}
 inline constexpr size_t CONTROL_BASE_SIZE{1};
 // 41 non-witness bytes plus count, CompactSizes and the four witness items.
 inline constexpr int64_t COLLATERAL_INPUT_WEIGHT{41 * 4 + 1 + 3 + slhdsa::SIGNATURE_SIZE +
@@ -35,7 +39,8 @@ inline bool IsActive(int preparation_height, int height)
 
 bool IsOutput(const CScript& script);
 uint256 KeyCommitment(const uint256& genesis, const slhdsa::PublicKey& key, Role role = Role::COLLATERAL);
-uint256 AuthorityRoot(const uint256& genesis, const uint256& key_commitment, Role role);
+uint256 AuthorityRoot(const uint256& genesis, const uint256& key_commitment, Role role, uint8_t leaf_version = SLH_LEAF_VERSION);
+slhdsa::PublicKey OpenAuthority(const uint256& genesis, const slhdsa::PublicKey& key, Role role, uint8_t leaf_version);
 CScript AuthorityScript(const uint256& genesis, const uint256& key_commitment, Role role);
 bool MatchesRoot(const CScript& output, const slhdsa::PublicKey& root);
 bool MatchesAuthority(const CScript& output, const slhdsa::PublicKey& owner_root,
@@ -49,7 +54,7 @@ bool CheckSpendLeaf(Span<const unsigned char> script, Span<const unsigned char> 
                     Span<const unsigned char> public_key);
 
 /** Verify a signature after the caller has authenticated the leaf and key against the root.
- *  Current sentry message formats imply SLH_LEAF_VERSION. Spend witnesses supply it explicitly. */
+ *  Both spend witnesses and sentry message openings supply the leaf version. */
 [[nodiscard]] bool VerifySignature(uint8_t leaf_version, std::span<const uint8_t> public_key,
                                    const uint256& digest, std::span<const uint8_t> context,
                                    std::span<const uint8_t> signature) noexcept;

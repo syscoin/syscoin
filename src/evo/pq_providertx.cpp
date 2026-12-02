@@ -90,20 +90,21 @@ bool DecodeStrict(const std::vector<unsigned char>& encoded,
 bool GlobalKeyTxPayload::IsTriviallyValid(int32_t transaction_version) const noexcept
 {
     if (transaction_version != SPECIALTX_TYPE ||
-        (version != PQ_GLOBAL_KEY_PAYLOAD_VERSION && version != PQ_GLOBAL_KEY_PQ_OWNER_PAYLOAD_VERSION) || pro_tx_hash.IsNull() ||
-        transaction_inputs_hash.IsNull() ||
+        version != PQ_GLOBAL_KEY_PAYLOAD_VERSION ||
+        (owner_type != GlobalKeyOwner::ECDSA && owner_type != GlobalKeyOwner::P2MR) ||
+        pro_tx_hash.IsNull() || transaction_inputs_hash.IsNull() ||
         !IsGlobalKeyCandidateStructurallyValid(candidate) ||
         !HasAuthorization(authorization)) {
         return false;
     }
-    if (version == PQ_GLOBAL_KEY_PQ_OWNER_PAYLOAD_VERSION) {
+    if (owner_type == GlobalKeyOwner::P2MR) {
         return (operation == GlobalKeyOperation::INITIAL ||
                 (operation == GlobalKeyOperation::ROTATE && candidate.key_version > 1)) &&
-               owner_key_version != 0 && !IsNullOwnerPublicKey(owner_opening) &&
+               owner_key_version != 0 && p2mr::IsSupportedSignatureLeaf(owner_leaf_version) && !IsNullOwnerPublicKey(owner_opening) &&
                !IsNullOwnerPublicKey(next_owner_commitment) && IsAllZero(owner_authorization) &&
                HasAuthorization(pq_owner_authorization);
     }
-    if (owner_key_version != 0 || !IsAllZero(owner_opening) || !IsAllZero(next_owner_commitment) || !next_owner_nonce.IsNull() ||
+    if (owner_key_version != 0 || owner_leaf_version != 0 || !IsAllZero(owner_opening) || !IsAllZero(next_owner_commitment) || !next_owner_nonce.IsNull() ||
         !IsAllZero(pq_owner_authorization)) return false;
     if (operation == GlobalKeyOperation::INITIAL) {
         // Version one is first registration. Higher versions are the same
@@ -122,8 +123,8 @@ std::optional<uint256> GetGlobalOwnerRegistrationAuthorizationHash(
     const GlobalKeyTxPayload& payload)
 {
     if (genesis_hash.IsNull() ||
-        (payload.version != PQ_GLOBAL_KEY_PAYLOAD_VERSION &&
-         payload.version != PQ_GLOBAL_KEY_PQ_OWNER_PAYLOAD_VERSION) ||
+        payload.version != PQ_GLOBAL_KEY_PAYLOAD_VERSION ||
+        (payload.owner_type != GlobalKeyOwner::ECDSA && payload.owner_type != GlobalKeyOwner::P2MR) ||
         (payload.operation != GlobalKeyOperation::INITIAL && payload.operation != GlobalKeyOperation::ROTATE) ||
         payload.pro_tx_hash.IsNull() ||
         payload.transaction_inputs_hash.IsNull() ||
@@ -132,22 +133,22 @@ std::optional<uint256> GetGlobalOwnerRegistrationAuthorizationHash(
     }
 
     CHashWriter writer{SER_GETHASH, 0};
-    WriteDomain(writer, payload.version == PQ_GLOBAL_KEY_PQ_OWNER_PAYLOAD_VERSION
+    WriteDomain(writer, payload.owner_type == GlobalKeyOwner::P2MR
         ? PQ_GLOBAL_OWNER_REGISTER_CONTEXT : PQ_GLOBAL_OWNER_REGISTER_DOMAIN);
-    writer << genesis_hash << PQ_GLOBAL_KEY_TX_VERSION << payload.version
+    writer << genesis_hash << PQ_GLOBAL_KEY_TX_VERSION << payload.version << static_cast<uint8_t>(payload.owner_type)
            << static_cast<uint8_t>(payload.operation) << payload.pro_tx_hash
            << payload.candidate.version << payload.candidate.profile
            << payload.candidate.key_version << payload.candidate.public_key
            << payload.candidate.child_key_commitment
            << payload.candidate.activated_height
            << payload.transaction_inputs_hash;
-    if (payload.version == PQ_GLOBAL_KEY_PQ_OWNER_PAYLOAD_VERSION) {
-        const auto current{OwnerAuthorityCommitment(genesis_hash, payload.owner_opening)};
+    if (payload.owner_type == GlobalKeyOwner::P2MR) {
+        const auto current{OwnerAuthorityCommitment(genesis_hash, payload.owner_opening, payload.owner_leaf_version)};
         if (IsNullOwnerPublicKey(current) || current == payload.next_owner_commitment ||
             payload.owner_opening == payload.candidate.public_key ||
             payload.next_owner_commitment == OwnerAuthorityCommitment(genesis_hash, payload.candidate.public_key) ||
             IsNullOwnerPublicKey(payload.next_owner_commitment) || payload.owner_key_version == 0) return std::nullopt;
-        writer << payload.owner_key_version << current << payload.next_owner_commitment << payload.next_owner_nonce;
+        writer << payload.owner_key_version << payload.owner_leaf_version << current << payload.next_owner_commitment << payload.next_owner_nonce;
     }
     return writer.GetHash();
 }
@@ -159,7 +160,7 @@ bool VerifyGlobalOwnerRegistrationAuthorization(
 {
     const auto digest = GetGlobalOwnerRegistrationAuthorizationHash(
         genesis_hash, payload);
-    if (payload.version != PQ_GLOBAL_KEY_PAYLOAD_VERSION || previous_owner_key_id.IsNull() ||
+    if (payload.owner_type != GlobalKeyOwner::ECDSA || previous_owner_key_id.IsNull() ||
         !digest || !payload.IsTriviallyValid(PQ_GLOBAL_KEY_TX_VERSION)) {
         return false;
     }
@@ -180,11 +181,11 @@ bool VerifyGlobalOwnerRegistrationAuthorization(
         return VerifyGlobalOwnerRegistrationAuthorization(genesis_hash, payload, previous_owner_key_id);
     }
     const auto digest = GetGlobalOwnerRegistrationAuthorizationHash(genesis_hash, payload);
-    return payload.version == PQ_GLOBAL_KEY_PQ_OWNER_PAYLOAD_VERSION &&
+    return payload.owner_type == GlobalKeyOwner::P2MR &&
            payload.owner_key_version == previous_owner.key_version &&
-           OwnerAuthorityCommitment(genesis_hash, payload.owner_opening) == previous_owner.commitment && digest &&
+           OwnerAuthorityCommitment(genesis_hash, payload.owner_opening, payload.owner_leaf_version) == previous_owner.commitment && digest &&
            payload.IsTriviallyValid(PQ_GLOBAL_KEY_TX_VERSION) &&
-           p2mr::VerifySignature(p2mr::SLH_LEAF_VERSION, payload.owner_opening, *digest,
+           p2mr::VerifySignature(payload.owner_leaf_version, payload.owner_opening, *digest,
                std::span{reinterpret_cast<const uint8_t*>(PQ_GLOBAL_OWNER_REGISTER_CONTEXT.data()),
                          PQ_GLOBAL_OWNER_REGISTER_CONTEXT.size()}, payload.pq_owner_authorization);
 }
@@ -200,7 +201,7 @@ bool OperatorOpensAuthority(const uint256& genesis, const GlobalPublicKey& opera
 const char* GlobalAuthorityError(const uint256& genesis, const GlobalKeyTxPayload& payload,
                                  const CDeterministicMNState& member)
 {
-    const bool rotates_owner{payload.version == PQ_GLOBAL_KEY_PQ_OWNER_PAYLOAD_VERSION};
+    const bool rotates_owner{payload.owner_type == GlobalKeyOwner::P2MR};
     const auto& owner{rotates_owner ? payload.next_owner_commitment : member.pqOwnerKey.commitment};
     const auto& voter{member.pqVotingKey.commitment};
     if (rotates_owner && owner == voter) return "bad-protx-pq-authority-reuse";
@@ -221,7 +222,7 @@ bool GlobalKeyExposesCollateral(const uint256& genesis, const GlobalKeyTxPayload
         return p2mr::CollateralScript(genesis, p2mr::KeyCommitment(genesis, key)) == collateral_script;
     };
     return opens_collateral(payload.candidate.public_key) ||
-           (payload.version == PQ_GLOBAL_KEY_PQ_OWNER_PAYLOAD_VERSION &&
+           (payload.owner_type == GlobalKeyOwner::P2MR &&
             (opens_collateral(payload.owner_opening) || p2mr::MatchesRoot(collateral_script, payload.next_owner_commitment)));
 }
 

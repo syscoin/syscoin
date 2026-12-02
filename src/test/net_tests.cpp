@@ -4360,8 +4360,9 @@ BOOST_AUTO_TEST_CASE(pq_governance_vote_handler_defers_unavailable_registry)
         authorization.signed_block_hash = hashes[signed_height];
         authorization.pro_tx_hash = pro_tx_hash;
         authorization.global_key_version = 1;
-        authorization.version = GOVERNANCE_FUNDING_AUTHORIZATION_VERSION;
+        authorization.signer_type = GovernanceSigner::FUNDING_VOTER;
         authorization.voting_public_key = voting_public;
+        authorization.voting_leaf_version = p2mr::SLH_LEAF_VERSION;
         const auto digest{GetGovernanceFundingAuthorizationHash(
             consensus.hashGenesisBlock, voting_key, authorization,
             vote.GetSignatureHash())};

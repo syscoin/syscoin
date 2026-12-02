@@ -44,9 +44,19 @@ uint256 KeyCommitment(const uint256& genesis, const slhdsa::PublicKey& key, Role
     return (HashWriter{role == Role::OWNER ? owner : role == Role::VOTING ? voter : collateral} << genesis << Span{key}).GetSHA256();
 }
 
-uint256 AuthorityRoot(const uint256& genesis, const uint256& key_commitment, Role role)
+uint256 AuthorityRoot(const uint256& genesis, const uint256& key_commitment, Role role, uint8_t leaf_version)
 {
-    return ComputeTapbranchHash(ComputeTapleafHash(SLH_LEAF_VERSION, SpendLeaf(genesis, key_commitment, role)), Sibling());
+    if (!IsSupportedSignatureLeaf(leaf_version)) return {};
+    return ComputeTapbranchHash(ComputeTapleafHash(leaf_version, SpendLeaf(genesis, key_commitment, role)), Sibling());
+}
+
+slhdsa::PublicKey OpenAuthority(const uint256& genesis, const slhdsa::PublicKey& key, Role role, uint8_t leaf_version)
+{
+    if (genesis.IsNull() || std::all_of(key.begin(), key.end(), [](uint8_t byte) { return byte == 0; })) return {};
+    const uint256 root{AuthorityRoot(genesis, KeyCommitment(genesis, key, role), role, leaf_version)};
+    slhdsa::PublicKey bytes;
+    std::copy(root.begin(), root.end(), bytes.begin());
+    return bytes;
 }
 
 CScript AuthorityScript(const uint256& genesis, const uint256& key_commitment, Role role)
@@ -102,7 +112,7 @@ bool VerifySignature(uint8_t leaf_version, std::span<const uint8_t> public_key,
                      const uint256& digest, std::span<const uint8_t> context,
                      std::span<const uint8_t> signature) noexcept
 {
-    return leaf_version == SLH_LEAF_VERSION &&
+    return IsSupportedSignatureLeaf(leaf_version) &&
            slhdsa::Verify(public_key, {digest.begin(), digest.size()}, context, signature);
 }
 

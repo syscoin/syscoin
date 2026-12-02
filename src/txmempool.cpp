@@ -122,7 +122,7 @@ bool ChangesPQOwner(const CProUpRegTx& registrar)
 
 bool ChangesPQOwner(const llmq::pq::GlobalKeyTxPayload& global)
 {
-    return global.version == llmq::pq::PQ_GLOBAL_KEY_PQ_OWNER_PAYLOAD_VERSION;
+    return global.owner_type == llmq::pq::GlobalKeyOwner::P2MR;
 }
 
 bool HasPQRegistryCapacity(std::size_t base,

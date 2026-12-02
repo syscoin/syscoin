@@ -97,7 +97,8 @@ UniValue VoteWithMasternodes(const std::map<uint256, WalletVotingKey>& keys,
         CGovernanceVote vote(dmn->collateralOutpoint, hash, eVoteSignal, eVoteOutcome);
         std::vector<unsigned char> vchSig;
         if (const auto* public_key{std::get_if<slhdsa::PublicKey>(&selected_key)}) {
-            authorization.version = llmq::pq::GOVERNANCE_FUNDING_AUTHORIZATION_VERSION;
+            authorization.signer_type = llmq::pq::GovernanceSigner::FUNDING_VOTER;
+            authorization.voting_leaf_version = p2mr::SLH_LEAF_VERSION;
             authorization.voting_public_key = *public_key;
             const auto digest{llmq::pq::GetGovernanceFundingAuthorizationHash(
                 Params().GetConsensus().hashGenesisBlock, dmn->pdmnState->pqVotingKey,

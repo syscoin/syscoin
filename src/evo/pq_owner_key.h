@@ -18,7 +18,7 @@
 namespace llmq::pq {
 
 inline constexpr std::string_view PQ_OWNER_UPDATE_CONTEXT{"SYS_PQ_OWNER_UPDATE_V1"};
-inline constexpr std::string_view PQ_GLOBAL_OWNER_REGISTER_CONTEXT{"SYS_PQ_GLOBAL_OWNER_REGISTER_V2"};
+inline constexpr std::string_view PQ_GLOBAL_OWNER_REGISTER_CONTEXT{"SYS_PQ_GLOBAL_P2MR_OWNER_REGISTER_V1"};
 
 [[nodiscard]] inline bool IsNullOwnerPublicKey(const GlobalPublicKey& public_key) noexcept
 {
@@ -27,14 +27,10 @@ inline constexpr std::string_view PQ_GLOBAL_OWNER_REGISTER_CONTEXT{"SYS_PQ_GLOBA
 
 /** Only the incumbent key opens on chain. Its successor stays private in the owner's wallet. */
 [[nodiscard]] inline GlobalPublicKey OwnerAuthorityCommitment(const uint256& genesis,
-                                                               const GlobalPublicKey& public_key)
+                                                               const GlobalPublicKey& public_key,
+                                                               uint8_t leaf_version = p2mr::SLH_LEAF_VERSION)
 {
-    if (genesis.IsNull() || IsNullOwnerPublicKey(public_key)) return {};
-    constexpr auto role{p2mr::Role::OWNER};
-    const uint256 digest{p2mr::AuthorityRoot(genesis, p2mr::KeyCommitment(genesis, public_key, role), role)};
-    GlobalPublicKey commitment{};
-    std::copy(digest.begin(), digest.end(), commitment.begin());
-    return commitment;
+    return p2mr::OpenAuthority(genesis, public_key, p2mr::Role::OWNER, leaf_version);
 }
 
 struct OwnerKeyRecord {

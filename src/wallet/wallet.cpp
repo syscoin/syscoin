@@ -282,17 +282,20 @@ bool CWallet::DiscoverConfirmedOwner(const CTransaction& tx, std::string& error)
         std::copy(stack[1].begin(), stack[1].end(), opening.begin());
         if (script == PQScript(PQKeyRole::OWNER, opening) && !MarkOwnerSpendOpening(script, error)) return false;
     }
+    uint8_t leaf_version;
     slhdsa::PublicKey previous_opening, next_root;
     OwnerKeyDerivation path;
     if (tx.nVersion == SYSCOIN_TX_VERSION_MN_UPDATE_REGISTRAR) {
         CProUpRegTx payload;
         if (!GetTxPayload(tx, payload) || payload.nVersion != CProUpRegTx::PQ_VERSION || payload.ownerKeyVersion == 0) return true;
+        leaf_version = payload.pqOwnerLeafVersion;
         previous_opening = payload.pqOwnerOpening;
         next_root = payload.pqOwnerCommitment;
         path = {payload.proTxHash, payload.ownerKeyVersion + 1, payload.pqOwnerDerivationNonce};
     } else if (tx.nVersion == SYSCOIN_TX_VERSION_PQ_GLOBAL_KEY) {
         llmq::pq::GlobalKeyTxPayload payload;
         if (!GetTxPayload(tx, payload) || payload.owner_key_version == 0) return true;
+        leaf_version = payload.owner_leaf_version;
         previous_opening = payload.owner_opening;
         next_root = payload.next_owner_commitment;
         path = {payload.pro_tx_hash, payload.owner_key_version + 1, payload.next_owner_nonce};
@@ -301,7 +304,9 @@ bool CWallet::DiscoverConfirmedOwner(const CTransaction& tx, std::string& error)
     }
     // The signed opening identifies the previous script directly. Only try the
     // locally recognized master and confirm the new root before indexing money.
-    const auto script{PQScript(PQKeyRole::OWNER, previous_opening)};
+    const auto previous_root{p2mr::OpenAuthority(Params().GetConsensus().hashGenesisBlock, previous_opening, p2mr::Role::OWNER, leaf_version)};
+    if (llmq::pq::IsNullOwnerPublicKey(previous_root)) return true;
+    const auto script{CScript{} << OP_2 << ToByteVector(previous_root)};
     const auto key{m_pq_scripts.find(script)};
     if (key == m_pq_scripts.end() || key->second.role != PQKeyRole::OWNER) return true;
     if (!MarkOwnerSpendOpening(script, error)) return false;
@@ -906,7 +911,7 @@ bool CWallet::SignOwnerAuthorization(const slhdsa::PublicKey& public_key, const 
     signature = {};
     if (authorization_hash.IsNull() ||
         (context != "SYS_PQ_OWNER_UPDATE_V1" &&
-         context != "SYS_PQ_GLOBAL_OWNER_REGISTER_V2")) {
+         context != "SYS_PQ_GLOBAL_P2MR_OWNER_REGISTER_V1")) {
         error = "Invalid owner authorization hash or context";
         return false;
     }

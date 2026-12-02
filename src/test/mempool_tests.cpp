@@ -251,6 +251,7 @@ CMutableTransaction PQOwnerRegistrar(const uint256& pro_tx_hash,
     CProUpRegTx payload;
     CHECK_NONFATAL(GetTxPayload(tx, payload));
     payload.ownerKeyVersion = replacement_owner == 0 ? 0 : 1;
+    payload.pqOwnerLeafVersion = replacement_owner == 0 ? 0 : p2mr::SLH_LEAF_VERSION;
     if (replacement_owner != 0) payload.pqOwnerOpening = PQMempoolOwnerKey(tag);
     payload.inputsHash = CalcTxInputsHash(CTransaction{tx});
     payload.pqVotingCommitment[0] = 1;
@@ -269,10 +270,11 @@ CMutableTransaction PQOwnerInitialOperator(const uint256& pro_tx_hash,
     tx.vin[0].prevout = COutPoint{PQMempoolHash(230'000 + tag), 0};
     llmq::pq::GlobalKeyTxPayload payload;
     CHECK_NONFATAL(GetTxPayload(tx, payload));
-    payload.version = llmq::pq::PQ_GLOBAL_KEY_PQ_OWNER_PAYLOAD_VERSION;
+    payload.owner_type = llmq::pq::GlobalKeyOwner::P2MR;
     payload.operation = llmq::pq::GlobalKeyOperation::INITIAL;
     payload.candidate.key_version = 1;
     payload.owner_key_version = 1;
+    payload.owner_leaf_version = p2mr::SLH_LEAF_VERSION;
     payload.owner_opening = PQMempoolOwnerKey(0xe1);
     payload.next_owner_commitment = PQMempoolOwnerKey(0xe2);
     payload.owner_authorization = {};
