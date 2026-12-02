@@ -505,8 +505,8 @@ bool CheckProUpServTx(const CTransaction& tx, const CBlockIndex* pindexPrev, TxV
         if (ptx.scriptOperatorPayout != CScript()) {
             if (p2mr::IsActive(Params().GetConsensus().nPQPreparationHeight, pindexPrev->nHeight + 1) &&
                 p2mr::IsOutput(ptx.scriptOperatorPayout)) {
-                Coin collateral;
-                if (!view.GetCoin(mn->collateralOutpoint, collateral) ||
+                const auto& collateral{view.AccessCoin(mn->collateralOutpoint)};
+                if ((collateral.IsSpent() && validation_context != SpecialTxValidationContext::ALREADY_VALIDATED_ROLLFORWARD) ||
                     collateral.out.scriptPubKey == ptx.scriptOperatorPayout) {
                     return FormatSyscoinErrorMessage(state, "bad-protx-collateral-reuse", fJustCheck);
                 }
@@ -657,9 +657,11 @@ bool CheckProUpRegTx(const CTransaction& tx, const CBlockIndex* pindexPrev, TxVa
             return FormatSyscoinErrorMessage(state, "bad-protx-payee-reuse", fJustCheck);
         }
 
-        Coin coin;
-        if (!view.GetCoin(dmn->collateralOutpoint, coin) || coin.IsSpent()) {
-            // this should never happen (there would be no dmn otherwise)
+        const auto& coin{view.AccessCoin(dmn->collateralOutpoint)};
+        // An interrupted flush can already contain the rollover spend or
+        // a later block's ordinary spend. The original connection checked
+        // this coin before any UTXO changes from that block were applied.
+        if (coin.IsSpent() && validation_context != SpecialTxValidationContext::ALREADY_VALIDATED_ROLLFORWARD) {
             return FormatSyscoinErrorMessage(state, "bad-protx-collateral", fJustCheck);
         }
 
@@ -672,7 +674,7 @@ bool CheckProUpRegTx(const CTransaction& tx, const CBlockIndex* pindexPrev, TxVa
                 (!has_pq_owner && !enrolls_owner)) {
                 return FormatSyscoinErrorMessage(state, "bad-protx-collateral-upgrade", fJustCheck);
             }
-            if (coin.out.nValue != nMNCollateralRequired ||
+            if ((!coin.IsSpent() && coin.out.nValue != nMNCollateralRequired) ||
                 std::none_of(tx.vin.begin(), tx.vin.end(), [&](const CTxIn& in) {
                     return in.prevout == dmn->collateralOutpoint;
                 })) {
@@ -710,13 +712,14 @@ bool CheckProUpRegTx(const CTransaction& tx, const CBlockIndex* pindexPrev, TxVa
             }
         }
 
-        // don't allow reuse of collateral key for other keys (don't allow people to put the collateral key onto an online server)
-        CTxDestination collateralTxDest;
-        if (!ExtractDestination(coin.out.scriptPubKey, collateralTxDest)) {
-            return FormatSyscoinErrorMessage(state, "bad-protx-collateral-dest", fJustCheck);
-        }
-        if (collateralTxDest == CTxDestination(WitnessV0KeyHash(dmn->pdmnState->keyIDOwner)) || collateralTxDest == CTxDestination(WitnessV0KeyHash(ptx.keyIDVoting))) {
-            return FormatSyscoinErrorMessage(state, "bad-protx-collateral-reuse", fJustCheck);
+        if (!coin.IsSpent()) {
+            CTxDestination collateralTxDest;
+            if (!ExtractDestination(coin.out.scriptPubKey, collateralTxDest)) {
+                return FormatSyscoinErrorMessage(state, "bad-protx-collateral-dest", fJustCheck);
+            }
+            if (collateralTxDest == CTxDestination(WitnessV0KeyHash(dmn->pdmnState->keyIDOwner)) || collateralTxDest == CTxDestination(WitnessV0KeyHash(ptx.keyIDVoting))) {
+                return FormatSyscoinErrorMessage(state, "bad-protx-collateral-reuse", fJustCheck);
+            }
         }
 
         if (ptx.nVersion <= CProUpRegTx::BASIC_BLS_VERSION &&

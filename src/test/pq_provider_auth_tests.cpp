@@ -527,6 +527,34 @@ BOOST_AUTO_TEST_CASE(unavailable_parent_registry_is_a_local_error)
     BOOST_CHECK(service_precheck.IsError());
 }
 
+BOOST_AUTO_TEST_CASE(service_payout_replay_handles_a_subsequently_spent_collateral)
+{
+    LOCK(cs_main);
+    auto parent{deterministicMNManager->GetListForBlock(&parent_index)};
+    auto member{std::make_shared<CDeterministicMN>(*parent.GetMN(pro_tx_hash))};
+    member->nOperatorReward = 100;
+    parent.RemoveMN(pro_tx_hash);
+    parent.AddMN(member, false);
+    deterministicMNManager->m_evoDb->WriteCache(parent_hash, parent);
+    CMutableTransaction tx{ServiceMutation()};
+    CProUpServTx payload;
+    BOOST_REQUIRE(GetTxPayload(CTransaction{tx}, payload));
+    payload.scriptOperatorPayout = p2mr::CollateralScript(Params().GetConsensus().hashGenesisBlock, NonNullHash(904));
+    SetTxPayload(tx, payload);
+    CCoinsView base;
+    CCoinsViewCache view{&base};
+    const auto check = [&](SpecialTxValidationContext context, bool expected) EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
+        TxValidationState state;
+        BOOST_CHECK_MESSAGE(CheckProUpServTx(CTransaction{tx}, &parent_index, state, view, false, false, context) == expected,
+            state.ToString());
+        if (!expected) BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-protx-collateral-reuse");
+    };
+    check(SpecialTxValidationContext::NORMAL, false);
+    check(SpecialTxValidationContext::ALREADY_VALIDATED_ROLLFORWARD, true);
+    view.AddCoin(member->collateralOutpoint, Coin{CTxOut{nMNCollateralRequired, payload.scriptOperatorPayout}, 1, false}, false);
+    check(SpecialTxValidationContext::ALREADY_VALIDATED_ROLLFORWARD, false);
+}
+
 BOOST_AUTO_TEST_CASE(registry_database_exceptions_preserve_validation_state)
 {
     LOCK(cs_main);
@@ -878,15 +906,43 @@ BOOST_AUTO_TEST_CASE(pq_collateral_rollover_authenticates_and_rebinds_exact_outp
         {reinterpret_cast<const uint8_t*>(context.data()), context.size()}, signature));
     payload.vchSig.assign(signature.begin(), signature.end());
 
-    const auto check = [&](CMutableTransaction tx_copy, const CProUpRegTx& candidate, const std::string& reason) EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
+    const auto check = [&](CMutableTransaction tx_copy, const CProUpRegTx& candidate, const std::string& reason,
+                           SpecialTxValidationContext validation_context = SpecialTxValidationContext::NORMAL) EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
         SetTxPayload(tx_copy, candidate);
         TxValidationState state;
         const bool ok = CheckProUpRegTx(CTransaction{tx_copy}, &parent_index, state, view,
-            false, false, SpecialTxValidationContext::NORMAL);
+            false, true, validation_context);
         BOOST_CHECK_MESSAGE(ok == reason.empty(), state.ToString());
         BOOST_CHECK_EQUAL(state.GetRejectReason(), reason);
     };
     check(tx, payload, "");
+    {
+        // A flush can put the rollover's spend on disk before replaying its
+        // registrar. An ordinary registrar has the same issue if a later
+        // block in that flush spent its collateral.
+        Coin funded;
+        BOOST_REQUIRE(view.SpendCoin(member->collateralOutpoint, &funded));
+        check(tx, payload, "bad-protx-collateral");
+        check(tx, payload, "", SpecialTxValidationContext::ALREADY_VALIDATED_ROLLFORWARD);
+        auto wrong_output = tx;
+        --wrong_output.vout[1].nValue;
+        check(wrong_output, payload, "bad-protx-collateral-output", SpecialTxValidationContext::ALREADY_VALIDATED_ROLLFORWARD);
+        auto ordinary_tx = tx;
+        ordinary_tx.vin.front().prevout = COutPoint{NonNullHash(942), 0};
+        ordinary_tx.vout.resize(1);
+        auto ordinary = payload;
+        ordinary.nMode = 0;
+        ordinary.collateralOutputIndex = 0;
+        ordinary.collateralKeyCommitment.SetNull();
+        ordinary.inputsHash = CalcTxInputsHash(CTransaction{ordinary_tx});
+        const auto ordinary_digest{GetProUpRegOwnerAuthorizationHash(genesis, ordinary)};
+        BOOST_REQUIRE(slhdsa::SignDeterministic(*owner, {ordinary_digest.begin(), ordinary_digest.size()},
+            {reinterpret_cast<const uint8_t*>(context.data()), context.size()}, signature));
+        ordinary.vchSig.assign(signature.begin(), signature.end());
+        check(ordinary_tx, ordinary, "bad-protx-collateral");
+        check(ordinary_tx, ordinary, "", SpecialTxValidationContext::ALREADY_VALIDATED_ROLLFORWARD);
+        view.AddCoin(member->collateralOutpoint, std::move(funded), false);
+    }
     auto replacement = tx;
     replacement.vin.front().prevout.n++;
     check(replacement, payload, "bad-protx-collateral-input");

@@ -74,6 +74,8 @@ bool ProcessSpecialTxsInBlock(ChainstateManager &chainman, const CBlock& block, 
         llmq::CFinalCommitmentTxPayload qcTx;
         const bool validated_replay{validation_context == SpecialTxValidationContext::ALREADY_VALIDATED_ROLLFORWARD &&
                                     !fJustCheck && pindex->IsValid(BLOCK_VALID_SCRIPTS)};
+        const auto block_context{validation_context == SpecialTxValidationContext::ALREADY_VALIDATED_ROLLFORWARD && !validated_replay
+                                     ? SpecialTxValidationContext::NORMAL : validation_context};
         for (const auto& ptr_tx : block.vtx) {
             TxValidationState txstate;
             // The registry below owns the consensus authorization and state
@@ -86,7 +88,7 @@ bool ProcessSpecialTxsInBlock(ChainstateManager &chainman, const CBlock& block, 
             const auto tx_validation_context{
                 registry_owned && !(validated_replay && ptr_tx->nVersion == SYSCOIN_TX_VERSION_PQ_GLOBAL_KEY)
                     ? SpecialTxValidationContext::PQ_REGISTRY_PRECHECK
-                    : validation_context};
+                    : block_context};
             if (!CheckSpecialTx(chainman.m_blockman, *ptr_tx, pindex->pprev,
                                 txstate, view, false, check_sigs,
                                 tx_validation_context)) {
