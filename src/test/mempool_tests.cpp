@@ -882,9 +882,8 @@ BOOST_AUTO_TEST_CASE(PQOperatorUpdateConflicts)
         active_tip));
     pool.removeRecursive(CTransaction{ordinary}, REMOVAL_REASON_DUMMY);
 
-    // A normal forward connection to A - 1 changes the next-block provider
-    // wire era. Drop legacy provider payloads and descendants without evicting
-    // preparation-era global-key registrations or ordinary transactions.
+    // At A - 1 keep preparation transactions whose owner authority remains
+    // valid, and remove descendants of every retired provider transaction.
     CMutableTransaction legacy_service{PQServiceTransaction(
         PQMempoolHash(80'002))};
     CProUpServTx legacy_payload;
@@ -897,21 +896,34 @@ BOOST_AUTO_TEST_CASE(PQOperatorUpdateConflicts)
     CMutableTransaction legacy_child{PQMempoolBaseTransaction(2, 802)};
     legacy_child.vin[0].prevout =
         COutPoint{legacy_service.GetHash(), 0};
-    const auto retained_global{
-        PQGlobalKeyTransaction(PQMempoolHash(80'003), 31, 31)};
+    const auto retired_global{PQGlobalKeyTransaction(PQMempoolHash(80'003), 31, 31)};
+    auto retired_descendant{PQMempoolBaseTransaction(2, 804)};
+    retired_descendant.vin[0].prevout = COutPoint{retired_global.GetHash(), 0};
+    const auto retained_global{PQOwnerInitialOperator(PQMempoolHash(80'004), 32)};
+    const auto retained_registrar{PQOwnerRegistrar(PQMempoolHash(80'005), 33, 34)};
+    const auto readiness{PQReadinessTransaction(PQMempoolHash(80'006))};
     const auto retained_ordinary{PQMempoolBaseTransaction(2, 803)};
     pool.addUnchecked(entry.FromTx(legacy_service));
     pool.addUnchecked(entry.FromTx(legacy_child));
+    pool.addUnchecked(entry.FromTx(retired_global));
+    pool.addUnchecked(entry.FromTx(retired_descendant));
     pool.addUnchecked(entry.FromTx(retained_global));
+    pool.addUnchecked(entry.FromTx(retained_registrar));
+    pool.addUnchecked(entry.FromTx(readiness));
     pool.addUnchecked(entry.FromTx(retained_ordinary));
-    BOOST_REQUIRE_EQUAL(pool.size(), 4U);
+    BOOST_REQUIRE_EQUAL(pool.size(), 8U);
     pool.RemoveLegacyProviderTransactionsForPQActivation();
-    BOOST_CHECK_EQUAL(pool.size(), 2U);
+    BOOST_CHECK_EQUAL(pool.size(), 3U);
     BOOST_CHECK(!pool.exists(GenTxid::Txid(legacy_service.GetHash())));
     BOOST_CHECK(!pool.exists(GenTxid::Txid(legacy_child.GetHash())));
+    BOOST_CHECK(!pool.exists(GenTxid::Txid(retired_global.GetHash())));
+    BOOST_CHECK(!pool.exists(GenTxid::Txid(retired_descendant.GetHash())));
+    BOOST_CHECK(!pool.exists(GenTxid::Txid(readiness.GetHash())));
     BOOST_CHECK(pool.exists(GenTxid::Txid(retained_global.GetHash())));
+    BOOST_CHECK(pool.exists(GenTxid::Txid(retained_registrar.GetHash())));
     BOOST_CHECK(pool.exists(GenTxid::Txid(retained_ordinary.GetHash())));
     pool.removeRecursive(CTransaction{retained_global}, REMOVAL_REASON_DUMMY);
+    pool.removeRecursive(CTransaction{retained_registrar}, REMOVAL_REASON_DUMMY);
     pool.removeRecursive(CTransaction{retained_ordinary},
                          REMOVAL_REASON_DUMMY);
 }

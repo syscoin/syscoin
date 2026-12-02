@@ -2185,6 +2185,21 @@ BOOST_AUTO_TEST_CASE(
     BOOST_CHECK(list.GetOrComputePQGovernanceAuthorityHash(genesis_hash) ==
                 expected);
 
+    auto enrolled{std::make_shared<CDeterministicMNState>(*paid_state)};
+    llmq::pq::GlobalPublicKey owner{};
+    owner.fill(0x29);
+    BOOST_REQUIRE(enrolled->pqOwnerKey.UpdateCommitment(owner, list.GetHeight()));
+    list.UpdateMN(member->proTxHash, enrolled);
+    const auto enrolled_hash{list.GetOrComputePQGovernanceAuthorityHash(genesis_hash)};
+    BOOST_CHECK(enrolled_hash != expected);
+    auto rotated_owner{std::make_shared<CDeterministicMNState>(*enrolled)};
+    owner.front() ^= 1;
+    BOOST_REQUIRE(rotated_owner->pqOwnerKey.UpdateCommitment(owner, list.GetHeight() + 1));
+    list.UpdateMN(member->proTxHash, rotated_owner);
+    BOOST_CHECK(list.GetOrComputePQGovernanceAuthorityHash(genesis_hash) == enrolled_hash);
+    list.UpdateMN(member->proTxHash, paid_state);
+    BOOST_CHECK(list.GetOrComputePQGovernanceAuthorityHash(genesis_hash) == expected);
+
     auto voting_state{
         std::make_shared<CDeterministicMNState>(*paid_state)};
     voting_state->keyIDVoting.begin()[0] ^= 1;

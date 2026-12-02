@@ -4629,18 +4629,12 @@ static void CheckGovernanceFutureVotes(TestChain100Setup& fixture,
     auto member_state{std::make_shared<CDeterministicMNState>()};
     member_state->keyIDOwner = fixture.coinbaseKey.GetPubKey().GetID();
     member_state->keyIDVoting = fixture.coinbaseKey.GetPubKey().GetID();
+    BOOST_REQUIRE(member_state->pqOwnerKey.UpdateCommitment(GlobalPublicKey{2}, preparation_height));
     if (payment_epoch) {
         member_state->scriptPayout = GetScriptForDestination(
             WitnessV0KeyHash(fixture.coinbaseKey.GetPubKey()));
-        // This admitted-state fixture needs all three PQ roles enrolled to
-        // exercise real payment selection after activation. Owner and voting
-        // signatures are outside these operator/governance read-failure tests.
-        GlobalPublicKey owner_key{};
-        GlobalPublicKey voting_key{};
-        owner_key[0] = 2;
-        voting_key[0] = 3;
-        BOOST_REQUIRE(member_state->pqOwnerKey.UpdateCommitment(owner_key, preparation_height));
-        BOOST_REQUIRE(member_state->pqVotingKey.UpdateCommitment(voting_key, preparation_height));
+        // Payment eligibility also requires an enrolled voting delegate.
+        BOOST_REQUIRE(member_state->pqVotingKey.UpdateCommitment(GlobalPublicKey{3}, preparation_height));
     }
     member_state->nRegisteredHeight = preparation_height - 1;
     // SYSCOIN: model collateral created with registration, as BuildNewList
@@ -5967,6 +5961,7 @@ BOOST_FIXTURE_TEST_CASE(
     auto dmn_state{std::make_shared<CDeterministicMNState>()};
     dmn_state->keyIDOwner.begin()[0] = 1;
     dmn_state->nRegisteredHeight = 1;
+    BOOST_REQUIRE(dmn_state->pqOwnerKey.UpdateCommitment(GlobalPublicKey{0x51}, anchor.nHeight));
     auto dmn{std::make_shared<CDeterministicMN>(1)};
     dmn->proTxHash = pro_tx_hash;
     dmn->collateralOutpoint = collateral;
@@ -5977,6 +5972,7 @@ BOOST_FIXTURE_TEST_CASE(
     auto voter_state{std::make_shared<CDeterministicMNState>()};
     voter_state->keyIDOwner.begin()[0] = 2;
     voter_state->nRegisteredHeight = 1;
+    BOOST_REQUIRE(voter_state->pqOwnerKey.UpdateCommitment(GlobalPublicKey{0x52}, anchor.nHeight));
     auto voter{std::make_shared<CDeterministicMN>(2)};
     voter->proTxHash = voter_pro_tx_hash;
     voter->collateralOutpoint = voter_collateral;
@@ -6027,6 +6023,7 @@ BOOST_FIXTURE_TEST_CASE(
             extra_state->keyIDOwner.begin()[0] =
                 static_cast<unsigned char>(10 + i);
             extra_state->nRegisteredHeight = 1;
+            BOOST_REQUIRE(extra_state->pqOwnerKey.UpdateCommitment(GlobalPublicKey{static_cast<uint8_t>(60 + i)}, anchor.nHeight));
             auto extra{std::make_shared<CDeterministicMN>(10 + i)};
             extra->proTxHash =
                 uint256{static_cast<uint8_t>(200 + i)};
@@ -6367,6 +6364,7 @@ BOOST_FIXTURE_TEST_CASE(
     auto dmn_state{std::make_shared<CDeterministicMNState>()};
     dmn_state->keyIDOwner.begin()[0] = 1;
     dmn_state->nRegisteredHeight = 1;
+    BOOST_REQUIRE(dmn_state->pqOwnerKey.UpdateCommitment(GlobalPublicKey{0x53}, creator_height));
     auto dmn{std::make_shared<CDeterministicMN>(1)};
     dmn->proTxHash = pro_tx_hash;
     dmn->collateralOutpoint = collateral;
@@ -6874,6 +6872,7 @@ static void CheckGovernancePQOrphanAdmission(
     member_state->keyIDVoting = fixture.coinbaseKey.GetPubKey().GetID();
     member_state->nRegisteredHeight = preparation_height - 1;
     member_state->pqVotingKey = voting_record;
+    BOOST_REQUIRE(member_state->pqOwnerKey.UpdateCommitment(GlobalPublicKey{0x54}, preparation_height));
     member->pdmnState = std::move(member_state);
 
     OperatorKeyState operator_state{OperatorKeyState::ForOperator(pro_tx_hash)};

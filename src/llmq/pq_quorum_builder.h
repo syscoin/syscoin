@@ -374,7 +374,8 @@ using FrozenQuorumRosterCachePtr =
  * Build one canonical 400-slot roster from an exact deterministic-MN snapshot.
  * The base height is derived from the fixed schedule, not accepted from a
  * caller. Payment state never enters validator selection. Every selected
- * member must have an exact frozen child root for the roster epoch; dormant
+ * member must have an enrolled PQ owner at the snapshot and an exact frozen
+ * child root for the roster epoch; dormant
  * legacy records and payment probation do not fill or reorder PQ roster slots.
  * Candidates are ordered by the epoch score derived from the exact NORMAL
  * READY delayed-Bitcoin seed. The branch base hash remains descriptor identity

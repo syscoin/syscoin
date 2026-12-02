@@ -117,6 +117,9 @@ DataStream SerializePQGovernanceAuthorityElement(
            << dmn.pdmnState->keyIDVoting
            << CDeterministicMNList::IsMNValid(dmn);
     llmq::pq::SerializeVotingKeyCommitment(stream, dmn.pdmnState->pqVotingKey);
+    // A first enrollment changes governance eligibility even when the voter and operator stay the same.
+    // Subsequent owner key rotations retain the same governance authority.
+    if (dmn.pdmnState->pqOwnerKey.HasActiveKey()) stream << dmn.pdmnState->pqOwnerKey.enrolled_height;
     return stream;
 }
 // SYSCOIN END: Incremental branch-local deterministic-state commitment.
@@ -296,6 +299,10 @@ llmq::pq::PQRegistryCallbacks MakePQRegistryCallbacks(
     };
     callbacks.dmn_exists_after = [&after](const uint256& pro_tx_hash) {
         return after.HasMN(pro_tx_hash);
+    };
+    callbacks.enrolled_owner_at_parent = [&before](const uint256& pro_tx_hash) {
+        const auto dmn{before.GetMN(pro_tx_hash)};
+        return dmn && dmn->pdmnState->pqOwnerKey.WasEnrolledAt(before.GetHeight());
     };
     callbacks.verify_owner_authorization =
         [&before, genesis_hash](
@@ -2055,7 +2062,7 @@ static void ForEachPaymentEligibleMN(
         if (it != pq_payment_eligible->begin() && *it == *(it - 1)) continue;
         // SYSCOIN: At activation owner and voting PQ authority plus the
         // operator's frozen child root are required for reward eligibility.
-        // This does not alter the finality/recovery roster or punish the node.
+        // Roster selection checks owner enrollment at its own frozen snapshot.
         if (const auto dmn{list.GetValidMN(*it)};
             dmn && dmn->pdmnState->pqOwnerKey.HasActiveKey() &&
             dmn->pdmnState->pqVotingKey.HasActiveKey()) callback(dmn);
@@ -2590,6 +2597,7 @@ void CDeterministicMNList::UpdateMN(const uint256& proTxHash, const std::shared_
         oldDmn->collateralOutpoint != dmn->collateralOutpoint ||
         oldDmn->pdmnState->keyIDVoting != pdmnState->keyIDVoting ||
         oldDmn->pdmnState->pqVotingKey != pdmnState->pqVotingKey ||
+        oldDmn->pdmnState->pqOwnerKey.enrolled_height != pdmnState->pqOwnerKey.enrolled_height ||
         IsMNValid(*oldDmn) != IsMNValid(*dmn)};
     const bool nevm_address_changed{
         oldState->vchNEVMAddress != pdmnState->vchNEVMAddress};
@@ -3458,9 +3466,11 @@ bool CDeterministicMNManager::BuildNewListFromBlock(const CBlock& block, const C
                                                   operator_state->HasActiveGlobalKey() &&
                                                   pq_revocations.count(proTx.proTxHash) == 0;
                     }
-                    if (has_active_operator_key &&
-                        (newState->pqOwnerKey.HasActiveKey() || !newState->keyIDOwner.IsNull()) &&
-                        (proTx.nVersion == CProUpServTx::PQ_VERSION || !newState->keyIDVoting.IsNull())) {
+                    const bool has_required_authority{proTx.nVersion == CProUpServTx::PQ_VERSION
+                        ? newState->pqOwnerKey.WasEnrolledAt(pindexPrev->nHeight)
+                        : (newState->pqOwnerKey.HasActiveKey() || !newState->keyIDOwner.IsNull()) &&
+                          !newState->keyIDVoting.IsNull()};
+                    if (has_active_operator_key && has_required_authority) {
                         newState->Revive(nHeight);
                         LogPrint(BCLog::MNLIST, "CDeterministicMNManager::%s -- MN %s revived at height %d\n",
                                 __func__, proTx.proTxHash.ToString(), nHeight);
@@ -3507,9 +3517,8 @@ bool CDeterministicMNManager::BuildNewListFromBlock(const CBlock& block, const C
                         p2mr::MatchesAuthority(newState->scriptOperatorPayout, proTx.pqOwnerCommitment, proTx.pqVotingCommitment)) {
                         return _state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-protx-pq-authority-reuse");
                     }
-                    // A sentry whose owner still uses ECDSA can change its voting delegate
-                    // and replace its global SLH operator key in the same block. Reject
-                    // reuse of that public operator key regardless of transaction order.
+                    // Reject reuse of an operator key published in this block
+                    // regardless of the transaction order.
                     const auto op{new_operator_keys.find(proTx.proTxHash)};
                     if (op != new_operator_keys.end() && llmq::pq::OperatorOpensAuthority(
                             Params().GetConsensus().hashGenesisBlock, op->second, proTx.pqOwnerCommitment, proTx.pqVotingCommitment)) {
@@ -3549,6 +3558,9 @@ bool CDeterministicMNManager::BuildNewListFromBlock(const CBlock& block, const C
                 const auto old_dmn = oldList.GetMN(payload.pro_tx_hash);
                 if (!old_dmn) return _state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-protx-hash");
                 const auto& owner = old_dmn->pdmnState->pqOwnerKey;
+                if (nHeight >= Params().GetConsensus().nPQActivationHeight && !owner.HasActiveKey()) {
+                    return _state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-protx-pq-owner-enrollment-required");
+                }
                 if (owner.HasActiveKey() != (payload.owner_type == llmq::pq::GlobalKeyOwner::P2MR)) {
                     return _state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-protx-pq-owner-version");
                 }

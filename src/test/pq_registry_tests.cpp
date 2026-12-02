@@ -3,6 +3,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <evo/pq_registry.h>
+#include <llmq/pq_chainlock_test_fixture.h>
 
 #include <arith_uint256.h>
 #include <chain.h>
@@ -1078,6 +1079,7 @@ BOOST_AUTO_TEST_CASE(authenticated_new_population_replaces_only_refreshed_recove
         auto state{std::make_shared<CDeterministicMNState>()};
         state->keyIDOwner = owner.GetPubKey().GetID();
         state->nRegisteredHeight = dmn_height(member);
+        state->pqOwnerKey = llmq::pq::test::FixtureEnrolledOwner(pro_tx_hash, state->nRegisteredHeight);
         state->UpdateConfirmedHash(pro_tx_hash, NonNullHash(983'000 + tag));
         dmn->pdmnState = std::move(state);
         members.push_back(std::move(dmn));
@@ -1388,6 +1390,7 @@ BOOST_AUTO_TEST_CASE(configuration_requires_real_preparation_window)
     BOOST_CHECK(GetPQRegistryConfig(params, from_consensus) ==
                 PQRegistryDeploymentResult::VALID);
     auto expected_config{Config()};
+    expected_config.activation_height = params.nPQActivationHeight;
     expected_config.btcc_schedule = GetBTCCScheduleConfig(params);
     BOOST_CHECK(from_consensus == expected_config);
     params.nPQPreparationHeight = params.nPQActivationHeight;
@@ -1421,6 +1424,7 @@ BOOST_AUTO_TEST_CASE(configuration_requires_refresh_roots_inside_snapshot_key_ho
 {
     auto config{Config()};
     config.registration_cutoff_blocks = 288;
+    config.activation_height = 1100;
     config.future_horizon_epochs = 4;
     config.btcc_schedule.candidate_origin = 2305;
     config.recovery_refresh = RecoveryRefreshConfig{
@@ -1443,7 +1447,7 @@ BOOST_AUTO_TEST_CASE(configuration_requires_refresh_roots_inside_snapshot_key_ho
     Consensus::Params params{};
     params.DIP0003Height = 500;
     params.nPQPreparationHeight = config.preparation_height;
-    params.nPQActivationHeight = 1100;
+    params.nPQActivationHeight = config.activation_height;
     params.nPQChainLockEpochOrigin = config.schedule.epoch_origin;
     params.nPQRegistrationCutoffBlocks = config.registration_cutoff_blocks;
     params.nPQFutureHorizonEpochs = 4;
@@ -1932,6 +1936,52 @@ BOOST_AUTO_TEST_CASE(prepared_write_failure_does_not_publish_and_can_retry)
                 cutoff_view.ConsensusStateRoot());
     BOOST_CHECK(steady_disk.consensus_state_root ==
                 steady_view.ConsensusStateRoot());
+}
+
+BOOST_AUTO_TEST_CASE(activation_requires_parent_enrollment_for_registry_updates)
+{
+    auto config{FastConfig()};
+    config.activation_height = config.preparation_height + 1;
+    const uint256 genesis{NonNullHash(751)}, pro_tx_hash{NonNullHash(752)};
+    const auto key{DeterministicKey(75)};
+    CKey legacy_owner;
+    legacy_owner.MakeNewKey(/*fCompressed=*/true);
+    auto callbacks{Member(genesis, pro_tx_hash, legacy_owner.GetPubKey().GetID())};
+    const auto commitment{CommitmentAt(config, genesis, pro_tx_hash, config.preparation_height, 1, 753)};
+    const auto install{GlobalRegistration(genesis, pro_tx_hash, key, legacy_owner, commitment, 754)};
+    const auto preparation{Block(NonNullHash(755), 755, {OrdinaryTransaction(755), install})};
+    PQRegistryManager manager(MemoryDB(751), genesis, config);
+    PQRegistryError error;
+    BOOST_REQUIRE(manager.ProcessBlock(preparation, config.preparation_height, callbacks, {}, false, error));
+    PQRegistrySnapshot snapshot;
+    BOOST_REQUIRE(manager.GetSnapshot(preparation.GetHash(), preparation.hashPrevBlock, config.preparation_height, snapshot, error));
+    const auto& current{OnlyOperator(snapshot).global_key};
+    const auto rotate{GlobalRotation(genesis, pro_tx_hash, current, key, DeterministicKey(76), commitment, 756)};
+    const auto revoke{ProviderRevocation(genesis, pro_tx_hash, current, key, 757)};
+
+    const auto check = [&](const CTransactionRef& tx, PQRegistryResult expected) {
+        // Provider revoke has its own standalone admission path. The registry
+        // handles its authorization once, on block connection.
+        if (tx->nVersion == PQ_GLOBAL_KEY_TX_VERSION) {
+            for (const bool verify_sigs : {false, true}) {
+                BOOST_CHECK_EQUAL(manager.ValidateTransaction(*tx, preparation.GetHash(), config.activation_height,
+                    callbacks, verify_sigs, error), expected == PQRegistryResult::OK);
+                BOOST_CHECK_MESSAGE(error.result == expected, PQRegistryResultString(error.result));
+            }
+        }
+        const auto block{Block(preparation.GetHash(), 758, {OrdinaryTransaction(758), tx})};
+        BOOST_CHECK_EQUAL(manager.ProcessBlock(block, config.activation_height, callbacks, {}, true, error),
+                          expected == PQRegistryResult::OK);
+        BOOST_CHECK_MESSAGE(error.result == expected, PQRegistryResultString(error.result));
+    };
+    check(rotate, PQRegistryResult::CALLBACK_MISSING);
+    check(revoke, PQRegistryResult::CALLBACK_MISSING);
+    callbacks.enrolled_owner_at_parent = [](const uint256&) { return false; };
+    check(rotate, PQRegistryResult::OWNER_ENROLLMENT_REQUIRED);
+    check(revoke, PQRegistryResult::OWNER_ENROLLMENT_REQUIRED);
+    callbacks.enrolled_owner_at_parent = [&](const uint256& target) { return target == pro_tx_hash; };
+    check(rotate, PQRegistryResult::OWNER_ENROLLMENT_REQUIRED);
+    check(revoke, PQRegistryResult::OK);
 }
 
 BOOST_AUTO_TEST_CASE(mempool_prepass_defers_owner_and_slh_authorization)

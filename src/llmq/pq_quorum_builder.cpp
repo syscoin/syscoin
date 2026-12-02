@@ -174,6 +174,16 @@ bool PrepareOperatorStateLookup(
     return true;
 }
 
+// A live PQ roster takes ownership from its selection snapshot, including
+// bootstrap snapshots below activation. Later enrollment cannot refill a
+// frozen slot or change a retained recovery universe.
+bool IsRosterCandidate(const CDeterministicMN& dmn, int32_t snapshot_height)
+{
+    const auto& state{*dmn.pdmnState};
+    return CDeterministicMNList::IsMNValid(dmn) && !state.confirmedHash.IsNull() &&
+           state.pqOwnerKey.WasEnrolledAt(snapshot_height);
+}
+
 template <typename ResolveCandidate>
 std::optional<std::vector<ScoredMember>> SelectRosterMembers(
     const CDeterministicMNList& snapshot,
@@ -192,8 +202,7 @@ std::optional<std::vector<ScoredMember>> SelectRosterMembers(
             invalid_masternode_state = true;
             return;
         }
-        if (!CDeterministicMNList::IsMNValid(*dmn) ||
-            dmn->pdmnState->confirmedHash.IsNull()) {
+        if (!IsRosterCandidate(*dmn, snapshot.GetHeight())) {
             return;
         }
         auto resolution{resolve_candidate(
@@ -1005,8 +1014,7 @@ std::optional<std::vector<RecoveryUniverseMember>> CollectRecoveryUniverseMember
                 invalid_masternode_state = true;
                 return;
             }
-            if (!CDeterministicMNList::IsMNValid(*dmn) ||
-                dmn->pdmnState->confirmedHash.IsNull()) {
+            if (!IsRosterCandidate(*dmn, source_snapshot_index.nHeight)) {
                 return;
             }
             const auto* operator_state{

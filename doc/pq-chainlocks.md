@@ -18,8 +18,8 @@ or reconstructed-state checkpoint.
 The design fixes the following decisions:
 
 - Existing masternodes may migrate their ECDSA owner authority to an independent
-  SLH owner key from preparation onward. Active SLH owner and PQ voting records
-  are required for payment eligibility at activation. New registrations at and
+  SLH owner key from preparation onward. Active sentry duties from activation require an enrolled PQ owner. Rewards
+  additionally require a PQ voting delegate and a root-qualified operator. New registrations at and
   above activation require an SLH owner key. The owner-delegated PQ voting role
   controls proposal funding votes. Collateral and
   ordinary coin spending retain their existing rules; this is not a complete
@@ -222,7 +222,16 @@ the final witness. An unsigned PSBT exposes no new key.
 At preparation height `P`, an existing sentry can enroll its P2MR owner address
 using its current ECDSA owner authorization. At activation `A`, the authorized
 registration transaction installs the new sentry's owner and voting roots.
-Rewards require an enrolled owner, voting delegate and eligible operator.
+An existing sentry that reaches activation without a PQ owner keeps its collateral,
+registration and seniority. Its ECDSA owner can confirm one registrar transaction
+to install the first PQ owner. This transaction preserves payout and existing delegation
+and may enroll a missing voter or roll collateral under its separate spending rule.
+The security of that first owner selection depends on the existing ECDSA owner key.
+Once it confirms, the old ECDSA key has no sentry management authority on that branch.
+Operator registration, rotation, service, revocation, readiness, MNAUTH and governance
+require confirmed PQ ownership from activation. Rewards also require a voting delegate
+and an eligible operator. Quorum selection uses the owner enrollment at its frozen
+snapshot, so a late migrant enters a later eligible roster.
 
 ```text
 protx_generate_owner_key
@@ -378,7 +387,8 @@ Before signing, review the decoded masternode identity, network, operator
 public key, and child commitment against the provider's intended setup. The
 signing RPC returns an authorization signature as hex. It requires the current
 owner key but no operator secret, ChainLock seed, or funds in the owner wallet.
-An unmigrated owner signs with ECDSA; a migrated owner signs with SLH. The
+During preparation an unmigrated owner can authorize operator registration with ECDSA.
+From activation the owner must complete PQ enrollment before signing an operator registration with SLH. The
 customer returns only that signature to the provider:
 
 ```text
@@ -509,10 +519,9 @@ after activation. Pre-activation ECDSA funding votes stop counting
 at the boundary and must be recast with that key. The wallet signer waits six
 blocks after key registration so its signing-block anchor includes the key.
 
-PQ funding signatures protect the voting role independently of ownership. An
-unmigrated ECDSA owner can still change the delegated voting key. After explicit
-owner migration, that registrar permission requires the SLH owner key; possession
-of a separate voting secret alone does not grant it.
+PQ funding signatures protect the voting role independently of ownership. From activation, a funding vote requires a PQ owner enrolled on the signing
+branch at the vote's anchor height. Owner rotations preserve the height of first
+enrollment. Updating a registered delegate requires authorization by the current PQ owner.
 
 ### 3.3 Hidden-slot Merkle-WOTS+ child key
 
@@ -716,8 +725,8 @@ through 34. Enrolled owners use the P2MR owner type for both operations. Its
 `SYS_PQ_GLOBAL_P2MR_OWNER_REGISTER_V1` digest binds the operation, owner version,
 commitment to the supplied opening and next owner commitment. An INITIAL
 recovery advances the revoked global version by exactly one. ROTATE also
-requires a signature from the current global key. A legacy owner that has yet
-to enroll retains its operator-authorized rotation rule.
+requires a signature from the current global key. During preparation an unenrolled owner may leave rotation to the current operator.
+From activation, global registration and rotation require an enrolled PQ owner.
 
 Rotation additionally binds the complete old record and is signed by the old
 global key. A key-only rotation preserves the child commitment. A root-changing
@@ -818,7 +827,9 @@ For epoch `e`:
    and RECOVER use their explicit reset authorization policy; a later INITIALIZE
    authorizes its four frozen rosters without requiring their snapshot heights
    to precede `A-1`.
-3. Load the deterministic masternode list at the snapshot. After a successful
+3. Load the deterministic masternode list at the snapshot. Every candidate
+   for a normal, initial or recovery roster must already have a PQ owner at the
+   selection snapshot. Later enrollment leaves that snapshot intact. After a successful
    PoW refresh, apply the authenticated readiness-admission floor described
    below before scoring candidates; ordinary masternode and key eligibility
    still apply.
@@ -2831,10 +2842,15 @@ restore, or enforce a PQ ChainLock.
 
 An existing validated legacy datadir captures its exact `A-1` predecessor and
 rebuilds Core and paired Geth state through the migration described above.
-Operators can then enroll their global SLH-DSA keys and scheduled-WOTS+ child-root
-commitments while ChainLocks remain disabled by spork. Their deterministic MN
+Operators can then confirm their first PQ owner enrollment and register their
+global SLH operator and scheduled-WOTS+ child root while ChainLocks remain disabled
+by spork. A preexisting operator registration is retained. The first eligible snapshots
+that include the new owner can select that operator. Sentries also need a registered
+PQ voting delegate for rewards. Their deterministic MN
 identities and historical commitment effects are reconstructed during replay;
-PQ enrollment transactions extend that state on the upgraded chain.
+PQ enrollment transactions extend that state on the upgraded chain. The operator daemon uses
+`masternodeslhprivkey` and `masternodechainlockseed`. The owner wallet authorizes
+enrollment and retains its separate owner credential.
 
 As registration reaches each round's cutoffs, later four-quorum sets become
 usable. Once enough eligible operators supply threshold shares and the spork
@@ -2865,9 +2881,8 @@ first PQ finality certificate succeeds.
 
 ### Stage D: final BLS-free activation release
 
-Publish the BLS-free activation release only with the complete manifest. The
-only remaining legacy support is the isolated opaque decoder/state-transition
-module for heights below `A`. An existing legacy datadir can preserve its
+Publish the BLS-free activation release only with the complete manifest. Historical BLS data uses the isolated opaque decoder below `A`.
+An existing sentry keeps its one-time ECDSA owner enrollment path after `A`. An existing legacy datadir can preserve its
 validated `A-1` predecessor, rebuild locally, and follow valid-most-work history
 until a fully verified durable PQ certificate establishes finality. A clean
 BLS-free datadir remains quarantined until a bootstrap release supplies the

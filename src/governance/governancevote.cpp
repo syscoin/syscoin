@@ -103,6 +103,17 @@ bool IsPQGovernanceEnabledAtHeight(int32_t height) noexcept
            Consensus::PQLegacyReplayResult::ALLOWED;
 }
 
+std::size_t GetGovernanceMNCount(const CDeterministicMNList& list)
+{
+    if (list.IsNull()) return 0;
+    if (!IsPQGovernanceEnabledAtHeight(list.GetHeight())) return list.GetValidMNsCount();
+    std::size_t count{0};
+    list.ForEachMN(/*onlyValid=*/true, [&](const CDeterministicMN& member) {
+        if (member.pdmnState->pqOwnerKey.HasActiveKey()) ++count;
+    });
+    return count;
+}
+
 std::optional<llmq::pq::GovernanceAuthPurpose>
 GetGovernanceVoteAuthPurpose(
     int governance_object_type, vote_signal_enum_t signal,

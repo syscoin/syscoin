@@ -7,6 +7,7 @@
 #include <governance/governance.h>
 #include <governance/governanceclasses.h>
 #include <governance/governancevalidators.h>
+#include <governance/governancevote.h>
 #include <governance/pq_governance_auth_interface.h>
 #include <evo/deterministicmns.h>
 #include <validation.h>
@@ -783,9 +784,7 @@ static RPCHelpMan getgovernanceinfo()
     CSuperblock::GetNearestSuperblocksHeights(nBlockHeight, nLastSuperblock, nNextSuperblock);
     const CBlockIndex* nLastSBIndex{node.chainman->ActiveChain()[nLastSuperblock]};
     const int funding_threshold{static_cast<int>(
-        deterministicMNManager->GetListForBlock(validation_tip)
-            .GetValidMNsCount() /
-        10)};
+        GetGovernanceMNCount(deterministicMNManager->GetListForBlock(validation_tip)) / 10)};
     
     UniValue obj(UniValue::VOBJ);
     obj.pushKV("governanceminquorum", Params().GetConsensus().nGovernanceMinQuorum);

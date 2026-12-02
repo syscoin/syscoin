@@ -2662,7 +2662,7 @@ std::optional<const CSuperblock> CGovernanceManager::CreateSuperblockCandidate(c
         const auto tip_mn_list{
             deterministicMNManager->GetListForBlock(pindex)};
         const int nWeightedMnCount{
-            static_cast<int>(tip_mn_list.GetValidMNsCount())};
+            static_cast<int>(GetGovernanceMNCount(tip_mn_list))};
         const int nAbsVoteReq{std::max(
             Params().GetConsensus().nGovernanceMinQuorum,
             nWeightedMnCount / 10)};
@@ -4235,8 +4235,10 @@ bool CGovernanceManager::BuildPQGovernanceAuthoritySnapshotImpl(
     }
 
     bool unique{true};
+    const bool pq_active{IsPQGovernanceEnabledAtHeight(validation_tip.nHeight)};
     validation_mn_list.ForEachMN(
         /*onlyValid=*/true, [&](const CDeterministicMN& dmn) {
+            if (pq_active && !dmn.pdmnState->pqOwnerKey.HasActiveKey()) return;
             ++valid_mn_count;
             unique &= delegated_authorities.emplace(
                 dmn.collateralOutpoint,
@@ -4695,7 +4697,7 @@ bool CGovernanceManager::RevalidatePQGovernanceImpl(
     // SYSCOIN BEGIN: Authenticated O(1) governance snapshot reuse.
     // These authenticated O(1) identities cover every input to both authority
     // maps: the stable DMN digest commits proTx/collateral identities, voting
-    // keys, and validity, while the registry root commits PQ authority. A
+    // keys, first owner enrollment and validity, while the registry root commits PQ operator authority. A
     // continuously observed straight extension with unchanged identities can
     // therefore advance exact-tip readiness without another O(N) scan.
     const uint256 dmn_content_hash{

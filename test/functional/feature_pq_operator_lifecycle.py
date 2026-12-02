@@ -365,12 +365,11 @@ class PQOperatorLifecycleTest(AuxPoWMiningMixin, SyscoinTestFramework):
             "",
             masternode["funds_address"],
         )
-        # Activation is deliberately aligned with the first authenticated
-        # BTCC candidate, so its Bitcoin prevhash must come from AuxPoW.
+        next_height = node.getblockcount() + 1
         mineAuxpowBlock(node, None)
         info = node.protx_info(masternode["protx_hash"])
         capabilities = node.protx_capabilities()
-        assert_equal(capabilities["height"], self.ACTIVATION_PREDECESSOR_HEIGHT + 1)
+        assert_equal(capabilities["height"], next_height)
         assert_equal(capabilities["pqActive"], True)
         assert_equal(info["state"]["service"], masternode["service"])
         assert_equal(info["state"]["PoSeBanHeight"], -1)
@@ -427,11 +426,18 @@ class PQOperatorLifecycleTest(AuxPoWMiningMixin, SyscoinTestFramework):
             masternode, independent_tx)
         rotated_key = self.rotate_operator_on_same_root(
             operator_rpc, masternode, initial_key)
+        self.activate_pq()
+        self.log.info("Mine the fork with no PQ-enrolled sentries, then enroll the first owner")
+        assert_equal(node.masternode_current(), "unknown")
+        # A is also the first authenticated Bitcoin candidate in this deployment.
+        mineAuxpowBlock(node, None)
+        assert_equal(node.getblockcount(), self.ACTIVATION_PREDECESSOR_HEIGHT + 1)
+        assert_equal(node.masternode_current(), "unknown")
         node.protx_update_owner(
             masternode["protx_hash"], node.protx_generate_owner_key(),
             masternode["funds_address"], node.protx_generate_voting_key())
-        self.generate(node, 1)
-        self.activate_pq()
+        mineAuxpowBlock(node, None)
+        assert_equal(node.masternode_current()["proTxHash"], masternode["protx_hash"])
         expected_info = self.update_service(masternode)
         self.check_restart_and_fresh_replay(
             masternode, expected_info, rotated_key)

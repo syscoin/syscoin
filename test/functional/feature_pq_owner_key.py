@@ -371,12 +371,30 @@ class PQOwnerKeyTest(PQOperatorLifecycleTest):
         # Owner and operator alone do not qualify once the voting-key gate
         # activates. Complete this owner's remaining voting enrollment later.
         operator_before = node.protx_operator_key_info(legacy_mn["protx_hash"])
-        self.migrate(legacy_mn, enroll_voting=False)
         self.activate_pq()
         self.wallets()
         for mn in (legacy_mn, pq_mn):
             assert mn["collateral"] in self.controller.listlockunspent()
         self.generate(node, 1)
+        self.log.info("An operator-only sentry waits for confirmed PQ ownership after the fork")
+        before_migration = node.protx_info(legacy_mn["protx_hash"])
+        assert_equal(before_migration["state"]["ownerKeyType"], "ecdsa")
+        assert_equal(node.masternode_current()["proTxHash"], pq_mn["protx_hash"])
+        def check_inactive_operator():
+            assert_raises_rpc_error(-8, "Enroll the PQ owner", self.provider.protx_update_service,
+                                    legacy_mn["protx_hash"], before_migration["state"]["service"],
+                                    legacy_mn["operator_key"], "", "", legacy_mn["fee_address"])
+            assert_raises_rpc_error(-8, "Enroll the PQ owner", self.customer.protx_update_registrar,
+                                    legacy_mn["protx_hash"], "", "", "", legacy_mn["fee_address"])
+        check_inactive_operator()
+        late_enrollment, _ = self.migrate(legacy_mn, enroll_voting=False)
+        restored = node.protx_info(legacy_mn["protx_hash"])
+        for field in ("collateralHash", "collateralIndex"):
+            assert_equal(restored[field], before_migration[field])
+        assert_equal(restored["state"]["registeredHeight"], before_migration["state"]["registeredHeight"])
+        node.invalidateblock(late_enrollment)
+        check_inactive_operator()
+        node.reconsiderblock(late_enrollment)
         assert_equal(self.state(legacy_mn)["pqOwnerKeyVersion"], 1)
         assert "pqVotingCommitment" not in self.state(legacy_mn)
         assert_equal(node.protx_operator_key_info(legacy_mn["protx_hash"])["keyVersion"], 1)

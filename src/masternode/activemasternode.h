@@ -193,6 +193,7 @@ public:
         MASTERNODE_PROTX_IP_CHANGED,
         MASTERNODE_READY,
         MASTERNODE_ERROR,
+        MASTERNODE_WAITING_FOR_PQ_OWNER,
     };
 
 private:

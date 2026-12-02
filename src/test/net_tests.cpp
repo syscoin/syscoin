@@ -4432,6 +4432,7 @@ BOOST_AUTO_TEST_CASE(pq_governance_vote_handler_defers_unavailable_registry)
     state->keyIDVoting = state->keyIDOwner;
     state->nRegisteredHeight = preparation_height - 1;
     state->pqVotingKey = voting_key;
+    BOOST_REQUIRE(state->pqOwnerKey.UpdateCommitment(llmq::pq::GlobalPublicKey{0x55}, preparation_height));
     auto member{std::make_shared<CDeterministicMN>(1)};
     member->proTxHash = pro_tx_hash;
     member->collateralOutpoint = collateral;

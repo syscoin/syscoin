@@ -85,6 +85,10 @@ bool CheckGovernanceAuthorizationContextImpl(
         error = "governance signer is not a current valid deterministic masternode";
         return false;
     }
+    if (!dmn->pdmnState->pqOwnerKey.WasEnrolledAt(authorization.signed_height)) {
+        error = "governance signer lacked a PQ owner at the signing block";
+        return false;
+    }
     if (registry_height != validation_branch.nHeight ||
         registry_block_hash != validation_branch.GetBlockHash()) {
         error = "current governance registry does not match the branch";
@@ -197,6 +201,13 @@ bool GetCurrentGovernanceSigningKey(const CBlockIndex& signing_tip,
     try {
         available = deterministicMNManager->GetPQRegistryReadView(
             &signing_tip, snapshot, error);
+        if (available) {
+            const auto member{deterministicMNManager->GetListForBlock(&signing_tip).GetValidMN(pro_tx_hash)};
+            if (!member || !member->pdmnState->pqOwnerKey.HasActiveKey()) {
+                error = "governance signer has no eligible PQ owner at the signing tip";
+                return false;
+            }
+        }
     } catch (const std::runtime_error& e) {
         error = e.what();
     }

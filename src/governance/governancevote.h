@@ -52,6 +52,7 @@ enum vote_signal_enum_t {
 static constexpr int MAX_SUPPORTED_VOTE_SIGNAL = VOTE_SIGNAL_ENDORSED;
 
 [[nodiscard]] bool IsPQGovernanceEnabledAtHeight(int32_t height) noexcept;
+[[nodiscard]] std::size_t GetGovernanceMNCount(const CDeterministicMNList& list);
 
 /** Resolve from the parent and height; omitted height selects the PQ-era role. */
 [[nodiscard]] std::optional<llmq::pq::GovernanceAuthPurpose>

@@ -82,6 +82,7 @@ struct PQRegistryConfig {
     uint32_t future_horizon_epochs{0};
     BTCCScheduleConfig btcc_schedule;
     RecoveryRefreshConfig recovery_refresh;
+    int32_t activation_height{std::numeric_limits<int32_t>::max()};
 
     [[nodiscard]] bool IsValid() const noexcept;
     friend bool operator==(const PQRegistryConfig&,
@@ -242,6 +243,7 @@ enum class PQRegistryResult : uint8_t {
     INVALID_PROVIDER_REVOCATION_PAYLOAD,
     TRANSACTION_INPUTS_HASH_MISMATCH,
     OWNER_AUTHORIZATION_FAILED,
+    OWNER_ENROLLMENT_REQUIRED,
     OPERATOR_STATE_TRANSITION_FAILED,
     INVALID_RESULTING_STATE,
     SNAPSHOT_NOT_FOUND,
@@ -280,6 +282,8 @@ struct PQRegistryCallbacks {
                        const uint256& owner_authorization_hash)>
         verify_owner_authorization;
     std::function<std::optional<uint256>(int32_t)> lookup_block_hash{};
+    /** Required from activation onward; resolve owner enrollment in the parent list. */
+    std::function<bool(const uint256&)> enrolled_owner_at_parent{};
 
     [[nodiscard]] bool HasMembershipCallbacks() const noexcept;
 };

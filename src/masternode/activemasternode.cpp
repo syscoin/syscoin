@@ -6,6 +6,7 @@
 #include <evo/deterministicmns.h>
 
 #include <common/args.h>
+#include <consensus/pq_migration_config.h>
 #include <hash.h> // SYSCOIN: recognize deterministic regtest stub commitments.
 #include <llmq/pq_chainlock_test_fixture.h>
 #include <net.h>
@@ -1017,6 +1018,8 @@ std::string CActiveMasternodeManager::GetStateString() const
     switch (state) {
     case MASTERNODE_WAITING_FOR_PROTX:
         return "WAITING_FOR_PROTX";
+    case MASTERNODE_WAITING_FOR_PQ_OWNER:
+        return "WAITING_FOR_PQ_OWNER";
     case MASTERNODE_POSE_BANNED:
         return "POSE_BANNED";
     case MASTERNODE_REMOVED:
@@ -1039,6 +1042,8 @@ std::string CActiveMasternodeManager::GetStatus() const
     switch (state) {
     case MASTERNODE_WAITING_FOR_PROTX:
         return "Waiting for ProTx to appear on-chain";
+    case MASTERNODE_WAITING_FOR_PQ_OWNER:
+        return "Waiting for the sentry owner to enroll a P2MR address";
     case MASTERNODE_POSE_BANNED:
         return "Masternode was PoSe banned";
     case MASTERNODE_REMOVED:
@@ -1132,6 +1137,13 @@ void CActiveMasternodeManager::Init(const CBlockIndex* pindex)
         return;
     }
 
+    if (Consensus::CheckPQLegacyReplay(m_chainman.GetConsensus(), pindex->nHeight) != Consensus::PQLegacyReplayResult::ALLOWED &&
+        !dmn->pdmnState->pqOwnerKey.HasActiveKey()) {
+        if (!activeMasternodeInfo.proTxHash.IsNull()) ClearActiveIdentity();
+        state = MASTERNODE_WAITING_FOR_PQ_OWNER;
+        return;
+    }
+
     LogPrint(BCLog::MNSYNC, "CActiveMasternodeManager::Init -- proTxHash=%s, proTx=%s\n", dmn->proTxHash.ToString(), dmn->ToString());
 
     if (activeMasternodeInfo.service != dmn->pdmnState->addr) {
@@ -1219,6 +1231,12 @@ void CActiveMasternodeManager::ReconcileActiveTip()
         }
 
         auto newDmn = newMNList.GetMN(activeMasternodeInfo.proTxHash);
+        if (Consensus::CheckPQLegacyReplay(m_chainman.GetConsensus(), pindexNew->nHeight) != Consensus::PQLegacyReplayResult::ALLOWED &&
+            !newDmn->pdmnState->pqOwnerKey.HasActiveKey()) {
+            ClearActiveIdentity();
+            state = MASTERNODE_WAITING_FOR_PQ_OWNER;
+            return;
+        }
         const auto* operator_state = snapshot_ready
             ? snapshot.FindOperator(activeMasternodeInfo.proTxHash) : nullptr;
         if (operator_state == nullptr || !operator_state->HasActiveGlobalKey() ||

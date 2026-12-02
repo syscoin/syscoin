@@ -2092,18 +2092,16 @@ void CTxMemPool::RemoveLegacyProviderTransactionsForPQActivation()
     AssertLockHeld(cs_main);
     AssertLockHeld(cs);
 
-    // SYSCOIN: The mempool was populated for a legacy next block. At the
-    // boundary all provider payloads admitted under that wire era become
-    // invalid, while preparation-era global-key registrations remain valid.
+    // SYSCOIN: PQ owner enrollments/rotations and owner-authorized global
+    // registrations admitted in preparation can still be mined at activation.
+    // A readiness transaction cannot be admitted before the refresh deployment.
     std::vector<uint256> txids;
     for (const auto& entry : mapTx) {
-        const auto version{entry.GetTx().nVersion};
-        if (version == SYSCOIN_TX_VERSION_MN_REGISTER ||
-            version == SYSCOIN_TX_VERSION_MN_UPDATE_SERVICE ||
-            version == SYSCOIN_TX_VERSION_MN_UPDATE_REGISTRAR ||
-            version == SYSCOIN_TX_VERSION_MN_UPDATE_REVOKE) {
-            txids.push_back(entry.GetTx().GetHash());
-        }
+        const auto& tx{entry.GetTx()};
+        if (!IsBranchBoundProviderTransaction(tx)) continue;
+        if (const auto registrar{GetRegistrarPayload(tx)}; registrar && ChangesPQOwner(*registrar)) continue;
+        if (const auto global{GetPQGlobalKeyPayload(tx)}; global && ChangesPQOwner(*global)) continue;
+        txids.push_back(tx.GetHash());
     }
     for (const auto& txid : txids) {
         const auto entry{mapTx.find(txid)};

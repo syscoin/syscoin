@@ -2,6 +2,7 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#include <llmq/pq_chainlock_test_fixture.h>
 #include <llmq/quorums_chainlocks.h>
 #include <llmq/quorums_commitment.h>
 
@@ -3796,6 +3797,7 @@ struct LatePaymentAuditPresealSetup : TestingSetup {
             const auto owner{NonNullHash(1'222'000 + tag)};
             std::copy_n(owner.begin(), state->keyIDOwner.size(), state->keyIDOwner.begin());
             state->nRegisteredHeight = 1;
+            state->pqOwnerKey = llmq::pq::test::FixtureEnrolledOwner(dmn->proTxHash, state->nRegisteredHeight);
             state->UpdateConfirmedHash(dmn->proTxHash, NonNullHash(1'223'000 + tag));
             dmn->pdmnState = state;
             snapshot.deterministic_mns.AddMN(dmn, false);
@@ -11737,6 +11739,7 @@ BOOST_FIXTURE_TEST_CASE(published_rotate_fallback_survives_real_mnauth_and_tip_c
             const auto owner{NonNullHash(2'141'000 + i)};
             std::copy_n(owner.begin(), state->keyIDOwner.size(), state->keyIDOwner.begin());
             state->nRegisteredHeight = 1;
+            state->pqOwnerKey = llmq::pq::test::FixtureEnrolledOwner(dmn->proTxHash, state->nRegisteredHeight);
             state->UpdateConfirmedHash(identity, NonNullHash(2'150'000 + i));
             if (identity == local) state->addr = local_service;
             else if (identity == remote) state->addr = remote_service;
@@ -12849,6 +12852,7 @@ BOOST_FIXTURE_TEST_CASE(
             const auto owner{NonNullHash(962'000 + tag)};
             std::copy_n(owner.begin(), state->keyIDOwner.size(), state->keyIDOwner.begin());
             state->nRegisteredHeight = 100;
+            state->pqOwnerKey = llmq::pq::test::FixtureEnrolledOwner(dmn->proTxHash, state->nRegisteredHeight);
             state->UpdateConfirmedHash(dmn->proTxHash, NonNullHash(963'000 + tag));
             dmn->pdmnState = std::move(state);
             snapshot.deterministic_mns.AddMN(dmn, /*fBumpTotalCount=*/false);
@@ -14638,6 +14642,7 @@ void PQAuthorizationBasePathSetup::CheckInitializationReceiptConvergence(
                 const auto owner{NonNullHash(943'000 + tag)};
                 std::copy_n(owner.begin(), state->keyIDOwner.size(), state->keyIDOwner.begin());
                 state->nRegisteredHeight = 1;
+                state->pqOwnerKey = llmq::pq::test::FixtureEnrolledOwner(dmn->proTxHash, state->nRegisteredHeight);
                 state->UpdateConfirmedHash(dmn->proTxHash, NonNullHash(944'000 + tag));
                 state->confirmedHashWithProRegTxHash = NonNullHash(941'000 + tag);
                 dmn->pdmnState = state;

@@ -842,6 +842,20 @@ bool ApplyDecodedUpdate(
     PQRegistryError& error)
 {
     OperatorKeyStateResult transition{OperatorKeyStateResult::INVALID_STATE};
+    if (config.activation_height != std::numeric_limits<int32_t>::max() &&
+        schedule_view.block_height >= config.activation_height) {
+        if (!callbacks.enrolled_owner_at_parent) {
+            return SetError(error, PQRegistryResult::CALLBACK_MISSING, update.transaction_index, update.pro_tx_hash);
+        }
+        bool enrolled{false};
+        if (!CallMembership(callbacks.enrolled_owner_at_parent, update.pro_tx_hash,
+                            enrolled, error, update.transaction_index)) return false;
+        const auto* global{std::get_if<GlobalKeyTxPayload>(&update.payload)};
+        if (!enrolled || (global && global->owner_type != GlobalKeyOwner::P2MR)) {
+            return SetError(error, PQRegistryResult::OWNER_ENROLLMENT_REQUIRED,
+                            update.transaction_index, update.pro_tx_hash);
+        }
+    }
     if (const auto* global{
             std::get_if<GlobalKeyTxPayload>(&update.payload)}) {
         if (global->transaction_inputs_hash !=
@@ -1097,7 +1111,7 @@ bool PQRegistryReadView::SharesStateWith(
 
 bool PQRegistryConfig::IsValid() const noexcept
 {
-    if (preparation_height <= 0 || !schedule.IsValid() ||
+    if (preparation_height <= 0 || activation_height <= preparation_height || !schedule.IsValid() ||
         registration_cutoff_blocks == 0 ||
         future_horizon_epochs < ACTIVE_QUORUMS ||
         future_horizon_epochs > MAX_OPERATOR_SCHEDULE_EPOCHS ||
@@ -1168,6 +1182,7 @@ PQRegistryDeploymentResult GetPQRegistryConfig(
         MakeChainLockScheduleConfig(params.nPQChainLockEpochOrigin)};
     if (!schedule) return PQRegistryDeploymentResult::INVALID_CONFIGURATION;
     config.preparation_height = params.nPQPreparationHeight;
+    config.activation_height = params.nPQActivationHeight;
     config.schedule = *schedule;
     config.registration_cutoff_blocks = params.nPQRegistrationCutoffBlocks;
     config.future_horizon_epochs = params.nPQFutureHorizonEpochs;
@@ -1306,6 +1321,7 @@ std::string_view PQRegistryResultString(PQRegistryResult result) noexcept
     case PQRegistryResult::INVALID_PROVIDER_REVOCATION_PAYLOAD: return "invalid-provider-revocation-payload";
     case PQRegistryResult::TRANSACTION_INPUTS_HASH_MISMATCH: return "transaction-inputs-hash-mismatch";
     case PQRegistryResult::OWNER_AUTHORIZATION_FAILED: return "owner-authorization-failed";
+    case PQRegistryResult::OWNER_ENROLLMENT_REQUIRED: return "owner-enrollment-required";
     case PQRegistryResult::OPERATOR_STATE_TRANSITION_FAILED: return "operator-state-transition-failed";
     case PQRegistryResult::INVALID_RESULTING_STATE: return "invalid-resulting-state";
     case PQRegistryResult::SNAPSHOT_NOT_FOUND: return "snapshot-not-found";
@@ -1351,6 +1367,7 @@ bool IsPQRegistryLocalFailure(PQRegistryResult result) noexcept
     case PQRegistryResult::INVALID_PROVIDER_REVOCATION_PAYLOAD:
     case PQRegistryResult::TRANSACTION_INPUTS_HASH_MISMATCH:
     case PQRegistryResult::OWNER_AUTHORIZATION_FAILED:
+    case PQRegistryResult::OWNER_ENROLLMENT_REQUIRED:
     case PQRegistryResult::OPERATOR_STATE_TRANSITION_FAILED:
     case PQRegistryResult::INVALID_RESULTING_STATE:
         return false;
@@ -1711,6 +1728,7 @@ bool PQRegistryManager::AuthenticateGCContext(
                     << static_cast<int32_t>(
                            PQ_REGISTRY_CHECKPOINT_INTERVAL)
                     << m_config.preparation_height
+                    << m_config.activation_height
                     << m_config.schedule.epoch_origin
                     << m_config.schedule.epoch_blocks
                     << m_config.schedule.chainlock_period

@@ -565,6 +565,9 @@ public:
                 member->collateralOutpoint = COutPoint{NonNullHash(local ? 300 : 301), 0};
                 auto state{std::make_shared<CDeterministicMNState>()};
                 state->keyIDOwner.begin()[0] = local ? 1 : 2;
+                GlobalPublicKey owner{};
+                owner.front() = local ? 1 : 2;
+                BOOST_REQUIRE(state->pqOwnerKey.UpdateCommitment(owner, PREPARATION_HEIGHT));
                 state->addr = local ? context.local_service
                     : height == m_next_height ? next_remote_service : context.remote_service;
                 state->nRegisteredHeight = PREPARATION_HEIGHT - 1;
@@ -923,6 +926,11 @@ public:
                     dmn->collateralOutpoint = COutPoint{NonNullHash(600 + member), 0};
                     auto state{std::make_shared<CDeterministicMNState>()};
                     state->keyIDOwner.begin()[0] = member + 1;
+                    if (height >= preparation_height) {
+                        GlobalPublicKey owner{};
+                        owner.front() = member + 1;
+                        BOOST_REQUIRE(state->pqOwnerKey.UpdateCommitment(owner, preparation_height));
+                    }
                     state->addr = height == tip->nHeight
                         ? m_tip_services[member] : m_parent_services[member];
                     state->nRegisteredHeight = m_consensus.DIP0003Height;
@@ -1010,6 +1018,12 @@ public:
         node->fSuccessfullyConnected = true;
         node->m_masternode_connection = true;
         node->SetCommonVersion(PQ_MNAUTH_PROTO_VERSION);
+        CMNAuthVersionData local;
+        const std::size_t local_member{member == UNCHANGED ? KEY_CHANGED : UNCHANGED};
+        local.pro_tx_hash = Provider(local_member);
+        local.global_key_version = Key(local_member, parent_authority).key_version;
+        local.cookie = NonNullHash(705);
+        BOOST_REQUIRE(node->SetLocalMNAuthConnectionData(local, NonNullHash(706), 1, PQ_MNAUTH_PROTO_VERSION, NODE_NETWORK));
         node->SetVerifiedMasternode(Provider(member), ::Hash(key.public_key),
                                    key.key_version, service);
         node->SetMNAuthPending(CMNAuthPendingPhase::COMPLETE, 0);
@@ -2248,6 +2262,35 @@ BOOST_FIXTURE_TEST_CASE(inbound_authority_read_errors_do_not_punish_or_schedule_
             BOOST_CHECK_EQUAL(async.GetStats().verify_completed, 2U);
             BOOST_CHECK_EQUAL(async.GetStats().sign_completed, 1U);
         }
+    }
+}
+
+BOOST_FIXTURE_TEST_CASE(unenrolled_endpoint_rejects_pending_and_existing_mnauth, RegTestingSetup)
+{
+    for (const bool local : {false, true}) {
+        CompletionPublicationFixture fixture{*this, /*outbound=*/true, /*rotate_key=*/false};
+        CMNAuth::AsyncProcessor async{CMNAuth::AsyncConfig{}, fixture.Hooks()};
+        CNode& pending{fixture.AddNode(100)};
+        BOOST_REQUIRE(async.RegisterPeer(pending.GetId()));
+        fixture.QueueSign(pending, async);
+        CNode& connected{fixture.AddNode(200)};
+        connected.SetVerifiedMasternode(fixture.context.connection.remote.pro_tx_hash,
+            ::Hash(fixture.context.remote_key.public_key), fixture.context.remote_key.key_version,
+            fixture.context.remote_service);
+        const auto* tip{WITH_LOCK(cs_main, return fixture.chainman.ActiveTip())};
+        auto list{deterministicMNManager->GetListForBlock(tip)};
+        const auto member{list.GetValidMN(local ? fixture.context.connection.local.pro_tx_hash :
+                                         fixture.context.connection.remote.pro_tx_hash)};
+        BOOST_REQUIRE(member);
+        auto no_owner{std::make_shared<CDeterministicMNState>(*member->pdmnState)};
+        no_owner->pqOwnerKey = {};
+        list.UpdateMN(*member, no_owner);
+        deterministicMNManager->m_evoDb->WriteCache(tip->GetBlockHash(), list);
+        CMNAuth::UpdatedBlockTip(fixture.chainman, fixture.connman);
+        BOOST_CHECK(connected.fDisconnect);
+        CMNAuth::ProcessAsyncCompletions(async, fixture.chainman, fixture.connman, fixture.peerman);
+        BOOST_CHECK(pending.fDisconnect);
+        BOOST_CHECK(!HasQueuedMNAUTH(pending));
     }
 }
 

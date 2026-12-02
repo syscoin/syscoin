@@ -65,6 +65,7 @@ void CDeterministicMNState::ToJson(UniValue& obj) const
         obj.pushKV("pqOwnerKeyVersion", pqOwnerKey.key_version);
         obj.pushKV("pqOwnerDerivationNonce", pqOwnerKey.derivation_nonce.GetHex());
         obj.pushKV("pqOwnerKeyActivationHeight", pqOwnerKey.activated_height);
+        obj.pushKV("pqOwnerKeyEnrollmentHeight", pqOwnerKey.enrolled_height);
     }
     if (pqVotingKey.key_version != 0) {
         if (!keyIDVoting.IsNull()) obj.pushKV("legacyVotingAddress", EncodeDestination(WitnessV0KeyHash(keyIDVoting)));
@@ -132,6 +133,7 @@ UniValue CDeterministicMNStateDiff::ToJson() const
         obj.pushKV("pqOwnerKeyVersion", state.pqOwnerKey.key_version);
         obj.pushKV("pqOwnerDerivationNonce", state.pqOwnerKey.derivation_nonce.GetHex());
         obj.pushKV("pqOwnerKeyActivationHeight", state.pqOwnerKey.activated_height);
+        obj.pushKV("pqOwnerKeyEnrollmentHeight", state.pqOwnerKey.enrolled_height);
     }
     if (fields & Field_pqVotingKey) {
         obj.pushKV("pqVotingCommitment", HexStr(state.pqVotingKey.commitment));

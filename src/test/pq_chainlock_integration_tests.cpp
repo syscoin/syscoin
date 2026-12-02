@@ -3,6 +3,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <llmq/pq_chainlock_collector.h>
+#include <llmq/pq_chainlock_test_fixture.h>
 #include <llmq/pq_chainlock_relay.h>
 #include <llmq/pq_payment_audit_collector.h>
 #include <llmq/pq_payment_audit_verify.h>
@@ -106,6 +107,7 @@ CDeterministicMNCPtr Member(std::size_t member_index)
     auto state{std::make_shared<CDeterministicMNState>()};
     state->keyIDOwner = KeyId(30'000 + member_index);
     state->nRegisteredHeight = 100;
+    state->pqOwnerKey = llmq::pq::test::FixtureEnrolledOwner(dmn->proTxHash, state->nRegisteredHeight);
     state->UpdateConfirmedHash(
         dmn->proTxHash, NonNullHash(40'000 + member_index));
     dmn->pdmnState = std::move(state);

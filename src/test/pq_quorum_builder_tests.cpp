@@ -2,6 +2,7 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#include <llmq/pq_chainlock_test_fixture.h>
 #include <llmq/pq_quorum_builder.h>
 
 #include <arith_uint256.h>
@@ -101,6 +102,7 @@ CDeterministicMNCPtr Member(uint32_t tag,
     auto state = std::make_shared<CDeterministicMNState>();
     state->keyIDOwner = KeyId(30'000 + tag);
     state->nRegisteredHeight = 100;
+    state->pqOwnerKey = llmq::pq::test::FixtureEnrolledOwner(dmn->proTxHash, state->nRegisteredHeight);
     if (confirmed) {
         state->UpdateConfirmedHash(dmn->proTxHash, NonNullHash(40'000 + tag));
         if (!cached_score_seed.IsNull()) {
@@ -150,6 +152,15 @@ CDeterministicMNList SnapshotFromMembers(
         snapshot.AddMN(member, /*fBumpTotalCount=*/false);
     }
     return snapshot;
+}
+
+void SetSnapshotOwner(CDeterministicMNList& snapshot, const uint256& member, const OwnerKeyRecord& owner)
+{
+    const auto dmn{snapshot.GetMN(member)};
+    BOOST_REQUIRE(dmn);
+    auto state{std::make_shared<CDeterministicMNState>(*dmn->pdmnState)};
+    state->pqOwnerKey = owner;
+    snapshot.UpdateMN(member, state);
 }
 
 ChainLockScheduleConfig Schedule()
@@ -677,7 +688,7 @@ BOOST_AUTO_TEST_CASE(late_operator_registration_initializes_a_later_round_determ
 BOOST_AUTO_TEST_CASE(pow_refresh_requires_snapshot_key_horizon_and_excludes_missing_roots)
 {
     constexpr uint32_t GROUP{2};
-    constexpr uint32_t MEMBER_COUNT{QUORUM_SIZE + 1};
+    constexpr uint32_t MEMBER_COUNT{QUORUM_SIZE + 2};
     const uint256 genesis{NonNullHash(18'910)};
     auto config{BuildConfig(288)};
     config.future_horizon_epochs = 4;
@@ -761,6 +772,7 @@ BOOST_AUTO_TEST_CASE(pow_refresh_requires_snapshot_key_horizon_and_excludes_miss
         QuorumSnapshotState state;
         state.deterministic_mns = Snapshot(
             index.nHeight, index.GetBlockHash(), MEMBER_COUNT);
+        SetSnapshotOwner(state.deterministic_mns, NonNullHash(10'000), {});
         state.operator_key_states = shared_keys;
         return std::optional<QuorumSnapshotState>{std::move(state)};
     };
@@ -774,6 +786,7 @@ BOOST_AUTO_TEST_CASE(pow_refresh_requires_snapshot_key_horizon_and_excludes_miss
     BOOST_REQUIRE_MESSAGE(capsule, "quorum build error=" << static_cast<int>(error));
     BOOST_CHECK_EQUAL(capsule->Members().size(), QUORUM_SIZE);
     for (const auto& member : capsule->Members()) {
+        BOOST_CHECK(member.pro_tx_hash != NonNullHash(10'000));
         BOOST_CHECK(member.pro_tx_hash != NonNullHash(10'000 + MEMBER_COUNT - 1));
     }
 }
@@ -1523,6 +1536,32 @@ BOOST_AUTO_TEST_CASE(rootless_candidates_never_fill_normal_roster)
     BOOST_CHECK_EQUAL(error, QuorumBuildError::INSUFFICIENT_ELIGIBLE_MEMBERS);
 }
 
+BOOST_AUTO_TEST_CASE(bootstrap_and_later_rosters_require_owner_enrollment_at_the_selection_snapshot)
+{
+    const auto config{BuildConfig()};
+    const uint256 genesis{NonNullHash(192)};
+    const uint256 base_hash{NonNullHash(193)};
+    const uint256 legacy_member{NonNullHash(10'000)};
+    const uint256 late_member{NonNullHash(10'001)};
+    for (const uint32_t epoch : {0U, 4U}) {
+        const auto height{RegistrationCutoffHeight(config.schedule, epoch, config.roster_snapshot_lag_blocks)};
+        BOOST_REQUIRE(height);
+        auto snapshot{Snapshot(*height, NonNullHash(194 + epoch), QUORUM_SIZE + 2)};
+        const auto keys{KeyStates(QUORUM_SIZE + 2, epoch, *height)};
+        SetSnapshotOwner(snapshot, legacy_member, {});
+        SetSnapshotOwner(snapshot, late_member, llmq::pq::test::FixtureEnrolledOwner(late_member, *height + 1));
+        const auto roster{BuildTestRoster(genesis, config, epoch, base_hash, snapshot, keys)};
+        BOOST_REQUIRE(roster);
+        BOOST_CHECK(!ContainsMember(*roster, legacy_member));
+        BOOST_CHECK(!ContainsMember(*roster, late_member));
+        BOOST_CHECK_EQUAL(roster->descriptor.valid_count, QUORUM_SIZE);
+        SetSnapshotOwner(snapshot, NonNullHash(10'002), {});
+        QuorumBuildError error{};
+        BOOST_CHECK(!BuildTestRoster(genesis, config, epoch, base_hash, snapshot, keys, &error));
+        BOOST_CHECK(error == QuorumBuildError::INSUFFICIENT_ELIGIBLE_MEMBERS);
+    }
+}
+
 BOOST_AUTO_TEST_CASE(snapshot_lag_covers_signing_boundary)
 {
     auto too_recent{BuildConfig(Schedule().sign_lag - 1)};
@@ -2158,7 +2197,7 @@ BOOST_AUTO_TEST_CASE(recovery_capsule_source_mismatch_fails_closed)
     BOOST_CHECK_EQUAL(raw_source_reads.load(), 0U);
 }
 
-BOOST_AUTO_TEST_CASE(recovery_excludes_never_registered_source_identity)
+BOOST_AUTO_TEST_CASE(recovery_requires_owner_and_operator_enrollment_at_the_frozen_source)
 {
     constexpr int32_t TARGET_HEIGHT{3465};
     constexpr uint32_t SOURCE_EPOCH{3};
@@ -2175,12 +2214,15 @@ BOOST_AUTO_TEST_CASE(recovery_excludes_never_registered_source_identity)
     const auto recovery_bundle{
         RecoveryBeaconBundleAtHeight(TARGET_HEIGHT, source)};
 
-    const auto make_lookup = [&](std::optional<uint256> rootless_at_source) {
+    const auto make_lookup = [&](std::optional<uint256> rootless_at_source, std::optional<uint256> ownerless_at_source) {
         return QuorumSnapshotLookup{
-            [&, rootless_at_source](const CBlockIndex& index) {
+            [&, rootless_at_source, ownerless_at_source](const CBlockIndex& index) {
                 QuorumSnapshotState result;
                 result.deterministic_mns = Snapshot(
                     index.nHeight, index.GetBlockHash(), MEMBER_COUNT);
+                if (index.nHeight == *source_snapshot_height && ownerless_at_source) {
+                    SetSnapshotOwner(result.deterministic_mns, *ownerless_at_source, {});
+                }
                 auto states{index.nHeight == *source_snapshot_height
                     ? KeyStates(
                           MEMBER_COUNT, SOURCE_EPOCH, index.nHeight)
@@ -2215,16 +2257,17 @@ BOOST_AUTO_TEST_CASE(recovery_excludes_never_registered_source_identity)
 
     QuorumBuildError error{QuorumBuildError::NONE};
     const auto baseline_cache{FrozenQuorumRosterCache::Create(
-        genesis, config, make_lookup(std::nullopt))};
+        genesis, config, make_lookup(std::nullopt, std::nullopt))};
     BOOST_REQUIRE(baseline_cache);
     const auto baseline{baseline_cache->GetVerifiedActive(
         TARGET_HEIGHT, chain.Tip(), recovery_bundle, &error)};
     BOOST_REQUIRE(baseline);
     const uint256 high_score_identity{
         baseline->Rosters().front().members.front().pro_tx_hash};
+    const uint256 late_owner{baseline->Rosters().front().members[1].pro_tx_hash};
 
     const auto filtered_cache{FrozenQuorumRosterCache::Create(
-        genesis, config, make_lookup(high_score_identity))};
+        genesis, config, make_lookup(high_score_identity, late_owner))};
     BOOST_REQUIRE(filtered_cache);
     const auto filtered{filtered_cache->GetVerifiedActive(
         TARGET_HEIGHT, chain.Tip(), recovery_bundle, &error)};
@@ -2232,7 +2275,20 @@ BOOST_AUTO_TEST_CASE(recovery_excludes_never_registered_source_identity)
         filtered, "quorum build error=" << static_cast<int>(error));
     for (const auto& roster : filtered->Rosters()) {
         BOOST_CHECK(!ContainsMember(roster, high_score_identity));
+        BOOST_CHECK(!ContainsMember(roster, late_owner));
         BOOST_CHECK_EQUAL(roster.descriptor.valid_count, QUORUM_SIZE);
+    }
+    const auto captured{filtered_cache->GetOrCaptureRecoveryUniverse(source, chain.Tip(), &error)};
+    BOOST_REQUIRE(captured);
+    const auto restored{RecoveryUniverseCapsule::DecodeTrustedPersistence(captured->Encode(), &error)};
+    BOOST_REQUIRE(restored);
+    const auto restart{FrozenQuorumRosterCache::Create(genesis, config, make_lookup(high_score_identity, late_owner),
+        true, [capsule = std::make_shared<const RecoveryUniverseCapsule>(*restored)](const uint256&) { return capsule; })};
+    BOOST_REQUIRE(restart);
+    const auto replay{restart->GetVerifiedActive(TARGET_HEIGHT, chain.Tip(), recovery_bundle, &error)};
+    BOOST_REQUIRE(replay);
+    for (std::size_t slot{0}; slot < ACTIVE_QUORUMS; ++slot) {
+        BOOST_CHECK(replay->Rosters()[slot].descriptor == filtered->Rosters()[slot].descriptor);
     }
 }
 

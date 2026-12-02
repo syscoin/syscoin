@@ -578,11 +578,9 @@ static void SignRegistrarOwner(CWallet& wallet, const CDeterministicMNState& sta
             throw JSONRPCError(RPC_WALLET_ERROR, "The masternode owner key is not in this wallet");
         }
         CheckUnsignedRegistrar(wallet, tx, payload);
-        // Legacy registrar signatures retain their historical hash unless
-        // explicitly enrolling a new PQ owner in the domain-separated transcript.
-        const uint256 legacy_digest{llmq::pq::IsNullOwnerPublicKey(payload.pqOwnerCommitment)
-            ? ::SerializeHash(payload) : GetProUpRegOwnerAuthorizationHash(Params().GetConsensus().hashGenesisBlock, payload)};
-        if (!CHashSigner::SignHash(legacy_digest, key, payload.vchSig)) {
+        // The legacy owner authorizes first enrollment with the same registrar digest.
+        const auto digest{GetProUpRegOwnerAuthorizationHash(Params().GetConsensus().hashGenesisBlock, payload)};
+        if (!CHashSigner::SignHash(digest, key, payload.vchSig)) {
             throw JSONRPCError(RPC_WALLET_ERROR, "Failed to sign owner authorization");
         }
     }
@@ -597,6 +595,14 @@ static void EnsurePQPreparationRPCActive(int current_height)
         throw JSONRPCError(
             RPC_MISC_ERROR,
             "PQ operator-key registration is not active at the next block height");
+    }
+}
+
+static void RequireEnrolledOwnerAfterActivation(const CDeterministicMN& dmn, int tip_height)
+{
+    if (!dmn.pdmnState->pqOwnerKey.HasActiveKey() &&
+        Consensus::CheckPQLegacyReplay(Params().GetConsensus(), tip_height + 1) == Consensus::PQLegacyReplayResult::RETIRED) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Enroll the PQ owner with protx_update_owner and wait for confirmation first");
     }
 }
 
@@ -767,7 +773,7 @@ static void SignSpecialTxPayloadByHash(const CMutableTransaction& tx, SpecialTxP
 // SYSCOIN: canonical global-operator lookup and authorization helpers.
 static llmq::pq::OperatorKeyState GetActivePQOperator(
     const CBlockIndex* tip,
-    const uint256& pro_tx_hash,
+    const CDeterministicMN& dmn,
     const llmq::pq::GlobalPublicKey& public_key)
 {
     llmq::pq::PQRegistryReadView snapshot;
@@ -777,7 +783,8 @@ static llmq::pq::OperatorKeyState GetActivePQOperator(
         throw JSONRPCError(RPC_INTERNAL_ERROR,
                            "Unable to read active PQ operator registry: " + error);
     }
-    const auto* state = snapshot.FindOperator(pro_tx_hash);
+    RequireEnrolledOwnerAfterActivation(dmn, tip->nHeight);
+    const auto* state = snapshot.FindOperator(dmn.proTxHash);
     if (state == nullptr || !state->HasActiveGlobalKey() ||
         public_key != state->global_key.public_key) {
         throw JSONRPCError(
@@ -789,7 +796,7 @@ static llmq::pq::OperatorKeyState GetActivePQOperator(
 
 static llmq::pq::OperatorKeyState GetActivePQOperator(
     const CBlockIndex* tip,
-    const uint256& pro_tx_hash,
+    const CDeterministicMN& dmn,
     const slhdsa::SecretKey& key)
 {
     llmq::pq::GlobalPublicKey public_key{};
@@ -797,7 +804,7 @@ static llmq::pq::OperatorKeyState GetActivePQOperator(
         throw JSONRPCError(RPC_INVALID_PARAMETER,
                            "Unable to derive the SLH-DSA public key");
     }
-    return GetActivePQOperator(tip, pro_tx_hash, public_key);
+    return GetActivePQOperator(tip, dmn, public_key);
 }
 
 static llmq::pq::GlobalPublicKey OwnerRequestPlaceholder()
@@ -1618,6 +1625,7 @@ static CheckedOperatorRegistration CheckOperatorRegistrationRequest(
         EnsurePQPreparationRPCActive(tip->nHeight);
         result.dmn = deterministicMNManager->GetListForBlock(tip).GetMN(payload.pro_tx_hash);
         if (!result.dmn) throw JSONRPCError(RPC_INVALID_PARAMETER, "Masternode not found at active tip");
+        RequireEnrolledOwnerAfterActivation(*result.dmn, tip->nHeight);
         const auto& collateral{node.chainman->ActiveChainstate().CoinsTip().AccessCoin(result.dmn->collateralOutpoint)};
         if (collateral.IsSpent() ||
             llmq::pq::GlobalKeyExposesCollateral(Params().GetConsensus().hashGenesisBlock, payload, collateral.out.scriptPubKey)) {
@@ -1840,7 +1848,7 @@ static RPCHelpMan MakeRegisterOperatorRPC(bool prepare_only)
         prepare_only ? "protx_register_operator_prepare" : "protx_register_operator_key",
         prepare_only
             ? "\nPrepares and funds a PQ operator registration using only provider secrets. Send the returned request to the owner for protx_register_operator_sign, then use protx_register_operator_submit. No owner private key is needed here.\n"
-            : "\nRegisters or recovers the SLH operator key using the current ECDSA or PQ owner authorization. For separate provider/owner wallets use protx_register_operator_prepare/sign/submit.\n",
+            : "\nRegisters or recovers the SLH operator key using the current owner's authorization. ECDSA owners can register during preparation. From activation onward, enroll the PQ owner with protx_update_owner first. For separate provider/owner wallets use protx_register_operator_prepare/sign/submit.\n",
         std::move(args),
         RPCResult{RPCResult::Type::ANY, "", "Transaction hash, signed transaction hex, or prepared request with public details"},
         RPCExamples{HelpExampleCli(
@@ -1880,6 +1888,7 @@ static RPCHelpMan MakeRegisterOperatorRPC(bool prepare_only)
                                        "Masternode not found at active tip");
                 }
 
+                RequireEnrolledOwnerAfterActivation(*dmn, tip->nHeight);
                 llmq::pq::PQRegistryReadView snapshot;
                 std::string registry_error;
                 if (!deterministicMNManager->GetPQRegistryReadView(
@@ -2070,11 +2079,12 @@ static RPCHelpMan protx_update_owner()
             payload.keyIDVoting = state.keyIDVoting;
             payload.pqVotingCommitment = state.pqVotingKey.commitment;
             if (!request.params[3].isNull() && !request.params[3].get_str().empty()) {
-                payload.pqVotingCommitment = ParseAuthorityAddress(request.params[3].get_str(), /*allow_voting_revocation=*/!preparation);
+                const bool can_change_voter{!preparation && state.pqOwnerKey.HasActiveKey()};
+                payload.pqVotingCommitment = ParseAuthorityAddress(request.params[3].get_str(), /*allow_voting_revocation=*/can_change_voter);
                 CheckLocalVotingAddress(*wallet, payload.pqVotingCommitment);
-                if (preparation && state.pqVotingKey.key_version != 0 &&
+                if (!can_change_voter && state.pqVotingKey.key_version != 0 &&
                     payload.pqVotingCommitment != state.pqVotingKey.commitment) {
-                    throw JSONRPCError(RPC_INVALID_PARAMETER, "Before activation only initial PQ voting enrollment is allowed");
+                    throw JSONRPCError(RPC_INVALID_PARAMETER, "Only initial PQ voting enrollment is allowed during preparation or first owner enrollment");
                 }
             }
             const bool rollover{!request.params[4].isNull() && !request.params[4].get_str().empty()};
@@ -2242,7 +2252,7 @@ static RPCHelpMan MakeRotateOperatorRPC(bool prepare_only)
                                        "Masternode not found at active tip");
                 }
                 operator_state = GetActivePQOperator(
-                    tip, pro_tx_hash, current_key);
+                    tip, *dmn, current_key);
                 if (rotate_child_root) {
                     const auto& current_commitment{
                         operator_state.global_key.child_key_commitment};
@@ -2405,7 +2415,7 @@ static RPCHelpMan protx_recovery_ready()
                 if (!dmn) {
                     throw JSONRPCError(RPC_INVALID_PARAMETER, "Masternode not found at active tip");
                 }
-                operator_state = GetActivePQOperator(tip, pro_tx_hash, operator_key);
+                operator_state = GetActivePQOperator(tip, *dmn, operator_key);
                 payload.readiness.pro_tx_hash = pro_tx_hash;
                 payload.readiness.global_key_version = operator_state.global_key.key_version;
                 payload.readiness.group = static_cast<uint32_t>(group);
@@ -2514,7 +2524,7 @@ static RPCHelpMan protx_update_service()
     {
         LOCK(cs_main);
         operator_state = GetActivePQOperator(
-            node.chainman->ActiveTip(), ptx.proTxHash, keyOperator);
+            node.chainman->ActiveTip(), *dmn, keyOperator);
     }
     ptx.globalKeyVersion = operator_state.global_key.key_version;
 
@@ -2658,6 +2668,7 @@ static RPCHelpMan protx_update_service()
         if (!dmn) {
             throw JSONRPCError(RPC_INVALID_PARAMETER, strprintf("masternode %s not found", ptx.proTxHash.ToString()));
         }
+        RequireEnrolledOwnerAfterActivation(*dmn, current_height);
         ptx.keyIDVoting = dmn->pdmnState->keyIDVoting;
         ptx.pqVotingCommitment = dmn->pdmnState->pqVotingKey.commitment;
         ptx.scriptPayout = dmn->pdmnState->scriptPayout;
@@ -2769,7 +2780,7 @@ static RPCHelpMan protx_revoke()
     {
         LOCK(cs_main);
         operator_state = GetActivePQOperator(
-            node.chainman->ActiveTip(), ptx.proTxHash, keyOperator);
+            node.chainman->ActiveTip(), *dmn, keyOperator);
     }
     ptx.globalKeyVersion = operator_state.global_key.key_version;
 

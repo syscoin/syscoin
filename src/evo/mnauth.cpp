@@ -6,6 +6,7 @@
 #include <evo/mnauth.h>
 
 #include <chainparams.h>
+#include <consensus/pq_migration_config.h>
 #include <evo/deterministicmns.h>
 #include <hash.h>
 #include <llmq/pq_global_auth.h>
@@ -79,6 +80,11 @@ bool ActiveTipStillMatches(ChainstateManager& chainman,
     });
 }
 
+bool RequiresEnrolledOwner(const Consensus::Params& consensus, int height)
+{
+    return Consensus::CheckPQLegacyReplay(consensus, height) != Consensus::PQLegacyReplayResult::ALLOWED;
+}
+
 bool LoadRegistryConnectionContext(
     ChainstateManager& chainman,
     const CMNAuthConnectionData& connection,
@@ -120,15 +126,15 @@ bool LoadRegistryConnectionContext(
 
     const CDeterministicMNList mn_list =
         deterministicMNManager->GetListForBlock(context.tip);
-    if (!mn_list.IsMNValid(connection.local.pro_tx_hash) ||
-        !mn_list.IsMNValid(connection.remote.pro_tx_hash)) {
+    const auto local_dmn = mn_list.GetValidMN(connection.local.pro_tx_hash);
+    const auto remote_dmn = mn_list.GetValidMN(connection.remote.pro_tx_hash);
+    if (!local_dmn || !remote_dmn) {
         error = "MNAUTH identity is not an active deterministic masternode";
         return false;
     }
-    const auto local_dmn = mn_list.GetMN(connection.local.pro_tx_hash);
-    const auto remote_dmn = mn_list.GetMN(connection.remote.pro_tx_hash);
-    if (!local_dmn || !remote_dmn) {
-        error = "MNAUTH deterministic masternode state is missing";
+    if (RequiresEnrolledOwner(chainman.GetConsensus(), context.tip->nHeight) &&
+        (!local_dmn->pdmnState->pqOwnerKey.HasActiveKey() || !remote_dmn->pdmnState->pqOwnerKey.HasActiveKey())) {
+        error = "MNAUTH requires a PQ owner for both masternodes";
         return false;
     }
     const auto local_endpoint =
@@ -1820,17 +1826,20 @@ void CMNAuth::UpdatedBlockTip(ChainstateManager& chainman,
         LogPrintf("%s -- local authority read failed: %s\n", __func__, e.what());
     }
 
+    const bool require_owner{RequiresEnrolledOwner(chainman.GetConsensus(), pindex_new->nHeight)};
     for (CNode* pnode : nodes_snapshot.Nodes()) {
         const uint256 pro_tx_hash = pnode->GetVerifiedProRegTxHash();
         if (pro_tx_hash.IsNull()) continue;
 
         const auto* operator_state =
             have_snapshot ? snapshot.FindOperator(pro_tx_hash) : nullptr;
-        const auto dmn = mn_list.GetMN(pro_tx_hash);
+        const auto dmn = mn_list.GetValidMN(pro_tx_hash);
+        const auto local = require_owner ? mn_list.GetValidMN(pnode->GetMNAuthConnectionData().local.pro_tx_hash) : nullptr;
         const bool current =
             operator_state != nullptr && operator_state->HasActiveGlobalKey() &&
             operator_state->IsStructurallyValid() &&
-            mn_list.IsMNValid(pro_tx_hash) && dmn != nullptr &&
+            dmn != nullptr && (!require_owner || (dmn->pdmnState->pqOwnerKey.HasActiveKey() &&
+                                                  local && local->pdmnState->pqOwnerKey.HasActiveKey())) &&
             dmn->pdmnState->addr == pnode->GetVerifiedMasternodeService() &&
             operator_state->global_key.key_version ==
                 pnode->GetVerifiedGlobalKeyVersion() &&

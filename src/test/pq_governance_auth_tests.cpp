@@ -136,11 +136,21 @@ PQRegistrySnapshot CurrentRegistrySnapshot(
     return snapshot;
 }
 
+OwnerKeyRecord EnrolledOwner(int32_t height)
+{
+    OwnerKeyRecord owner;
+    GlobalPublicKey root{};
+    root.front() = 1;
+    BOOST_REQUIRE(owner.UpdateCommitment(root, height));
+    return owner;
+}
+
 CDeterministicMNList CurrentMNList(const CBlockIndex& tip,
                                    const uint256& pro_tx_hash,
                                    const COutPoint& collateral,
                                    const VotingKeyRecord& voting_key = {},
-                                   const CKeyID& legacy_voting_key = {})
+                                   const CKeyID& legacy_voting_key = {},
+                                   const OwnerKeyRecord& owner = EnrolledOwner(0))
 {
     CDeterministicMNList list{
         tip.GetBlockHash(), tip.nHeight, /*total_registered_count=*/1};
@@ -149,6 +159,7 @@ CDeterministicMNList CurrentMNList(const CBlockIndex& tip,
     member->collateralOutpoint = collateral;
     auto state{std::make_shared<CDeterministicMNState>()};
     state->keyIDOwner.begin()[0] = 1;
+    state->pqOwnerKey = owner;
     state->pqVotingKey = voting_key;
     state->keyIDVoting = legacy_voting_key;
     member->pdmnState = std::move(state);
@@ -357,6 +368,24 @@ BOOST_FIXTURE_TEST_CASE(
         GovernanceAuthPurpose::TRIGGER, payload_hash, encoded, error));
     BOOST_CHECK(error.empty());
 
+    const auto without_owner{CurrentMNList(branch.back(), pro_tx_hash, collateral, {}, {}, {})};
+    BOOST_CHECK_EQUAL(GetGovernanceMNCount(without_owner), 0U);
+    BOOST_CHECK_EQUAL(GetGovernanceMNCount(mn_list), 1U);
+    BOOST_CHECK_EQUAL(GetGovernanceMNCount(CurrentMNList(branch.front(), pro_tx_hash, collateral, {}, {}, {})), 1U);
+    BOOST_CHECK(!VerifyGovernanceAuthorizationForBranch(branch.back(), without_owner, current_snapshot,
+        collateral, GovernanceAuthPurpose::TRIGGER, payload_hash, encoded, error));
+    const auto late_owner{EnrolledOwner(authorization.signed_height + 1)};
+    BOOST_CHECK(!VerifyGovernanceAuthorizationForBranch(branch.back(),
+        CurrentMNList(branch.back(), pro_tx_hash, collateral, {}, {}, late_owner), current_snapshot,
+        collateral, GovernanceAuthPurpose::TRIGGER, payload_hash, encoded, error));
+    auto rotated_owner{EnrolledOwner(authorization.signed_height)};
+    GlobalPublicKey successor{};
+    successor.front() = 2;
+    BOOST_REQUIRE(rotated_owner.UpdateCommitment(successor, authorization.signed_height + 1));
+    BOOST_CHECK(VerifyGovernanceAuthorizationForBranch(branch.back(),
+        CurrentMNList(branch.back(), pro_tx_hash, collateral, {}, {}, rotated_owner), current_snapshot,
+        collateral, GovernanceAuthPurpose::TRIGGER, payload_hash, encoded, error));
+
     auto pre_activation{authorization};
     pre_activation.signed_height = branch.front().nHeight;
     pre_activation.signed_block_hash = branch.front().GetBlockHash();
@@ -465,6 +494,9 @@ BOOST_FIXTURE_TEST_CASE(
             vote.GetSignatureHash(), encoded, error);
     };
     BOOST_REQUIRE(verify(branch.back(), list, snapshot));
+    BOOST_CHECK(!verify(branch.back(), CurrentMNList(branch.back(), pro_tx_hash, collateral, voting_key, {}, {}), snapshot));
+    BOOST_CHECK(!verify(branch.back(), CurrentMNList(branch.back(), pro_tx_hash, collateral, voting_key, {},
+        EnrolledOwner(authorization.signed_height + 1)), snapshot));
     BOOST_CHECK(!verify(branch.back(), list, snapshot, GovernanceAuthPurpose::TRIGGER_VOTE));
     BOOST_CHECK(!verify(branch.back(), list, snapshot, GovernanceAuthPurpose::PROPOSAL_VOTE));
     BOOST_CHECK(!GetGovernanceAuthorizationHash(

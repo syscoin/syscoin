@@ -37,23 +37,31 @@ struct OwnerKeyRecord {
     GlobalPublicKey commitment{};
     uint32_t key_version{0};
     int32_t activated_height{-1};
+    // First PQ enrollment on this branch, retained when the owner rotates.
+    int32_t enrolled_height{-1};
     // Zero selects an independently supplied key. A nonzero nonce selects a wallet-derived successor.
     uint256 derivation_nonce;
 
     [[nodiscard]] bool IsStructurallyValid() const noexcept
     {
         return key_version == 0
-            ? activated_height == -1 && IsNullOwnerPublicKey(commitment) && derivation_nonce.IsNull()
-            : activated_height >= 0 && !IsNullOwnerPublicKey(commitment) && (key_version > 1 || derivation_nonce.IsNull());
+            ? activated_height == -1 && enrolled_height == -1 && IsNullOwnerPublicKey(commitment) && derivation_nonce.IsNull()
+            : enrolled_height >= 0 && enrolled_height <= activated_height && !IsNullOwnerPublicKey(commitment) &&
+              (key_version > 1 || (enrolled_height == activated_height && derivation_nonce.IsNull()));
     }
     [[nodiscard]] bool HasActiveKey() const noexcept
     {
         return key_version != 0 && IsStructurallyValid();
     }
+    [[nodiscard]] bool WasEnrolledAt(int32_t height) const noexcept
+    {
+        return HasActiveKey() && enrolled_height <= height;
+    }
     [[nodiscard]] bool UpdateCommitment(const GlobalPublicKey& next, int32_t height, const uint256& nonce = {}) noexcept
     {
-        if (!IsStructurallyValid() || height < 0 || IsNullOwnerPublicKey(next) ||
+        if (!IsStructurallyValid() || height < 0 || height < activated_height || IsNullOwnerPublicKey(next) ||
             commitment == next || (key_version == 0 && !nonce.IsNull()) || key_version == std::numeric_limits<uint32_t>::max()) return false;
+        if (key_version == 0) enrolled_height = height;
         commitment = next;
         derivation_nonce = nonce;
         ++key_version;
@@ -67,9 +75,9 @@ struct OwnerKeyRecord {
         });
         READWRITE(obj.commitment, obj.key_version, obj.activated_height);
         if (obj.key_version > 1) {
-            READWRITE(obj.derivation_nonce);
+            READWRITE(obj.derivation_nonce, obj.enrolled_height);
         } else {
-            SER_READ(obj, obj.derivation_nonce.SetNull());
+            SER_READ(obj, obj.derivation_nonce.SetNull(); obj.enrolled_height = obj.activated_height);
         }
         SER_READ(obj, if (!obj.IsStructurallyValid()) {
             throw std::ios_base::failure("non-canonical PQ owner-key record");

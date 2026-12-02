@@ -1027,7 +1027,7 @@ void CGovernanceObject::UpdateSentinelVariables(
     }
 
     // An empty valid roster must clear stale vote-derived state as well.
-    int nWeightedMnCount = (int)tip_mn_list.GetValidMNsCount();
+    const int nWeightedMnCount{static_cast<int>(GetGovernanceMNCount(tip_mn_list))};
     if (nWeightedMnCount == 0) return;
 
     // CALCULATE THE MINIMUM VOTE COUNT REQUIRED FOR FULL SIGNAL

@@ -149,6 +149,21 @@ public:
         m_consensus.nPQActivationHeight = std::numeric_limits<int>::max();
     }
 
+    void SetFixtureOwnerEnrolled(bool enrolled)
+    {
+        auto list{deterministicMNManager->GetListForBlock(&parent_index)};
+        auto state{std::make_shared<CDeterministicMNState>(*list.GetMN(pro_tx_hash)->pdmnState)};
+        state->pqOwnerKey = {};
+        if (enrolled) {
+            llmq::pq::GlobalPublicKey opening{};
+            opening.fill(0x31);
+            BOOST_REQUIRE(state->pqOwnerKey.UpdateCommitment(
+                llmq::pq::OwnerAuthorityCommitment(m_consensus.hashGenesisBlock, opening), parent_index.nHeight));
+        }
+        list.UpdateMN(pro_tx_hash, state);
+        deterministicMNManager->m_evoDb->WriteCache(parent_hash, list);
+    }
+
     void LoadEmptyParentRegistry()
     {
         LOCK(cs_main);
@@ -313,9 +328,19 @@ public:
 
     std::array<CTransaction, 4> ProviderTransactions(bool legacy) const
     {
+        CMutableTransaction registrar{RegistrarMutation(legacy)};
+        if (!legacy) {
+            CProUpRegTx payload;
+            BOOST_REQUIRE(GetTxPayload(CTransaction{registrar}, payload));
+            payload.pqOwnerOpening.fill(0x31);
+            payload.ownerKeyVersion = 1;
+            payload.pqOwnerLeafVersion = p2mr::SLH_LEAF_VERSION;
+            payload.pqOwnerCommitment.fill(0x32);
+            SetTxPayload(registrar, payload);
+        }
         return {Registration(legacy),
                 legacy ? LegacyServiceMutation() : ServiceMutation(),
-                RegistrarMutation(legacy),
+                CTransaction{registrar},
                 legacy ? LegacyRevokeMutation() : RevokeMutation()};
     }
 
@@ -436,6 +461,7 @@ BOOST_AUTO_TEST_CASE(disabled_activation_replays_legacy_provider_versions)
 
 BOOST_AUTO_TEST_CASE(post_pq_auth_is_independent_of_script_checks)
 {
+    SetFixtureOwnerEnrolled(true);
     LoadEmptyParentRegistry();
     const CTransaction service{ServiceMutation()};
     const CTransaction revoke{RevokeMutation()};
@@ -506,6 +532,7 @@ BOOST_AUTO_TEST_CASE(post_pq_auth_is_independent_of_script_checks)
 BOOST_AUTO_TEST_CASE(unavailable_parent_registry_is_a_local_error)
 {
     LOCK(cs_main);
+    SetFixtureOwnerEnrolled(true);
     // The fixture has a DMN list but has not processed its preparation block.
     // Missing local registry state must not be classified as an invalid key.
     for (const bool just_check : {false, true}) {
@@ -530,6 +557,7 @@ BOOST_AUTO_TEST_CASE(unavailable_parent_registry_is_a_local_error)
 BOOST_AUTO_TEST_CASE(service_payout_replay_handles_a_subsequently_spent_collateral)
 {
     LOCK(cs_main);
+    SetFixtureOwnerEnrolled(true);
     auto parent{deterministicMNManager->GetListForBlock(&parent_index)};
     auto member{std::make_shared<CDeterministicMN>(*parent.GetMN(pro_tx_hash))};
     member->nOperatorReward = 100;
@@ -558,6 +586,8 @@ BOOST_AUTO_TEST_CASE(service_payout_replay_handles_a_subsequently_spent_collater
 BOOST_AUTO_TEST_CASE(registry_database_exceptions_preserve_validation_state)
 {
     LOCK(cs_main);
+    // These legacy registration placeholders model the last preparation block.
+    const_cast<Consensus::Params&>(Params().GetConsensus()).nPQActivationHeight = parent_index.nHeight + 2;
     CCoinsView base_view;
     CCoinsViewCache view{&base_view};
     const auto member{deterministicMNManager->GetListForBlock(&parent_index).GetMN(pro_tx_hash)};
@@ -647,10 +677,11 @@ BOOST_AUTO_TEST_CASE(provider_parent_snapshot_failures_are_local_errors)
     LOCK(cs_main);
     LoadEmptyParentRegistry();
     auto& db{*deterministicMNManager->m_evoDb};
-    const auto parent_list{deterministicMNManager->GetListForBlock(&parent_index)};
     enum class Failure { MISSING, HEIGHT, HASH, DATABASE };
     for (const bool legacy : {false, true}) {
         if (legacy) UseDisabledPQActivation();
+        SetFixtureOwnerEnrolled(!legacy);
+        const auto parent_list{deterministicMNManager->GetListForBlock(&parent_index)};
         for (const auto& transaction : ProviderTransactions(legacy)) {
             for (const bool just_check : {false, true}) {
                 for (const bool check_sigs : {false, true}) {
@@ -706,9 +737,10 @@ BOOST_AUTO_TEST_CASE(provider_parent_lookup_preserves_consensus_checks)
     LOCK(cs_main);
     LoadEmptyParentRegistry();
     auto& db{*deterministicMNManager->m_evoDb};
-    const auto parent_list{deterministicMNManager->GetListForBlock(&parent_index)};
     for (const bool legacy : {false, true}) {
         if (legacy) UseDisabledPQActivation();
+        SetFixtureOwnerEnrolled(!legacy);
+        const auto parent_list{deterministicMNManager->GetListForBlock(&parent_index)};
         for (const auto& transaction : ProviderTransactions(legacy)) {
             BOOST_TEST_CONTEXT("version=" << transaction.nVersion
                                << " legacy=" << legacy) {
@@ -793,65 +825,62 @@ BOOST_AUTO_TEST_CASE(unavailable_provider_parent_manager_is_a_local_error)
     }
 }
 
-BOOST_AUTO_TEST_CASE(pq_voting_registrar_remains_owner_authorized)
+BOOST_AUTO_TEST_CASE(legacy_owner_can_only_migrate_after_activation)
 {
     LOCK(cs_main);
     CKey owner;
     owner.MakeNewKey(true);
-    CKey non_owner;
-    non_owner.MakeNewKey(true);
-    auto parent_list{deterministicMNManager->GetListForBlock(&parent_index)};
-    const auto member{parent_list.GetMN(pro_tx_hash)};
+    auto list{deterministicMNManager->GetListForBlock(&parent_index)};
+    const auto member{list.GetMN(pro_tx_hash)};
     BOOST_REQUIRE(member);
-    auto original{std::make_shared<CDeterministicMNState>(*member->pdmnState)};
-    original->keyIDOwner = owner.GetPubKey().GetID();
-    original->keyIDVoting = non_owner.GetPubKey().GetID();
-    llmq::pq::GlobalPublicKey original_key{};
-    original_key.fill(0x31);
-    BOOST_REQUIRE(original->pqVotingKey.UpdateCommitment(original_key, parent_index.nHeight - 1));
-    parent_list.UpdateMN(pro_tx_hash, original);
-    deterministicMNManager->m_evoDb->WriteCache(parent_hash, parent_list);
+    auto current{std::make_shared<CDeterministicMNState>(*member->pdmnState)};
+    current->keyIDOwner = owner.GetPubKey().GetID();
+    current->scriptPayout = GetScriptForDestination(WitnessV0KeyHash{NonNullKeyID(72)});
+    llmq::pq::GlobalPublicKey voter{};
+    voter.fill(0x31);
+    BOOST_REQUIRE(current->pqVotingKey.UpdateCommitment(voter, parent_index.nHeight));
+    list.UpdateMN(pro_tx_hash, current);
+    deterministicMNManager->m_evoDb->WriteCache(parent_hash, list);
     LoadEmptyParentRegistry();
 
-    CCoinsView base_view;
-    CCoinsViewCache view{&base_view};
-    view.AddCoin(member->collateralOutpoint,
-        Coin{CTxOut{nMNCollateralRequired, GetScriptForDestination(
-            WitnessV0KeyHash{NonNullKeyID(70)})}, parent_index.nHeight - 100, false}, false);
+    CMutableTransaction tx{RegistrarMutation(false)};
+    CProUpRegTx enrollment;
+    BOOST_REQUIRE(GetTxPayload(CTransaction{tx}, enrollment));
+    enrollment.keyIDVoting = current->keyIDVoting;
+    enrollment.pqVotingCommitment = voter;
+    enrollment.pqOwnerCommitment.fill(0x41);
+    enrollment.scriptPayout = current->scriptPayout;
+    const auto check = [&](CProUpRegTx payload, bool allowed) EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
+        const auto digest{GetProUpRegOwnerAuthorizationHash(Params().GetConsensus().hashGenesisBlock, payload)};
+        BOOST_REQUIRE(CHashSigner::SignHash(digest, owner, payload.vchSig));
+        SetTxPayload(tx, payload);
+        TxValidationState result;
+        BOOST_CHECK_MESSAGE(CheckProvider(CTransaction{tx}, &parent_index, result, false, true,
+            SpecialTxValidationContext::NORMAL) == allowed, result.ToString());
+        if (!allowed) BOOST_CHECK_EQUAL(result.GetRejectReason(), "bad-protx-owner-migration-fields");
+    };
+    check(enrollment, true);
+    auto changed{enrollment};
+    changed.pqOwnerCommitment = {};
+    check(changed, false);
+    changed = enrollment;
+    changed.scriptPayout = GetScriptForDestination(WitnessV0KeyHash{NonNullKeyID(73)});
+    check(changed, false);
+    changed = enrollment;
+    changed.keyIDVoting = NonNullKeyID(74);
+    check(changed, false);
+    changed = enrollment;
+    changed.pqVotingCommitment = {};
+    check(changed, false);
+    changed.pqVotingCommitment.fill(0x52);
+    check(changed, false);
 
-    for (bool revoke : {false, true}) {
-        CMutableTransaction transaction;
-        transaction.nVersion = SYSCOIN_TX_VERSION_MN_UPDATE_REGISTRAR;
-        transaction.vin.emplace_back(COutPoint{NonNullHash(71), 0});
-        transaction.vout.emplace_back(1, CScript{} << OP_TRUE);
-        CProUpRegTx payload;
-        payload.nVersion = CProUpRegTx::PQ_VERSION;
-        payload.proTxHash = pro_tx_hash;
-        payload.keyIDVoting = original->keyIDVoting;
-        if (!revoke) payload.pqVotingCommitment.fill(0x41);
-        payload.scriptPayout = GetScriptForDestination(WitnessV0KeyHash{NonNullKeyID(72)});
-        payload.inputsHash = CalcTxInputsHash(CTransaction{transaction});
-        BOOST_REQUIRE(CHashSigner::SignHash(::SerializeHash(payload), owner, payload.vchSig));
-        SetTxPayload(transaction, payload);
-        TxValidationState valid;
-        BOOST_REQUIRE_MESSAGE(CheckProUpRegTx(CTransaction{transaction}, &parent_index,
-            valid, view, false, true), valid.ToString());
-
-        payload.pqVotingCommitment.back() ^= 1;
-        SetTxPayload(transaction, payload);
-        TxValidationState changed_key;
-        BOOST_CHECK(!CheckProUpRegTx(CTransaction{transaction}, &parent_index,
-            changed_key, view, false, true));
-        BOOST_CHECK(changed_key.IsInvalid());
-        BOOST_CHECK_EQUAL(changed_key.GetRejectReason(), "bad-protx-hash-sig");
-        BOOST_REQUIRE(CHashSigner::SignHash(::SerializeHash(payload), non_owner, payload.vchSig));
-        SetTxPayload(transaction, payload);
-        TxValidationState wrong_owner;
-        BOOST_CHECK(!CheckProUpRegTx(CTransaction{transaction}, &parent_index,
-            wrong_owner, view, false, true));
-        BOOST_CHECK(wrong_owner.IsInvalid());
-        BOOST_CHECK_EQUAL(wrong_owner.GetRejectReason(), "bad-protx-hash-sig");
-    }
+    auto no_voter{std::make_shared<CDeterministicMNState>(*current)};
+    no_voter->pqVotingKey = {};
+    list.SetBlockHash(parent_hash);
+    list.UpdateMN(pro_tx_hash, no_voter);
+    deterministicMNManager->m_evoDb->WriteCache(parent_hash, list);
+    check(enrollment, true);
 }
 
 BOOST_AUTO_TEST_CASE(pq_collateral_rollover_authenticates_and_rebinds_exact_output)
@@ -1307,8 +1336,8 @@ BOOST_AUTO_TEST_CASE(global_and_registrar_cannot_consume_the_same_owner_in_one_b
             BOOST_CHECK_EQUAL(invalid.GetRejectReason(), "bad-protx-owner-transition-conflict");
         }
     }
-    // On an unenrolled parent a legacy operator may rotate on its own. It
-    // cannot install a root in the block that closes that authority.
+    // During preparation a legacy operator may rotate before owner
+    // enrollment, but cannot combine the two actions in the same block.
     auto legacy_state = std::make_shared<CDeterministicMNState>(*state);
     legacy_state->pqOwnerKey = {};
     parent.UpdateMN(pro_tx_hash, legacy_state);
@@ -1363,60 +1392,26 @@ BOOST_AUTO_TEST_CASE(global_and_registrar_cannot_consume_the_same_owner_in_one_b
     BOOST_CHECK_EQUAL(reused_voter.GetRejectReason(), "bad-protx-pq-voting-reuse");
 }
 
-BOOST_AUTO_TEST_CASE(same_block_legacy_operator_and_voter_cannot_share_a_key)
+BOOST_AUTO_TEST_CASE(unenrolled_sentry_operator_duties_end_at_activation)
 {
     LOCK(cs_main);
-    using namespace llmq::pq;
-    // Exercise the first active payment epoch with a real preparation and cutoff block.
-    auto parent{deterministicMNManager->GetListForBlock(&parent_index)};
-    auto& consensus{const_cast<Consensus::Params&>(Params().GetConsensus())};
-    consensus.nPQActivationHeight = consensus.nPQChainLockEpochOrigin;
-    consensus.nPQRegistrationCutoffBlocks = 1;
-    consensus.nPQPreparationHeight = consensus.nPQActivationHeight - 2;
-    consensus.DIP0003Height = consensus.nPQPreparationHeight - 1;
-    previous_index.nHeight = consensus.DIP0003Height;
-    parent_index.nHeight = consensus.nPQPreparationHeight;
-    parent.SetHeight(parent_index.nHeight);
-    deterministicMNManager->m_evoDb->WriteCache(parent_hash, parent);
     LoadEmptyParentRegistry();
-    CBlock cutoff;
-    cutoff.hashPrevBlock = parent_hash;
-    cutoff.nNonce = parent_index.nHeight + 1;
-    cutoff.vtx = {MakeTransactionRef(CMutableTransaction{})};
-    const uint256 cutoff_hash{cutoff.GetHash()};
-    CBlockIndex cutoff_index;
-    cutoff_index.pprev = &parent_index;
-    cutoff_index.phashBlock = &cutoff_hash;
-    cutoff_index.nHeight = parent_index.nHeight + 1;
+    for (const auto& tx : {ServiceMutation(), RevokeMutation()}) {
+        for (const auto context : {SpecialTxValidationContext::MEMPOOL_PRECHECK,
+                                   SpecialTxValidationContext::PQ_REGISTRY_PRECHECK,
+                                   SpecialTxValidationContext::NORMAL}) {
+            TxValidationState result;
+            BOOST_CHECK(!CheckProvider(tx, &parent_index, result, false, false, context));
+            BOOST_CHECK_EQUAL(result.GetRejectReason(), "bad-protx-pq-owner-enrollment-required");
+        }
+    }
     CCoinsView base;
     CCoinsViewCache view{&base};
-    CDeterministicMNListNEVMAddressDiff diff;
-    BlockValidationState checked;
-    BOOST_REQUIRE_MESSAGE(deterministicMNManager->ProcessBlock(cutoff, &cutoff_index, checked, view,
-        llmq::CFinalCommitmentTxPayload{}, diff, false, true), checked.ToString());
-    const auto& genesis{consensus.hashGenesisBlock};
-    const auto member{deterministicMNManager->GetListForBlock(&cutoff_index).GetMN(pro_tx_hash)};
-    BOOST_REQUIRE(member);
-    const auto op_tx{MakeTransactionRef(RegistryTransactions().front())};
-    GlobalKeyTxPayload global;
-    BOOST_REQUIRE(GetTxPayload(*op_tx, global));
-    CMutableTransaction update{RegistrarMutation(false)};
-    CProUpRegTx registrar;
-    BOOST_REQUIRE(GetTxPayload(CTransaction{update}, registrar));
-    const auto independent_voter{registrar.pqVotingCommitment};
-    view.AddCoin(member->collateralOutpoint, Coin{CTxOut{nMNCollateralRequired, CScript{} << OP_TRUE}, 1, false}, false);
-    for (const bool shared : {false, true}) {
-        registrar.pqVotingCommitment = shared ? VotingAuthorityCommitment(genesis, global.candidate.public_key) : independent_voter;
-        SetTxPayload(update, registrar);
-        CBlock block;
-        block.vtx = {MakeTransactionRef(CMutableTransaction{}), op_tx, MakeTransactionRef(update)};
-        for (int order = 0; order < 2; ++order) {
-            CDeterministicMNList next, old;
-            BlockValidationState result;
-            BOOST_CHECK_MESSAGE(deterministicMNManager->BuildNewListFromBlock(block, &cutoff_index, result, view,
-                next, old, llmq::CFinalCommitmentTxPayload{}) == !shared, result.ToString());
-            if (shared) BOOST_CHECK_EQUAL(result.GetRejectReason(), "bad-protx-pq-operator-reuse");
-            std::swap(block.vtx[1], block.vtx[2]);
+    for (const auto& tx : RegistryTransactions()) {
+        for (const bool check_sigs : {false, true}) {
+            TxValidationState result;
+            BOOST_CHECK(!deterministicMNManager->CheckPQTransaction(tx, &parent_index, result, view, false, check_sigs));
+            BOOST_CHECK_EQUAL(result.GetRejectReason(), "bad-pq-owner-enrollment-required");
         }
     }
 }

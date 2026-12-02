@@ -68,6 +68,7 @@ CDeterministicMNList SyntheticDeterministicMNList(
         auto state{std::make_shared<CDeterministicMNState>()};
         state->keyIDOwner = SyntheticMemberKeyId(30'000 + member);
         state->nRegisteredHeight = 100;
+        state->pqOwnerKey = FixtureEnrolledOwner(dmn->proTxHash, state->nRegisteredHeight);
         state->UpdateConfirmedHash(
             dmn->proTxHash, SyntheticMemberHash(40'000 + member));
         dmn->pdmnState = std::move(state);

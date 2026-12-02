@@ -481,6 +481,9 @@ bool CheckProUpServTx(const CTransaction& tx, const CBlockIndex* pindexPrev, TxV
         if (!mn) {
             return FormatSyscoinErrorMessage(state, "bad-protx-hash", fJustCheck);
         }
+        if (auth_era == ProviderAuthEra::POST_QUANTUM && !mn->pdmnState->pqOwnerKey.HasActiveKey()) {
+            return FormatSyscoinErrorMessage(state, "bad-protx-pq-owner-enrollment-required", fJustCheck);
+        }
 
         // don't allow updating to addresses already used by other MNs
         if (mnList.HasUniqueProperty(ptx.addr) && mnList.GetUniquePropertyMN(ptx.addr)->proTxHash != ptx.proTxHash) {
@@ -642,13 +645,15 @@ bool CheckProUpRegTx(const CTransaction& tx, const CBlockIndex* pindexPrev, TxVa
 
         const bool enrolls_owner = !llmq::pq::IsNullOwnerPublicKey(ptx.pqOwnerCommitment);
         const bool has_pq_owner = dmn->pdmnState->pqOwnerKey.HasActiveKey();
-        if (owner_preparation_update &&
+        const bool initial_owner_migration{auth_era == ProviderAuthEra::POST_QUANTUM && !has_pq_owner};
+        if ((owner_preparation_update || initial_owner_migration) &&
             (!enrolls_owner ||
              ptx.keyIDVoting != dmn->pdmnState->keyIDVoting ||
              (dmn->pdmnState->pqVotingKey.key_version != 0 &&
               ptx.pqVotingCommitment != dmn->pdmnState->pqVotingKey.commitment) ||
              ptx.scriptPayout != dmn->pdmnState->scriptPayout)) {
-            return FormatSyscoinErrorMessage(state, "bad-protx-owner-preparation-fields", fJustCheck);
+            return FormatSyscoinErrorMessage(state, owner_preparation_update ?
+                "bad-protx-owner-preparation-fields" : "bad-protx-owner-migration-fields", fJustCheck);
         }
         if (dmn->pdmnState->pqOwnerKey.HasActiveKey() && ptx.nVersion != CProUpRegTx::PQ_VERSION) {
             return FormatSyscoinErrorMessage(state, "bad-protx-owner-downgrade", fJustCheck);
@@ -749,9 +754,8 @@ bool CheckProUpRegTx(const CTransaction& tx, const CBlockIndex* pindexPrev, TxVa
             // pass the state returned by the function above
             return false;
         }
-        // SYSCOIN: Legacy owners retain authority until they explicitly enroll.
-        // Enrollment is one-way on this branch; an enrolled owner never falls
-        // back to ECDSA, including when an operator has been reset or revoked.
+        // SYSCOIN: The legacy owner signs the first enrollment. All later
+        // registrar updates are authorized by the incumbent P2MR owner.
         if (registrar_era == ProviderAuthEra::POST_QUANTUM) {
             const auto& owner = dmn->pdmnState->pqOwnerKey;
             if (!owner.IsStructurallyValid() || ptx.ownerKeyVersion != owner.key_version) {
@@ -797,10 +801,8 @@ bool CheckProUpRegTx(const CTransaction& tx, const CBlockIndex* pindexPrev, TxVa
                             {reinterpret_cast<const uint8_t*>(context.data()), context.size()}, ptx.vchSig)) {
                         return FormatSyscoinErrorMessage(state, "bad-protx-pq-owner-sig", fJustCheck);
                     }
-                } else if ((check_sigs || enrolls_owner) &&
-                           (dmn->pdmnState->keyIDOwner.IsNull() ||
-                            !CHashSigner::VerifyHash(enrolls_owner ? digest : ::SerializeHash(ptx),
-                                dmn->pdmnState->keyIDOwner, ptx.vchSig))) {
+                } else if (dmn->pdmnState->keyIDOwner.IsNull() ||
+                           !CHashSigner::VerifyHash(digest, dmn->pdmnState->keyIDOwner, ptx.vchSig)) {
                     return FormatSyscoinErrorMessage(state, "bad-protx-hash-sig", fJustCheck);
                 }
             }
@@ -838,6 +840,9 @@ bool CheckProUpRevTx(const CTransaction& tx, const CBlockIndex* pindexPrev, TxVa
         auto dmn = mnList.GetMN(ptx.proTxHash);
         if (!dmn)
             return FormatSyscoinErrorMessage(state, "bad-protx-hash", fJustCheck);
+        if (auth_era == ProviderAuthEra::POST_QUANTUM && !dmn->pdmnState->pqOwnerKey.HasActiveKey()) {
+            return FormatSyscoinErrorMessage(state, "bad-protx-pq-owner-enrollment-required", fJustCheck);
+        }
 
         if (!CheckInputsHash(tx, ptx, state, fJustCheck)) {
             // pass the state returned by the function above

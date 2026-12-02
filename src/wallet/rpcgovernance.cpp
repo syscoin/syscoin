@@ -77,8 +77,9 @@ UniValue VoteWithMasternodes(const std::map<uint256, WalletVotingKey>& keys,
                 if (!key.HasActiveKey() || key.commitment != llmq::pq::VotingAuthorityCommitment(Params().GetConsensus().hashGenesisBlock, std::get<slhdsa::PublicKey>(selected_key))) {
                     error = "Masternode voting key was rotated or revoked";
                 } else if (!signing_block || !IsPQGovernanceEnabledAtHeight(signing_block->nHeight) ||
-                           key.activated_height > signing_block->nHeight) {
-                    error = "Voting key requires six blocks of confirmation before signing";
+                           key.activated_height > signing_block->nHeight ||
+                           !dmn->pdmnState->pqOwnerKey.WasEnrolledAt(signing_block->nHeight)) {
+                    error = "Voting key and PQ owner enrollment require six blocks of confirmation before signing";
                 } else {
                     authorization.signed_height = signing_block->nHeight;
                     authorization.signed_block_hash = signing_block->GetBlockHash();
@@ -130,7 +131,8 @@ UniValue VoteWithMasternodes(const std::map<uint256, WalletVotingKey>& keys,
                 const auto* anchor{tip->GetAncestor(authorization.signed_height)};
                 if (!IsPQGovernanceEnabledAtHeight(tip->nHeight) || !anchor ||
                     anchor->GetBlockHash() != authorization.signed_block_hash ||
-                    current->pdmnState->pqVotingKey != dmn->pdmnState->pqVotingKey) {
+                    current->pdmnState->pqVotingKey != dmn->pdmnState->pqVotingKey ||
+                    !current->pdmnState->pqOwnerKey.WasEnrolledAt(authorization.signed_height)) {
                     error = "Voting key was rotated or revoked, or signing branch changed; retry";
                 }
             } else if (IsPQGovernanceEnabledAtHeight(tip->nHeight) ||
@@ -389,7 +391,7 @@ static RPCHelpMan gobject_vote_many()
     mnList.ForEachMN(true, [&](const auto& dmn) {
         if (IsPQGovernanceEnabledAtHeight(mnList.GetHeight())) {
             const auto& key{dmn.pdmnState->pqVotingKey};
-            if (key.HasActiveKey()) {
+            if (dmn.pdmnState->pqOwnerKey.HasActiveKey() && key.HasActiveKey()) {
                 if (auto opening{pwallet->FindAuthorityOpening(PQKeyRole::VOTING, key.commitment)}) voting_keys.emplace(dmn.proTxHash, *opening);
             }
         } else {
@@ -462,6 +464,9 @@ static RPCHelpMan gobject_vote_alias()
     std::map<uint256, WalletVotingKey> voting_keys;
     if (IsPQGovernanceEnabledAtHeight(mnList.GetHeight())) {
         const auto& key{dmn->pdmnState->pqVotingKey};
+        if (!dmn->pdmnState->pqOwnerKey.HasActiveKey()) {
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "Masternode must enroll its PQ owner before voting");
+        }
         if (!key.HasActiveKey()) {
             throw JSONRPCError(RPC_INVALID_PARAMETER, "Masternode has no active SLH voting key");
         }
