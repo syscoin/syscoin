@@ -34,6 +34,7 @@
 #include <rpc/server_util.h>
 #include <rpc/util.h>
 #include <script/descriptor.h>
+#include <script/p2mr.h>
 #include <streams.h>
 #include <sync.h>
 #include <txdb.h>
@@ -1454,6 +1455,11 @@ RPCHelpMan getblockchaininfo()
                 {RPCResult::Type::NUM, "blocks", "the height of the most-work fully-validated chain. The genesis block has height 0"},
                 {RPCResult::Type::NUM, "headers", "the current number of headers we have validated"},
                 {RPCResult::Type::STR, "bestblockhash", "the hash of the currently best block"},
+                {RPCResult::Type::OBJ, "p2mr", "P2MR payment capability at this tip", {
+                    {RPCResult::Type::STR_HEX, "genesisHash", "Network genesis hash"},
+                    {RPCResult::Type::NUM, "nextBlockHeight", "Height for payment spending rules"},
+                    {RPCResult::Type::BOOL, "preparationActive", "Whether P2MR payment spends are active for the next block"},
+                }},
                 {RPCResult::Type::NUM, "difficulty", "the current difficulty"},
                 {RPCResult::Type::NUM_TIME, "time", "The block time expressed in " + UNIX_EPOCH_TIME},
                 {RPCResult::Type::NUM_TIME, "mediantime", "The median block time expressed in " + UNIX_EPOCH_TIME},
@@ -1484,6 +1490,14 @@ RPCHelpMan getblockchaininfo()
     obj.pushKV("blocks", height);
     obj.pushKV("headers", chainman.m_best_header ? chainman.m_best_header->nHeight : -1);
     obj.pushKV("bestblockhash", tip.GetBlockHash().GetHex());
+    const auto& consensus{chainman.GetParams().GetConsensus()};
+    const int64_t next_height{int64_t{height} + 1};
+    UniValue payment(UniValue::VOBJ);
+    payment.pushKV("genesisHash", consensus.hashGenesisBlock.GetHex());
+    payment.pushKV("nextBlockHeight", next_height);
+    payment.pushKV("preparationActive", next_height <= std::numeric_limits<int>::max() &&
+        p2mr::IsActive(consensus.nPQPreparationHeight, static_cast<int>(next_height)));
+    obj.pushKV("p2mr", std::move(payment));
     obj.pushKV("difficulty", GetDifficulty(&tip));
     obj.pushKV("time", tip.GetBlockTime());
     obj.pushKV("mediantime", tip.GetMedianTimePast());

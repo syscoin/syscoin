@@ -202,6 +202,12 @@ Use a separate address for payments. Spending an output sent to a role
 address reveals that role's public key. The wallet requires explicit input
 selection to spend such an output.
 
+After PQ preparation activates, use `getnewaddress "" "p2mr"` to receive an
+ordinary payment. Unlock an encrypted wallet before generating a P2MR receive
+or change address. Each address uses a fresh, independent payment key. Keep a
+current wallet backup, or export each key with `dumppqkey`, including change
+keys. Normal wallet sends automatically select ordinary P2MR payment inputs.
+
 Both the sentry reward and operator reward accept P2MR payout addresses.
 Use fresh keys reserved for these payouts. Provider RPCs skip P2MR outputs
 when funding fees, so specify a separately funded fee address. To register
