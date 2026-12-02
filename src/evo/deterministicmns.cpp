@@ -579,7 +579,7 @@ bool ReconstructParentFromInverse(
 
 bool CDeterministicMNListInverse::IsStructurallyValid() const
 {
-    if ((version != VERSION && version != LEGACY_VERSION) || genesis_hash.IsNull() ||
+    if (version != VERSION || genesis_hash.IsNull() ||
         coverage_base_height < 0 ||
         coverage_base_height > parent_height ||
         parent_history_commitment.IsNull() || history_commitment.IsNull() ||
@@ -608,19 +608,14 @@ bool CDeterministicMNListInverse::IsStructurallyValid() const
     for (const auto& dmn : inverse_diff.addedMNs) {
         if (dmn == nullptr || dmn->pdmnState == nullptr ||
             dmn->proTxHash.IsNull() ||
-            (version == LEGACY_VERSION && dmn->pdmnState->pqOwnerKey.key_version != 0) ||
             dmn->GetInternalId() >= parent_total_registered_count ||
             !changed_ids.emplace(dmn->GetInternalId()).second ||
             !added_hashes.emplace(dmn->proTxHash).second) {
             return false;
         }
     }
-    // SYSCOIN: Old inverse entries retain their original field vocabulary;
-    // The PQ format also journals ownership changes and collateral rollovers.
-    const uint32_t inverse_state_diff_fields{
-        (static_cast<uint32_t>(version == LEGACY_VERSION
-             ? CDeterministicMNStateDiff::Field_pqVotingKey
-             : CDeterministicMNStateDiff::Field_collateralOutpoint) << 1) - 1};
+    constexpr uint32_t inverse_state_diff_fields{
+        (static_cast<uint32_t>(CDeterministicMNStateDiff::Field_collateralOutpoint) << 1) - 1};
     for (const auto& [internal_id, state_diff] : inverse_diff.updatedMNs) {
         if (internal_id >= parent_total_registered_count ||
             state_diff.fields == 0 ||

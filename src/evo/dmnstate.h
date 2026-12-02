@@ -76,8 +76,7 @@ public:
 
     SERIALIZE_METHODS(CDeterministicMNState, obj)
     {
-        // SYSCOIN: Owner enrollment survives every operator reset. Schema 1
-        // retains the voting-only encoding; schema 2 adds independent ownership.
+        // SYSCOIN: Owner and voting enrollment survive operator resets.
         static constexpr int32_t PQ_STATE_SENTINEL{-1};
         SER_WRITE(obj, if (obj.nVersion < 0 || !obj.pqVotingKey.IsStructurallyValid() ||
                            !obj.pqOwnerKey.IsStructurallyValid()) {
@@ -89,11 +88,12 @@ public:
         if (encoded_version < PQ_STATE_SENTINEL) {
             throw std::ios_base::failure("invalid DMN state encoding");
         }
-        uint16_t schema{obj.pqOwnerKey.key_version == 0 ? uint16_t{1} : uint16_t{2}};
+        uint8_t schema{1};
+        uint8_t has_owner{static_cast<uint8_t>(obj.pqOwnerKey.key_version != 0)};
         const bool extended{encoded_version == PQ_STATE_SENTINEL};
         if (extended) {
-            READWRITE(schema);
-            if (schema != 1 && schema != 2) {
+            READWRITE(schema, has_owner);
+            if (schema != 1 || has_owner > 1) {
                 throw std::ios_base::failure("unknown DMN PQ-key schema");
             }
             READWRITE(obj.nVersion);
@@ -121,7 +121,7 @@ public:
             obj.vchNEVMAddress);
         if (extended) {
             READWRITE(obj.pqVotingKey);
-            if (schema == 2) {
+            if (has_owner) {
                 READWRITE(obj.pqOwnerKey);
                 if (!obj.pqOwnerKey.HasActiveKey()) throw std::ios_base::failure("empty extended DMN owner-key state");
             } else {

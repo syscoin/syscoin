@@ -7728,7 +7728,7 @@ CChainLocksHandler::MakePendingPaymentAuditSealDependency(
     if (logical_id.IsNull()) return std::nullopt;
 
     CHashWriter writer{SER_GETHASH, 0};
-    writer << std::string{"SYS_PQ_PAYMENT_AUDIT_SEAL_FETCH_V2"}
+    writer << std::string{"SYS_PQ_PAYMENT_AUDIT_SEAL_FETCH_V1"}
            << owner.receipt << owner.carrier_hash
            << owner.carrier_parent_hash
            << static_cast<uint8_t>(owner.source) << owner.source_token

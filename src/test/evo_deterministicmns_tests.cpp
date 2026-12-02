@@ -2309,9 +2309,8 @@ BOOST_AUTO_TEST_CASE(pq_owner_authority_commits_rotation_and_restores_exact_undo
 
 BOOST_AUTO_TEST_CASE(inverse_journal_v1_rejects_unknown_versions_and_fields)
 {
-    BOOST_CHECK_EQUAL(CDeterministicMNListInverse::VERSION, 2U);
+    BOOST_CHECK_EQUAL(CDeterministicMNListInverse::VERSION, 1U);
     CDeterministicMNListInverse inverse;
-    inverse.version = CDeterministicMNListInverse::LEGACY_VERSION;
     inverse.genesis_hash = MakeSnapshotKey(61'000);
     inverse.coverage_base_height = 10;
     inverse.parent_history_commitment = MakeSnapshotKey(61'001);
@@ -2364,10 +2363,7 @@ BOOST_AUTO_TEST_CASE(inverse_journal_v1_rejects_unknown_versions_and_fields)
                 voting_diff.state.pqVotingKey);
     BOOST_CHECK(::SerializeHash(decoded) == ::SerializeHash(inverse));
 
-    // V2 records carry ownership undo; V1 remains readable but cannot claim
-    // to contain a field it never authenticated.
     auto owner_record = inverse;
-    owner_record.version = CDeterministicMNListInverse::VERSION;
     auto& owner_diff = owner_record.inverse_diff.updatedMNs.at(0);
     owner_diff.fields |= CDeterministicMNStateDiff::Field_pqOwnerKey;
     llmq::pq::GlobalPublicKey owner_key{};
@@ -2378,15 +2374,12 @@ BOOST_AUTO_TEST_CASE(inverse_journal_v1_rejects_unknown_versions_and_fields)
     CDataStream owner_encoded{SER_DISK, PROTOCOL_VERSION};
     owner_encoded << owner_record;
     owner_encoded >> decoded;
-    BOOST_CHECK_EQUAL(decoded.version, 2U);
+    BOOST_CHECK_EQUAL(decoded.version, 1U);
     BOOST_CHECK(decoded.inverse_diff.updatedMNs.at(0).state.pqOwnerKey == owner_diff.state.pqOwnerKey);
-    owner_record.version = CDeterministicMNListInverse::LEGACY_VERSION;
-    seal(owner_record);
-    BOOST_CHECK(!owner_record.IsStructurallyValid());
 
     // Recompute each commitment so rejection proves the schema gate, rather
     // than merely detecting a stale hash after an in-memory mutation.
-    for (uint16_t version : std::array<uint16_t, 3>{0, 3, 0xffff}) {
+    for (uint16_t version : std::array<uint16_t, 3>{0, 2, 0xffff}) {
         auto unsupported{inverse};
         unsupported.version = version;
         seal(unsupported);
@@ -2395,7 +2388,7 @@ BOOST_AUTO_TEST_CASE(inverse_journal_v1_rejects_unknown_versions_and_fields)
         auto malformed{encode_unchecked(unsupported)};
         BOOST_CHECK_THROW(malformed >> decoded, std::ios_base::failure);
     }
-    for (uint32_t field : std::array<uint32_t, 2>{0x40000, 0x80000000}) {
+    for (uint32_t field : std::array<uint32_t, 2>{0x100000, 0x80000000}) {
         auto unsupported{inverse};
         unsupported.inverse_diff.updatedMNs.at(0).fields |= field;
         seal(unsupported);

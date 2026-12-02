@@ -615,8 +615,7 @@ public:
 class CDeterministicMNListInverse
 {
 public:
-    static constexpr uint16_t LEGACY_VERSION{1};
-    static constexpr uint16_t VERSION{2};
+    static constexpr uint16_t VERSION{1};
     static constexpr size_t MAX_CHANGES{
         CDeterministicMNListDiff::MAX_CHANGES};
 

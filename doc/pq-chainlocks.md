@@ -491,14 +491,13 @@ operator-key fallbacks are not accepted after activation. Reconciliation must
 restore the applicable signed history after a branch rollback, including an
 `A -> B -> A` public-key sequence with distinct key versions.
 
-The DMN record uses an explicit storage discriminator (`-1`, schema `1` for
-voting-only state and schema `2` when owner authority is present), and includes
+The DMN record uses an explicit storage discriminator (`-1`), format version
+`1` and a one-byte flag indicating whether it carries an owner record. It includes
 the voting and owner records in diffs and state commitments. Historical
 records with no PQ voting-key history retain their old encoding. The mutable
 operator/provider `nVersion` is not the storage discriminator: operator reset
 can return it to the legacy value without revoking the voting key.
-Inverse-journal version `2` handles ownership changes; existing version `1`
-records remain readable and cannot encode owner fields.
+Inverse-journal version `1` records voting, ownership and collateral changes.
 
 These changes belong to the same scheduled PQ activation. Deploy the upgraded
 software before height `A`; it replays legacy blocks below `A` and enforces the

@@ -18,7 +18,7 @@ class ChainstateManager;
 
 namespace llmq::pq::test {
 
-inline constexpr uint16_t QUORUM_SNAPSHOT_FIXTURE_VERSION{2};
+inline constexpr uint16_t QUORUM_SNAPSHOT_FIXTURE_VERSION{1};
 inline constexpr std::size_t MAX_QUORUM_SNAPSHOT_FIXTURE_BYTES{8U << 20};
 inline constexpr std::size_t MAX_QUORUM_SNAPSHOT_FIXTURE_POINTS{16};
 
