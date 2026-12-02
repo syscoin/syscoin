@@ -1110,13 +1110,15 @@ static util::Result<CreatedTransactionResult> CreateTransactionInternal(
     // Static vsize overhead + outputs vsize. 4 nVersion, 4 nLocktime, 1 input count, 1 witness overhead (dummy, flag, stack size)
     coin_selection_params.tx_noinputs_size = 10 + GetSizeOfCompactSize(vecSend.size()); // bytes for output count
 
+    // SYSCOIN: Use the same activation boundary for payments and change.
+    const bool p2mr_active{p2mr::IsActive(Params().GetConsensus().nPQPreparationHeight, wallet.GetLastBlockHeight() + 1)};
     // vouts to the payees
     for (const auto& recipient : vecSend)
     {
         // SYSCOIN
         const auto &destination = GetScriptForDestination(recipient.dest);
         // SYSCOIN: pre-activation witness v2 outputs have no enforceable P2MR rule.
-        if (p2mr::IsOutput(destination) && !p2mr::IsActive(Params().GetConsensus().nPQPreparationHeight, wallet.GetLastBlockHeight() + 1)) {
+        if (!p2mr_active && p2mr::IsOutput(destination)) {
             return util::Error{_("P2MR is not active at the next block height")};
         }
         CTxOut txout(recipient.nAmount, destination);
@@ -1172,6 +1174,10 @@ static util::Result<CreatedTransactionResult> CreateTransactionInternal(
 
     const CAmount change_amount = result.GetChange(coin_selection_params.min_viable_change, coin_selection_params.m_change_fee);
     if (change_amount > 0) {
+        // SYSCOIN: Coin control can supply a P2MR change address independently of the payees.
+        if (!p2mr_active && p2mr::IsOutput(scriptChange)) {
+            return util::Error{_("P2MR is not active at the next block height")};
+        }
         CTxOut newTxOut(change_amount, scriptChange);
         if (nChangePosInOut == -1) {
             // Insert change txn at random position:

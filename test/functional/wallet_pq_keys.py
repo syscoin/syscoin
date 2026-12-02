@@ -35,7 +35,8 @@ class WalletPQKeysTest(SyscoinTestFramework):
             assert_equal(info["witness_version"], 2)
             assert_equal(info["scriptPubKey"], "5220" + info["witness_program"])
             assert_equal(len(info["witness_program"]), 64)
-            assert wallet.getaddressinfo(entry["address"])["ismine"]
+            address_info = wallet.getaddressinfo(entry["address"])
+            assert address_info["ismine"] and address_info["solvable"]
             assert_equal(entry["algorithm"], "SLH-DSA-SHAKE-128s")
             assert_equal(entry["has_private_key"], True)
             assert set(entry["roles"]).issubset({"owner", "voting", "collateral"})
@@ -56,6 +57,11 @@ class WalletPQKeysTest(SyscoinTestFramework):
 
         assert_equal(source.listpqkeys(), [])
         owner_public = source.protx_generate_owner_key()
+        if self.options.descriptors:
+            descriptor = node.getdescriptorinfo(f"addr({owner_public})")["descriptor"]
+            assert watchonly.importdescriptors([{"desc": descriptor, "timestamp": "now"}])[0]["success"]
+            watched = watchonly.getaddressinfo(owner_public)
+            assert watched["ismine"] and not watched["solvable"]
         voting_public = source.protx_generate_voting_key()
         extra_owner = source.protx_generate_owner_key()
         ordinary_address = source.getnewaddress()

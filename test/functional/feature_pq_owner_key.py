@@ -33,21 +33,36 @@ class PQOwnerKeyTest(PQOperatorLifecycleTest):
             node.url + "/wallet/provider", node.index, timeout=1200,
             coveragedir=node.coverage_dir)
 
-    def create_owned_masternode(self, service_index, collateral_type="bech32"):
+    def create_owned_masternode(self, service_index, collateral_type="bech32", *, external=False):
         node = self.nodes[0]
         owner_address = self.customer.getnewaddress()
         funds_address = self.controller.getnewaddress()
         fee_address = self.provider.getnewaddress()
-        self.controller.sendtoaddress(funds_address, Decimal("100.001"))
-        self.controller.sendtoaddress(fee_address, 1)
+        collateral_address = self.controller.getnewaddress(address_type=collateral_type)
+        payments = {fee_address: 1, funds_address: Decimal("100.001")}
+        if external:
+            payments[funds_address] = Decimal("0.001")
+            payments[collateral_address] = 100
+        self.controller.sendmany("", payments)
         self.generate(node, 1)
         keys = self.provider.protx_generate_operator_keypair()
-        collateral_address = self.controller.getnewaddress(address_type=collateral_type)
-        protx_hash = self.controller.protx_register_fund(
-            collateral_address,
-            "127.0.0.1:%d" % p2p_port(service_index),
-            owner_address, "", owner_address, 0,
-            self.controller.getnewaddress(), funds_address)
+        args = ["127.0.0.1:%d" % p2p_port(service_index), owner_address, "",
+                owner_address, 0, self.controller.getnewaddress(), funds_address]
+        if external:
+            coin = self.controller.listunspent(1, 9999999, [collateral_address])[0]
+            outpoint = {"txid": coin["txid"], "vout": coin["vout"]}
+            request = self.controller.protx_register_prepare(coin["txid"], coin["vout"], *args)
+            assert outpoint in self.controller.listlockunspent()
+            assert self.controller.lockunspent(True, [outpoint])
+            assert_raises_rpc_error(-8, "Invalid base64 collateral signature",
+                                    self.controller.protx_register_submit, request["tx"], "###")
+            assert outpoint not in self.controller.listlockunspent()
+            sig = self.controller.signmessage(collateral_address, request["signMessage"])
+            protx_hash = self.controller.protx_register_submit(request["tx"], sig)
+            assert outpoint in self.controller.listlockunspent()
+            assert {"txid": protx_hash, "vout": coin["vout"]} not in self.controller.listlockunspent()
+        else:
+            protx_hash = self.controller.protx_register_fund(collateral_address, *args)
         self.generate(node, 1)
         info = node.protx_info(protx_hash)
         collateral = {"txid": info["collateralHash"], "vout": info["collateralIndex"]}
@@ -152,6 +167,65 @@ class PQOwnerKeyTest(PQOperatorLifecycleTest):
             self.generate(self.nodes[0], 1)
         assert_equal(self.customer.getbalance(), 0)
 
+    def check_registration_payout_before_preparation(self, wallet, funding):
+        node = self.nodes[0]
+        owner = wallet.getnewaddress()
+        collateral = wallet.getnewaddress()
+        payout = wallet.protx_generate_collateral_key()["address"]
+        args = ["", owner, "11" * 48, owner, 0, payout, funding]
+        message = "P2MR payout is not active at the next block height"
+        assert_raises_rpc_error(-8, message, wallet.protx_register_fund, collateral, *args, False)
+        external = wallet.listunspent(1, 9999999, [funding])[0]
+        for call in (wallet.protx_register, wallet.protx_register_prepare):
+            assert_raises_rpc_error(-8, message, call, external["txid"], external["vout"], *args)
+        assert {"txid": external["txid"], "vout": external["vout"]} not in wallet.listlockunspent()
+
+        # Submission checks an independently prepared payload, too. Keep the
+        # witness program length unchanged when replacing the payout script.
+        taproot_payout = wallet.getnewaddress(address_type="bech32m")
+        args[5] = taproot_payout
+        draft = wallet.protx_register_fund(collateral, *args, False)
+        old_script = node.validateaddress(taproot_payout)["scriptPubKey"]
+        assert_equal(draft.count(old_script), 1)
+        draft = draft.replace(old_script, node.validateaddress(payout)["scriptPubKey"])
+        assert_raises_rpc_error(-8, message, wallet.protx_register_submit, draft, "")
+
+    def check_equal_registration_change(self, probe):
+        node = self.nodes[0]
+        cold = self.customer.protx_generate_collateral_key()
+        payout = self.customer.protx_generate_collateral_key()["address"]
+        owner = self.controller.getnewaddress()
+
+        def prepare(funding):
+            raw = self.controller.protx_register_fund(
+                cold["address"], "", owner, "", owner, 0, payout, funding,
+                False, cold["key_commitment"])
+            return node.decoderawtransaction(raw)
+
+        # Measure the fee with one confirmed input of the same script type.
+        # Move that input to a fresh fee address with exactly two principals plus the measured fee.
+        principal = Decimal("100")
+        coin = self.controller.listunspent(1, 9999999, [probe])[0]
+        # Empty fundAddress selects the payout address even when later optional arguments are supplied.
+        default_draft = self.controller.protx_register_fund(
+            cold["address"], "", owner, "", owner, 0, probe, "", False, cold["key_commitment"])
+        default_inputs = node.decoderawtransaction(default_draft)["vin"]
+        assert_equal([(entry["txid"], entry["vout"]) for entry in default_inputs], [(coin["txid"], coin["vout"])])
+        fee = coin["amount"] - sum(output["value"] for output in prepare(probe)["vout"])
+        funding = self.controller.getnewaddress(address_type="bech32")
+        self.controller.send({funding: 2 * principal + fee}, options={
+            "inputs": [{"txid": coin["txid"], "vout": coin["vout"]}], "add_inputs": False})
+        self.generate(node, 1)
+        for _ in range(128):
+            tx = prepare(funding)
+            outputs = tx["vout"]
+            assert_equal(sum(output["value"] == principal for output in outputs), 2)
+            registered = outputs[tx["proRegTx"]["collateralIndex"]]
+            assert_equal(registered["scriptPubKey"]["address"], cold["address"])
+            if outputs[0]["scriptPubKey"].get("address") == funding:
+                return
+        raise AssertionError("Wallet never inserted equal-valued change before collateral")
+
     def state(self, mn):
         return self.nodes[0].protx_info(mn["protx_hash"])["state"]
 
@@ -219,11 +293,16 @@ class PQOwnerKeyTest(PQOperatorLifecycleTest):
         node.createwallet(self.default_wallet_name, descriptors=True)
         while node.getbalance() < Decimal("210"):
             self.generatetoaddress(node, 10, node.getnewaddress())
+        probe = node.getnewaddress(address_type="bech32")
+        node.sendtoaddress(probe, Decimal("201"))
+        self.generate(node, 1)
+        self.check_registration_payout_before_preparation(node, probe)
         self.configure_pq_preparation()
         node.createwallet("customer", descriptors=True)
         node.createwallet("provider", descriptors=True)
         self.wallets()
-        legacy_mn = self.create_owned_masternode(2)
+        self.check_equal_registration_change(probe)
+        legacy_mn = self.create_owned_masternode(2, external=True)
         pq_mn = self.create_owned_masternode(3, collateral_type="p2sh-segwit")
 
         self.log.info("The customer signs a provider-funded bootstrap without fee funds")

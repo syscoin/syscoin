@@ -416,6 +416,24 @@ static void ConfigureProviderRegistrationForNextBlock(
     }
 }
 
+// SYSCOIN: the registration payout is stored in its payload, outside the wallet's recipient checks.
+static void CheckProviderPayoutActivation(const CScript& payout, int next_height)
+{
+    if (p2mr::IsOutput(payout) && !p2mr::IsActive(Params().GetConsensus().nPQPreparationHeight, next_height)) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "P2MR payout is not active at the next block height");
+    }
+}
+
+static CTxDestination RegistrationFundingDestination(const CTxDestination& payout, const UniValue& fund_address)
+{
+    if (fund_address.isNull() || fund_address.get_str().empty()) return payout;
+    const auto destination{DecodeDestination(fund_address.get_str())};
+    if (!IsValidDestination(destination)) {
+        throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Invalid Syscoin address: " + fund_address.get_str());
+    }
+    return destination;
+}
+
 static llmq::pq::GlobalPublicKey ParseAuthorityAddress(const std::string& address,
                                                        bool allow_voting_revocation = false)
 {
@@ -641,7 +659,7 @@ static void EnsureCurrentChildKeyCommitmentSchedule(
 }
 
 template<typename SpecialTxPayload>
-static void FundSpecialTx(wallet::CWallet& pwallet, CMutableTransaction& tx, const SpecialTxPayload& payload, const CTxDestination& fundDest,
+static int FundSpecialTx(wallet::CWallet& pwallet, CMutableTransaction& tx, const SpecialTxPayload& payload, const CTxDestination& fundDest,
                           const std::optional<std::pair<COutPoint, CTxOut>>& collateral = std::nullopt,
                           const std::string& collateral_descriptor = {})
 {
@@ -723,6 +741,7 @@ static void FundSpecialTx(wallet::CWallet& pwallet, CMutableTransaction& tx, con
         wtx = txr.tx;
         tx.vin = wtx->vin;
         tx.vout = wtx->vout;
+        return txr.change_pos;
     }
 
 }
@@ -1069,9 +1088,7 @@ static RPCHelpMan protx_register()
     paramIdx += 2;
     CTxDestination fundDest;
     { 
-        // TODO unlock on failure
         LOCK(pwallet->cs_wallet);
-        pwallet->LockCoin(ptx.collateralOutpoint);
 
 
         if (request.params[paramIdx].get_str() != "") {
@@ -1105,17 +1122,14 @@ static RPCHelpMan protx_register()
         }
 
         ptx.scriptPayout = GetScriptForDestination(payoutDest);
+        CheckProviderPayoutActivation(ptx.scriptPayout, current_height + 1);
 
         // make sure fee calculation works
         ptx.vchSig.resize(65);
 
 
-        fundDest = payoutDest;
-        if (!request.params[paramIdx + 6].isNull()) {
-            fundDest = DecodeDestination(request.params[paramIdx + 6].get_str());
-            if (!IsValidDestination(fundDest))
-                throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, std::string("Invalid Syscoin address: ") + request.params[paramIdx + 6].get_str());
-        }
+        fundDest = RegistrationFundingDestination(payoutDest, request.params[paramIdx + 6]);
+        pwallet->LockCoin(ptx.collateralOutpoint);
     }
     bool fSubmit{true};
     if (!request.params[paramIdx + 7].isNull()) {
@@ -1271,16 +1285,12 @@ static RPCHelpMan protx_register_fund()
     }
 
     ptx.scriptPayout = GetScriptForDestination(payoutDest);
+    CheckProviderPayoutActivation(ptx.scriptPayout, current_height + 1);
 
 
-    CTxDestination fundDest = payoutDest;
-    if (!request.params[paramIdx + 6].isNull()) {
-        fundDest = DecodeDestination(request.params[paramIdx + 6].get_str());
-        if (!IsValidDestination(fundDest))
-            throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, std::string("Invalid Syscoin address: ") + request.params[paramIdx + 6].get_str());
-    }
+    const auto fundDest{RegistrationFundingDestination(payoutDest, request.params[paramIdx + 6])};
 
-    FundSpecialTx(*pwallet, tx, ptx, fundDest);
+    const int change_position{FundSpecialTx(*pwallet, tx, ptx, fundDest)};
     UpdateSpecialTxInputsHash(tx, ptx);
 
     bool fSubmit{true};
@@ -1288,15 +1298,9 @@ static RPCHelpMan protx_register_fund()
         fSubmit = request.params[paramIdx + 7].get_bool();
     }
 
-    uint32_t collateralIndex = (uint32_t) -1;
-    for (uint32_t i = 0; i < tx.vout.size(); i++) {
-        if (tx.vout[i].nValue == nMNCollateralRequired) {
-            collateralIndex = i;
-            break;
-        }
-    }
-    CHECK_NONFATAL(collateralIndex != (uint32_t) -1);
-    ptx.collateralOutpoint.n = collateralIndex;
+    // SYSCOIN: collateral was the first recipient. Only change inserted before it shifts its index.
+    ptx.collateralOutpoint.n = change_position == 0 ? 1 : 0;
+    CHECK_NONFATAL(ptx.collateralOutpoint.n < tx.vout.size() && tx.vout[ptx.collateralOutpoint.n] == collateralTxOut);
 
     SetTxPayload(tx, ptx);
     UniValue res = SignAndSendSpecialTx(request, *pwallet, tx, fSubmit);
@@ -1366,9 +1370,7 @@ static RPCHelpMan protx_register_prepare()
     paramIdx += 2;
     CTxDestination fundDest;
     {
-        // TODO unlock on failure
         LOCK(pwallet->cs_wallet);
-        pwallet->LockCoin(ptx.collateralOutpoint);
         
 
         if (request.params[paramIdx].get_str() != "") {
@@ -1402,18 +1404,15 @@ static RPCHelpMan protx_register_prepare()
         }
 
         ptx.scriptPayout = GetScriptForDestination(payoutDest);
+        CheckProviderPayoutActivation(ptx.scriptPayout, current_height + 1);
 
 
         // make sure fee calculation works
         ptx.vchSig.resize(65);
         
 
-        fundDest = payoutDest;
-        if (!request.params[paramIdx + 6].isNull()) {
-            fundDest = DecodeDestination(request.params[paramIdx + 6].get_str());
-            if (!IsValidDestination(fundDest))
-                throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, std::string("Invalid Syscoin address: ") + request.params[paramIdx + 6].get_str());
-        }
+        fundDest = RegistrationFundingDestination(payoutDest, request.params[paramIdx + 6]);
+        pwallet->LockCoin(ptx.collateralOutpoint);
     }
     FundSpecialTx(*pwallet, tx, ptx, fundDest);
     UpdateSpecialTxInputsHash(tx, ptx);
@@ -1488,15 +1487,28 @@ static RPCHelpMan protx_register_submit()
     if (!ptx.vchSig.empty()) {
         throw JSONRPCError(RPC_INVALID_PARAMETER, "payload signature not empty");
     }
+    {
+        LOCK(cs_main);
+        CheckProviderPayoutActivation(ptx.scriptPayout, *pwallet->chain().getHeight() + 1);
+    }
 
-    ptx.vchSig = *DecodeBase64(request.params[1].get_str().c_str());
+    const auto signature{DecodeBase64(request.params[1].get_str())};
+    if (!signature) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid base64 collateral signature");
+    }
+    ptx.vchSig = *signature;
 
     SetTxPayload(tx, ptx);
+    UniValue result{SignAndSendSpecialTx(request, *pwallet, tx)};
+    // SYSCOIN: lock the authorized external coin, or the final txid for an internally funded output.
+    const auto collateral{ptx.collateralOutpoint.hash.IsNull()
+        ? COutPoint{ParseHashV(result, "txhash"), ptx.collateralOutpoint.n}
+        : ptx.collateralOutpoint};
     {
         LOCK(pwallet->cs_wallet);
-        pwallet->LockCoin(COutPoint(tx.GetHash(), ptx.collateralOutpoint.n));
+        pwallet->LockCoin(collateral);
     }
-    return SignAndSendSpecialTx(request, *pwallet, tx);
+    return result;
 },
     };
 }

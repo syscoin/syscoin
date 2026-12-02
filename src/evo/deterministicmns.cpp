@@ -3507,9 +3507,9 @@ bool CDeterministicMNManager::BuildNewListFromBlock(const CBlock& block, const C
                         p2mr::MatchesAuthority(newState->scriptOperatorPayout, proTx.pqOwnerCommitment, proTx.pqVotingCommitment)) {
                         return _state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-protx-pq-authority-reuse");
                     }
-                    // An unprotected registrar can update its voting delegate in the same
-                    // block as a legacy operator rotation. Check the new public operator
-                    // key in both transaction orders.
+                    // A sentry whose owner still uses ECDSA can change its voting delegate
+                    // and replace its global SLH operator key in the same block. Reject
+                    // reuse of that public operator key regardless of transaction order.
                     const auto op{new_operator_keys.find(proTx.proTxHash)};
                     if (op != new_operator_keys.end() && llmq::pq::OperatorOpensAuthority(
                             Params().GetConsensus().hashGenesisBlock, op->second, proTx.pqOwnerCommitment, proTx.pqVotingCommitment)) {

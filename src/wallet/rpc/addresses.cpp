@@ -576,7 +576,8 @@ RPCHelpMan getaddressinfo()
     isminetype mine = pwallet->IsMine(dest);
     ret.pushKV("ismine", bool(mine & ISMINE_SPENDABLE));
 
-    if (p2mr::IsOutput(scriptPubKey) && (mine & ISMINE_SPENDABLE)) {
+    // SYSCOIN: only a locally indexed PQ authority supplies this spending policy.
+    if (p2mr::IsOutput(scriptPubKey) && pwallet->PQInputWeight(scriptPubKey).has_value()) {
         ret.pushKV("solvable", true);
     } else if (provider) {
         auto inferred = InferDescriptor(scriptPubKey, *provider);
