@@ -132,7 +132,7 @@ llmq::PaymentAuditReceiptCache::Key PaymentAuditReceiptCacheKey(
         NonNullHash(80'000 + salt),
         static_cast<int32_t>(2'001 + salt),
         static_cast<uint32_t>(100 + salt),
-        1 + salt};
+        1 + salt, 2 + salt, 3 + salt, 4 + salt, 5 + salt};
 }
 
 CBlock PaymentAuditCarrierBlock(
@@ -669,6 +669,19 @@ public:
             CChainLocksHandler::HistoricalAdmissionContext{
                 CChainLocksHandler::HistoricalAdmission::CURRENT_CATCHUP,
                 {}}).has_value();
+    }
+
+    static std::optional<pq::BTCCReceiptState> CurrentCatchupProof(
+        const CChainLocksHandler& handler, const CBlockIndex& target)
+        EXCLUSIVE_LOCKS_REQUIRED(cs_main)
+    {
+        return handler.GetCatchupHistoricalProof(
+            target, CChainLocksHandler::HistoricalAdmission::CURRENT_CATCHUP);
+    }
+
+    static std::size_t CatchupProofComputations(const CChainLocksHandler& handler)
+    {
+        return handler.m_catchup_proof_cache.ComputationsForTesting();
     }
 
     static uint8_t HistoricalAdmissionFor(
@@ -5279,6 +5292,33 @@ struct EarlierSignedHistoricalBasePaymentAuditPresealSetup : LatePaymentAuditPre
 
 BOOST_FIXTURE_TEST_SUITE(pq_chainlock_handler_tests, BasicTestingSetup)
 
+BOOST_FIXTURE_TEST_CASE(cached_catchup_proof_waits_for_current_base_sync,
+                        LatePaymentAuditPresealSetup)
+{
+    struct RestoreTime {
+        std::chrono::seconds saved{GetMockTime()};
+        ~RestoreTime() { SetMockTime(saved); }
+    } restore;
+    LOCK(cs_main);
+    auto& chainman{*m_node.chainman};
+    const auto* tip{chainman.ActiveTip()};
+    BOOST_REQUIRE(tip);
+    const auto height{llmq::pq::LatestEligibleChainLockTargetHeight(config.chainlock_schedule, tip->nHeight)};
+    BOOST_REQUIRE(height);
+    const auto* target{tip->GetAncestor(*height)};
+    BOOST_REQUIRE(target);
+    const auto proof{Access::CurrentCatchupProof(*handler, *target)};
+    BOOST_REQUIRE(proof);
+    const auto builds{Access::CatchupProofComputations(*handler)};
+    const auto current{GetTime<std::chrono::seconds>()};
+    SetMockTime(current + std::chrono::hours{48});
+    BOOST_REQUIRE(!chainman.IsBaseBlockSyncComplete());
+    BOOST_CHECK(!Access::CurrentCatchupProof(*handler, *target));
+    SetMockTime(current);
+    BOOST_CHECK(Access::CurrentCatchupProof(*handler, *target) == proof);
+    BOOST_CHECK_EQUAL(Access::CatchupProofComputations(*handler), builds);
+}
+
 BOOST_FIXTURE_TEST_CASE(payment_audit_pin_failure_after_first_nevm_ack_retains_recovery,
                         LatePaymentAuditPresealSetup)
 {
@@ -7189,6 +7229,11 @@ BOOST_AUTO_TEST_CASE(payment_audit_receipt_cache_is_exact_context_bound)
     expect_miss([](auto& different) { ++different.carrier_height; });
     expect_miss([](auto& different) { ++different.epoch; });
     expect_miss([](auto& different) { ++different.archive_revision; });
+    expect_miss([](auto& different) { ++different.provenance_revision; });
+    expect_miss([](auto& different) { ++different.roster_generation; });
+    expect_miss([](auto& different) { ++different.probation_generation; });
+    expect_miss([](auto& different) { different.finality_revision.reset(); });
+    expect_miss([](auto& different) { ++*different.finality_revision; });
 
     const auto duplicate{cache.Publish(key, receipt)};
     BOOST_REQUIRE(duplicate);

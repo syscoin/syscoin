@@ -7,6 +7,8 @@
 
 #include <evo/deterministicmns.h>
 #include <llmq/pq_global_auth.h>
+#include <test/util/pq_active_child_cache.h>
+#include <test/util/setup_common.h>
 #include <llmq/pq_operator_key_state.h>
 
 #include <boost/test/unit_test.hpp>
@@ -311,6 +313,82 @@ BOOST_AUTO_TEST_CASE(active_identity_reads_do_not_wait_for_global_signing)
     BOOST_CHECK(!sign_result);
     BOOST_CHECK(std::all_of(signature.begin(), signature.end(),
                             [](uint8_t byte) { return byte == 0; }));
+}
+
+BOOST_FIXTURE_TEST_CASE(superseded_child_build_yields_to_cached_root_and_epoch_lease_rejects_rotation, BasicTestingSetup)
+{
+    ActiveMasternodeInfoGuard guard;
+    const auto genesis{NonNullHash(54)}, operator_id{NonNullHash(55)};
+    const auto manager{std::make_shared<LocalOperatorKeyManager>(DeterministicManager())};
+    const auto directory{m_path_root / "active-child-cache"};
+    auto old{Commitment(1)};
+    old.tree_id = GetChildKeyTreeId(genesis, operator_id, old.generation, old.first_epoch).value();
+    auto current{old};
+    ++current.generation;
+    current.tree_id = GetChildKeyTreeId(genesis, operator_id, current.generation, current.first_epoch).value();
+    const auto config{ChildKeyTreeConfig::FromCommitment(genesis, current)};
+    BOOST_REQUIRE(config);
+    // Only these two epochs will sign. Populate the rest of the public file with
+    // synthetic keys to exercise the production-depth loader without 65,536 WOTS builds.
+    const auto first{manager->BuildHiddenEpochTree(genesis, operator_id, current, 0)};
+    const auto second{manager->BuildHiddenEpochTree(genesis, operator_id, current, 1)};
+    BOOST_REQUIRE(first && second);
+    ChildPublicKey padding{};
+    padding.fill(5);
+    const auto tree{ChildKeyTree::BuildFromEpochKeys(*config, [&](uint32_t epoch) -> ChildPublicKey {
+        if (epoch == 0) return first->Root();
+        if (epoch == 1) return second->Root();
+        return padding;
+    }, 1, nullptr)};
+    BOOST_REQUIRE(tree);
+    current.root = tree->GetRoot();
+    BOOST_REQUIRE(tree->Save(ChildKeyTreeCachePath(directory, current)));
+
+    const auto cache{std::make_shared<ActiveChildKeyCache>(manager, directory)};
+    const auto wait_for = [](auto condition) {
+        const auto deadline{std::chrono::steady_clock::now() + std::chrono::seconds{10}};
+        while (!condition()) {
+            if (std::chrono::steady_clock::now() >= deadline) return false;
+            std::this_thread::sleep_for(std::chrono::milliseconds{2});
+        }
+        return true;
+    };
+    cache->Request(genesis, operator_id, {old});
+    BOOST_REQUIRE(wait_for([&] { return ActiveChildKeyCacheTestAccess::IsBuilding(*cache, old); }));
+    cache->RequestRecovery(genesis, {old});
+    cache->Request(genesis, operator_id, {current});
+    BOOST_CHECK(ActiveChildKeyCacheTestAccess::IsBuilding(*cache, old));
+    cache->RequestRecovery(genesis, {});
+    BOOST_CHECK(!ActiveChildKeyCacheTestAccess::IsBuilding(*cache, old));
+
+    FrozenChildRootRecord record{operator_id, 1, 0, current};
+    BOOST_REQUIRE(wait_for([&] { return cache->GetSigningMaterial(genesis, operator_id, record).has_value(); }));
+    {
+        LOCK(activeMasternodeInfoCs);
+        fMasternodeMode = true;
+        activeMasternodeInfo.proTxHash = operator_id;
+        activeMasternodeInfo.globalKeyVersion = 1;
+        activeMasternodeInfo.operatorKeyManager = manager;
+        activeMasternodeInfo.childKeyCache = cache;
+    }
+    record.epoch = 1;
+    auto gate{ActiveChildKeyCacheTestAccess::PauseEpochDerivation(*cache)};
+    const auto references{cache.use_count()};
+    std::optional<ActiveChildSigningMaterial> result;
+    std::thread lookup{[&] { result = GetActiveMasternodeChildSigningMaterial(genesis, operator_id, record); }};
+    const bool pinned{wait_for([&] { return cache.use_count() > references; })};
+    const bool rotated{pinned && wait_for([&] {
+        TRY_LOCK(activeMasternodeInfoCs, lock);
+        if (!lock) return false;
+        ++activeMasternodeInfo.identityGeneration;
+        return true;
+    })};
+    gate.unlock();
+    lookup.join();
+    BOOST_CHECK(pinned);
+    BOOST_CHECK(rotated);
+    BOOST_CHECK(!result);
+    BOOST_CHECK(GetActiveMasternodeChildSigningMaterial(genesis, operator_id, record));
 }
 
 BOOST_AUTO_TEST_CASE(active_child_material_lease_tracks_current_identity)

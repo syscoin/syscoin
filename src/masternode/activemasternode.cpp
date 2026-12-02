@@ -58,9 +58,9 @@ std::chrono::seconds ChildTreeRetryDelay(uint32_t failures) noexcept
 
 class ActiveChildKeyCache::Impl final {
 public:
-    Impl(const LocalOperatorKeyManager& key_manager,
+    Impl(std::shared_ptr<const LocalOperatorKeyManager> key_manager,
          fs::path cache_directory)
-        : m_key_manager{key_manager},
+        : m_key_manager{std::move(key_manager)},
           m_cache_directory{std::move(cache_directory)},
           m_worker{&util::TraceThread, "pq-key-cache", [this] { Run(); }}
     {
@@ -68,10 +68,10 @@ public:
 
     ~Impl()
     {
-        m_cancel_build.store(true, std::memory_order_release);
         {
             std::lock_guard lock{m_mutex};
             m_stopping = true;
+            m_cancel_build.store(true);
         }
         m_condition.notify_one();
         if (m_worker.joinable()) m_worker.join();
@@ -95,7 +95,9 @@ public:
         {
             std::lock_guard lock{m_mutex};
             if (m_genesis_hash != genesis_hash || m_pro_tx_hash != pro_tx_hash) {
+                if (m_building) m_cancel_build.store(true);
                 m_recovery_desired.clear();
+                m_ready.clear();
                 m_failed.clear();
                 m_transient_failures.clear();
             }
@@ -144,6 +146,8 @@ public:
             return std::nullopt;
         }
 
+        // Serialize foreground epoch derivations without holding the worker or active identity lock.
+        std::lock_guard derive_lock{m_epoch_derivation_mutex};
         std::shared_ptr<const scheduled_wots::hidden::EpochTree> epoch_tree;
         {
             std::lock_guard lock{m_mutex};
@@ -161,7 +165,7 @@ public:
         }
 
         if (!epoch_tree) {
-            auto derived{m_key_manager.BuildHiddenEpochTree(genesis_hash, pro_tx_hash, record.commitment, record.epoch)};
+            auto derived{m_key_manager->BuildHiddenEpochTree(genesis_hash, pro_tx_hash, record.commitment, record.epoch)};
             if (!derived) return std::nullopt;
             auto candidate{
                 std::make_shared<scheduled_wots::hidden::EpochTree>(
@@ -208,6 +212,17 @@ public:
         }
         return ActiveChildSigningMaterial{
             std::move(epoch_tree), *proof, nullptr, 0, 0};
+    }
+
+    bool IsBuilding(const ChildKeyTreeCommitment& commitment) const
+    {
+        std::lock_guard lock{m_mutex};
+        return m_building == commitment && !m_cancel_build.load();
+    }
+
+    std::unique_lock<std::mutex> LockEpochDerivation() const
+    {
+        return std::unique_lock{m_epoch_derivation_mutex};
     }
 
 private:
@@ -280,6 +295,9 @@ private:
                 m_desired.push_back(commitment);
             }
         }
+        if (m_building && !ContainsCommitment(m_desired, *m_building)) {
+            m_cancel_build.store(true);
+        }
         // A derived root mismatch is deterministic for one key manager and
         // exact commitment. Unrelated demand must not restart that same
         // 2^16-child build.
@@ -345,6 +363,7 @@ private:
                 commitment = m_pending.front();
                 m_pending.pop_front();
                 m_building = commitment;
+                m_cancel_build.store(false);
                 genesis_hash = m_genesis_hash;
                 pro_tx_hash = m_pro_tx_hash;
             }
@@ -362,12 +381,12 @@ private:
                 const fs::path path{
                     ChildKeyTreeCachePath(m_cache_directory, commitment)};
                 tree = ChildKeyTree::Load(path, *config, commitment.root);
-                if (!tree) {
+                if (!tree && !m_cancel_build.load()) {
                     LogPrintf("PQ child-key tree cache miss for %s; "
                               "building public cache asynchronously\n",
                               commitment.tree_id.ToString());
                     try {
-                        tree = m_key_manager.BuildCommittedChildKeyTree(
+                        tree = m_key_manager->BuildCommittedChildKeyTree(
                             pro_tx_hash, *config, DefaultChildKeyTreeWorkerCount(),
                             &m_cancel_build);
                     } catch (const std::exception& exception) {
@@ -381,7 +400,7 @@ private:
                                   commitment.tree_id.ToString());
                     }
                     if (tree && tree->GetRoot() == commitment.root) {
-                        if (!tree->Save(path)) {
+                        if (!m_cancel_build.load() && !tree->Save(path)) {
                             LogPrintf("Unable to persist PQ child-key tree "
                                       "cache %s\n",
                                       fs::PathToString(path));
@@ -399,6 +418,11 @@ private:
             {
                 std::lock_guard lock{m_mutex};
                 m_building.reset();
+                if (m_cancel_build.load()) {
+                    // Demand may have returned after cancellation. Retry without backoff.
+                    RebuildDesired();
+                    continue;
+                }
                 if (outcome == BuildOutcome::READY && tree &&
                     m_genesis_hash == genesis_hash && m_pro_tx_hash == pro_tx_hash &&
                     ContainsCommitment(m_desired, commitment)) {
@@ -438,7 +462,8 @@ private:
         }
     }
 
-    const LocalOperatorKeyManager& m_key_manager;
+    const std::shared_ptr<const LocalOperatorKeyManager> m_key_manager;
+    mutable std::mutex m_epoch_derivation_mutex;
     const fs::path m_cache_directory;
     mutable std::mutex m_mutex;
     std::condition_variable m_condition;
@@ -460,14 +485,24 @@ private:
 };
 
 ActiveChildKeyCache::ActiveChildKeyCache(
-    const LocalOperatorKeyManager& key_manager,
+    std::shared_ptr<const LocalOperatorKeyManager> key_manager,
     fs::path cache_directory)
-    : m_impl{std::make_unique<Impl>(key_manager,
+    : m_impl{std::make_unique<Impl>(std::move(key_manager),
                                     std::move(cache_directory))}
 {
 }
 
 ActiveChildKeyCache::~ActiveChildKeyCache() = default;
+
+bool ActiveChildKeyCache::IsBuildingForTesting(const ChildKeyTreeCommitment& commitment) const
+{
+    return m_impl->IsBuilding(commitment);
+}
+
+std::unique_lock<std::mutex> ActiveChildKeyCache::LockEpochDerivationForTesting() const
+{
+    return m_impl->LockEpochDerivation();
+}
 
 void ActiveChildKeyCache::Request(
     const uint256& genesis_hash, const uint256& pro_tx_hash,
@@ -641,6 +676,11 @@ bool SignWithActiveGlobalKey(
 
 void ClearActiveIdentity() EXCLUSIVE_LOCKS_REQUIRED(activeMasternodeInfoCs)
 {
+    if (activeMasternodeInfo.childKeyCache) {
+        // Retire base and recovery demand together. The existing worker observes
+        // cancellation without a join while the active identity lock is held.
+        activeMasternodeInfo.childKeyCache->Request({}, {}, {});
+    }
     ++activeMasternodeInfo.identityGeneration;
     activeMasternodeInfo.proTxHash.SetNull();
     activeMasternodeInfo.globalKeyVersion = 0;
@@ -745,8 +785,8 @@ void RequestActiveChildKeyTrees(
     }
     if (!activeMasternodeInfo.childKeyCache) {
         activeMasternodeInfo.childKeyCache =
-            std::make_unique<llmq::pq::ActiveChildKeyCache>(
-                *activeMasternodeInfo.operatorKeyManager,
+            std::make_shared<llmq::pq::ActiveChildKeyCache>(
+                activeMasternodeInfo.operatorKeyManager,
                 gArgs.GetDataDirNet() / llmq::pq::CHILD_KEY_TREE_CACHE_DIRECTORY);
     }
     activeMasternodeInfo.childKeyCache->Request(
@@ -900,22 +940,29 @@ GetActiveMasternodeChildSigningMaterial(
     const uint256& pro_tx_hash,
     const llmq::pq::FrozenChildRootRecord& record)
 {
-    LOCK(activeMasternodeInfoCs);
-    if (!fMasternodeMode || pro_tx_hash.IsNull() ||
-        activeMasternodeInfo.proTxHash != pro_tx_hash ||
-        !activeMasternodeInfo.operatorKeyManager ||
-        !activeMasternodeInfo.childKeyCache) {
-        return std::nullopt;
+    std::shared_ptr<llmq::pq::ActiveChildKeyCache> cache;
+    ActiveGlobalSigningLease lease;
+    {
+        LOCK(activeMasternodeInfoCs);
+        if (!fMasternodeMode || pro_tx_hash.IsNull() ||
+            activeMasternodeInfo.proTxHash != pro_tx_hash ||
+            !activeMasternodeInfo.operatorKeyManager ||
+            !activeMasternodeInfo.childKeyCache) return std::nullopt;
+        cache = activeMasternodeInfo.childKeyCache;
+        lease = {activeMasternodeInfo.operatorKeyManager, pro_tx_hash,
+                 activeMasternodeInfo.globalKeyVersion, activeMasternodeInfo.identityGeneration};
     }
-    auto material{activeMasternodeInfo.childKeyCache->GetSigningMaterial(
-        genesis_hash, pro_tx_hash, record)};
+
+    auto material{cache->GetSigningMaterial(genesis_hash, pro_tx_hash, record)};
     if (!material) return std::nullopt;
-    material->active_key_manager =
-        activeMasternodeInfo.operatorKeyManager;
-    material->active_global_key_version =
-        activeMasternodeInfo.globalKeyVersion;
-    material->active_identity_generation =
-        activeMasternodeInfo.identityGeneration;
+    {
+        LOCK(activeMasternodeInfoCs);
+        if (activeMasternodeInfo.childKeyCache != cache ||
+            !ActiveGlobalSigningLeaseIsCurrent(lease)) return std::nullopt;
+    }
+    material->active_key_manager = std::move(lease.key_manager);
+    material->active_global_key_version = lease.global_key_version;
+    material->active_identity_generation = lease.identity_generation;
     return material;
 }
 
@@ -1053,17 +1100,30 @@ void CActiveMasternodeManager::Init(const CBlockIndex* pindex)
     if (local_operator == nullptr ||
         !activeMasternodeInfo.operatorKeyManager->Matches(
             local_operator->global_key)) {
+        if (!activeMasternodeInfo.proTxHash.IsNull()) {
+            ClearActiveIdentity();
+            state = MASTERNODE_OPERATOR_KEY_CHANGED;
+        }
         return;
+    }
+    if (!activeMasternodeInfo.proTxHash.IsNull() &&
+        activeMasternodeInfo.proTxHash != local_operator->pro_tx_hash) {
+        ClearActiveIdentity();
+        state = MASTERNODE_WAITING_FOR_PROTX;
     }
 
     const auto& mnList{snapshot.deterministic_mns};
     CDeterministicMNCPtr dmn = mnList.GetMN(local_operator->pro_tx_hash);
     if (!dmn) {
-        // MN not appeared on the chain yet
+        if (!activeMasternodeInfo.proTxHash.IsNull()) {
+            ClearActiveIdentity();
+            state = MASTERNODE_REMOVED;
+        }
         return;
     }
 
     if (!mnList.IsMNValid(dmn->proTxHash)) {
+        if (!activeMasternodeInfo.proTxHash.IsNull()) ClearActiveIdentity();
         if (mnList.IsMNPoSeBanned(dmn->proTxHash)) {
             state = MASTERNODE_POSE_BANNED;
         } else {
@@ -1075,6 +1135,7 @@ void CActiveMasternodeManager::Init(const CBlockIndex* pindex)
     LogPrint(BCLog::MNSYNC, "CActiveMasternodeManager::Init -- proTxHash=%s, proTx=%s\n", dmn->proTxHash.ToString(), dmn->ToString());
 
     if (activeMasternodeInfo.service != dmn->pdmnState->addr) {
+        if (!activeMasternodeInfo.proTxHash.IsNull()) ClearActiveIdentity();
         state = MASTERNODE_ERROR;
         strError = "Local address does not match the address from ProTx";
         LogPrint(BCLog::MNSYNC, "CActiveMasternodeManager::Init -- ERROR: %s\n", strError);

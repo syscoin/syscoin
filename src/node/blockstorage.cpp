@@ -1604,7 +1604,8 @@ void ImportBlocks(ChainstateManager& chainman, std::vector<fs::path> vImportFile
 
         if (fMasternodeMode) {
             assert(activeMasternodeManager);
-            activeMasternodeManager->Init(WITH_LOCK(::cs_main, return chainman.ActiveChain().Tip()));
+            // SYSCOIN: queued import notifications may already have published an operator.
+            activeMasternodeManager->ReconcileActiveTip();
         }
         g_wallet_init_interface.AutoLockMasternodeCollaterals(node);
     } // End scope of ImportingNow

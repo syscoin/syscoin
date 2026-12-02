@@ -547,6 +547,10 @@ public:
         int32_t carrier_height{-1};
         uint32_t epoch{0};
         uint64_t archive_revision{0};
+        uint64_t provenance_revision{0};
+        uint64_t roster_generation{0};
+        uint64_t probation_generation{0};
+        std::optional<uint64_t> finality_revision;
 
         friend bool operator==(const Key&, const Key&) = default;
     };

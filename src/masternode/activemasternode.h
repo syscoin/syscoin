@@ -13,6 +13,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -34,13 +35,12 @@ struct ActiveChildSigningMaterial {
  * Asynchronous owner of validated outer child-key trees and the bounded set
  * of active inner scheduled-WOTS signing caches.
  *
- * Request() only schedules cache work. GetSigningMaterial() never builds a
- * tree, so consensus and P2P callers cannot be stalled by the expensive
- * 2^16-leaf setup operation.
+ * Request() schedules the 2^16-leaf outer build on a worker. A signing
+ * caller derives a missing inner epoch tree outside the active identity lock.
  */
 class ActiveChildKeyCache final {
 public:
-    ActiveChildKeyCache(const LocalOperatorKeyManager& key_manager,
+    ActiveChildKeyCache(std::shared_ptr<const LocalOperatorKeyManager> key_manager,
                         fs::path cache_directory);
     ~ActiveChildKeyCache();
 
@@ -61,6 +61,9 @@ public:
                        const FrozenChildRootRecord& record) const;
 
 private:
+    friend struct ActiveChildKeyCacheTestAccess;
+    bool IsBuildingForTesting(const ChildKeyTreeCommitment& commitment) const;
+    std::unique_lock<std::mutex> LockEpochDerivationForTesting() const;
     class Impl;
     std::unique_ptr<Impl> m_impl;
 };
@@ -76,8 +79,8 @@ struct CActiveMasternodeInfo {
     // in-progress operation memory-safe across identity rotation or teardown;
     // the manager still exposes only purpose-specific operations.
     std::shared_ptr<llmq::pq::LocalOperatorKeyManager> operatorKeyManager;
-    // Declared after the key manager so its worker is joined first.
-    std::unique_ptr<llmq::pq::ActiveChildKeyCache> childKeyCache;
+    // A foreground epoch derivation may outlive a concurrent identity update.
+    std::shared_ptr<llmq::pq::ActiveChildKeyCache> childKeyCache;
 
     // Initialized while registering Masternode
     uint256 proTxHash;
@@ -206,6 +209,8 @@ public:
     void BlockDisconnected(const std::shared_ptr<const CBlock>& block, const CBlockIndex* pindex) override;
 
     void Init(const CBlockIndex* pindex);
+    /** Refresh the published signing identity from the current active tip. */
+    void ReconcileActiveTip();
 
     std::string GetStateString() const;
     std::string GetStatus() const;
@@ -213,7 +218,6 @@ public:
     static bool IsValidNetAddr(CService addrIn);
 
 private:
-    void ReconcileActiveTip();
     bool GetLocalAddress(CService& addrRet);
 };
 extern std::unique_ptr<CActiveMasternodeManager> activeMasternodeManager;

@@ -10503,6 +10503,47 @@ BOOST_FIXTURE_TEST_CASE(persisted_reindex_marker_forces_clean_block_index, Chain
 }
 BOOST_FIXTURE_TEST_SUITE(validation_chainstatemanager_tests, TestingSetup)
 
+BOOST_FIXTURE_TEST_CASE(pq_cached_receipt_range_tracks_inactive_ancestor_invalidation, TestChain100Setup)
+{
+    auto& chainman{*m_node.chainman};
+    auto& chainstate{chainman.ActiveChainstate()};
+    CBlockIndex* tip{WITH_LOCK(cs_main, return chainman.ActiveTip())};
+    CBlockIndex* parent{tip->pprev};
+    {
+        LOCK(cs_main);
+        // Receipt schedules are disabled in the 100-block bootstrap fixture.
+        // Give these two fully script-validated indexes the post-fork attestations.
+        parent->nStatus |= BLOCK_PQ_RECEIPT_INDEX_VALIDATED;
+        tip->nStatus |= BLOCK_PQ_RECEIPT_INDEX_VALIDATED;
+    }
+    BlockValidationState retired;
+    BOOST_REQUIRE_MESSAGE(chainstate.InvalidateBlock(retired, parent), retired.ToString());
+    llmq::HistoricalIndexValidationCache cache;
+    const auto range_status = [&]() EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
+        return cache.Validate(*tip, parent->nHeight, llmq::HistoricalIndexValidationMode::FULL_RECEIPT,
+                              chainman.GetPQProvenanceRevocationRevision());
+    };
+    {
+        LOCK(cs_main);
+        chainstate.ResetBlockFailureFlags(parent);
+        BOOST_REQUIRE(!chainman.ActiveChain().Contains(parent));
+        BOOST_REQUIRE(range_status() == llmq::PaymentAuditContextStatus::READY);
+    }
+    // The retired suffix stays off the active chain. Its tip can retain the
+    // same hash, flags and receipt record while the parent changes validity.
+    BlockValidationState invalidated;
+    BOOST_REQUIRE_MESSAGE(chainstate.InvalidateBlock(invalidated, parent), invalidated.ToString());
+    {
+        LOCK(cs_main);
+        BOOST_REQUIRE(tip->IsValid(BLOCK_VALID_SCRIPTS));
+        BOOST_CHECK(range_status() == llmq::PaymentAuditContextStatus::INVALID);
+        const uint64_t revision{chainman.GetPQProvenanceRevocationRevision()};
+        chainstate.ResetBlockFailureFlags(parent);
+        BOOST_CHECK_GT(chainman.GetPQProvenanceRevocationRevision(), revision);
+        BOOST_CHECK(range_status() == llmq::PaymentAuditContextStatus::READY);
+    }
+}
+
 // SYSCOIN: Keep inexpensive regtest blocks, but run the actual public-network
 // manager gates. Merely changing a handoff field in a regtest manager would
 // miss IsPQParticipationAllowed's deliberate regtest bypass.

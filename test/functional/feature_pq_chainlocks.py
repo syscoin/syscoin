@@ -1669,6 +1669,29 @@ class PQChainLocksTest(SyscoinTestFramework):
             subset.wait_until(lambda: "clsig" in subset.last_message)
             assert_equal(subset.last_message["clsig"].payload, certificate)
 
+        # Spend one source credit, then request a partial on the last credit.
+        # The supplier keeps that credit for an explicit FULL request.
+        marker = "pq-relay-last-credit"
+        limited = self.authenticate_peer(connect(marker, None), marker, 0xc710)
+        limited.send_message(msg_getclsig(announcement.logical_id))
+        limited.wait_until(lambda: "clann" in limited.last_message)
+        limited.send_message(msg_getcldata(announcement.logical_id, announcement.witness_id,
+                                           msg_getcldata.FULL, 1))
+        limited.wait_until(lambda: limited.message_count["clsig"] == 1)
+        offers = limited.message_count["clann"]
+        limited.send_message(msg_getclsig(announcement.logical_id))
+        limited.wait_until(lambda: limited.message_count["clann"] > offers)
+        limited.send_and_ping(msg_getcldata(announcement.logical_id, announcement.witness_id,
+                                            msg_getcldata.PARTIAL_FULL, 2, missing=mask))
+        part = limited.last_message["partclsig"]
+        assert_equal((part.logical_id, part.witness_id, part.attempt_id, part.signatures),
+                     (announcement.logical_id, announcement.witness_id, 2, b""))
+        assert_equal(limited.message_count["clsig"], 1)
+        limited.send_message(msg_getcldata(announcement.logical_id, announcement.witness_id,
+                                           msg_getcldata.FULL, 3))
+        limited.wait_until(lambda: limited.message_count["clsig"] == 2)
+        assert_equal(limited.last_message["clsig"].payload, certificate)
+
         descriptors = chainlock_descriptors(bundle, warm.rosters)
         descriptor = descriptors[0]
         request = descriptor_request(descriptor)
@@ -1893,6 +1916,18 @@ class PQChainLocksTest(SyscoinTestFramework):
             request = self.request_chainlock(peer, bundle["certificate"], encoding=msg_getcldata.PARTIAL_COMPACT)
             assert_equal(request.missing, expected_mask)
             return peer, request
+
+        # A supplier down to its last credit requests an explicit FULL. The
+        # control reply alone must never publish a ChainLock.
+        limited, request = request_from("pq-download-last-credit", 0xc600)
+        limited.send_message(msg_partclsig(request.logical_id, request.witness_id, request.attempt_id))
+        limited.wait_until(lambda: limited.last_message["getcldata"].encoding == msg_getcldata.FULL)
+        retry = limited.last_message["getcldata"]
+        assert_equal((retry.logical_id, retry.witness_id), (request.logical_id, request.witness_id))
+        assert retry.attempt_id != request.attempt_id
+        self.assert_no_chainlock_rpcs(node)
+        limited.peer_disconnect()
+        limited.wait_for_disconnect()
 
         # A body of the right length can still reconstruct the wrong witness.
         # The receiver gets one whole retry. A late miss for the earlier

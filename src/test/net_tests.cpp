@@ -805,6 +805,23 @@ BOOST_AUTO_TEST_CASE(pq_chainlock_request_timeout_and_disconnect_cleanup)
     BOOST_CHECK_EQUAL(tracker.Size(), 0U);
 }
 
+BOOST_AUTO_TEST_CASE(pq_chainlock_disconnect_forgets_last_queued_attempt)
+{
+    ChainLockRequestTracker tracker;
+    const uint256 first{1}, second{2};
+    BOOST_REQUIRE(tracker.Announce(1, first));
+    BOOST_REQUIRE(tracker.Announce(2, first));
+    BOOST_REQUIRE(tracker.Request(1, 100us, 200us) == first);
+    BOOST_REQUIRE(tracker.ReceivedFailure(1, first, 110us));
+    tracker.DisconnectedPeer(2, 120us);
+
+    // Once the last queued supplier disconnects, a fresh offer competes
+    // normally. A stranded retry marker would incorrectly prefer the later ID.
+    BOOST_REQUIRE(tracker.Announce(3, first));
+    BOOST_REQUIRE(tracker.Announce(4, second));
+    BOOST_CHECK(tracker.Request(3, 130us, 230us) == first);
+}
+
 BOOST_AUTO_TEST_CASE(pq_chainlock_requests_keep_each_peers_witness_and_coverage)
 {
     using namespace llmq::pq;
@@ -1167,6 +1184,102 @@ BOOST_AUTO_TEST_CASE(pq_chainlock_partial_request_formats_and_repair_credit)
         BOOST_CHECK(uploads.ClaimWitness(id, witness, true) == Admission::UNAUTHORIZED);
         BOOST_CHECK(!uploads.ChargeWitnessUpload(id));
     }
+}
+
+BOOST_AUTO_TEST_CASE(pq_chainlock_partial_reserves_exact_full_repair)
+{
+    using Budget = ChainLockUploadRateLimiter::PartialAdmission;
+    using Admission = ChainLockUploadTracker::WitnessAdmission;
+    ChainLockUploadRateLimiter limiter;
+    ChainLockUploadTracker uploads;
+    const uint256 id{11}, witness{12}, other{13};
+    constexpr NodeId peer{1}, neighbor{2};
+    constexpr uint64_t group{3};
+    BOOST_REQUIRE(limiter.Consume({}, group, 100us));
+    BOOST_REQUIRE(uploads.Announce(id, witness));
+    BOOST_REQUIRE(uploads.ClaimWitness(id, witness) == Admission::ACCEPTED);
+    BOOST_REQUIRE(uploads.HasTwoPayloadCredits(id));
+    BOOST_CHECK(limiter.AdmitPartial({}, group, 110us, peer, witness, uploads.HasTwoPayloadCredits(id), true) == Budget::FULL_ONLY);
+    uploads.AllowFullRepair(id, witness);
+    BOOST_CHECK(!limiter.Consume({}, group, 120us));
+    bool held_for_repair{false};
+    BOOST_CHECK(!limiter.Consume({}, group, 120us, neighbor, witness, &held_for_repair));
+    BOOST_CHECK(held_for_repair);
+    BOOST_CHECK(!limiter.Consume({}, group, 120us, peer, other));
+    BOOST_CHECK(limiter.AdmitPartial({}, group, 120us, neighbor, witness, true, true) == Budget::DEFERRED);
+    BOOST_REQUIRE(uploads.ClaimWitness(id, witness, true) == Admission::ACCEPTED);
+    BOOST_REQUIRE(limiter.Consume({}, group, 130us, peer, witness));
+    BOOST_REQUIRE(uploads.ChargeWitnessUpload(id));
+    BOOST_CHECK(!uploads.HasTwoPayloadCredits(id));
+    BOOST_CHECK(!limiter.Consume({}, group, 140us, peer, witness, &held_for_repair));
+    BOOST_CHECK(!held_for_repair);
+
+    const uint256 identity{14};
+    // A partial served from a fresh bucket protects its remaining token,
+    // even across links for one authenticated identity.
+    BOOST_REQUIRE(limiter.AdmitPartial(identity, group, 110us, peer, witness, true, true) == Budget::PARTIAL);
+    BOOST_CHECK(!limiter.Consume(identity, group + 1, 120us, neighbor, witness));
+    BOOST_REQUIRE(limiter.Consume(identity, group + 1, 130us, peer, witness));
+    BOOST_CHECK(!limiter.Consume(identity, group, 140us));
+
+    // The per-witness limit independently requires FULL with one payload left.
+    // Other traffic can consume only the spare token; an unused hold expires.
+    BOOST_REQUIRE(limiter.AdmitPartial({}, group + 1, 110us, peer, witness, uploads.HasTwoPayloadCredits(id), true) == Budget::FULL_ONLY);
+    BOOST_CHECK(limiter.Consume({}, group + 1, 120us));
+    BOOST_CHECK(!limiter.Consume({}, group + 1, 130us));
+    BOOST_CHECK(limiter.Consume({}, group + 1, 110us + ChainLockUploadRateLimiter::REPAIR_HOLD));
+    BOOST_CHECK(!limiter.Consume({}, group + 1, 110us + ChainLockUploadRateLimiter::REPAIR_HOLD));
+
+    // MNAUTH may finish between the two requests, with no tokens left in
+    // the authenticated identity's bucket. Debit only the original hold.
+    BOOST_REQUIRE(limiter.AdmitPartial({}, group + 2, 150us, peer, witness, true, true) == Budget::PARTIAL);
+    BOOST_CHECK(limiter.Consume(identity, group + 2, 160us, peer, witness));
+    BOOST_CHECK(!limiter.Consume({}, group + 2, 170us));
+    BOOST_CHECK(!limiter.Consume(identity, group + 2, 170us));
+
+    BOOST_REQUIRE(uploads.ChargeWitnessUpload(id));
+    for (unsigned i{0}; i <= ChainLockUploadTracker::MAX_UPLOAD_HISTORY; ++i) {
+        const uint256 declined{static_cast<uint8_t>(100 + i)};
+        BOOST_REQUIRE(uploads.ChargeWitnessMiss(declined));
+        uploads.AllowFullRepair(declined, witness);
+    }
+    BOOST_CHECK(!uploads.ChargeWitnessUpload(id));
+}
+
+BOOST_AUTO_TEST_CASE(pq_chainlock_unused_repairs_release_on_disconnect)
+{
+    using Budget = ChainLockUploadRateLimiter::PartialAdmission;
+    ChainLockUploadRateLimiter limiter;
+    const uint256 identity{20}, first{21}, second{22};
+    constexpr NodeId owner{1}, neighbor{2};
+    constexpr uint64_t group{3};
+    // One connection can hold an ordinary group fallback and later one in
+    // its authenticated bucket. A different connection owns the other group hold.
+    BOOST_REQUIRE(limiter.AdmitPartial({}, group, 100us, owner, first, false, true) == Budget::FULL_ONLY);
+    BOOST_REQUIRE(limiter.AdmitPartial({}, group, 110us, neighbor, second, false, true) == Budget::FULL_ONLY);
+    BOOST_REQUIRE(limiter.AdmitPartial(identity, group, 120us, owner, first, true, true) == Budget::PARTIAL);
+    limiter.ReleasePeerHolds(identity, group, owner);
+    BOOST_CHECK(limiter.Consume({}, group, 130us));
+    BOOST_CHECK(!limiter.Consume({}, group, 130us));
+    BOOST_CHECK(limiter.Consume({}, group, 130us, neighbor, second));
+    BOOST_CHECK(limiter.Consume(identity, group, 130us));
+    BOOST_CHECK(!limiter.Consume(identity, group, 130us));
+
+    ChainLockUploadTracker uploads;
+    BOOST_REQUIRE(uploads.Announce(first));
+    bool prepaid{false};
+    BOOST_REQUIRE(uploads.ClaimInventoryUpload(first, &prepaid));
+    BOOST_CHECK(!prepaid);
+    BOOST_CHECK(uploads.HasTwoPayloadCredits(first));
+    BOOST_REQUIRE(uploads.ChargeWitnessMiss(first));
+    BOOST_REQUIRE(uploads.ChargeWitnessMiss(first));
+    BOOST_CHECK(!uploads.HasWitnessMissCredit(first));
+    BOOST_REQUIRE(limiter.Consume({}, group + 1, 140us));
+    BOOST_CHECK(limiter.AdmitPartial({}, group + 1, 140us, owner, first, true, uploads.HasWitnessMissCredit(first)) == Budget::DEFERRED);
+    BOOST_CHECK(limiter.Consume({}, group + 1, 140us));
+    BOOST_REQUIRE(limiter.AdmitPartial({}, group + 2, 140us, owner, first, true, false) == Budget::PARTIAL);
+    BOOST_CHECK(limiter.AdmitPartial({}, group + 2, 140us, owner, first, true, false) == Budget::DEFERRED);
+    BOOST_CHECK(limiter.Consume({}, group + 2, 150us, owner, first));
 }
 
 BOOST_AUTO_TEST_CASE(pq_chainlock_higher_trust_source_gets_reserved_lane)

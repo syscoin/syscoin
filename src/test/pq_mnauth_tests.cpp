@@ -24,6 +24,7 @@
 #include <streams.h>
 #include <test/util/logging.h>
 #include <test/util/net.h>
+#include <test/util/pq_active_child_cache.h>
 #include <test/util/pq_registry_read_error.h>
 #include <test/util/setup_common.h>
 #include <txdb.h>
@@ -1130,8 +1131,8 @@ public:
               activeMasternodeInfo.outpoint.SetNull();
               ++activeMasternodeInfo.identityGeneration;
               activeMasternodeInfo.childKeyCache =
-                  std::make_unique<ActiveChildKeyCache>(
-                      *key_manager, fixture.m_path_root / "tip-child-cache");
+                  std::make_shared<ActiveChildKeyCache>(
+                      key_manager, fixture.m_path_root / "tip-child-cache");
               return activeMasternodeInfo.childKeyCache.get();
           }()}
     {
@@ -1259,8 +1260,8 @@ public:
               LOCK(activeMasternodeInfoCs);
               activeMasternodeInfo.operatorKeyManager = key_manager;
               activeMasternodeInfo.childKeyCache =
-                  std::make_unique<ActiveChildKeyCache>(
-                      *key_manager, fixture.m_path_root / "rollback-child-cache");
+                  std::make_shared<ActiveChildKeyCache>(
+                      key_manager, fixture.m_path_root / "rollback-child-cache");
               fMasternodeMode = true;
               return activeMasternodeInfo.childKeyCache.get();
           }()}
@@ -1584,6 +1585,20 @@ BOOST_FIXTURE_TEST_CASE(active_operator_dmn_removal_survives_registry_read_failu
     const auto saved_list{deterministicMNManager->GetListForBlock(fixture.tip)};
     const auto lease{fixture.Lease()};
     BOOST_REQUIRE(IsActiveMasternodeChildSigningMaterialCurrent(provider, lease));
+    const auto genesis{Params().GetConsensus().hashGenesisBlock};
+    ChildKeyTreeCommitment rebuilding;
+    rebuilding.generation = 1;
+    rebuilding.tree_id = GetChildKeyTreeId(genesis, provider, rebuilding.generation, rebuilding.first_epoch).value();
+    rebuilding.root = NonNullHash(70'006);
+    const auto cache{WITH_LOCK(activeMasternodeInfoCs, return activeMasternodeInfo.childKeyCache)};
+    cache->Request(genesis, provider, {rebuilding});
+    cache->RequestRecovery(genesis, {rebuilding});
+    const auto deadline{std::chrono::steady_clock::now() + std::chrono::seconds{10}};
+    while (!ActiveChildKeyCacheTestAccess::IsBuilding(*cache, rebuilding) &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{2});
+    }
+    BOOST_REQUIRE(ActiveChildKeyCacheTestAccess::IsBuilding(*cache, rebuilding));
     auto removed_list{saved_list};
     removed_list.RemoveMN(provider);
     deterministicMNManager->m_evoDb->WriteCache(fixture.tip->GetBlockHash(), removed_list);
@@ -1593,6 +1608,7 @@ BOOST_FIXTURE_TEST_CASE(active_operator_dmn_removal_survives_registry_read_failu
     // registry read; Init's readable retry cannot restore a removed operator.
     BOOST_CHECK_EQUAL(fixture.active.GetStateString(), "REMOVED");
     fixture.CheckInactive();
+    BOOST_CHECK(!ActiveChildKeyCacheTestAccess::IsBuilding(*cache, rebuilding));
     BOOST_CHECK(!IsActiveMasternodeChildSigningMaterialCurrent(provider, lease));
     BOOST_CHECK_EQUAL(fault.injected, 1U);
     BOOST_CHECK_EQUAL(notifications.updated_tips, 1U);
@@ -1604,6 +1620,16 @@ BOOST_FIXTURE_TEST_CASE(active_operator_dmn_removal_survives_registry_read_failu
     BOOST_CHECK(!IsActiveMasternodeChildSigningMaterialCurrent(provider, lease));
     fixture.CheckRetained();
     BOOST_CHECK_EQUAL(notifications.updated_tips, 2U);
+
+    // A re-init can run after a tip notification has already published a lease.
+    // A successful snapshot with no matching DMN must retire it immediately.
+    const auto restored{fixture.Lease()};
+    deterministicMNManager->m_evoDb->WriteCache(fixture.tip->GetBlockHash(), removed_list);
+    fixture.active.Init(fixture.tip);
+    BOOST_CHECK_EQUAL(fixture.active.GetStateString(), "REMOVED");
+    fixture.CheckInactive();
+    BOOST_CHECK(!IsActiveMasternodeChildSigningMaterialCurrent(provider, restored));
+    deterministicMNManager->m_evoDb->WriteCache(fixture.tip->GetBlockHash(), saved_list);
 }
 
 BOOST_AUTO_TEST_CASE(active_operator_rollback_restores_parent_key_and_service)

@@ -19,6 +19,7 @@ TEST_UTIL_H = \
   test/util/net.h \
   test/util/nevm_mint.h \
   test/util/poolresourcetester.h \
+  test/util/pq_active_child_cache.h \
   test/util/pq_crypto_batch.h \
   test/util/pq_crypto_worker.h \
   test/util/pq_registry_read_error.h \

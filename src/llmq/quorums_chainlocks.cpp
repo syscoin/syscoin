@@ -908,6 +908,7 @@ uint256 CatchupValidationDomainToken(
     CHashWriter writer{SER_GETHASH, 0};
     writer << std::string{"SYS_PQ_CATCHUP_VALIDATION_DOMAIN_V1"}
            << anchor.height << anchor.block_hash << anchor.receipt_state
+           << chainman.GetPQProvenanceRevocationRevision()
            << chainman.AssumedValidBlock()
            << chainman.IsSnapshotActive()
            << chainman.IsSnapshotValidated()
@@ -981,7 +982,11 @@ BTCCCatchupRangeStatus GetFullyValidatedBTCCCatchupRangeStatusImpl(
     if (!assumed_hash.IsNull()) {
         const CBlockIndex* assumed{
             chainman.m_blockman.LookupBlockIndex(assumed_hash)};
-        if (assumed == nullptr || assumed->nHeight > anchor.height) {
+        if (assumed == nullptr) {
+            // A late header can resolve this dependency without changing the anchor.
+            return BTCCCatchupRangeStatus::TRANSIENT_UNAVAILABLE;
+        }
+        if (assumed->nHeight > anchor.height) {
             return BTCCCatchupRangeStatus::DEFINITIVE_INVALID;
         }
     }
@@ -4678,7 +4683,9 @@ CChainLocksHandler::GetPaymentAuditReceiptForCarrier(
     AssertLockHeld(cs_main);
     pq::PaymentAuditReceipt null_receipt;
     if (IsPaymentAuditPresealActive()) return null_receipt;
-    if (!m_payment_audit_store || !m_config ||
+    if (!m_payment_audit_store || !m_config || !deterministicMNManager ||
+        (carrier_parent.nStatus & BLOCK_FAILED_MASK) ||
+        (m_chainman.IsSnapshotActive() && !m_chainman.IsSnapshotValidated()) ||
         carrier_parent.nHeight + 1 != carrier_height) {
         return null_receipt;
     }
@@ -4693,22 +4700,32 @@ CChainLocksHandler::GetPaymentAuditReceiptForCarrier(
         return null_receipt;
     }
 
-    const auto make_cache_key = [&](uint64_t archive_revision) {
-        return PaymentAuditReceiptCache::Key{
-            carrier_parent.GetBlockHash(), carrier_parent.nHeight,
-            carrier_parent.pqPaymentProbationStateHash, carrier_height,
-            *epoch, archive_revision};
-    };
     const auto observed_revision{
         m_payment_audit_store->ObserveCandidateRevision()};
     if (!observed_revision) return null_receipt;
-    auto cache_key{make_cache_key(*observed_revision)};
+    uint64_t roster_generation{0};
+    if (!GetQuorumRosterCache(&roster_generation)) return null_receipt;
+    const auto finality_revision = [&]() -> std::optional<uint64_t> {
+        if (!m_store) return std::nullopt;
+        return m_store->ObserveState().state_revision;
+    };
+    PaymentAuditReceiptCache::Key cache_key{
+        carrier_parent.GetBlockHash(), carrier_parent.nHeight,
+        carrier_parent.pqPaymentProbationStateHash, carrier_height, *epoch,
+        *observed_revision, m_chainman.GetPQProvenanceRevocationRevision(),
+        roster_generation, deterministicMNManager->PaymentProbationStateViewGeneration(),
+        finality_revision()};
+    // Index provenance is stable under cs_main. A newly installed winner can
+    // also change the seal's predecessor check while these sources are consulted.
+    const auto sources_current = [&] {
+        return m_payment_audit_store->IsCandidateRevisionCurrent(cache_key.archive_revision) &&
+               IsQuorumRosterSourceGenerationCurrent(cache_key.roster_generation) &&
+               deterministicMNManager->PaymentProbationStateViewGeneration() == cache_key.probation_generation &&
+               finality_revision() == cache_key.finality_revision;
+    };
     if (const auto cached{
             m_payment_audit_receipt_cache.Get(cache_key)}) {
-        return m_payment_audit_store->IsCandidateRevisionCurrent(
-                   *observed_revision)
-            ? *cached
-            : null_receipt;
+        return sources_current() ? *cached : null_receipt;
     }
 
     const auto candidates{
@@ -4721,10 +4738,7 @@ CChainLocksHandler::GetPaymentAuditReceiptForCarrier(
     cache_key.archive_revision = candidates->candidate_revision;
     if (const auto cached{
             m_payment_audit_receipt_cache.Get(cache_key)}) {
-        return m_payment_audit_store->IsCandidateRevisionCurrent(
-                   candidates->candidate_revision)
-            ? *cached
-            : null_receipt;
+        return sources_current() ? *cached : null_receipt;
     }
 
     for (const auto& candidate : candidates->ordered_candidates) {
@@ -4787,9 +4801,8 @@ CChainLocksHandler::GetPaymentAuditReceiptForCarrier(
         const auto transition{DerivePaymentAuditProbationTransition(
             statement.commitment, subject, carrier_parent, carrier_height,
             candidate.result_hash, classification->online_members)};
-        if (!transition ||
-            !IsQuorumRosterSourceGenerationCurrent(
-                roster_source_generation)) {
+        if (!transition || transition->ProvenanceGeneration() != cache_key.probation_generation ||
+            roster_source_generation != cache_key.roster_generation) {
             continue;
         }
         const pq::PaymentAuditReceipt receipt{
@@ -4806,21 +4819,10 @@ CChainLocksHandler::GetPaymentAuditReceiptForCarrier(
             transition->Result().StateHash(),
             *subject_beacon,
             candidate.online_members};
-        if (!m_payment_audit_store->IsCandidateRevisionCurrent(
-                candidates->candidate_revision) ||
-            !IsQuorumRosterSourceGenerationCurrent(
-                roster_source_generation)) {
-            return null_receipt;
-        }
+        if (!sources_current()) return null_receipt;
         const auto published{
             m_payment_audit_receipt_cache.Publish(cache_key, receipt)};
-        if (!published ||
-            !m_payment_audit_store->IsCandidateRevisionCurrent(
-                candidates->candidate_revision) ||
-            !IsQuorumRosterSourceGenerationCurrent(
-                roster_source_generation)) {
-            return null_receipt;
-        }
+        if (!published || !sources_current()) return null_receipt;
         return *published;
     }
     return null_receipt;
@@ -11786,7 +11788,8 @@ CChainLocksHandler::GetCatchupHistoricalProof(
     HistoricalAdmission admission) const
 {
     AssertLockHeld(cs_main);
-    if (!m_config) return std::nullopt;
+    // The tip can age out without changing any of the cached proof's inputs.
+    if (!m_config || !m_chainman.IsBaseBlockSyncComplete()) return std::nullopt;
     const CBlockIndex* active_tip{m_chainman.ActiveTip()};
     const bool current_candidate{
         admission == HistoricalAdmission::CURRENT_CATCHUP &&
@@ -11833,7 +11836,7 @@ CChainLocksHandler::GetCatchupHistoricalProof(
     const uint256 context_token{
         CatchupHistoricalContextToken(candidate, m_chainman, proof_config,
                                       marker_token)};
-    return m_catchup_proof_cache.GetOrCompute(
+    auto proof{m_catchup_proof_cache.GetOrCompute(
         branch_token, context_token,
         [&]() EXCLUSIVE_LOCKS_REQUIRED(cs_main)
             -> pq::CatchupHistoricalProofCache::BuildResult {
@@ -11888,7 +11891,9 @@ CChainLocksHandler::GetCatchupHistoricalProof(
                 &transient_failure)};
             if (proof && *proof != *indexed) proof.reset();
             return {std::move(proof), !transient_failure};
-        });
+        })};
+    if (proof && !m_chainman.IsBaseBlockSyncComplete()) return std::nullopt;
+    return proof;
 }
 
 int32_t CChainLocksHandler::CandidateFullValidationFloor(

@@ -2968,6 +2968,21 @@ node::PQActivationHandoffTip BuildPQActivationHandoffTip(
 
 } // namespace
 
+// SYSCOIN: Only an attested block can revoke a positive historical proof.
+// Reconsideration also retires definitive failures cached before attestation.
+void ChainstateManager::UpdateBlockFailureFlags(CBlockIndex& index, uint32_t set_flags, uint32_t clear_flags)
+{
+    AssertLockHeld(cs_main);
+    assert(((set_flags | clear_flags) & ~BLOCK_FAILED_MASK) == 0);
+    const bool was_failed{(index.nStatus & BLOCK_FAILED_MASK) != 0};
+    index.nStatus = (index.nStatus & ~clear_flags) | set_flags;
+    const bool is_failed{(index.nStatus & BLOCK_FAILED_MASK) != 0};
+    if (was_failed != is_failed &&
+        (!is_failed || (index.nStatus & (BLOCK_PQ_BTCC_INDEX_VALIDATED | BLOCK_PQ_RECEIPT_INDEX_VALIDATED)))) {
+        NotePQProvenanceRevoked();
+    }
+}
+
 // SYSCOIN: A legacy node may have stored an old-rule suffix past activation.
 // Reindex-chainstate retains Bitcoin's block index, so retire its old validity
 // decisions before replay. Keep block bodies and recheck them normally; a
@@ -2981,6 +2996,7 @@ bool ChainstateManager::ResetPQLegacyUpgradeSuffix()
     auto indexes{m_blockman.GetAllBlockIndices()};
     std::sort(indexes.begin(), indexes.end(), CBlockIndexHeightOnlyComparator());
     m_best_invalid = nullptr;
+    bool revoked_provenance{false};
     for (CBlockIndex* index : indexes) {
         if (index->nHeight < upgrade->activation_height) {
             if ((index->nStatus & BLOCK_FAILED_MASK) &&
@@ -2991,6 +3007,8 @@ bool ChainstateManager::ResetPQLegacyUpgradeSuffix()
         }
         const auto validity{std::min(index->nStatus & BLOCK_VALID_MASK,
                                      static_cast<unsigned int>(BLOCK_VALID_TRANSACTIONS))};
+        revoked_provenance |= (index->nStatus &
+            (BLOCK_FAILED_MASK | BLOCK_PQ_BTCC_INDEX_VALIDATED | BLOCK_PQ_RECEIPT_INDEX_VALIDATED)) != 0;
         index->nStatus &= ~(BLOCK_VALID_MASK | BLOCK_FAILED_MASK |
                             BLOCK_CONFLICT_CHAINLOCK | BLOCK_HAVE_UNDO |
                             BLOCK_GOVERNANCE_VALIDATED |
@@ -3011,6 +3029,7 @@ bool ChainstateManager::ResetPQLegacyUpgradeSuffix()
     }
     // The upgrade journal remains REBUILD_REQUIRED until Core and Geth have
     // both been reset. A crash before that repeats this idempotent operation.
+    if (revoked_provenance) NotePQProvenanceRevoked();
     return m_blockman.WriteBlockIndexDB();
 }
 
@@ -4129,7 +4148,7 @@ void Chainstate::InvalidBlockFound(CBlockIndex* pindex, const BlockValidationSta
     if (m_chainman.m_nevm_pending_connect_record &&
         !m_chainman.m_nevm_pending_connect_durable) return;
     if (IsBlockRejectionCacheable(state.GetResult())) {
-        pindex->nStatus |= BLOCK_FAILED_VALID;
+        m_chainman.UpdateBlockFailureFlags(*pindex, BLOCK_FAILED_VALID);
         m_chainman.m_failed_blocks.insert(pindex);
         m_blockman.m_dirty_blockindex.insert(pindex);
         setBlockIndexCandidates.erase(pindex);
@@ -8353,7 +8372,7 @@ CBlockIndex* Chainstate::FindMostWorkChain()
                 // Remove the entire chain from the set.
                 while (pindexTest != pindexFailed) {
                     if (fFailedChain) {
-                        pindexFailed->nStatus |= BLOCK_FAILED_CHILD;
+                        m_chainman.UpdateBlockFailureFlags(*pindexFailed, BLOCK_FAILED_CHILD);
                         m_blockman.m_dirty_blockindex.insert(pindexFailed);
                     // SYSCOIN
                     }   else if (fConflictingChain) {
@@ -9952,14 +9971,14 @@ bool Chainstate::InvalidateBlockLocked(BlockValidationState& state,
         // and be left unable to start as they have no tip candidates (as there
         // are no blocks that meet the "have data and are not invalid per
         // nStatus" criteria for inclusion in setBlockIndexCandidates).
-        invalid_walk_tip->nStatus |= BLOCK_FAILED_VALID;
+        m_chainman.UpdateBlockFailureFlags(*invalid_walk_tip, BLOCK_FAILED_VALID);
         m_blockman.m_dirty_blockindex.insert(invalid_walk_tip);
         setBlockIndexCandidates.erase(invalid_walk_tip);
         setBlockIndexCandidates.insert(invalid_walk_tip->pprev);
         if (invalid_walk_tip->pprev == to_mark_failed && (to_mark_failed->nStatus & BLOCK_FAILED_VALID)) {
             // We only want to mark the last disconnected block as BLOCK_FAILED_VALID; its children
             // need to be BLOCK_FAILED_CHILD instead.
-            to_mark_failed->nStatus = (to_mark_failed->nStatus ^ BLOCK_FAILED_VALID) | BLOCK_FAILED_CHILD;
+            m_chainman.UpdateBlockFailureFlags(*to_mark_failed, BLOCK_FAILED_CHILD, BLOCK_FAILED_VALID);
             m_blockman.m_dirty_blockindex.insert(to_mark_failed);
         }
 
@@ -9989,7 +10008,7 @@ bool Chainstate::InvalidateBlockLocked(BlockValidationState& state,
         }
 
         // Mark pindex (or the last disconnected block) as invalid, even when it never was in the main chain
-        to_mark_failed->nStatus |= BLOCK_FAILED_VALID;
+        m_chainman.UpdateBlockFailureFlags(*to_mark_failed, BLOCK_FAILED_VALID);
         m_blockman.m_dirty_blockindex.insert(to_mark_failed);
         setBlockIndexCandidates.erase(to_mark_failed);
         m_chainman.m_failed_blocks.insert(to_mark_failed);
@@ -10265,7 +10284,7 @@ void Chainstate::ResetBlockFailureFlags(CBlockIndex *pindex) {
     // Remove the invalidity flag from this block and all its descendants.
     for (auto& [_, block_index] : m_blockman.m_block_index) {
         if (!block_index.IsValid() && block_index.GetAncestor(nHeight) == pindex) {
-            block_index.nStatus &= ~BLOCK_FAILED_MASK;
+            m_chainman.UpdateBlockFailureFlags(block_index, 0, BLOCK_FAILED_MASK);
             m_blockman.m_dirty_blockindex.insert(&block_index);
             // SYSCOIN
             if (!(block_index.nStatus & BLOCK_CONFLICT_CHAINLOCK) && block_index.IsValid(BLOCK_VALID_TRANSACTIONS) && block_index.HaveNumChainTxs() && setBlockIndexCandidates.value_comp()(m_chain.Tip(), &block_index)) {
@@ -10282,7 +10301,7 @@ void Chainstate::ResetBlockFailureFlags(CBlockIndex *pindex) {
     // Remove the invalidity flag from all ancestors too.
     while (pindex != nullptr) {
         if (pindex->nStatus & BLOCK_FAILED_MASK) {
-            pindex->nStatus &= ~BLOCK_FAILED_MASK;
+            m_chainman.UpdateBlockFailureFlags(*pindex, 0, BLOCK_FAILED_MASK);
             m_blockman.m_dirty_blockindex.insert(pindex);
             // SYSCOIN
             if (pindex->IsValid(BLOCK_VALID_TRANSACTIONS) && !(pindex->nStatus & BLOCK_CONFLICT_CHAINLOCK) && pindex->HaveNumChainTxs() && setBlockIndexCandidates.value_comp()(m_chain.Tip(), pindex)) {
@@ -10297,7 +10316,7 @@ void Chainstate::ResetBlockFailureFlags(CBlockIndex *pindex) {
             auto itp = m_blockman.m_prev_block_index.equal_range(pindex->GetBlockHash());
             for (auto jt = itp.first; jt != itp.second; ++jt) {
                 if (jt->second->nStatus & BLOCK_FAILED_CHILD) {
-                    jt->second->nStatus |= BLOCK_FAILED_VALID;
+                    m_chainman.UpdateBlockFailureFlags(*jt->second, BLOCK_FAILED_VALID);
                     m_chainman.m_failed_blocks.insert(jt->second);
                     m_blockman.m_dirty_blockindex.insert(jt->second);
                     setBlockIndexCandidates.erase(jt->second);
@@ -10998,7 +11017,7 @@ bool ChainstateManager::AcceptBlockHeader(const CBlockHeader& block, BlockValida
                     assert(failedit->nStatus & BLOCK_FAILED_VALID);
                     CBlockIndex* invalid_walk = pindexPrev;
                     while (invalid_walk != failedit) {
-                        invalid_walk->nStatus |= BLOCK_FAILED_CHILD;
+                        UpdateBlockFailureFlags(*invalid_walk, BLOCK_FAILED_CHILD);
                         m_blockman.m_dirty_blockindex.insert(invalid_walk);
                         invalid_walk = invalid_walk->pprev;
                     }
@@ -11164,7 +11183,7 @@ bool ChainstateManager::AcceptBlock(const std::shared_ptr<const CBlock>& pblock,
     const CChainParams& params{GetParams()};
     if (!CheckBlock(block, state, params.GetConsensus(), true, true)) {
         if (state.IsInvalid() && IsBlockRejectionCacheable(state.GetResult())) {
-            pindex->nStatus |= BLOCK_FAILED_VALID;
+            UpdateBlockFailureFlags(*pindex, BLOCK_FAILED_VALID);
             m_blockman.m_dirty_blockindex.insert(pindex);
         }
         return error("%s: %s", __func__, state.ToString());
@@ -11176,7 +11195,7 @@ bool ChainstateManager::AcceptBlock(const std::shared_ptr<const CBlock>& pblock,
         const auto poda_result = ProcessNEVMData(m_blockman, block, pindex->GetMedianTimePast(), TicksSinceEpoch<std::chrono::seconds>(this->m_options.adjusted_time_callback()), mapPoDA);
         if(poda_result == ProcessNEVMDataResult::CONSENSUS_INVALID) {
             state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "poda-validation-failed");
-            pindex->nStatus |= BLOCK_FAILED_VALID;
+            UpdateBlockFailureFlags(*pindex, BLOCK_FAILED_VALID);
             m_blockman.m_dirty_blockindex.insert(pindex);
             return error("%s: %s", __func__, state.ToString());
         }
@@ -11187,7 +11206,7 @@ bool ChainstateManager::AcceptBlock(const std::shared_ptr<const CBlock>& pblock,
     }
     if (!ContextualCheckBlock(block, state, *this, pindex->pprev)) {
         if (state.IsInvalid() && IsBlockRejectionCacheable(state.GetResult())) {
-            pindex->nStatus |= BLOCK_FAILED_VALID;
+            UpdateBlockFailureFlags(*pindex, BLOCK_FAILED_VALID);
             m_blockman.m_dirty_blockindex.insert(pindex);
         }
         return error("%s: %s", __func__, state.ToString());

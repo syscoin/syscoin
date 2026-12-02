@@ -317,6 +317,20 @@ bool ChainLockUploadTracker::Exhausted(const uint256& logical_id) const
     });
 }
 
+bool ChainLockUploadTracker::HasTwoPayloadCredits(const uint256& logical_id) const
+{
+    return std::none_of(m_upload_history.begin(), m_upload_history.end(), [&](const HistoryEntry& entry) {
+        return entry.logical_id == logical_id && entry.count + 2 > MAX_UPLOADS_PER_LOGICAL_ID;
+    });
+}
+
+void ChainLockUploadTracker::AllowFullRepair(const uint256& logical_id, const uint256& witness_id)
+{
+    // A prefix-only reply uses the control history. It must never evict a
+    // payload count or manufacture another upload grant through eviction.
+    GetOrAddHistory(m_miss_history, logical_id).full_repair_witness = witness_id;
+}
+
 ChainLockUploadTracker::HistoryEntry& ChainLockUploadTracker::GetOrAddHistory(
     std::vector<HistoryEntry>& history, const uint256& logical_id)
 {
@@ -349,6 +363,13 @@ bool ChainLockUploadTracker::ChargeWitnessMiss(const uint256& logical_id)
     if (count >= MAX_MISSES_PER_LOGICAL_ID) return false;
     ++count;
     return true;
+}
+
+bool ChainLockUploadTracker::HasWitnessMissCredit(const uint256& logical_id) const
+{
+    return std::none_of(m_miss_history.begin(), m_miss_history.end(), [&](const HistoryEntry& entry) {
+        return entry.logical_id == logical_id && entry.count >= MAX_MISSES_PER_LOGICAL_ID;
+    });
 }
 
 bool ChainLockUploadTracker::Reauthorize(
@@ -406,7 +427,7 @@ void ChainLockUploadTracker::CancelTargetedAuthorization(
         m_authorizations.end());
 }
 
-bool ChainLockUploadTracker::Consume(
+bool ChainLockUploadTracker::ClaimInventoryUpload(
     const uint256& logical_id, bool* upload_budget_reserved)
 {
     const auto it{std::find_if(
@@ -414,26 +435,36 @@ bool ChainLockUploadTracker::Consume(
         [&](const Authorization& authorization) {
             return authorization.logical_id == logical_id;
     })};
-    if (it == m_authorizations.end() || it->consumed) return false;
+    if (it == m_authorizations.end() || it->consumed || Exhausted(logical_id)) return false;
     if (upload_budget_reserved != nullptr) {
         *upload_budget_reserved = it->upload_budget_reserved;
     }
     it->consumed = true;
     it->targeted_request_active = false;
     it->upload_budget_reserved = false;
-    return ChargeWitnessUpload(logical_id);
+    return true;
+}
+
+bool ChainLockUploadTracker::Consume(const uint256& logical_id, bool* upload_budget_reserved)
+{
+    return ClaimInventoryUpload(logical_id, upload_budget_reserved) && ChargeWitnessUpload(logical_id);
 }
 
 ChainLockUploadTracker::WitnessAdmission ChainLockUploadTracker::ClaimWitness(
     const uint256& logical_id, const uint256& witness_id, bool whole_full)
 {
     if (whole_full && !witness_id.IsNull()) {
-        for (auto& entry : m_upload_history) {
-            if (entry.logical_id == logical_id && entry.full_repair_witness == witness_id) {
-                entry.full_repair_witness.SetNull();
-                return entry.count < MAX_UPLOADS_PER_LOGICAL_ID ? WitnessAdmission::ACCEPTED : WitnessAdmission::UNAVAILABLE;
+        bool repair{false};
+        for (auto* history : {&m_upload_history, &m_miss_history}) {
+            for (auto& entry : *history) {
+                if (entry.logical_id == logical_id && entry.full_repair_witness == witness_id) {
+                    entry.full_repair_witness.SetNull();
+                    repair = true;
+                    break;
+                }
             }
         }
+        if (repair) return Exhausted(logical_id) ? WitnessAdmission::UNAVAILABLE : WitnessAdmission::ACCEPTED;
     }
     for (auto& grant : m_authorizations) {
         if (grant.logical_id != logical_id) continue;
@@ -461,7 +492,7 @@ ChainLockUploadTracker::WitnessAdmission ChainLockUploadTracker::ClaimWitness(
     return WitnessAdmission::UNAUTHORIZED;
 }
 
-bool ChainLockUploadRateLimiter::Consume(
+ChainLockUploadRateLimiter::Bucket* ChainLockUploadRateLimiter::GetBucket(
     const uint256& authenticated_pro_tx, uint64_t keyed_net_group,
     std::chrono::microseconds now)
 {
@@ -470,7 +501,7 @@ bool ChainLockUploadRateLimiter::Consume(
         authenticated_pro_tx.IsNull() ? keyed_net_group : 0};
     if (source.authenticated_pro_tx.IsNull() &&
         source.keyed_net_group == 0) {
-        return false;
+        return nullptr;
     }
 
     auto bucket{m_buckets.find(source)};
@@ -485,7 +516,7 @@ bool ChainLockUploadRateLimiter::Consume(
                 }
             }
         }
-        if (m_buckets.size() >= MAX_SOURCES) return false;
+        if (m_buckets.size() >= MAX_SOURCES) return nullptr;
         bucket = m_buckets.emplace(
             source, Bucket{BURST_UPLOADS, now, now}).first;
     }
@@ -504,9 +535,78 @@ bool ChainLockUploadRateLimiter::Consume(
         }
     }
     state.last_seen = std::max(state.last_seen, now);
-    if (state.tokens == 0) return false;
-    --state.tokens;
+    std::erase_if(state.repairs, [&](const RepairHold& hold) { return now >= hold.expiry; });
+    return &state;
+}
+
+bool ChainLockUploadRateLimiter::Consume(const uint256& authenticated_pro_tx, uint64_t keyed_net_group,
+                                          std::chrono::microseconds now, NodeId peer, const uint256& full_witness,
+                                          bool* blocked_by_repair)
+{
+    LOCK(m_mutex);
+    if (blocked_by_repair) *blocked_by_repair = false;
+    const auto consume_hold = [&](Bucket& bucket) {
+        const auto hold{std::find_if(bucket.repairs.begin(), bucket.repairs.end(), [&](const RepairHold& candidate) {
+            return candidate.peer == peer && candidate.witness == full_witness && now < candidate.expiry;
+        })};
+        if (hold == bucket.repairs.end()) return false;
+        bucket.repairs.erase(hold);
+        --bucket.tokens;
+        return true;
+    };
+    if (peer >= 0 && !full_witness.IsNull() && !authenticated_pro_tx.IsNull()) {
+        // MNAUTH can complete between a partial and its FULL repair. Redeem
+        // this connection's exact prior netgroup hold against the original bucket.
+        auto previous{m_buckets.find({{}, keyed_net_group})};
+        if (previous != m_buckets.end() && consume_hold(previous->second)) return true;
+    }
+    auto* bucket{GetBucket(authenticated_pro_tx, keyed_net_group, now)};
+    if (!bucket) return false;
+    if (consume_hold(*bucket)) return true;
+    if (bucket->tokens <= bucket->repairs.size()) {
+        if (blocked_by_repair) *blocked_by_repair = !bucket->repairs.empty();
+        return false;
+    }
+    --bucket->tokens;
     return true;
+}
+
+ChainLockUploadRateLimiter::PartialAdmission ChainLockUploadRateLimiter::AdmitPartial(
+    const uint256& authenticated_pro_tx, uint64_t keyed_net_group, std::chrono::microseconds now,
+    NodeId peer, const uint256& witness, bool has_two_payload_credits, bool has_notice_credit)
+{
+    LOCK(m_mutex);
+    auto* bucket{GetBucket(authenticated_pro_tx, keyed_net_group, now)};
+    if (!bucket || peer < 0 || witness.IsNull()) return PartialAdmission::UNAVAILABLE;
+    for (const auto& hold : bucket->repairs) {
+        if (hold.peer == peer && hold.witness == witness) {
+            return has_notice_credit ? PartialAdmission::FULL_ONLY : PartialAdmission::DEFERRED;
+        }
+    }
+    const size_t available{bucket->tokens - bucket->repairs.size()};
+    if (available == 0) return bucket->repairs.empty() ? PartialAdmission::UNAVAILABLE : PartialAdmission::DEFERRED;
+    const bool full_only{available == 1 || !has_two_payload_credits};
+    if (full_only && !has_notice_credit) return PartialAdmission::DEFERRED;
+    // Each hold owns a token already in this source bucket. Expiry releases
+    // an unused hold; it never mints a token or adds to the source's burst.
+    bucket->repairs.push_back({peer, witness, now + REPAIR_HOLD});
+    if (full_only) return PartialAdmission::FULL_ONLY;
+    --bucket->tokens;
+    return PartialAdmission::PARTIAL;
+}
+
+void ChainLockUploadRateLimiter::ReleasePeerHolds(const uint256& authenticated_pro_tx,
+                                                  uint64_t keyed_net_group, NodeId peer)
+{
+    LOCK(m_mutex);
+    const auto release = [&](SourceIdentity source) EXCLUSIVE_LOCKS_REQUIRED(m_mutex) {
+        const auto it{m_buckets.find(source)};
+        if (it != m_buckets.end()) {
+            std::erase_if(it->second.repairs, [&](const RepairHold& hold) { return hold.peer == peer; });
+        }
+    };
+    release({{}, keyed_net_group});
+    if (!authenticated_pro_tx.IsNull()) release({authenticated_pro_tx, 0});
 }
 
 ChainLockRequestTracker::SourceIdentity
@@ -1424,7 +1524,13 @@ void ChainLockRequestTracker::DisconnectedPeer(
         m_cooldowns[request.source_identity] =
             now + SOURCE_FAILURE_COOLDOWN;
     }
-    m_announcements.erase(peer);
+    if (const auto it{m_announcements.find(peer)}; it != m_announcements.end()) {
+        const auto removed{std::move(it->second)};
+        m_announcements.erase(it);
+        for (const auto& announcement : removed) {
+            if (!HasAnnouncement(announcement.logical_id)) m_attempted.erase(announcement.logical_id);
+        }
+    }
     m_cancelled.erase(peer);
     m_in_flight.erase(
         std::remove_if(
@@ -3161,8 +3267,7 @@ private:
     ChainLockRequestTracker m_payment_audit_requests GUARDED_BY(::cs_main);
     ChainLockDescriptorDownloads m_cldesc_downloads; // SYSCOIN: Assign missing descriptors across peers.
     GovernanceRequestTracker m_governance_requests GUARDED_BY(::cs_main);
-    ChainLockUploadRateLimiter m_clsig_upload_rate
-        GUARDED_BY(NetEventsInterface::g_msgproc_mutex);
+    ChainLockUploadRateLimiter m_clsig_upload_rate;
     // A speculative payment-audit INV must not consume upload capacity, but
     // it also must not cause an unbounded archive lookup before request-table
     // admission. Keep its reconnect-resistant budget independent.
@@ -4771,6 +4876,7 @@ void PeerManagerImpl::FinalizeNode(const CNode& node)
     // SYSCOIN: Cancel queued PQ MNAUTH work and release this peer's descriptor downloads.
     m_mnauth_async.CancelPeer(nodeid);
     m_cldesc_downloads.Release(nodeid);
+    m_clsig_upload_rate.ReleasePeerHolds(node.GetVerifiedProRegTxHash(), node.nKeyedNetGroup, nodeid);
     int misbehavior{0};
     {
     LOCK(cs_main);
@@ -7861,7 +7967,7 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
             bool upload_budget_reserved{false};
             {
                 LOCK(peer->m_pq_certificate_mutex);
-                authorized = peer->m_payment_audit_uploads.Consume(large_certificate->hash,
+                authorized = peer->m_payment_audit_uploads.ClaimInventoryUpload(large_certificate->hash,
                                                                   &upload_budget_reserved);
             }
             if (!authorized) {
@@ -7871,18 +7977,33 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
                             "unannounced-pq-certificate-getdata");
                 return;
             }
+            bool held_for_repair{false};
             if (!upload_budget_reserved &&
                 !pfrom.HasPermission(NetPermissionFlags::Download) &&
                 !m_clsig_upload_rate.Consume(
                     pfrom.GetVerifiedProRegTxHash(),
                     pfrom.nKeyedNetGroup,
-                    GetTime<std::chrono::microseconds>())) {
-                LogPrint(BCLog::NET,
-                         "PQ certificate source upload budget exhausted, "
-                         "disconnect peer=%d\n",
-                         pfrom.GetId());
-                pfrom.fDisconnect = true;
-                return;
+                    GetTime<std::chrono::microseconds>(), -1, {}, &held_for_repair)) {
+                if (!held_for_repair) {
+                    LogPrint(BCLog::NET, "PQ certificate source upload budget exhausted, disconnect peer=%d\n", pfrom.GetId());
+                    pfrom.fDisconnect = true;
+                    return;
+                }
+                // The source still has credit reserved for a ChainLock repair.
+                // Resolve this audit request and leave unrelated GETDATA entries live.
+                bool notify;
+                {
+                    LOCK(peer->m_pq_certificate_mutex);
+                    notify = peer->m_payment_audit_uploads.ChargeWitnessMiss(large_certificate->hash);
+                }
+                if (notify) {
+                    m_connman.PushMessage(&pfrom, CNetMsgMaker(pfrom.GetCommonVersion()).Make(
+                        NetMsgType::NOTFOUND, std::vector<CInv>{*large_certificate}));
+                }
+                vInv.erase(large_certificate);
+            } else {
+                LOCK(peer->m_pq_certificate_mutex);
+                if (!peer->m_payment_audit_uploads.ChargeWitnessUpload(large_certificate->hash)) return;
             }
         }
         // SYSCOIN: end bounded large-certificate GETDATA admission.
@@ -10167,10 +10288,54 @@ void PeerManagerImpl::ProcessChainLockDataRequest(CNode& node, Peer& peer, const
     // The message loop processes one request at a time and pauses reads on a
     // full send buffer. Charge the reconnect-resistant credit before copying
     // or encoding any certificate bytes.
-    if (!node.HasPermission(NetPermissionFlags::Download) &&
-        (m_connman.OutboundTargetReached(false) ||
-         !m_clsig_upload_rate.Consume(node.GetVerifiedProRegTxHash(), node.nKeyedNetGroup,
-                                     GetTime<std::chrono::microseconds>()))) {
+    const bool limited{!node.HasPermission(NetPermissionFlags::Download)};
+    if (limited && m_connman.OutboundTargetReached(false)) {
+        node.fDisconnect = true;
+        return;
+    }
+    const auto now{GetTime<std::chrono::microseconds>()};
+    bool held_for_repair{false};
+    if (request.IsPartial()) {
+        bool send_partial;
+        bool has_notice_credit;
+        {
+            LOCK(peer.m_pq_certificate_mutex);
+            send_partial = peer.m_clsig_uploads.HasTwoPayloadCredits(request.logical_id);
+            has_notice_credit = peer.m_clsig_uploads.HasWitnessMissCredit(request.logical_id);
+        }
+        if (limited) {
+            using Admission = ChainLockUploadRateLimiter::PartialAdmission;
+            const auto budget{m_clsig_upload_rate.AdmitPartial(node.GetVerifiedProRegTxHash(), node.nKeyedNetGroup,
+                now, node.GetId(), request.witness_id, send_partial, has_notice_credit)};
+            if (budget == Admission::DEFERRED) {
+                report_missing();
+                return;
+            }
+            if (budget == Admission::UNAVAILABLE) {
+                node.fDisconnect = true;
+                return;
+            }
+            send_partial = budget == Admission::PARTIAL;
+        }
+        if (!send_partial) {
+            {
+                LOCK(peer.m_pq_certificate_mutex);
+                if (!peer.m_clsig_uploads.ChargeWitnessMiss(request.logical_id)) return;
+                peer.m_clsig_uploads.AllowFullRepair(request.logical_id, request.witness_id);
+            }
+            // SYSCOIN: A prefix-only partial reply asks for an explicit FULL
+            // request. No certificate bytes or payload credit are spent.
+            m_connman.PushMessage(&node, maker.Make(NetMsgType::PARTCLSIG, request.logical_id,
+                                                   request.witness_id, request.attempt_id));
+            return;
+        }
+    } else if (limited && !m_clsig_upload_rate.Consume(node.GetVerifiedProRegTxHash(), node.nKeyedNetGroup,
+                now, node.GetId(), request.encoding == ChainLockDataRequest::FULL ? request.witness_id : uint256{},
+                &held_for_repair)) {
+        if (held_for_repair) {
+            report_missing();
+            return;
+        }
         node.fDisconnect = true;
         return;
     }
@@ -10349,14 +10514,17 @@ void PeerManagerImpl::ProcessPartialChainLockReply(CNode& node, Peer& peer, CDat
                                               : llmq::pq::AuthenticatedChildSignature::WIRE_SIZE};
     size_t siblings{0};
     for (const auto& bits : request->needed_siblings) siblings += llmq::pq::CountSet(bits);
-    if (payload.size() != request->partial_plan->MissingCount() * width + siblings * sizeof(scheduled_wots::hidden::Hash)) {
+    // SYSCOIN: An exact prefix without rows means the supplier saved its last
+    // upload credit for our explicit FULL request. Every partial plan has at least one row.
+    const bool full_only{payload.empty()};
+    if (!full_only && payload.size() != request->partial_plan->MissingCount() * width + siblings * sizeof(scheduled_wots::hidden::Hash)) {
         Misbehaving(peer, 100, "bad-partclsig-size");
         LOCK(cs_main);
         ReceivedChainLockFailure(peer_id, logical_id);
         return;
     }
     llmq::pq::FinalChainLock full;
-    if (!request->partial_plan->Reconstruct(payload, request->relay_snapshot.get(), full, request->needed_siblings)) {
+    if (full_only || !request->partial_plan->Reconstruct(payload, request->relay_snapshot.get(), full, request->needed_siblings)) {
         // A locally verified signature can have different bytes from the offered
         // witness. Fetch its whole encoding once before assigning any blame.
         std::optional<ChainLockDataRequest> retry;

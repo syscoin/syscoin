@@ -1277,8 +1277,12 @@ blocks chain activation, the node keeps an exact request already in flight
 and can ask a second independent source for a whole certificate. A collector checks the
 reconstructed witness ID and runs normal final certificate validation. When
 the bytes fail to rebuild the advertised witness, it can request the entire
-full certificate with a fresh attempt ID. Both replies share the existing
-two-upload limit. The receiver can select another announced source on timeout
+full certificate with a fresh attempt ID. The supplier reserves one source
+upload credit for this connection's exact witness for up to two minutes.
+When only one payload credit remains, it replies with just the 72-byte
+`PARTCLSIG` prefix. The receiver then explicitly requests `FULL` with a
+fresh attempt ID, and that response uses the reserved credit. Both paths
+respect the two-upload limit. The receiver can select another announced source on timeout
 or disconnect. After a timeout, the receiver retains up to four retired request
 records per connection. A whole reply can fulfill a matching live request.
 Otherwise, a retained record allows one matching late reply to be discarded

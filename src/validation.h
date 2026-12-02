@@ -1301,6 +1301,9 @@ private:
                std::numeric_limits<uint64_t>::max());
         ++m_pq_provenance_revocation_revision;
     }
+    // SYSCOIN: Historical ranges check failure flags throughout their ancestry.
+    void UpdateBlockFailureFlags(CBlockIndex& index, uint32_t set_flags, uint32_t clear_flags = 0)
+        EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 
     // SYSCOIN BEGIN: Fail-closed local provenance for the BLS-free activation.
     node::PQActivationRuntimeState m_pq_activation_runtime_state

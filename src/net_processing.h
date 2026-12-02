@@ -167,6 +167,10 @@ public:
     bool Announce(const uint256& logical_id, const uint256& witness_id = {});
     /** Claim one offered witness before lookup. No payload is charged until served. */
     [[nodiscard]] WitnessAdmission ClaimWitness(const uint256& logical_id, const uint256& witness_id, bool whole_full = false);
+    /** A partial transfer must leave one payload credit for the exact whole repair. */
+    [[nodiscard]] bool HasTwoPayloadCredits(const uint256& logical_id) const;
+    void AllowFullRepair(const uint256& logical_id, const uint256& witness_id);
+    [[nodiscard]] bool HasWitnessMissCredit(const uint256& logical_id) const;
     /** SYSCOIN: A served partial may open one full repair under the existing upload cap. */
     [[nodiscard]] bool ChargeWitnessUpload(const uint256& logical_id, const uint256* partial_witness = nullptr);
     [[nodiscard]] bool ChargeWitnessMiss(const uint256& logical_id);
@@ -175,6 +179,7 @@ public:
     [[nodiscard]] bool HasActiveTargetedAuthorization(
         const uint256& logical_id) const;
     void CancelTargetedAuthorization(const uint256& logical_id);
+    [[nodiscard]] bool ClaimInventoryUpload(const uint256& logical_id, bool* upload_budget_reserved);
     [[nodiscard]] bool Consume(const uint256& logical_id,
                                bool* upload_budget_reserved = nullptr);
 
@@ -220,11 +225,21 @@ public:
     static constexpr uint8_t BURST_UPLOADS{2};
     static constexpr auto REFILL_INTERVAL{std::chrono::minutes{5}};
     static constexpr auto SOURCE_EXPIRY{std::chrono::hours{24}};
+    static constexpr auto REPAIR_HOLD{std::chrono::minutes{2}};
+    enum class PartialAdmission { UNAVAILABLE, DEFERRED, FULL_ONLY, PARTIAL };
 
     [[nodiscard]] bool Consume(
         const uint256& authenticated_pro_tx, uint64_t keyed_net_group,
-        std::chrono::microseconds now);
-    [[nodiscard]] std::size_t Size() const noexcept { return m_buckets.size(); }
+        std::chrono::microseconds now, NodeId peer = -1, const uint256& full_witness = {},
+        bool* blocked_by_repair = nullptr) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
+    /** Hold an unspent source token for a full repair. Charge a partial only when both transfers fit. */
+    [[nodiscard]] PartialAdmission AdmitPartial(
+        const uint256& authenticated_pro_tx, uint64_t keyed_net_group, std::chrono::microseconds now,
+        NodeId peer, const uint256& witness, bool has_two_payload_credits,
+        bool has_notice_credit) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
+    void ReleasePeerHolds(const uint256& authenticated_pro_tx, uint64_t keyed_net_group, NodeId peer)
+        EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
+    [[nodiscard]] std::size_t Size() const EXCLUSIVE_LOCKS_REQUIRED(!m_mutex) { LOCK(m_mutex); return m_buckets.size(); }
 
 private:
     struct SourceIdentity {
@@ -241,13 +256,22 @@ private:
         }
     };
 
+    struct RepairHold {
+        NodeId peer;
+        uint256 witness;
+        std::chrono::microseconds expiry;
+    };
     struct Bucket {
         uint8_t tokens{BURST_UPLOADS};
         std::chrono::microseconds last_refill{0};
         std::chrono::microseconds last_seen{0};
+        std::vector<RepairHold> repairs{};
     };
 
-    std::map<SourceIdentity, Bucket> m_buckets;
+    Bucket* GetBucket(const uint256& authenticated_pro_tx, uint64_t keyed_net_group, std::chrono::microseconds now)
+        EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
+    mutable Mutex m_mutex;
+    std::map<SourceIdentity, Bucket> m_buckets GUARDED_BY(m_mutex);
 };
 
 /**

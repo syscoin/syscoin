@@ -517,8 +517,8 @@ void Shutdown(NodeContext& node)
     }
     {
         LOCK(activeMasternodeInfoCs);
-        // SYSCOIN: Join the public child-tree cache worker before destroying the
-        // seed-owning key manager it references.
+        // SYSCOIN: Release the active identity. Any outstanding derivation holds
+        // its own cache and key-manager references and rechecks the generation.
         activeMasternodeInfo.childKeyCache.reset();
         activeMasternodeInfo.operatorKeyManager.reset();
         activeMasternodeInfo.proTxHash.SetNull();
