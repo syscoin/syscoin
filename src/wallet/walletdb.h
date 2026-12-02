@@ -106,6 +106,8 @@ extern const std::string PQ_OWNER_SUCCESSOR;
 extern const std::string PQ_OWNER_CRYPTED_KEY;
 extern const std::string PQ_COLLATERAL_KEY;
 extern const std::string PQ_COLLATERAL_CRYPTED_KEY;
+extern const std::string PQ_PAYMENT_KEY;
+extern const std::string PQ_PAYMENT_CRYPTED_KEY;
 
 // Keys in this set pertain only to the legacy wallet (LegacyScriptPubKeyMan) and are removed during migration from legacy to descriptors.
 extern const std::unordered_set<std::string> LEGACY_TYPES;

@@ -2316,8 +2316,11 @@ bool DescriptorScriptPubKeyMan::SetupDescriptorGeneration(const CExtKey& master_
         break;
     }
     case OutputType::UNKNOWN: {
-        // We should never have a DescriptorScriptPubKeyMan for an UNKNOWN OutputType,
-        // so if we get to this point something is wrong
+        // We should never have a DescriptorScriptPubKeyMan for an UNKNOWN OutputType.
+        assert(false);
+    }
+    case OutputType::P2MR: {
+        // P2MR payment addresses use the independent PQ key store.
         assert(false);
     }
     } // no default case, so the compiler can warn about missing cases

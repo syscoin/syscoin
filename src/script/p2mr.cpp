@@ -19,6 +19,7 @@ CScript SpendLeaf(const uint256& genesis, const uint256& key_commitment, Role ro
     CScript script;
     if (role == Role::OWNER) script << OP_1;
     if (role == Role::VOTING) script << OP_2;
+    if (role == Role::PAYMENT) script << OP_3;
     script << ToByteVector(genesis) << ToByteVector(key_commitment) << OP_CHECKSIG;
     return script;
 }
@@ -41,7 +42,8 @@ uint256 KeyCommitment(const uint256& genesis, const slhdsa::PublicKey& key, Role
     static const HashWriter owner{TaggedHash("Syscoin/P2MR/SLH128s/OwnerKey/v1")};
     static const HashWriter voter{TaggedHash("Syscoin/P2MR/SLH128s/VotingKey/v1")};
     static const HashWriter collateral{TaggedHash("Syscoin/P2MR/SLH128s/CollateralKey/v1")};
-    return (HashWriter{role == Role::OWNER ? owner : role == Role::VOTING ? voter : collateral} << genesis << Span{key}).GetSHA256();
+    static const HashWriter payment{TaggedHash("Syscoin/P2MR/SLH128s/PaymentKey/v1")};
+    return (HashWriter{role == Role::OWNER ? owner : role == Role::VOTING ? voter : role == Role::PAYMENT ? payment : collateral} << genesis << Span{key}).GetSHA256();
 }
 
 uint256 AuthorityRoot(const uint256& genesis, const uint256& key_commitment, Role role, uint8_t leaf_version)
@@ -97,6 +99,7 @@ bool CheckSpendLeaf(Span<const unsigned char> script, Span<const unsigned char> 
     if (script.size() == 68) {
         if (script.front() == OP_1) role = Role::OWNER;
         else if (script.front() == OP_2) role = Role::VOTING;
+        else if (script.front() == OP_3) role = Role::PAYMENT;
         else return false;
         script = script.subspan(1);
     }

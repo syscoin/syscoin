@@ -4,6 +4,9 @@
 # file COPYING or http://www.opensource.org/licenses/mit-license.php.
 """Selective PQ key backup/import, public inventory, and role preservation."""
 
+from decimal import Decimal
+import hashlib
+
 from test_framework.segwit_addr import encode_segwit_address
 from test_framework.test_framework import SyscoinTestFramework
 from test_framework.util import assert_equal, assert_raises_rpc_error
@@ -17,6 +20,12 @@ class WalletPQKeysTest(SyscoinTestFramework):
         self.num_nodes = 1
         self.setup_clean_chain = True
         self.wallet_names = []
+        self.extra_args = [[
+            "-dip3params=1:1", "-mncollateral=100",
+            "-pqpreparationheight=1", "-pqchainlockepochorigin=1440",
+            "-pqregistrationcutoffblocks=288", "-pqrostersnapshotlag=288",
+            "-pqfuturehorizonepochs=8", "-pqfinalitypreparation=1",
+        ]]
 
     def skip_test_if_missing_module(self):
         self.skip_if_no_wallet()
@@ -39,7 +48,7 @@ class WalletPQKeysTest(SyscoinTestFramework):
             assert address_info["ismine"] and address_info["solvable"]
             assert_equal(entry["algorithm"], "SLH-DSA-SHAKE-128s")
             assert_equal(entry["has_private_key"], True)
-            assert set(entry["roles"]).issubset({"owner", "voting", "collateral"})
+            assert set(entry["roles"]).issubset({"owner", "voting", "collateral", "payment"})
             assert entry["roles"]
         return dict(zip(public_keys, result))
 
@@ -159,7 +168,13 @@ class WalletPQKeysTest(SyscoinTestFramework):
         self.restart_node(0)
         if "source" not in node.listwallets():
             node.loadwallet("source")
+        if "selected" not in node.listwallets():
+            node.loadwallet("selected")
+        if "watchonly" not in node.listwallets():
+            node.loadwallet("watchonly")
         source = node.get_wallet_rpc("source")
+        selected = node.get_wallet_rpc("selected")
+        watchonly = node.get_wallet_rpc("watchonly")
         assert_equal(self.inventory(source), initial)
         assert_raises_rpc_error(-13, "walletpassphrase", source.dumppqkey, owner_public)
         source.walletpassphrase(passphrase, 120)
@@ -180,6 +195,107 @@ class WalletPQKeysTest(SyscoinTestFramework):
         restored.walletpassphrase(passphrase, 120)
         assert_equal(restored.dumppqkey(cold_id), cold_record)
         assert restored.getaddressinfo(cold["address"])["ismine"]
+
+        self.log.info("Ordinary P2MR payment addresses use a distinct key and survive selective backup")
+        payment_address = selected.getnewaddress(address_type="p2mr")
+        raw_change = selected.getrawchangeaddress("p2mr")
+        assert payment_address != raw_change
+        assert selected.getaddressinfo(payment_address)["ismine"]
+        assert selected.getaddressinfo(raw_change)["ismine"]
+        if self.options.descriptors:
+            descriptor = node.getdescriptorinfo(f"addr({payment_address})")["descriptor"]
+            assert watchonly.importdescriptors([{"desc": descriptor, "timestamp": "now"}])[0]["success"]
+            watched = watchonly.getaddressinfo(payment_address)
+            assert watched["ismine"] and not watched["solvable"]
+        assert_equal(self.inventory(selected)[payment_address]["roles"], ["payment"])
+        payment_record = selected.dumppqkey(payment_address)
+        assert_equal(restored.importpqkey(payment_record), {
+            "address": payment_address, "roles": ["payment"]})
+        assert_equal(restored.dumppqkey(payment_address), payment_record)
+        assert_raises_rpc_error(-8, "P2MR address", selected.dumppqkey, ordinary_address)
+        # Published cross-language vector: the payment role uses OP_3 and a
+        # separate commitment tag while retaining the shared P2MR leaf version.
+        known_payment_record = (
+            "syspqkey1:5350514b010108"
+            "202122232425262728292a2b2c2d2e2f89fd81fdbb5b94129b14761bdc6bf682"
+            "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+            "202122232425262728292a2b2c2d2e2f89fd81fdbb5b94129b14761bdc6bf682"
+            "2f10f017")
+        assert_equal(node.getblockhash(0),
+                     "28a2c2d251f46fac05ade79085cbcb2ae4ec67ea24f1f1c7b40a348c00521194")
+        assert_equal(selected.importpqkey(known_payment_record)["address"],
+                     "bcrt1z5dvzzgykc49xhtu3hwvqmra5gp7qxq645gzl64fvg2urrf73v2tqn9pwue")
+        sdk_payment_record = (
+            "syspqkey1:5350514b010108"
+            "d02360c8a02e6e6abaa436f79dd32fbd0f206bd040fa54ce6794361b798441c5"
+            "66786572434a212c3dfb8c5e8089576192b18c94c69f839bd717c3a22abeeebbd"
+            "02360c8a02e6e6abaa436f79dd32fbd0f206bd040fa54ce6794361b798441c5"
+            "73dc3735")
+        sdk_address = "bcrt1z4qemjx7fp5eyrpc7l0fcq0pggql0l5lvtfptzx3epppx8jcs2cvqgv5n6k"
+        assert_equal(selected.importpqkey(sdk_payment_record)["address"], sdk_address)
+        assert_equal(selected.validateaddress(sdk_address)["witness_program"],
+                     "a833b91bc90d3241871efbd3803c28403effd3ec5a42b11a39084263cb105618")
+        reused = bytearray.fromhex(known_payment_record.split(":", 1)[1])
+        reused[6] = 4  # The same SLH secret cannot become a collateral key.
+        reused[-4:] = hashlib.sha256(hashlib.sha256(reused[:-4]).digest()).digest()[:4]
+        assert_raises_rpc_error(-4, "independent private keys", selected.importpqkey,
+                                "syspqkey1:" + reused.hex())
+
+        self.log.info("Normal sends and PSBTs spend P2MR payment outputs")
+        self.generatetoaddress(node, 101, ordinary_address)
+        source.sendtoaddress(payment_address, Decimal("3"))
+        source.sendtoaddress(raw_change, Decimal("3"))
+        self.generatetoaddress(node, 1, ordinary_address)
+        coin = selected.listunspent(1, 9999999, [payment_address])[0]
+        destination = source.getnewaddress()
+        funded = selected.walletcreatefundedpsbt(
+            [{"txid": coin["txid"], "vout": coin["vout"]}],
+            [{destination: Decimal("1")}], 0,
+            {"add_inputs": False, "change_type": "p2mr"})
+        signed = selected.walletprocesspsbt(funded["psbt"])
+        assert signed["complete"]
+        finished = selected.finalizepsbt(signed["psbt"])
+        assert finished["complete"]
+        node.sendrawtransaction(finished["hex"])
+        self.generatetoaddress(node, 1, ordinary_address)
+        txid = selected.sendtoaddress(source.getnewaddress(), Decimal("1"))
+        assert txid in node.getrawmempool()
+
+        self.log.info("Sentry authority and collateral outputs stay out of ordinary coin selection")
+        collateral = selected.protx_generate_collateral_key()["address"]
+        for protected in (owner_public, voting_public, collateral):
+            source.sendtoaddress(protected, Decimal("10"))
+        self.generatetoaddress(node, 1, ordinary_address)
+        assert_raises_rpc_error(-6, "Insufficient funds", selected.sendtoaddress,
+                                source.getnewaddress(), Decimal("9"))
+
+        self.log.info("Payment keys survive complete wallet backup and encryption")
+        payment_backup = node.datadir_path / "payment-pq-wallet.bak"
+        selected.backupwallet(payment_backup)
+        node.restorewallet("payment-restore", str(payment_backup))
+        payment_restored = node.get_wallet_rpc("payment-restore")
+        assert_equal(payment_restored.dumppqkey(payment_address), payment_record)
+        selected.encryptwallet(passphrase)
+        assert_raises_rpc_error(-13, "walletpassphrase", selected.dumppqkey, payment_address)
+        assert_raises_rpc_error(-13, "walletpassphrase", selected.getnewaddress,
+                                address_type="p2mr")
+        selected.walletpassphrase(passphrase, 120)
+        assert_equal(selected.dumppqkey(payment_address), payment_record)
+        if not self.options.descriptors:
+            dump = node.datadir_path / "payment-pq-wallet.dump"
+            selected.dumpwallet(str(dump))
+            node.createwallet("payment-dump-restore", descriptors=False)
+            imported = node.get_wallet_rpc("payment-dump-restore")
+            imported.importwallet(str(dump))
+            assert_equal(imported.dumppqkey(payment_address), payment_record)
+
+        self.log.info("P2MR can be the wallet's default receive and change type")
+        self.restart_node(0, extra_args=self.extra_args[0] + ["-addresstype=p2mr"])
+        node.createwallet("pq-default", descriptors=self.options.descriptors)
+        default_wallet = node.get_wallet_rpc("pq-default")
+        for address in (default_wallet.getnewaddress(), default_wallet.getrawchangeaddress()):
+            assert_equal(default_wallet.validateaddress(address)["witness_version"], 2)
+            assert default_wallet.getaddressinfo(address)["ismine"]
 
 
 if __name__ == "__main__":

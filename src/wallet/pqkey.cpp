@@ -58,7 +58,8 @@ constexpr unsigned char FORMAT_VERSION{1};
 constexpr unsigned char ALGORITHM_SLH_DSA_SHAKE_128S{1};
 constexpr uint8_t VALID_ROLES{static_cast<uint8_t>(PQKeyRole::VOTING) |
                               static_cast<uint8_t>(PQKeyRole::OWNER) |
-                              static_cast<uint8_t>(PQKeyRole::COLLATERAL)};
+                              static_cast<uint8_t>(PQKeyRole::COLLATERAL) |
+                              static_cast<uint8_t>(PQKeyRole::PAYMENT)};
 constexpr size_t HEADER_SIZE{MAGIC.size() + 3};
 constexpr size_t PAYLOAD_SIZE{HEADER_SIZE + slhdsa::PUBLIC_KEY_SIZE + slhdsa::SECRET_KEY_SIZE};
 constexpr size_t CHECKED_SIZE{PAYLOAD_SIZE + 4};

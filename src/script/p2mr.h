@@ -28,7 +28,7 @@ inline constexpr size_t CONTROL_BASE_SIZE{1};
 inline constexpr int64_t COLLATERAL_INPUT_WEIGHT{41 * 4 + 1 + 3 + slhdsa::SIGNATURE_SIZE +
                                                   1 + slhdsa::PUBLIC_KEY_SIZE + 1 + 67 + 1 + 33};
 inline constexpr int64_t AUTHORITY_INPUT_WEIGHT{COLLATERAL_INPUT_WEIGHT + 1};
-enum class Role { COLLATERAL, OWNER, VOTING };
+enum class Role { COLLATERAL, OWNER, VOTING, PAYMENT };
 
 inline constexpr unsigned char SPEND_CONTEXT[]{"SYS_P2MR_SLH128S_SPEND_V1"};
 

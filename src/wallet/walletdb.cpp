@@ -72,6 +72,8 @@ const std::string PQ_OWNER_SUCCESSOR{"pqownersuccessor"};
 const std::string PQ_OWNER_CRYPTED_KEY{"pqownerckey"};
 const std::string PQ_COLLATERAL_KEY{"pqcollateralkey"};
 const std::string PQ_COLLATERAL_CRYPTED_KEY{"pqcollateralckey"};
+const std::string PQ_PAYMENT_KEY{"pqpaymentkey"};
+const std::string PQ_PAYMENT_CRYPTED_KEY{"pqpaymentckey"};
 const std::unordered_set<std::string> LEGACY_TYPES{CRYPTED_KEY, CSCRIPT, DEFAULTKEY, HDCHAIN, KEYMETA, KEY, OLD_KEY, POOL, WATCHMETA, WATCHS};
 } // namespace DBKeys
 
@@ -169,6 +171,7 @@ static const std::string& PQRecordType(PQKeyRole role, bool encrypted)
     case PQKeyRole::VOTING: return encrypted ? DBKeys::PQ_VOTING_CRYPTED_KEY : DBKeys::PQ_VOTING_KEY;
     case PQKeyRole::OWNER: return encrypted ? DBKeys::PQ_OWNER_CRYPTED_KEY : DBKeys::PQ_OWNER_KEY;
     case PQKeyRole::COLLATERAL: return encrypted ? DBKeys::PQ_COLLATERAL_CRYPTED_KEY : DBKeys::PQ_COLLATERAL_KEY;
+    case PQKeyRole::PAYMENT: return encrypted ? DBKeys::PQ_PAYMENT_CRYPTED_KEY : DBKeys::PQ_PAYMENT_KEY;
     }
     assert(false);
 }
@@ -1286,7 +1289,7 @@ DBErrors WalletBatch::LoadWallet(CWallet* pwallet)
         // Load decryption keys
         result = std::max(LoadDecryptionKeys(pwallet, *m_batch), result);
 
-        for (const auto role : {PQKeyRole::VOTING, PQKeyRole::OWNER, PQKeyRole::COLLATERAL}) {
+        for (const auto role : {PQKeyRole::VOTING, PQKeyRole::OWNER, PQKeyRole::COLLATERAL, PQKeyRole::PAYMENT}) {
             result = std::max(LoadPQKeys(pwallet, *m_batch, role), result);
         }
         const auto successors{LoadRecords(pwallet, *m_batch, DBKeys::PQ_OWNER_SUCCESSOR,

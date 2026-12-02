@@ -415,8 +415,10 @@ CoinsResult AvailableCoins(const CWallet& wallet,
             const CTxOut& output = wtx.tx->vout[i];
             const COutPoint outpoint(wtxid, i);
 
-            // SYSCOIN: collateral and administrative funds require explicit selection, even before registration.
-            if (feerate.has_value() && p2mr::IsOutput(output.scriptPubKey)) continue;
+            // SYSCOIN: collateral and administrative funds require explicit selection;
+            // ordinary P2MR payments participate in automatic coin selection.
+            if (feerate.has_value() && p2mr::IsOutput(output.scriptPubKey) &&
+                !wallet.IsPaymentP2MRScript(output.scriptPubKey)) continue;
             // SYSCOIN: Asset inputs need explicit selection and matching outputs.
             if (!params.include_assets && !output.assetInfo.IsNull())
                 continue;
@@ -473,7 +475,7 @@ CoinsResult AvailableCoins(const CWallet& wallet,
                 is_from_p2sh = true;
             }
 
-            result.Add(GetOutputType(type, is_from_p2sh),
+            result.Add(wallet.IsPaymentP2MRScript(output.scriptPubKey) ? OutputType::P2MR : GetOutputType(type, is_from_p2sh),
                        COutput(outpoint, output, nDepth, input_bytes, spendable, solvable, safeTx, wtx.GetTxTime(), tx_from_me, feerate));
 
             outpoints.push_back(outpoint);

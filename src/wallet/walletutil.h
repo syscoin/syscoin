@@ -84,6 +84,7 @@ enum WalletFlags : uint64_t {
     WALLET_FLAG_PQ_OWNER_KEYS = (1ULL << 37),
     //! SYSCOIN: Dedicated cold collateral secrets must survive encryption and backup.
     WALLET_FLAG_PQ_COLLATERAL_KEYS = (1ULL << 38),
+    WALLET_FLAG_PQ_PAYMENT_KEYS = (1ULL << 39),
 };
 
 //! Get the path of the wallet directory.

@@ -25,7 +25,7 @@ RPCHelpMan getnewaddress()
                 "so payments received with the address will be associated with 'label'.\n",
                 {
                     {"label", RPCArg::Type::STR, RPCArg::Default{""}, "The label name for the address to be linked to. It can also be set to the empty string \"\" to represent the default label. The label does not need to exist, it will be created if there is no label by the given name."},
-                    {"address_type", RPCArg::Type::STR, RPCArg::DefaultHint{"set by -addresstype"}, "The address type to use. Options are \"legacy\", \"p2sh-segwit\", \"bech32\", and \"bech32m\"."},
+                    {"address_type", RPCArg::Type::STR, RPCArg::DefaultHint{"set by -addresstype"}, "The address type to use. Options are \"legacy\", \"p2sh-segwit\", \"bech32\", \"bech32m\", and \"p2mr\"."},
                 },
                 RPCResult{
                     RPCResult::Type::STR, "address", "The new syscoin address"
@@ -41,10 +41,6 @@ RPCHelpMan getnewaddress()
 
     LOCK(pwallet->cs_wallet);
 
-    if (!pwallet->CanGetAddresses()) {
-        throw JSONRPCError(RPC_WALLET_ERROR, "Error: This wallet has no available keys");
-    }
-
     // Parse the label first so we don't generate a key if there's an error
     const std::string label{LabelFromValue(request.params[0])};
 
@@ -58,6 +54,11 @@ RPCHelpMan getnewaddress()
         }
         output_type = parsed.value();
     }
+
+    if (output_type != OutputType::P2MR && !pwallet->CanGetAddresses()) {
+        throw JSONRPCError(RPC_WALLET_ERROR, "Error: This wallet has no available keys");
+    }
+    if (output_type == OutputType::P2MR) EnsureWalletIsUnlocked(*pwallet);
 
     auto op_dest = pwallet->GetNewDestination(output_type, label);
     if (!op_dest) {
@@ -75,7 +76,7 @@ RPCHelpMan getrawchangeaddress()
                 "\nReturns a new Syscoin address, for receiving change.\n"
                 "This is for use with raw transactions, NOT normal use.\n",
                 {
-                    {"address_type", RPCArg::Type::STR, RPCArg::DefaultHint{"set by -changetype"}, "The address type to use. Options are \"legacy\", \"p2sh-segwit\", \"bech32\", and \"bech32m\"."},
+                    {"address_type", RPCArg::Type::STR, RPCArg::DefaultHint{"set by -changetype"}, "The address type to use. Options are \"legacy\", \"p2sh-segwit\", \"bech32\", \"bech32m\", and \"p2mr\"."},
                 },
                 RPCResult{
                     RPCResult::Type::STR, "address", "The address"
@@ -91,10 +92,6 @@ RPCHelpMan getrawchangeaddress()
 
     LOCK(pwallet->cs_wallet);
 
-    if (!pwallet->CanGetAddresses(true)) {
-        throw JSONRPCError(RPC_WALLET_ERROR, "Error: This wallet has no available keys");
-    }
-
     OutputType output_type = pwallet->m_default_change_type.value_or(pwallet->m_default_address_type);
     if (!request.params[0].isNull()) {
         std::optional<OutputType> parsed = ParseOutputType(request.params[0].get_str());
@@ -105,6 +102,11 @@ RPCHelpMan getrawchangeaddress()
         }
         output_type = parsed.value();
     }
+
+    if (output_type != OutputType::P2MR && !pwallet->CanGetAddresses(true)) {
+        throw JSONRPCError(RPC_WALLET_ERROR, "Error: This wallet has no available keys");
+    }
+    if (output_type == OutputType::P2MR) EnsureWalletIsUnlocked(*pwallet);
 
     auto op_dest = pwallet->GetNewChangeDestination(output_type);
     if (!op_dest) {
@@ -284,6 +286,9 @@ RPCHelpMan addmultisigaddress()
             throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Bech32m multisig addresses cannot be created with legacy wallets");
         }
         output_type = parsed.value();
+    }
+    if (output_type == OutputType::P2MR) {
+        throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "P2MR multisig addresses are not supported");
     }
 
     // Construct using pay-to-script-hash:

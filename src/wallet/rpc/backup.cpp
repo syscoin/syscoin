@@ -77,6 +77,7 @@ static std::string DecodeDumpString(const std::string &str) {
 // SYSCOIN BEGIN: Tagged independent PQ voting-key records in legacy wallet dumps.
 static constexpr std::string_view PQ_VOTING_DUMP_PREFIX{"pqvotingkey="};
 static constexpr std::string_view PQ_COLLATERAL_DUMP_PREFIX{"pqcollateralkey="};
+static constexpr std::string_view PQ_PAYMENT_DUMP_PREFIX{"pqpaymentkey="};
 static constexpr std::string_view PQ_OWNER_DUMP_PREFIX{"pqownerkey="};
 static constexpr std::string_view PQ_OWNER_PATH_PREFIX{"pqownerpath="};
 static constexpr std::string_view PQ_OWNER_OPENED_PREFIX{"pqowneropened="};
@@ -154,6 +155,7 @@ static UniValue PQKeyRolesJSON(uint8_t roles)
     if (roles & static_cast<uint8_t>(PQKeyRole::OWNER)) result.push_back("owner");
     if (roles & static_cast<uint8_t>(PQKeyRole::VOTING)) result.push_back("voting");
     if (roles & static_cast<uint8_t>(PQKeyRole::COLLATERAL)) result.push_back("collateral");
+    if (roles & static_cast<uint8_t>(PQKeyRole::PAYMENT)) result.push_back("payment");
     return result;
 }
 
@@ -166,6 +168,9 @@ static void AddPQKeyIdentity(UniValue& result, const slhdsa::PublicKey& public_k
         result.pushKV("key_commitment", commitment.GetHex());
     } else if (roles == static_cast<uint8_t>(PQKeyRole::OWNER)) {
         result.pushKV("address", EncodeP2MRAddress(llmq::pq::OwnerAuthorityCommitment(genesis, public_key)));
+    } else if (roles == static_cast<uint8_t>(PQKeyRole::PAYMENT)) {
+        const auto commitment{p2mr::KeyCommitment(genesis, public_key, p2mr::Role::PAYMENT)};
+        result.pushKV("address", EncodeP2MRAddress(p2mr::AuthorityRoot(genesis, commitment, p2mr::Role::PAYMENT)));
     } else {
         result.pushKV("address", EncodeP2MRAddress(llmq::pq::VotingAuthorityCommitment(genesis, public_key)));
     }
@@ -276,8 +281,11 @@ RPCHelpMan dumppqkey()
             if (!public_key) {
                 const auto& genesis{Params().GetConsensus().hashGenesisBlock};
                 for (const auto& candidate : wallet->ListPQKeys()) {
-                    if (candidate.roles == static_cast<uint8_t>(PQKeyRole::COLLATERAL) &&
-                        p2mr::CollateralRoot(genesis, p2mr::KeyCommitment(genesis, candidate.public_key)) == *root) {
+                    const bool collateral{candidate.roles == static_cast<uint8_t>(PQKeyRole::COLLATERAL)};
+                    const bool payment{candidate.roles == static_cast<uint8_t>(PQKeyRole::PAYMENT)};
+                    const auto role{payment ? p2mr::Role::PAYMENT : p2mr::Role::COLLATERAL};
+                    if ((collateral || payment) &&
+                        p2mr::AuthorityRoot(genesis, p2mr::KeyCommitment(genesis, candidate.public_key, role), role) == *root) {
                         public_key = candidate.public_key;
                         break;
                     }
@@ -322,14 +330,14 @@ RPCHelpMan dumppqkey()
 RPCHelpMan importpqkey()
 {
     return RPCHelpMan{"importpqkey",
-        "\nImports one record from dumppqkey, preserving its owner, voting or collateral role. Rescan the chain after import to discover previously received payments.\n"
+        "\nImports one record from dumppqkey, preserving its owner, voting, collateral or payment role. Rescan the chain after import to discover previously received payments.\n"
         "Works with legacy and descriptor wallets. Requires an unlocked wallet with private-key support.\n"
         "Does not enroll the key on-chain, restore an obsolete key version, or rescan spending transactions.\n",
         {{"record", RPCArg::Type::STR, RPCArg::Optional::NO, "Versioned, checksummed private-key record from dumppqkey"}},
         RPCResult{RPCResult::Type::OBJ, "", "Imported public identity and local roles", {
             {RPCResult::Type::STR, "address", "P2MR address for this role"},
             {RPCResult::Type::STR_HEX, "key_commitment", /*optional=*/true, "Public inner commitment for a cold collateral address"},
-            {RPCResult::Type::ARR, "roles", "Roles carried by the imported record", {{RPCResult::Type::STR, "", "owner, voting or collateral"}}},
+            {RPCResult::Type::ARR, "roles", "Roles carried by the imported record", {{RPCResult::Type::STR, "", "owner, voting, collateral or payment"}}},
         }},
         RPCExamples{HelpExampleCli("importpqkey", "\"record\"")},
         [](const RPCHelpMan&, const node::JSONRPCRequest& request) -> UniValue {
@@ -373,7 +381,11 @@ static bool GetWalletAddressesForKey(const LegacyScriptPubKeyMan* spk_man, const
         }
     }
     if (!fLabelFound) {
-        strAddr = EncodeDestination(GetDestinationForKey(key.GetPubKey(), wallet.m_default_address_type));
+        // A legacy secp key has no P2MR or Taproot destination. The wallet's
+        // default may still be P2MR for newly generated PQ payment keys.
+        const auto type{wallet.m_default_address_type};
+        strAddr = EncodeDestination(GetDestinationForKey(key.GetPubKey(),
+            type == OutputType::P2MR || type == OutputType::BECH32M ? OutputType::BECH32 : type));
     }
     return fLabelFound;
 }
@@ -845,7 +857,7 @@ RPCHelpMan importwallet()
         std::vector<std::tuple<CKey, int64_t, bool, std::string>> keys;
         std::vector<std::pair<CScript, int64_t>> scripts;
         // SYSCOIN BEGIN: Parse and validate PQ records before importing any keys.
-        std::map<slhdsa::PublicKey, CKeyingMaterial> voting_keys, owner_keys, collateral_keys;
+        std::map<slhdsa::PublicKey, CKeyingMaterial> voting_keys, owner_keys, collateral_keys, payment_keys;
         std::vector<OwnerDumpPath> owner_paths;
         std::set<slhdsa::PublicKey> opened_owners;
         // SYSCOIN END: Parse and validate PQ records before importing any keys.
@@ -860,7 +872,8 @@ RPCHelpMan importwallet()
                 if (ParseOpenedOwner(line_view, opened_owners) || ParseOwnerDumpPath(line_view, owner_paths) ||
                     ParsePQKeyDumpRecord(line_view, PQ_VOTING_DUMP_PREFIX, voting_keys) ||
                     ParsePQKeyDumpRecord(line_view, PQ_OWNER_DUMP_PREFIX, owner_keys) ||
-                    ParsePQKeyDumpRecord(line_view, PQ_COLLATERAL_DUMP_PREFIX, collateral_keys)) continue;
+                    ParsePQKeyDumpRecord(line_view, PQ_COLLATERAL_DUMP_PREFIX, collateral_keys) ||
+                    ParsePQKeyDumpRecord(line_view, PQ_PAYMENT_DUMP_PREFIX, payment_keys)) continue;
             } catch (...) {
                 pwallet->chain().showProgress("", 100, false);
                 throw;
@@ -929,7 +942,7 @@ RPCHelpMan importwallet()
         }
         // SYSCOIN BEGIN: Validate all PQ keys and atomically persist their mandatory flag.
         std::string voting_error;
-        if (!pwallet->ImportPQKeys(voting_keys, owner_keys, voting_error, collateral_keys, opened_owners, owner_paths)) {
+        if (!pwallet->ImportPQKeys(voting_keys, owner_keys, voting_error, collateral_keys, opened_owners, owner_paths, payment_keys)) {
             pwallet->chain().showProgress("", 100, false);
             throw JSONRPCError(RPC_WALLET_ERROR, voting_error);
         }
@@ -1087,9 +1100,9 @@ RPCHelpMan dumpwallet()
     }
 
     // SYSCOIN BEGIN: Export every PQ secret before creating the dumpfile.
-    std::map<slhdsa::PublicKey, CKeyingMaterial> voting_keys, owner_keys, collateral_keys;
+    std::map<slhdsa::PublicKey, CKeyingMaterial> voting_keys, owner_keys, collateral_keys, payment_keys;
     std::string voting_error;
-    if (!wallet.ExportPQKeys(voting_keys, owner_keys, voting_error, &collateral_keys)) {
+    if (!wallet.ExportPQKeys(voting_keys, owner_keys, voting_error, &collateral_keys, &payment_keys)) {
         throw JSONRPCError(RPC_WALLET_ERROR, voting_error);
     }
     // SYSCOIN END: Export every PQ secret before creating the dumpfile.
@@ -1188,7 +1201,8 @@ RPCHelpMan dumpwallet()
     };
     for (const DumpRole& role : {DumpRole{"voting", PQ_VOTING_DUMP_PREFIX, voting_keys},
                                  DumpRole{"owner", PQ_OWNER_DUMP_PREFIX, owner_keys},
-                                 DumpRole{"collateral", PQ_COLLATERAL_DUMP_PREFIX, collateral_keys}}) {
+                                 DumpRole{"collateral", PQ_COLLATERAL_DUMP_PREFIX, collateral_keys},
+                                 DumpRole{"payment", PQ_PAYMENT_DUMP_PREFIX, payment_keys}}) {
         const auto& pq_keys{role.keys};
         if (pq_keys.empty()) continue;
         file << "# Independent PQ " << role.name

@@ -165,7 +165,8 @@ static constexpr uint64_t KNOWN_WALLET_FLAGS =
     |   WALLET_FLAG_EXTERNAL_SIGNER
     |   WALLET_FLAG_PQ_VOTING_KEYS
     |   WALLET_FLAG_PQ_OWNER_KEYS
-    |   WALLET_FLAG_PQ_COLLATERAL_KEYS;
+    |   WALLET_FLAG_PQ_COLLATERAL_KEYS
+    |   WALLET_FLAG_PQ_PAYMENT_KEYS;
 
 static constexpr uint64_t MUTABLE_WALLET_FLAGS =
         WALLET_FLAG_AVOID_REUSE;
@@ -180,7 +181,8 @@ static const std::map<std::string,WalletFlags> WALLET_FLAG_MAP{
     {"external_signer", WALLET_FLAG_EXTERNAL_SIGNER},
     {"pq_voting_keys", WALLET_FLAG_PQ_VOTING_KEYS},
     {"pq_owner_keys", WALLET_FLAG_PQ_OWNER_KEYS},
-    {"pq_collateral_keys", WALLET_FLAG_PQ_COLLATERAL_KEYS}
+    {"pq_collateral_keys", WALLET_FLAG_PQ_COLLATERAL_KEYS},
+    {"pq_payment_keys", WALLET_FLAG_PQ_PAYMENT_KEYS}
 };
 
 /** A wrapper to reserve an address from a wallet
@@ -202,7 +204,7 @@ class ReserveDestination
 {
 protected:
     //! The wallet to reserve from
-    const CWallet* const pwallet;
+    CWallet* const pwallet;
     //! The ScriptPubKeyMan to reserve from. Based on type when GetReservedDestination is called
     ScriptPubKeyMan* m_spk_man{nullptr};
     OutputType const type;
@@ -332,6 +334,8 @@ private:
     using PQCryptedKeyMap = std::map<slhdsa::PublicKey, std::vector<unsigned char>>;
     PQPlainKeyMap m_collateral_keys GUARDED_BY(cs_wallet);
     PQCryptedKeyMap m_crypted_collateral_keys GUARDED_BY(cs_wallet);
+    PQPlainKeyMap m_payment_keys GUARDED_BY(cs_wallet);
+    PQCryptedKeyMap m_crypted_payment_keys GUARDED_BY(cs_wallet);
     friend class FastWalletRescanFilter; // SYSCOIN: include all dedicated P2MR scripts.
     struct PQScriptKey {
         PQKeyRole role;
@@ -956,6 +960,7 @@ public:
     bool DiscoverOwnerAssociation(const slhdsa::PublicKey& master_public_key, const uint256& pro_tx_hash,
                                   const llmq::pq::OwnerKeyRecord& active, std::string& error);
     std::optional<int64_t> PQInputWeight(const CScript& script) const;
+    bool IsPaymentP2MRScript(const CScript& script) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     bool IsOwnerP2MRScript(const CScript& script) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     std::optional<OwnerKeyDerivation> GetOwnerDerivation(const slhdsa::PublicKey& root) const;
     bool LoadOwnerSuccessor(const slhdsa::PublicKey& commitment, const slhdsa::PublicKey& master_public_key, bool opened, const OwnerKeyDerivation& derivation)
@@ -980,6 +985,8 @@ public:
                                  slhdsa::Signature& signature, std::string& error) const;
     /** Independent owner authority; never derived from a voting or spending key. */
     bool GenerateCollateralKey(slhdsa::PublicKey& public_key, std::string& error);
+    bool GeneratePaymentKey(slhdsa::PublicKey& public_key, std::string& error);
+    util::Result<CTxDestination> GeneratePaymentDestination();
     bool GenerateOwnerKey(slhdsa::PublicKey& public_key, std::string& error);
     bool HasOwnerKey(const slhdsa::PublicKey& public_key) const;
     bool ExportOwnerKeys(std::map<slhdsa::PublicKey, CKeyingMaterial>& keys, std::string& error) const;
@@ -989,17 +996,19 @@ public:
                       const std::map<slhdsa::PublicKey, CKeyingMaterial>& owner_keys, std::string& error,
                       const std::map<slhdsa::PublicKey, CKeyingMaterial>& collateral_keys = {},
                       const std::set<slhdsa::PublicKey>& opened_owners = {},
-                      const std::vector<OwnerDumpPath>& owner_paths = {});
+                      const std::vector<OwnerDumpPath>& owner_paths = {},
+                      const std::map<slhdsa::PublicKey, CKeyingMaterial>& payment_keys = {});
     /** All locally stored public keys, including unregistered keys; safe while locked. */
     std::vector<PQKeyInfo> ListPQKeys() const;
     /** Export one key and its roles, or clear the output on failure. Requires unlock. */
     bool ExportPQKey(const slhdsa::PublicKey& public_key, PQKeyExport& key, std::string& error) const;
     /** Add explicitly tagged roles atomically; never overwrite conflicting secret material. */
     bool ImportPQKey(const PQKeyExport& key, std::string& error);
-    /** Export both role maps from one wallet snapshot, publishing neither on failure. */
+    /** Export requested role maps from one wallet snapshot, publishing none on failure. */
     bool ExportPQKeys(std::map<slhdsa::PublicKey, CKeyingMaterial>& voting_keys,
                       std::map<slhdsa::PublicKey, CKeyingMaterial>& owner_keys, std::string& error,
-                      std::map<slhdsa::PublicKey, CKeyingMaterial>* collateral_keys = nullptr) const;
+                      std::map<slhdsa::PublicKey, CKeyingMaterial>* collateral_keys = nullptr,
+                      std::map<slhdsa::PublicKey, CKeyingMaterial>* payment_keys = nullptr) const;
     /** Only the three consensus owner-signing contexts are accepted. */
     bool SignOwnerAuthorization(const slhdsa::PublicKey& public_key, const uint256& authorization_hash,
                                 std::string_view context, slhdsa::Signature& signature, std::string& error) const;

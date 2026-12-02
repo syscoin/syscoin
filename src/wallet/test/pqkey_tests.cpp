@@ -73,7 +73,7 @@ BOOST_AUTO_TEST_CASE(portable_key_known_encoding_and_all_roles)
     BOOST_CHECK_EQUAL(*known_encoded, KNOWN_RECORD);
     BOOST_CHECK(error.empty());
 
-    for (const auto role : {PQKeyRole::VOTING, PQKeyRole::OWNER, PQKeyRole::COLLATERAL}) {
+    for (const auto role : {PQKeyRole::VOTING, PQKeyRole::OWNER, PQKeyRole::COLLATERAL, PQKeyRole::PAYMENT}) {
         original = KnownKey();
         original.roles = static_cast<uint8_t>(role);
         if (role == PQKeyRole::OWNER) {
