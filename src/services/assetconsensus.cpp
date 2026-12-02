@@ -131,6 +131,18 @@ static bool ReadABIUint64(
     return true;
 }
 
+// The existing replay key identifies the first vault deposit. Later payments
+// in the same receipt use their zero-based receipt-local log index.
+static uint256 IndexedPaymentMintId(const uint256& transaction_hash, uint32_t log_index)
+{
+    constexpr std::string_view domain{"SYS_P2MR_MINT_LOG_V1"};
+    std::array<unsigned char, domain.size() + 32 + sizeof(log_index)> input;
+    auto cursor = std::copy(domain.begin(), domain.end(), input.begin());
+    cursor = std::copy(transaction_hash.begin(), transaction_hash.end(), cursor);
+    WriteBE32(cursor, log_index);
+    return uint256{dev::sha3(dev::bytesConstRef(input.data(), input.size())).asBytes()};
+}
+
 bool CheckSyscoinMintInternal(
     const CMintSyscoin &mintSyscoin,
     TxValidationState &state,
@@ -180,10 +192,11 @@ bool CheckSyscoinMintInternal(
     const dev::RLP rlpTxValue(vchTxValueRef);
     const dev::bytesConstRef vchTxPathRef(mintSyscoin.vchTxPath.data(), mintSyscoin.vchTxPath.size());
 
-    const dev::h256 txHash = dev::sha3(vchTxValueRef);
-    std::vector<unsigned char> vchTxHash(txHash.asBytes());
-    std::reverse(vchTxHash.begin(), vchTxHash.end());
-    if (uint256S(HexStr(vchTxHash)) != mintSyscoin.nTxHash) {
+    const auto& consensus = Params().GetConsensus();
+    const bool payment_active{p2mr::IsActive(consensus.nPQActivationHeight, nHeight)};
+    const uint256 transaction_hash{dev::sha3(vchTxValueRef).asBytes()};
+    const bool first_deposit{transaction_hash == mintSyscoin.nTxHash};
+    if (!first_deposit && !payment_active) {
         return FormatSyscoinErrorMessage(state, "mint-verify-tx-hash", fJustCheck);
     }
     // A positive replay lookup can reject before the expensive MPT proofs. A
@@ -224,10 +237,9 @@ bool CheckSyscoinMintInternal(
     }
     const dev::RLP rlpLogs(rlpReceiptValue[3]);
     const size_t itemCount = rlpLogs.itemCount();
-    if (!rlpLogs.isList() || itemCount < 1 || itemCount > 10) {
+    if (!rlpLogs.isList() || itemCount < 1 || (!payment_active && itemCount > 10) || itemCount > UINT32_MAX) {
         return FormatSyscoinErrorMessage(state, "mint-invalid-receipt-logs-count", fJustCheck);
     }
-    const Consensus::Params& consensus = Params().GetConsensus();
     // Inclusive cutover: below H prove legacy vault; at/above H prove V2 vault.
     // Uses nBridgeV2StartBlock (not nCLReceiptStartBlock) so canonical receipt
     // hardening can remain active while V2 is still undeployed.
@@ -239,11 +251,11 @@ bool CheckSyscoinMintInternal(
 
     // keccak256("TokenFreezeP2MR(uint64,address,uint256,bytes32)").
     static const dev::bytes payment_topic{ParseHex("790f91d89f22b48ca9aba89e835563a1103758239443bbd46a57d746ad87dbe6")};
-    const bool payment_active{p2mr::IsActive(consensus.nPQActivationHeight, nHeight)};
+    nAssetFromLog = 0;
+    outputAmount = 0;
+    witnessAddress.clear();
+    bool saw_deposit{false};
     for (size_t i = 0; i < itemCount; ++i) {
-        nAssetFromLog = 0;
-        outputAmount = 0;
-        witnessAddress.clear();
         const dev::RLP& rlpLog = rlpLogs[i];
         if (!rlpLog.isList() || rlpLog.itemCount() < 3) {
             continue;
@@ -261,6 +273,15 @@ bool CheckSyscoinMintInternal(
         const bool payment{payment_active && topic == payment_topic};
         if (!payment && topic != vchFreezeTopic) {
             continue;
+        }
+        const bool is_first = !saw_deposit;
+        saw_deposit = true;
+        if (is_first != first_deposit ||
+            (!is_first && (!payment || IndexedPaymentMintId(transaction_hash, static_cast<uint32_t>(i)) != mintSyscoin.nTxHash))) {
+            continue;
+        }
+        if (!payment && itemCount > 10) {
+            return FormatSyscoinErrorMessage(state, "mint-invalid-receipt-logs-count", fJustCheck);
         }
         const bool canonical_log{fBridgeCanonicalActive || payment};
         if (canonical_log && rlpLog.itemCount() != 3) {
@@ -359,6 +380,9 @@ bool CheckSyscoinMintInternal(
         break;
     }
 
+    if (!first_deposit && !(payment_commitment && *payment_commitment)) {
+        return FormatSyscoinErrorMessage(state, "mint-verify-tx-hash", fJustCheck);
+    }
     if (nAssetFromLog == 0 || outputAmount == 0 || (witnessAddress.empty() && !(payment_commitment && *payment_commitment))) {
         return FormatSyscoinErrorMessage(state, "mint-missing-freeze-log", fJustCheck);
     }
@@ -417,8 +441,9 @@ bool CheckSyscoinMintInternal(
         return FormatSyscoinErrorMessage(state, "mint-invalid-address-length", fJustCheck);
     }
     const dev::Address address160(vchAddress);
-    // Verify "to" address matches the height-selected vault manager.
-    if (vchManagerAddress != address160.asBytes()) {
+    // Smart accounts can call the vault through an EntryPoint. The authenticated
+    // payment event identifies the emitting vault and fixes the entire payout.
+    if (!(payment_commitment && *payment_commitment) && vchManagerAddress != address160.asBytes()) {
         return FormatSyscoinErrorMessage(state, "mint-invalid-contract-manager", fJustCheck);
     }
     

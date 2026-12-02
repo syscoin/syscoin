@@ -226,6 +226,20 @@ the network's payment script and checks that the mint pays the exact script,
 asset and amount. A legacy deposit remains claimable if those exact roots
 were anchored on the payout branch before activation.
 
+A P2MR deposit can reach the vault through a smart account or an ERC-4337
+EntryPoint. Core checks the emitting vault in the authenticated receipt. An
+unrelated contract emitting identical event bytes cannot authorize a payout.
+Legacy deposits require the vault as the top-level transaction recipient.
+
+The first recognized vault deposit uses the existing mint replay identifier,
+the Keccak-256 digest of the transaction's RLP body. Every subsequent P2MR
+deposit in the same receipt uses
+`keccak256("SYS_P2MR_MINT_LOG_V1" || body_digest || uint32_be(log_index))`.
+The digest is in raw byte order. The index counts every log in that receipt
+starting at zero. Each deposit has one identifier for mempool reservations,
+block validation and disconnect. The bridge must submit a proof that fits
+Core's transaction and relay limits.
+
 Core writes the source height and carrier undo together during validation
 and replay. The released v5.1.3 roots database contains only NEVM block hashes
 and their root pairs. The existing legacy datadir rebuild reconstructs the

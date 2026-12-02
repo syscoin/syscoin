@@ -1876,6 +1876,65 @@ BOOST_FIXTURE_TEST_CASE(syscoin_mint_manager_switches_at_bridge_v2_height, Bridg
     pnevmtxmintdb = std::move(previous_mint_db);
 }
 
+BOOST_FIXTURE_TEST_CASE(syscoin_mint_smart_account_receipt, NEVMBurnChainSetup)
+{
+    const auto& params{Params().GetConsensus()};
+    const uint32_t activation{static_cast<uint32_t>(params.nPQActivationHeight)};
+    const WitnessV0KeyHash destination{uint160{}};
+    const uint256 bob{1}, carol{2};
+    const NEVMMintReceiptLayout bundle{dev::bytes(20, 0x42), 10, {bob, carol}};
+    auto mint{MakeValidNEVMMintFixture(params, activation, destination, uint256{77}, bob, bundle).mint};
+    const auto publish_roots = [&](const CMintSyscoin& proof) {
+        pnevmtxrootsdb->FlushDataToCache({{proof.nBlockHash, {proof.nTxRoot, proof.nReceiptRoot}}});
+    };
+    publish_roots(mint);
+    // Independent Keccak vectors, in digest byte order. Slots 0..9 have the
+    // exact payment topic but a different emitter. Slots 10 and 11 are identical.
+    const uint256 first{ParseHex("373b719c17361107929c181c26f6ddc583b7fb5c32ab6e92ebc4ee735b519e6d")};
+    const uint256 foreign{ParseHex("74d20f195c34936153693e928e12770b447d248df826cc6172c369b76608b4c5")};
+    const uint256 first_indexed{ParseHex("d92a773107846467d96c58c7d76693f575bf3a1af113a973a26788124bf4cd3d")};
+    const uint256 second{ParseHex("e5d150f01a3567c5ad5ba34a6d87223eb84c11812b57c010c5dac4d7a26447be")};
+    const uint256 third{ParseHex("12c774f6f7e13cc4c7a9bc097cef0f0504b6b8125bb58d709c9426429f2fa69e")};
+    BOOST_REQUIRE(mint.nTxHash == first);
+    NEVMMintTxSet reserved;
+    const auto check = [&](CMintSyscoin& claim, const uint256& id, uint32_t height,
+                           std::optional<uint256> expected, std::string reason = {}) {
+        claim.nTxHash = id;
+        TxValidationState state;
+        uint64_t guid{0};
+        CAmount amount{0};
+        std::string address;
+        std::optional<uint256> commitment;
+        const bool ok{CheckSyscoinMintInternal(claim, state, true, true, height, reserved,
+                                               guid, amount, address, &commitment)};
+        BOOST_REQUIRE_MESSAGE(ok == reason.empty(), state.ToString());
+        if (ok) {
+            BOOST_CHECK(commitment == expected);
+            BOOST_CHECK_EQUAL(amount, 1);
+            BOOST_CHECK_EQUAL(guid, 1U);
+        } else {
+            BOOST_CHECK_EQUAL(state.GetRejectReason(), reason);
+        }
+    };
+    check(mint, first, activation, bob);
+    reserved.insert(first);
+    check(mint, first, activation, {}, "mint-duplicate-transfer");
+    check(mint, first_indexed, activation, {}, "mint-verify-tx-hash");
+    check(mint, foreign, activation, {}, "mint-verify-tx-hash");
+    check(mint, second, activation, bob);
+    pnevmtxmintdb->FlushDataToCache({second});
+    check(mint, second, activation, {}, "mint-exists");
+    check(mint, third, activation, carol);
+    check(mint, third, activation - 1, {}, "mint-verify-tx-hash");
+
+    reserved.clear();
+    const NEVMMintReceiptLayout indirect{bundle.outer_recipient, 0, {}};
+    auto legacy{MakeValidNEVMMintFixture(params, activation, destination, uint256{78}, {}, indirect).mint};
+    publish_roots(legacy);
+    check(legacy, legacy.nTxHash, activation, {}, "mint-invalid-contract-manager");
+    check(legacy, legacy.nTxHash, activation - 1, {}, "mint-invalid-contract-manager");
+}
+
 BOOST_AUTO_TEST_CASE(syscoin_mint_authorization_survives_untrusted_representation_changes)
 {
     struct RestoreDatabases {

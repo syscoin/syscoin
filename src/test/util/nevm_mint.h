@@ -24,11 +24,18 @@ struct ValidNEVMMintFixture {
     CMutableTransaction tx;
 };
 
+struct NEVMMintReceiptLayout {
+    dev::bytes outer_recipient;
+    size_t unrelated_logs{0};
+    std::vector<uint256> subsequent_payments;
+};
+
 /** A complete canonical mint proof; callers supply transaction funding. */
 inline ValidNEVMMintFixture MakeValidNEVMMintFixture(
     const Consensus::Params& params, uint32_t height,
     const CTxDestination& destination, const uint256& source_block_hash,
-    std::optional<uint256> payment_commitment = std::nullopt)
+    std::optional<uint256> payment_commitment = std::nullopt,
+    const NEVMMintReceiptLayout& layout = {})
 {
     const dev::bytes manager{height < static_cast<uint32_t>(params.nBridgeV2StartBlock)
         ? params.vchSyscoinVaultManagerLegacy : params.vchSyscoinVaultManager};
@@ -60,8 +67,23 @@ inline ValidNEVMMintFixture MakeValidNEVMMintFixture(
     log.append(manager);
     log.appendRaw(topics.out());
     log.append(event_data);
-    dev::RLPStream logs(1);
+    dev::RLPStream logs(layout.unrelated_logs + 1 + layout.subsequent_payments.size());
+    dev::RLPStream other_log(3);
+    other_log.append(dev::bytes(20, 0x99));
+    other_log.appendRaw(topics.out());
+    other_log.append(event_data);
+    for (size_t i = 0; i < layout.unrelated_logs; ++i) logs.appendRaw(other_log.out());
     logs.appendRaw(log.out());
+    for (const auto& commitment : layout.subsequent_payments) {
+        assert(payment_commitment);
+        auto data{event_data};
+        std::copy(commitment.begin(), commitment.end(), data.begin() + 32);
+        dev::RLPStream payment_log(3);
+        payment_log.append(manager);
+        payment_log.appendRaw(topics.out());
+        payment_log.append(data);
+        logs.appendRaw(payment_log.out());
+    }
     dev::RLPStream receipt(4);
     receipt.append(1U);
     receipt.append(0U);
@@ -72,7 +94,7 @@ inline ValidNEVMMintFixture MakeValidNEVMMintFixture(
     eth_tx.append(0U);
     eth_tx.append(0U);
     eth_tx.append(0U);
-    eth_tx.append(manager);
+    eth_tx.append(layout.outer_recipient.empty() ? manager : layout.outer_recipient);
     eth_tx.append(0U);
     eth_tx.append(dev::bytes{});
     eth_tx.append(static_cast<uint64_t>(params.nNEVMChainID) * 2 + 35);

@@ -2044,12 +2044,39 @@ BOOST_FIXTURE_TEST_CASE(postfork_mint_reports_the_deposit_era_on_both_sides_of_a
     const auto root{p2mr::AuthorityRoot(consensus.hashGenesisBlock, commitment, p2mr::Role::PAYMENT)};
     BOOST_CHECK_EQUAL(HexStr(root), "a358212096c54a6baf91bb980d8fb4407c030355a205fd552c42b831a7d16296");
     const WitnessUnknown destination{2, {root.begin(), root.end()}};
-    auto post{MakeValidNEVMMintFixture(consensus, payout_height, destination, NEVMCacheTestKey(12), commitment)};
+    const NEVMMintReceiptLayout bundle{dev::bytes(20, 0x42), 0, {commitment}};
+    auto post{MakeValidNEVMMintFixture(consensus, payout_height, destination, NEVMCacheTestKey(12), commitment, bundle)};
     const auto pre{MakeValidNEVMMintFixture(consensus, payout_height, WitnessV0KeyHash{uint160{}}, NEVMCacheTestKey(11))};
     before.Connect(*pnevmtxrootsdb, pre.mint.nBlockHash, {pre.mint.nTxRoot, pre.mint.nReceiptRoot});
     at.Connect(*pnevmtxrootsdb, post.mint.nBlockHash, {post.mint.nTxRoot, post.mint.nReceiptRoot});
     check_mint(pre, NEVMSourceEra::PRE_PQ);
     check_mint(post, NEVMSourceEra::PQ);
+    // Both payments reach the normal block and mempool entry points. Each one
+    // reserves its own replay key even though the vault emitted identical data.
+    const auto check_bundle = [&](bool just_check) {
+        NEVMMintTxSet reserved;
+        const auto submit = [&](const CMutableTransaction& candidate, bool expected) {
+            const CTransaction tx{candidate};
+            TxValidationState state;
+            CAssetsMap inputs, outputs{{1, 1}};
+            BOOST_REQUIRE_MESSAGE(CheckSyscoinInputs(consensus, tx, tx.GetHash(), state, payout_height,
+                just_check, reserved, inputs, outputs, &at) == expected, state.ToString());
+            if (!expected) BOOST_CHECK_EQUAL(state.GetRejectReason(), "mint-duplicate-transfer");
+        };
+        submit(post.tx, true);
+        auto second_tx{post.tx};
+        CMintSyscoin second{second_tx};
+        second.nTxHash = uint256{ParseHex("f01b9f6c224e431290c20b4eeb7969106e3ae4f944a9abb0d803d333d0ae78e1")};
+        std::vector<unsigned char> payload;
+        second.SerializeData(payload);
+        second_tx.vout[1].scriptPubKey = CScript{} << OP_RETURN << payload;
+        submit(second_tx, true);
+        submit(post.tx, false);
+        submit(second_tx, false);
+        BOOST_CHECK_EQUAL(reserved.size(), 2U);
+    };
+    check_bundle(false);
+    check_bundle(true);
     // At the first PQ payout height, its parent can only have anchored a legacy deposit.
     const CTransaction legacy_at_fork{pre.tx};
     for (const bool just_check : {false, true}) {
