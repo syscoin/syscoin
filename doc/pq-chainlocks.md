@@ -208,43 +208,6 @@ or change address. Each address uses a fresh, independent payment key. Keep a
 current wallet backup, or export each key with `dumppqkey`, including change
 keys. Normal wallet sends automatically select ordinary P2MR payment inputs.
 
-Starting with block `nPQActivationHeight`, each asset-bearing input to an
-allocation burn to NEVM (transaction version 141) must spend a native P2MR
-output through this network's standard payment leaf. Core identifies assets
-from the spent UTXO. An input carrying both SYS and a bridged asset requires
-the same SLH-DSA-SHAKE-128s payment signature. Separate SYS-only fee inputs
-may use ordinary scripts, including ECDSA. The asset signature commits to all
-prevouts and outputs, including the fee payer's prevout and any change.
-The on-chain SYS-to-SYSX conversion (version 139) and SYSX-to-SYS conversion
-(version 138) keep their existing input rules.
-
-For NEVM deposits, Core verifies the vault receipt and transaction against the
-committed NEVM roots. From activation, a newly anchored deposit must carry
-`TokenFreezeP2MR(uint64,address,uint256,bytes32)`. Its two non-indexed ABI
-words are the satoshi amount and the raw payment-key commitment. Core derives
-the network's payment script and checks that the mint pays the exact script,
-asset and amount. A legacy deposit remains claimable if those exact roots
-were anchored on the payout branch before activation.
-
-A P2MR deposit can reach the vault through a smart account or an ERC-4337
-EntryPoint. Core checks the emitting vault in the authenticated receipt. An
-unrelated contract emitting identical event bytes cannot authorize a payout.
-Legacy deposits require the vault as the top-level transaction recipient.
-
-The first recognized vault deposit uses the existing mint replay identifier,
-the Keccak-256 digest of the transaction's RLP body. Every subsequent P2MR
-deposit in the same receipt uses
-`keccak256("SYS_P2MR_MINT_LOG_V1" || body_digest || uint32_be(log_index))`.
-The digest is in raw byte order. The index counts every log in that receipt
-starting at zero. Each deposit has one identifier for mempool reservations,
-block validation and disconnect. The bridge must submit a proof that fits
-Core's transaction and relay limits.
-
-Core writes the source height and carrier undo together during validation
-and replay. The released v5.1.3 roots database contains only NEVM block hashes
-and their root pairs. The existing legacy datadir rebuild reconstructs the
-height index from validated blocks; there is no separate PQ-format migration.
-
 Both the sentry reward and operator reward accept P2MR payout addresses.
 Use fresh keys reserved for these payouts. Provider RPCs skip P2MR outputs
 when funding fees, so specify a separately funded fee address. To register
