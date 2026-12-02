@@ -193,6 +193,7 @@ class PQOwnerKeyTest(PQOperatorLifecycleTest):
         self.assert_key_association(self.customer, new_owner, "owner", mn, 1)
         if enroll_voting:
             assert_equal(after["votingAddress"], voting_only)
+            assert_equal(after["legacyVotingAddress"], before["votingAddress"])
             self.assert_key_association(self.customer, voting_only, "voting", mn, 1)
         preserved_fields = ["payoutAddress", "operatorPayoutAddress", "service"]
         if not enroll_voting:

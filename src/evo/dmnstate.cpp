@@ -67,6 +67,7 @@ void CDeterministicMNState::ToJson(UniValue& obj) const
         obj.pushKV("pqOwnerKeyActivationHeight", pqOwnerKey.activated_height);
     }
     if (pqVotingKey.key_version != 0) {
+        if (!keyIDVoting.IsNull()) obj.pushKV("legacyVotingAddress", EncodeDestination(WitnessV0KeyHash(keyIDVoting)));
         obj.pushKV("pqVotingCommitment", HexStr(pqVotingKey.commitment));
         obj.pushKV("pqVotingKeyVersion", pqVotingKey.key_version);
         obj.pushKV("pqVotingKeyActivationHeight", pqVotingKey.activated_height);
@@ -122,6 +123,9 @@ UniValue CDeterministicMNStateDiff::ToJson() const
     }
     if (fields & (Field_keyIDVoting | Field_pqVotingKey)) {
         obj.pushKV("votingAddress", state.GetVotingAddress());
+        // A diff must also clear the retained address when the legacy identifier disappears.
+        obj.pushKV("legacyVotingAddress", state.pqVotingKey.key_version != 0 && !state.keyIDVoting.IsNull()
+            ? EncodeDestination(WitnessV0KeyHash(state.keyIDVoting)) : std::string{});
     }
     if (fields & Field_pqOwnerKey) {
         obj.pushKV("pqOwnerCommitment", HexStr(state.pqOwnerKey.commitment));
