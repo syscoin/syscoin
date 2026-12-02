@@ -122,10 +122,12 @@ bool CheckSpendLeaf(Span<const unsigned char> script, Span<const unsigned char> 
     return uint256{script.subspan(34, 32)} == KeyCommitment(genesis, key, role);
 }
 
-bool IsPaymentSpend(const uint256& genesis, const CScript& prevout, const CTxIn& input)
+bool IsValidNEVMBurnInput(const uint256& genesis, const CTxOut& prevout, const CTxIn& input)
 {
+    if (prevout.assetInfo.IsNull()) return true;
+    const CScript& script{prevout.scriptPubKey};
     const auto& stack{input.scriptWitness.stack};
-    if (!IsOutput(prevout) || !input.scriptSig.empty() || stack.size() != 4 ||
+    if (!IsOutput(script) || !input.scriptSig.empty() || stack.size() != 4 ||
         stack[0].size() != slhdsa::SIGNATURE_SIZE || stack[1].size() != slhdsa::PUBLIC_KEY_SIZE ||
         !IsSpendControl(stack[3])) return false;
 
@@ -134,7 +136,7 @@ bool IsPaymentSpend(const uint256& genesis, const CScript& prevout, const CTxIn&
     const CScript leaf{SpendLeaf(genesis, KeyCommitment(genesis, key, Role::PAYMENT), Role::PAYMENT)};
     if (!std::equal(stack[2].begin(), stack[2].end(), leaf.begin(), leaf.end())) return false;
     const uint256 root{SpendRoot(SLH_LEAF_VERSION, leaf)};
-    return std::equal(root.begin(), root.end(), prevout.begin() + 2);
+    return std::equal(root.begin(), root.end(), script.begin() + 2);
 }
 
 bool VerifySignature(uint8_t leaf_version, std::span<const uint8_t> public_key,

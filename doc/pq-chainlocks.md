@@ -208,15 +208,15 @@ or change address. Each address uses a fresh, independent payment key. Keep a
 current wallet backup, or export each key with `dumppqkey`, including change
 keys. Normal wallet sends automatically select ordinary P2MR payment inputs.
 
-Starting with block `nPQActivationHeight`, every input to an allocation burn
-to NEVM (transaction version 141) must spend a native P2MR output through
-the standard payment leaf for this network's genesis. This includes SYSX or
-other bridged asset inputs and any separate SYS inputs that pay the fee.
-The witness supplies the SLH-DSA-SHAKE-128s signature, public key, payment
-leaf and depth-one control block. ECDSA inputs, sentry keys used through
-their collateral, owner or voting leaves, and other witness-v2 spend paths
-cannot fund this burn. The on-chain SYS-to-SYSX conversion (version 139)
-and SYSX-to-SYS conversion (version 138) keep their existing input rules.
+Starting with block `nPQActivationHeight`, each asset-bearing input to an
+allocation burn to NEVM (transaction version 141) must spend a native P2MR
+output through this network's standard payment leaf. Core identifies assets
+from the spent UTXO. An input carrying both SYS and a bridged asset requires
+the same SLH-DSA-SHAKE-128s payment signature. Separate SYS-only fee inputs
+may use ordinary scripts, including ECDSA. The asset signature commits to all
+prevouts and outputs, including the fee payer's prevout and any change.
+The on-chain SYS-to-SYSX conversion (version 139) and SYSX-to-SYS conversion
+(version 138) keep their existing input rules.
 
 For NEVM deposits, Core verifies the vault receipt and transaction against the
 committed NEVM roots. From activation, a newly anchored deposit must carry

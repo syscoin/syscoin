@@ -2123,10 +2123,10 @@ void CTxMemPool::RemoveInvalidNEVMBurnsForPQActivation(CCoinsView& coins, const 
         const CTransaction& tx{it->GetTx()};
         if (tx.nVersion != SYSCOIN_TX_VERSION_ALLOCATION_BURN_TO_NEVM) continue;
         // Admission already checked the signatures. Recheck the newly required
-        // payment opening against both confirmed and unconfirmed prevouts.
+        // asset-input payment opening against both confirmed and unconfirmed prevouts.
         for (const CTxIn& input : tx.vin) {
             Coin coin;
-            if (!inputs.GetCoin(input.prevout, coin) || !p2mr::IsPaymentSpend(genesis, coin.out.scriptPubKey, input)) {
+            if (!inputs.GetCoin(input.prevout, coin) || !p2mr::IsValidNEVMBurnInput(genesis, coin.out, input)) {
                 CalculateDescendants(it, remove);
                 break;
             }

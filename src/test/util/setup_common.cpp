@@ -198,6 +198,10 @@ BasicTestingSetup::~BasicTestingSetup()
     SetMockTime(0s); // Reset mocktime for following tests
     LogInstance().DisconnectTestLogger();
     fs::remove_all(m_path_root);
+    // SetupServerArgs constructs mainnet help defaults before parsing the next
+    // fixture's command line. Discard this fixture's regtest-only overrides.
+    std::string error;
+    Assert(gArgs.ParseParameters(0, nullptr, error));
     gArgs.ClearArgs();
 }
 ChainTestingSetup::ChainTestingSetup(const ChainType chainType, const std::vector<const char*>& extra_args)

@@ -1359,12 +1359,15 @@ BOOST_AUTO_TEST_CASE(nevm_burn_payment_opening)
     const CScript leaf{CScript{} << OP_TRUE};
     const uint256 sibling{ComputeTapleafHash(TAPROOT_LEAF_TAPSCRIPT, CScript{} << OP_RETURN)};
     const uint256 root{ComputeTapbranchHash(ComputeTapleafHash(TAPROOT_LEAF_TAPSCRIPT, leaf), sibling)};
-    const CTxOut coin{2 * CENT, CScript{} << OP_2 << ToByteVector(root)};
+    CTxOut coin{2 * CENT, CScript{} << OP_2 << ToByteVector(root)};
     CMutableTransaction spend{burn};
     std::vector<unsigned char> control{TAPROOT_LEAF_TAPSCRIPT | 1};
     control.insert(control.end(), sibling.begin(), sibling.end());
     spend.vin[0].scriptWitness.stack = {{leaf.begin(), leaf.end()}, control};
     BOOST_REQUIRE(verify_script(spend, coin));
+    BOOST_CHECK(check_inputs(spend, coin, activation)); // SYS-only prevout
+    coin.assetInfo.nAsset = params.nSYSXAsset;
+    coin.assetInfo.nValue = CENT;
     BOOST_CHECK(check_inputs(spend, coin, activation - 1));
     BOOST_CHECK(!check_inputs(spend, coin, activation));
     for (const int version : {2, SYSCOIN_TX_VERSION_SYSCOIN_BURN_TO_ALLOCATION,
@@ -1398,35 +1401,31 @@ BOOST_FIXTURE_TEST_CASE(nevm_burn_payment_block_and_mempool, NEVMBurnChainSetup)
         BOOST_REQUIRE(SignSignature(keys, coin.scriptPubKey, tx, index, coin.nValue, SIGHASH_ALL, sigdata));
     };
 
-    // An ECDSA-funded SYS-to-SYSX conversion creates two asset prevouts and
-    // separate SYS fee prevouts. Keep the funding parent in the mempool.
+    // Fund disjoint burns so the valid mixed-fee transaction survives both cutovers.
+    const auto ecdsa_witness{GetScriptForDestination(WitnessV0KeyHash{coinbaseKey.GetPubKey()})};
     CAssetAllocation allocation;
-    allocation.voutAssets.emplace_back(params.nSYSXAsset, std::vector<CAssetOutValue>{{0, CENT}, {1, CENT}});
+    allocation.voutAssets.emplace_back(params.nSYSXAsset, std::vector<CAssetOutValue>{{0, CENT}, {1, CENT}, {2, CENT}});
     std::vector<unsigned char> payload;
     allocation.SerializeData(payload);
     CMutableTransaction funding;
     funding.nVersion = SYSCOIN_TX_VERSION_SYSCOIN_BURN_TO_ALLOCATION;
     funding.vin.emplace_back(coinbase.GetHash(), 0);
-    funding.vout = {{CENT, payment}, {CENT, payment}, {CENT, payment}, {CENT, ecdsa},
-                    {2 * CENT, CScript{} << OP_RETURN << payload},
-                    {coinbase.vout[0].nValue - 6 * CENT - 50'000, ecdsa}};
+    funding.vout = {{CENT, payment}, {CENT, ecdsa_witness}, {CENT, payment}, {CENT, ecdsa_witness},
+                    {3 * CENT, CScript{} << OP_RETURN << payload},
+                    {coinbase.vout[0].nValue - 7 * CENT - 50'000, ecdsa}};
     funding.LoadAssets();
     sign_ecdsa(funding, 0, coinbase.vout[0]);
-    const auto make_burn = [&](unsigned int asset, unsigned int fee_input, bool payment_fee) {
-        auto tx{MakeOutboundBurn({{funding.GetHash(), asset}, {funding.GetHash(), fee_input}},
-                                 params.nSYSXAsset, CENT, {2 * CENT - 50'000, ecdsa})};
+    const auto make_burn = [&](unsigned int pq_index, unsigned int ecdsa_index, CAmount amount) {
+        auto tx{MakeOutboundBurn({{funding.GetHash(), pq_index}, {funding.GetHash(), ecdsa_index}},
+                                 params.nSYSXAsset, amount, {2 * CENT - 50'000, ecdsa})};
         PrecomputedTransactionData data;
-        data.Init(tx, {funding.vout[asset], funding.vout[fee_input]}, true);
+        data.Init(tx, {funding.vout[pq_index], funding.vout[ecdsa_index]}, true);
         BOOST_REQUIRE(p2mr::SignSpend(params.hashGenesisBlock, *key, tx, 0, data, tx.vin[0].scriptWitness, p2mr::Role::PAYMENT));
-        if (payment_fee) {
-            BOOST_REQUIRE(p2mr::SignSpend(params.hashGenesisBlock, *key, tx, 1, data, tx.vin[1].scriptWitness, p2mr::Role::PAYMENT));
-        } else {
-            sign_ecdsa(tx, 1, funding.vout[fee_input]);
-        }
+        sign_ecdsa(tx, 1, funding.vout[ecdsa_index]);
         return tx;
     };
-    const auto good{make_burn(0, 2, true)};
-    const auto mixed{make_burn(1, 3, false)};
+    const auto good{make_burn(0, 3, CENT)};          // Payment asset plus ordinary SYS fee.
+    const auto mixed{make_burn(2, 1, 2 * CENT)};    // Payment asset plus an ECDSA asset.
     CMutableTransaction child;
     child.vin.emplace_back(mixed.GetHash(), 0);
     child.vout.emplace_back(CENT, ecdsa);
@@ -1465,12 +1464,30 @@ BOOST_FIXTURE_TEST_CASE(nevm_burn_payment_block_and_mempool, NEVMBurnChainSetup)
     check_block({funding, mixed}, "bad-nevm-burn-payment-input");
     check_block({funding, good}, {});
 
-    auto damaged{good};
-    damaged.vin[1].scriptWitness.stack[0].back() ^= 1;
-    // Same txid, different witness. The queued block script check must fail
-    // even though admission cached successful execution for the valid spend.
-    BOOST_REQUIRE(damaged.GetHash() == good.GetHash());
-    check_block({funding, damaged}, "block-validation-failed");
+    WITH_LOCK(m_node.mempool->cs, m_node.mempool->removeRecursive(CTransaction{good}, MemPoolRemovalReason::EXPIRY));
+    for (const bool omit_signature : {false, true}) {
+        auto damaged{good};
+        if (omit_signature) {
+            damaged.vin[1].scriptWitness.stack.clear();
+        } else {
+            auto& signature{damaged.vin[1].scriptWitness.stack[0]};
+            signature[signature.size() - 2] ^= 1;
+        }
+        // Same txid, different fee witness. Ordinary script execution must still run.
+        BOOST_REQUIRE(damaged.GetHash() == good.GetHash());
+        BOOST_CHECK(admit(damaged).m_result_type == MempoolAcceptResult::ResultType::INVALID);
+        check_block({funding, damaged}, "block-validation-failed");
+    }
+    // A freshly signed fee input cannot redirect the change or substitute its
+    // prevout without a new signature from the asset owner.
+    for (const bool replace_prevout : {false, true}) {
+        auto changed{good};
+        if (replace_prevout) changed.vin[1].prevout.n = 5;
+        else ++changed.vout[0].nValue;
+        sign_ecdsa(changed, 1, funding.vout[changed.vin[1].prevout.n]);
+        check_block({funding, changed}, "block-validation-failed");
+    }
+    require_admitted(good);
 
     BlockValidationState state;
     BOOST_REQUIRE_MESSAGE(chainstate.InvalidateBlock(state, predecessor), state.ToString());

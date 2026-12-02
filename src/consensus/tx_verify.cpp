@@ -186,8 +186,7 @@ bool Consensus::CheckTxInputs(const CTransaction& tx, TxValidationState& state, 
         const Coin& coin = inputs.AccessCoin(prevout);
         assert(!coin.IsSpent());
 
-        // Includes fee-only inputs. The script interpreter verifies the SLH signature.
-        if (require_payment && !p2mr::IsPaymentSpend(params.hashGenesisBlock, coin.out.scriptPubKey, tx.vin[i])) {
+        if (require_payment && !p2mr::IsValidNEVMBurnInput(params.hashGenesisBlock, coin.out, tx.vin[i])) {
             return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-nevm-burn-payment-input");
         }
 

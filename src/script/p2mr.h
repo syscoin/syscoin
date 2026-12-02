@@ -14,6 +14,7 @@
 
 struct CMutableTransaction;
 class CTxIn;
+class CTxOut;
 struct PrecomputedTransactionData;
 
 namespace p2mr {
@@ -54,9 +55,9 @@ CScript CollateralScript(const uint256& genesis, const uint256& key_commitment);
 bool CheckSpendLeaf(Span<const unsigned char> script, Span<const unsigned char> control,
                     Span<const unsigned char> public_key);
 
-/** Match the native prevout and canonical payment opening for this network.
- *  The ordinary P2MR script check authenticates the signature. */
-bool IsPaymentSpend(const uint256& genesis, const CScript& prevout, const CTxIn& input);
+/** For a v141 burn at activation, require the canonical payment opening for each
+ *  asset-bearing prevout. Every input also undergoes ordinary script validation. */
+bool IsValidNEVMBurnInput(const uint256& genesis, const CTxOut& prevout, const CTxIn& input);
 
 /** Verify a signature after the caller has authenticated the leaf and key against the root.
  *  Both spend witnesses and sentry message openings supply the leaf version. */
