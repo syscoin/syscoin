@@ -22,6 +22,7 @@ from test_framework.messages import (
     MSG_WITNESS_FLAG,
     CNEVMBlock,
     CNEVMBlockConnect,
+    CNEVMBlockConnectPair,
     CNEVMBlockDisconnect,
     CNEVMHeader,
     CTxOut,
@@ -80,7 +81,7 @@ class FeatureNEVMConnectAfterConsensus(SyscoinTestFramework):
         self._disconnect_syshashes = []
         self._last_nevm_block_data = b"nevmblock"
         self._connect_response = b"connected"
-        self._connect_protocol_response = b"connect-v1"
+        self._connect_protocol_response = b"connect-pair-v1"
         self._connect_negotiations = 0
         self._payload_negotiations = 0
         self._payload_checks = []
@@ -114,7 +115,7 @@ class FeatureNEVMConnectAfterConsensus(SyscoinTestFramework):
                 if topic == b"nevmcomms":
                     response = b"ack"
                     command = deser_string(BytesIO(payload))
-                    if payload == ser_string(b"connect-v1"):
+                    if payload == ser_string(b"connect-pair-v1"):
                         self._connect_negotiations += 1
                         response = self._connect_protocol_response
                     elif payload == ser_string(b"payload-v1"):
@@ -144,6 +145,8 @@ class FeatureNEVMConnectAfterConsensus(SyscoinTestFramework):
                         self._nevm_events.append(("durable-pair", command, response))
                     self._zmq_sock.send_multipart([b"nevmcomms", response])
                 elif topic == b"nevmblock":
+                    self._flush_mock_buffer()
+                    self._nevm_events.append(("template", len(self._applied_syshashes)))
                     h = hash256(str(random.randint(-0x80000000, 0x7FFFFFFF)).encode())
                     u = uint256_from_str(h)
                     nevm_block = CNEVMBlock()
@@ -169,10 +172,10 @@ class FeatureNEVMConnectAfterConsensus(SyscoinTestFramework):
                             f"{self._applied_syshashes[-1] if self._applied_syshashes else 0:064x}".encode(),
                         ]
                     )
-                elif topic == b"nevmconnect":
+                elif topic == b"nevmconnectpair":
                     response = b"connected"
                     try:
-                        nevm_connect = CNEVMBlockConnect()
+                        nevm_connect = CNEVMBlockConnectPair()
                         nevm_connect.deserialize(BytesIO(payload))
                         self._connect_syshashes.append(nevm_connect.sysblockhash)
                         if nevm_connect.sysblockhash != 0:
@@ -182,7 +185,10 @@ class FeatureNEVMConnectAfterConsensus(SyscoinTestFramework):
                             acknowledged = self._applied_syshashes + self._buffered_syshashes
                             exact_retry = acknowledged and acknowledged[-1] == nevm_connect.sysblockhash
                             if response == b"connected" and not exact_retry:
-                                if self._expected_connect_syshashes is not None and (
+                                if (nevm_connect.number != len(acknowledged) + 1
+                                    or nevm_connect.parent_syshash != (acknowledged[-1] if acknowledged else 0)):
+                                    response = b"error:non contiguous insert"
+                                elif self._expected_connect_syshashes is not None and (
                                     len(acknowledged) >= len(self._expected_connect_syshashes)
                                     or nevm_connect.sysblockhash != self._expected_connect_syshashes[len(acknowledged)]
                                 ):
@@ -195,7 +201,7 @@ class FeatureNEVMConnectAfterConsensus(SyscoinTestFramework):
                     except Exception as e:
                         self.log.warning("failed to decode nevmconnect: %s", e)
                         self._connect_syshashes.append(-1)
-                    self._zmq_sock.send_multipart([b"nevmconnect", response])
+                    self._zmq_sock.send_multipart([b"nevmconnectpair", response])
                 elif topic == b"nevmvalidate":
                     response = b"error:mock-payload-decode"
                     try:
@@ -586,17 +592,22 @@ class FeatureNEVMConnectAfterConsensus(SyscoinTestFramework):
         node = self.nodes[0]
         core_pid = node.process.pid
         applied = self._applied_syshashes[:]
+        # Prepare three linked blocks without asking the engine to flush
+        # between deliveries. Network sync can acknowledge a buffered prefix.
+        height = node.getblockcount()
+        first = self._build_branch_block(node, b"buffer-one", applied[-1], height + 1)
+        second = self._build_branch_block(node, b"buffer-two", first.sha256, height + 2)
+        block = self._build_branch_block(node, b"buffer-child", second.sha256, height + 3)
         self._buffer_connects = True
-        missing = [int(block_hash, 16) for block_hash in self.generate(node, 2)]
+        for candidate in (first, second):
+            assert_equal(node.submitblock(self._serialize_nevm_block(
+                candidate, self._last_nevm_block_data).hex()), None)
+        missing = [first.sha256, second.sha256]
         assert_equal(self._applied_syshashes, applied)
         assert_equal(self._buffered_syshashes, missing)
 
-        # Prepare the successor while the mock engine is still available.
-        # Then lose only acknowledged entries, keeping Core and its chain live.
-        block = self._build_block(node)
         raw = self._serialize_nevm_block(block, self._last_nevm_block_data).hex()
         parent = applied + missing
-        self._expected_connect_syshashes = parent + [block.sha256]
         self._buffered_syshashes.clear()
         connect_len = len(self._connect_syshashes)
         disconnect_len = len(self._disconnect_syshashes)
@@ -636,7 +647,22 @@ class FeatureNEVMConnectAfterConsensus(SyscoinTestFramework):
         # Complete the mock's final acknowledged batch before the other cases.
         self._flush_mock_buffer()
         self._buffer_connects = False
-        self._expected_connect_syshashes = None
+
+    def _check_mining_after_engine_restart(self):
+        node = self.nodes[0]
+        tip = node.getbestblockhash()
+        applied = self._applied_syshashes[:]
+        self._applied_syshashes.pop()
+        connect_len = len(self._connect_syshashes)
+        # No Core restart or failed rollback arms the gate here. A fresh
+        # mining request itself must catch the stale engine before publication.
+        assert_raises_rpc_error(
+            -1, "nevm-template-applied-parent-mismatch", self.generate, node, 1,
+        )
+        assert_equal(node.getbestblockhash(), tip)
+        self.wait_until(lambda: self._applied_syshashes == applied)
+        assert_equal(self._nonzero_connects_since(connect_len), [applied[-1]])
+        assert_equal(node.getblocktemplate({"rules": ["segwit"]})["previousblockhash"], tip)
 
     def _check_mining_prefix_scheduler(self):
         node = self.nodes[0]
@@ -824,7 +850,8 @@ class FeatureNEVMConnectAfterConsensus(SyscoinTestFramework):
             )
             assert parent_status_index < first_import_index
             assert_equal(events[parent_status_index - 1], ("flush", len(verified_prefix)))
-            last_status_index = max(index for index, event in enumerate(events) if event[0] == "blockinfo")
+            last_status_index = max(index for index, event in enumerate(events)
+                                    if event[0] == "blockinfo" and index > 0 and events[index - 1][0] == "flush")
             assert last_status_index > descendant_connect_index
             assert_equal(events[last_status_index - 1], ("flush", len(applied) + 2))
 
@@ -949,7 +976,8 @@ class FeatureNEVMConnectAfterConsensus(SyscoinTestFramework):
             self.wait_until(ready)
             assert_equal(templates[0]["previousblockhash"], selected.hash)
             events = self._nevm_events[event_len:]
-            last_status = max(index for index, event in enumerate(events) if event[0] == "blockinfo")
+            last_status = max(index for index, event in enumerate(events)
+                                    if event[0] == "blockinfo" and index > 0 and events[index - 1][0] == "flush")
             assert_equal(events[last_status], ("blockinfo", len(applied) + 1, selected.sha256))
             assert_equal(events[last_status - 1], ("flush", len(applied) + 1))
             assert last_status > events.index(("connect", selected.sha256, b"connected"))
@@ -1167,7 +1195,7 @@ class FeatureNEVMConnectAfterConsensus(SyscoinTestFramework):
             self._expected_connect_syshashes = None
             self._durable_pair_response = None
 
-    def _check_connect_responses(self, responses, *, protocol_response=b"connect-v1", consensus_invalid=False, connects_per_attempt=None):
+    def _check_connect_responses(self, responses, *, protocol_response=b"connect-pair-v1", consensus_invalid=False, connects_per_attempt=None):
         node = self.nodes[0]
         block = self._build_block(node)
         raw = self._serialize_nevm_block(block, self._last_nevm_block_data).hex()
@@ -1190,13 +1218,13 @@ class FeatureNEVMConnectAfterConsensus(SyscoinTestFramework):
         self._connect_protocol_response = protocol_response
         expected_connects = []
         if connects_per_attempt is None:
-            connects_per_attempt = 1 if consensus_invalid or protocol_response != b"connect-v1" else 2
+            connects_per_attempt = 1 if consensus_invalid or protocol_response != b"connect-pair-v1" else 2
         for attempt, response in enumerate(responses, start=1):
             self._connect_response = response
             if consensus_invalid:
                 assert_equal(node.submitblock(raw), "nevm-connect-consensus-invalid")
             else:
-                error = "nevm-connect-response-invalid-data" if protocol_response == b"connect-v1" else "nevm-connect-protocol-unsupported"
+                error = "nevm-connect-response-invalid-data" if protocol_response == b"connect-pair-v1" else "nevm-connect-protocol-unsupported"
                 assert_raises_rpc_error(-25, error, node.submitblock, raw)
                 branch_tip = next(tip for tip in node.getchaintips() if tip["hash"] == descendant.hash)
                 assert_equal(branch_tip["status"], "headers-only")
@@ -1205,12 +1233,12 @@ class FeatureNEVMConnectAfterConsensus(SyscoinTestFramework):
             assert_equal(node.gettxout(block.vtx[0].hash, 0), None)
             assert_equal(self._applied_syshashes, applied)
             assert_equal(self._connect_negotiations, negotiations + attempt * connects_per_attempt)
-            if protocol_response == b"connect-v1":
+            if protocol_response == b"connect-pair-v1":
                 expected_connects.extend([block.sha256] * connects_per_attempt)
             assert_equal(self._nonzero_connects_since(connect_len), expected_connects)
 
         self._connect_response = b"connected"
-        self._connect_protocol_response = b"connect-v1"
+        self._connect_protocol_response = b"connect-pair-v1"
         if consensus_invalid:
             assert_equal(node.submitblock(raw), "duplicate-invalid")
             assert_equal(self._nonzero_connects_since(connect_len), expected_connects)
@@ -1260,6 +1288,9 @@ class FeatureNEVMConnectAfterConsensus(SyscoinTestFramework):
             self._check_lost_acknowledged_predecessors()
             assert_equal(self._payload_checks, [])
             assert_equal(self._payload_negotiations, 0)
+
+            self.log.info("Mining after an engine-only restart repairs the applied Syscoin predecessor")
+            self._check_mining_after_engine_restart()
 
             self.log.info("Mining recovery runs without peers, new blocks, or a mining request")
             self._check_mining_prefix_scheduler()

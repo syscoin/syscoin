@@ -17,6 +17,7 @@
 #include <zmq.h>
 
 #include <cassert>
+#include <limits>
 #include <map>
 #include <string>
 #include <utility>
@@ -277,11 +278,28 @@ void CZMQNotificationInterface::NotifyGetNEVMBlockInfo(uint64_t &nHeight, uint25
     });
 }
 
-void CZMQNotificationInterface::NotifyGetNEVMBlock(CNEVMBlock &evmBlock, std::string &state, std::optional<NEVMBlockReject>* rejection)
+void CZMQNotificationInterface::NotifyGetNEVMBlock(CNEVMBlock &evmBlock, std::string &state, uint64_t parent_number, const uint256& parent_hash, std::optional<NEVMBlockReject>* rejection)
 {
-    TryForEach(notifiers, [&evmBlock, &state, rejection](CZMQAbstractNotifier* notifier) {
-        return notifier->NotifyGetNEVMBlock(evmBlock, state, rejection);
+    CNEVMBlock candidate;
+    TryForEach(notifiers, [&candidate, &state, rejection](CZMQAbstractNotifier* notifier) {
+        return notifier->NotifyGetNEVMBlock(candidate, state, rejection);
     });
+    if (!state.empty()) return;
+
+    // SYSCOIN: Geth flushes buffered execution during template creation.
+    // Check the applied pair before exposing this template to the miner.
+    uint64_t applied_number{std::numeric_limits<uint64_t>::max()};
+    uint256 applied_hash;
+    NotifyGetNEVMBlockInfo(applied_number, applied_hash, state);
+    if (!state.empty()) return;
+    if (applied_number != parent_number || applied_hash != parent_hash) {
+        state = "nevm-template-applied-parent-mismatch";
+        return;
+    }
+    evmBlock.nBlockHash = candidate.nBlockHash;
+    evmBlock.nTxRoot = candidate.nTxRoot;
+    evmBlock.nReceiptRoot = candidate.nReceiptRoot;
+    evmBlock.vchNEVMBlockData = std::move(candidate.vchNEVMBlockData);
 }
 void CZMQNotificationInterface::UpdatedBlockTip(const CBlockIndex *pindexNew, const CBlockIndex *pindexFork, ChainstateManager& chainman, bool fInitialDownload)
 {

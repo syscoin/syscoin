@@ -2,6 +2,7 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#include <chainparams.h>
 #include <crypto/common.h>
 #include <evo/deterministicmns.h>
 #include <primitives/block.h>
@@ -726,6 +727,12 @@ BOOST_AUTO_TEST_CASE(nevm_reset_discards_unsent_disconnect_and_refreshes_every_a
     expected_block.vchNEVMBlockData = {4, 5, 6};
     const uint256 syscoin_hash = TestHash(104);
     const std::string rejected = "invalid:" + expected_block.nBlockHash.GetHex() + ":" + syscoin_hash.GetHex();
+    CBlock core_block;
+    core_block.hashPrevBlock = TestHash(105);
+    core_block.vchNEVMBlockData = expected_block.vchNEVMBlockData;
+    CDataStream paired_request{SER_NETWORK, PROTOCOL_VERSION};
+    paired_request << uint64_t{43} << core_block.hashPrevBlock << expected_block << syscoin_hash <<
+        NEVMDataVec{} << CDeterministicMNListNEVMAddressDiff{} << uint256{};
     uint64_t height{0};
     uint256 paired_hash;
     CNEVMBlock received_block;
@@ -734,18 +741,19 @@ BOOST_AUTO_TEST_CASE(nevm_reset_discards_unsent_disconnect_and_refreshes_every_a
     responder.Serve([&] {
         GetMainSignals().NotifyGetNEVMBlockInfo(height, paired_hash, info_state);
         GetMainSignals().NotifyNEVMComms("flush", response);
-        GetMainSignals().NotifyGetNEVMBlock(received_block, block_state);
+        GetMainSignals().NotifyGetNEVMBlock(received_block, block_state, height, paired_hash);
         NEVMDataVec data;
-        GetMainSignals().NotifyNEVMBlockConnect(expected_block, CBlock{}, connect_state, syscoin_hash,
-            data, 1, false, uint256{}, CDeterministicMNListNEVMAddressDiff{}, &rejection);
+        GetMainSignals().NotifyNEVMBlockConnect(expected_block, core_block, connect_state, syscoin_hash,
+            data, Params().GetConsensus().nNEVMStartBlock + 42, false, uint256{}, CDeterministicMNListNEVMAddressDiff{}, &rejection);
         GetMainSignals().NotifyNEVMBlockDisconnect(disconnect_state, syscoin_hash, CDeterministicMNListNEVMAddressDiff{});
     }, {
         {"nevmcomms", Serialized(std::string{"status"}), {"nevmcomms", "ack"}},
         {"nevmblockinfo", "nevmblockinfo", {"nevmblockinfo", "42", syscoin_hash.GetHex()}},
         {"nevmcomms", Serialized(std::string{"flush"}), {"nevmcomms", "flushed"}},
         {"nevmblock", "nevmblock", {"nevmblock", Serialized(expected_block)}},
-        {"nevmcomms", Serialized(std::string{"connect-v1"}), {"nevmcomms", "connect-v1"}},
-        {"nevmconnect", std::nullopt, {"nevmconnect", rejected}},
+        {"nevmblockinfo", "nevmblockinfo", {"nevmblockinfo", "42", syscoin_hash.GetHex()}},
+        {"nevmcomms", Serialized(std::string{"connect-pair-v1"}), {"nevmcomms", "connect-pair-v1"}},
+        {"nevmconnectpair", paired_request.str(), {"nevmconnectpair", rejected}},
         {"nevmdisconnect", std::nullopt, {"nevmdisconnect", "disconnected"}},
     });
     BOOST_CHECK(response);
@@ -812,18 +820,45 @@ BOOST_AUTO_TEST_CASE(nevm_template_errors_preserve_rejections_and_the_request_so
             first = false;
         }
         script.push_back({"nevmblock", "nevmblock", test.reply});
+        if (test.error.empty()) {
+            script.push_back({"nevmblockinfo", "nevmblockinfo", {"nevmblockinfo", "0", uint256{}.GetHex()}});
+        }
         CNEVMBlock received;
         received.nBlockHash = TestHash(209);
         const auto original{Serialized(received)};
         std::string state{"prior-request-error"};
         std::optional<NEVMBlockReject> rejection{consensus_reject};
         responder.Serve([&] {
-            GetMainSignals().NotifyGetNEVMBlock(received, state, &rejection);
+            GetMainSignals().NotifyGetNEVMBlock(received, state, 0, uint256{}, &rejection);
         }, script);
         BOOST_CHECK_EQUAL(state, test.error);
         BOOST_CHECK(rejection == test.rejection);
         BOOST_CHECK_EQUAL(Serialized(received), test.error.empty() ? Serialized(expected) : original);
         BOOST_CHECK(interface->GetActiveNotifiers() == snapshot);
+    }
+    // The old classified-connect capability cannot authenticate a parent.
+    for (const std::string reply : {"connect-v1", "ack", "connect-pair-v1"}) {
+        bool supported{false};
+        responder.Serve([&] { GetMainSignals().NotifyNEVMComms("connect-pair-v1", supported); }, {
+            {"nevmcomms", Serialized(std::string{"connect-pair-v1"}), {"nevmcomms", reply}},
+        });
+        BOOST_CHECK_EQUAL(supported, reply == "connect-pair-v1");
+    }
+    const uint256 parent_hash{TestHash(210)};
+    for (const auto& [number, hash] : std::vector<std::pair<uint64_t, uint256>>{
+             {6, parent_hash}, {7, TestHash(211)}, {0, uint256{}}}) {
+        CNEVMBlock received;
+        received.nBlockHash = TestHash(212);
+        const auto original{Serialized(received)};
+        std::string error;
+        responder.Serve([&] {
+            GetMainSignals().NotifyGetNEVMBlock(received, error, 7, parent_hash);
+        }, {
+            {"nevmblock", "nevmblock", {"nevmblock", Serialized(expected)}},
+            {"nevmblockinfo", "nevmblockinfo", {"nevmblockinfo", std::to_string(number), hash.GetHex()}},
+        });
+        BOOST_CHECK_EQUAL(error, "nevm-template-applied-parent-mismatch");
+        BOOST_CHECK_EQUAL(Serialized(received), original);
     }
 }
 
@@ -847,7 +882,7 @@ BOOST_AUTO_TEST_CASE(nevm_failed_reset_is_retryable_and_shutdown_removes_null_so
             BOOST_CHECK(!state.empty());
             CNEVMBlock block;
             state.clear();
-            GetMainSignals().NotifyGetNEVMBlock(block, state);
+            GetMainSignals().NotifyGetNEVMBlock(block, state, 0, uint256{});
             BOOST_CHECK(!state.empty());
             NEVMDataVec data;
             state.clear();

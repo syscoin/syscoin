@@ -335,7 +335,8 @@ void CMainSignals::NotifyGetNEVMBlockInfo(uint64_t &nHeight, uint256& nSYSBlockH
     // SYSCOIN: Count-only status cannot distinguish equal-height Syscoin forks.
     m_internals->Iterate([&](CValidationInterface& callbacks) { callbacks.NotifyGetNEVMBlockInfo(nHeight, nSYSBlockHash, state);});
 }
-void CMainSignals::NotifyGetNEVMBlock(CNEVMBlock &evmBlock, std::string &state, std::optional<NEVMBlockReject>* rejection) {
+void CMainSignals::NotifyGetNEVMBlock(CNEVMBlock &evmBlock, std::string &state, uint64_t parent_number, const uint256& parent_hash, std::optional<NEVMBlockReject>* rejection) {
+    state = "nevm-template-unavailable";
     if (rejection) rejection->reset();
-    m_internals->Iterate([&](CValidationInterface& callbacks) { callbacks.NotifyGetNEVMBlock(evmBlock, state, rejection);});
+    m_internals->Iterate([&](CValidationInterface& callbacks) { callbacks.NotifyGetNEVMBlock(evmBlock, state, parent_number, parent_hash, rejection);});
 }

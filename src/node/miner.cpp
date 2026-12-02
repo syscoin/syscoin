@@ -293,7 +293,12 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(
         CNEVMBlock nevmBlock;
         std::string stateStr;
         std::optional<NEVMBlockReject> rejection;
-        GetMainSignals().NotifyGetNEVMBlock(nevmBlock, stateStr, &rejection);
+        // SYSCOIN: The first execution block extends Geth genesis. Every later
+        // template must extend the execution pair for this exact Core parent.
+        const uint64_t parent_number{static_cast<uint64_t>(
+            int64_t{nHeight} - chainparams.GetConsensus().nNEVMStartBlock)};
+        GetMainSignals().NotifyGetNEVMBlock(nevmBlock, stateStr, parent_number,
+            parent_number == 0 ? uint256{} : pindexPrev->GetBlockHash(), &rejection);
         if(!stateStr.empty()) {
             // The request may have partially flushed Geth's buffered prefix.
             // Reconcile outside mining's cs_main/mempool locks before more work.

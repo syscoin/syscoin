@@ -7,7 +7,7 @@
 from test_framework.address import ADDRESS_BCRT1_UNSPENDABLE
 from test_framework.authproxy import JSONRPCException
 from test_framework.test_framework import AuxPoWMiningMixin, SyscoinTestFramework
-from test_framework.messages import hash256, CNEVMBlock, CNEVMBlockConnect, CNEVMBlockDisconnect, deser_string, uint256_from_str
+from test_framework.messages import hash256, CNEVMBlock, CNEVMBlockConnectPair, CNEVMBlockDisconnect, deser_string, uint256_from_str
 from test_framework.util import (
     assert_equal,
     get_rpc_proxy,
@@ -31,8 +31,8 @@ def receive_thread_nevm(test_framework, idx, subscriber):
             if data[0] == b"nevmcomms":
                 command = deser_string(BytesIO(data[1]))
                 response = b"ack"
-                if command == b"connect-v1":
-                    response = b"connect-v1"
+                if command == b"connect-pair-v1":
+                    response = b"connect-pair-v1"
                 elif command == b"flush":
                     # Accepted connects are applied inline in this mock.
                     response = b"flushed"
@@ -59,8 +59,8 @@ def receive_thread_nevm(test_framework, idx, subscriber):
                 nevmBlock.nReceiptRoot = hashTopic
                 nevmBlock.vchNEVMBlockData = b"nevmblock"
                 subscriber.send([b"nevmblock", nevmBlock.serialize()])
-            elif data[0] == b"nevmconnect":
-                evmBlockConnect = CNEVMBlockConnect()
+            elif data[0] == b"nevmconnectpair":
+                evmBlockConnect = CNEVMBlockConnectPair()
                 evmBlockConnect.deserialize(BytesIO(data[1]))
                 resBlock = subscriber.addBlock(evmBlockConnect)
                 res = b"connected" if resBlock else b"not connected"
@@ -68,7 +68,7 @@ def receive_thread_nevm(test_framework, idx, subscriber):
                     subscriber.delayedConnect.set()
                 while subscriber.artificialDelay and test_framework.running:
                     sleep(0.1)
-                subscriber.send([b"nevmconnect", res])
+                subscriber.send([b"nevmconnectpair", res])
             elif data[0] == b"nevmdisconnect":
                 evmBlockDisconnect = CNEVMBlockDisconnect()
                 evmBlockDisconnect.deserialize(BytesIO(data[1]))
@@ -712,7 +712,7 @@ class ZMQTest(AuxPoWMiningMixin, SyscoinTestFramework):
         return mn
 
     def prepare_registered_mn(self, index, alias):
-        """Register one legacy provider and its PQ root before activation."""
+        """Register the provider and enroll its operator, owner and voter before activation."""
         mn = self.prepare_mn(self.nodes[0], index, alias)
         self.nodes[0].sendtoaddress(mn.fundsAddr, 100.001)
         mn.collateral_address = self.nodes[0].getnewaddress()
@@ -743,6 +743,10 @@ class ZMQTest(AuxPoWMiningMixin, SyscoinTestFramework):
         )
         operator_registration_rpc.protx_register_operator_key(
             mn.protx_hash, mn.operatorKey, mn.chainlockSeed, mn.fundsAddr)
+        self.generate(self.nodes[0], 1)
+        self.nodes[0].protx_update_owner(
+            mn.protx_hash, self.nodes[0].protx_generate_owner_key(),
+            mn.fundsAddr, self.nodes[0].protx_generate_voting_key())
         self.generate(self.nodes[0], 1)
         return mn
 

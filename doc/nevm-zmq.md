@@ -4,14 +4,20 @@ Core uses the trusted NEVM engine's request/reply endpoint configured by
 `-zmqpubnevm`. This is separate from the public block and transaction PUB
 notifications described in [zmq.md](zmq.md).
 
-Before every `nevmconnect` request, Core sends the `nevmcomms` topic with the
-serialized string `connect-v1` (CompactSize length byte `0x0a`, then ten ASCII
-bytes). The engine must reply with exactly two frames: `nevmcomms` and
-`connect-v1`. A generic `ack` does not establish support. Checking each time
-also detects an engine replaced or restarted between requests.
+Before every connect, Core sends the serialized string `connect-pair-v1` on
+`nevmcomms` and requires the same string back on that topic. The check runs
+on every request because the engine can restart between two blocks.
 
-The engine responds to `nevmconnect` with two frames. The first is
-`nevmconnect`; the second is one of:
+The `nevmconnectpair` request begins with the expected child execution number
+(8 bytes, little endian) and the parent's Syscoin hash (32 bytes in Core
+serialization order). The existing connect payload follows unchanged. For
+Syscoin height `H` and NEVM start height `A`, the execution number is
+`H - A + 1`. Execution block one uses a zero parent Syscoin hash. Later blocks
+use the Syscoin header's previous-block hash. Geth checks the parent pair
+against its applied or buffered head before accepting the child. A stale
+engine returns an operational error and Core can replay the missing prefix.
+
+Geth replies on `nevmconnectpair`. The second frame contains its result.
 
 | Response | Meaning |
 | --- | --- |
@@ -41,7 +47,9 @@ A successful `nevmblock` template request retains its two-frame reply:
 `nevmblock` and the binary template. A failed request returns exactly three
 frames: `nevmblock`, `error`, and either a canonical `invalid` /
 `payload-invalid` token or `template-failed: <diagnostic>`. Template creation
-flushes buffered imports first, so its rejected pair can belong to an earlier
+flushes buffered imports first. Core checks the resulting execution number and
+Syscoin hash against its selected parent before issuing the template. A
+mismatch schedules prefix recovery. A rejected pair can belong to an earlier
 accepted Core block. Geth reports that error without terminating or assembling
 a template. Core gates fresh and cached work and retains the classified verdict
 for its recovery scheduler, outside the mining locks. Operational failures
@@ -250,7 +258,7 @@ incompatible with prune mode.
 ## Upgrade order
 
 Upgrade Core before Geth, or stop both and upgrade them together. Updated Core
-refuses connects to an engine without `connect-v1`. Older Core may classify
+refuses connects to an engine without `connect-pair-v1`. Older Core may classify
 arbitrary engine errors as invalid blocks and cannot safely consume the new
 error contract. Keep the pair on compatible versions when downgrading.
 

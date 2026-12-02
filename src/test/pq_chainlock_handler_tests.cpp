@@ -2867,7 +2867,7 @@ struct ReplayMiningNEVMSubscriber final : CValidationInterface {
     std::string blockinfo_error;
     std::function<void()> on_blockinfo;
 
-    void NotifyGetNEVMBlock(CNEVMBlock& block, std::string& error, std::optional<NEVMBlockReject>* = nullptr) override
+    void NotifyGetNEVMBlock(CNEVMBlock& block, std::string& error, uint64_t, const uint256&, std::optional<NEVMBlockReject>* = nullptr) override
     {
         ++template_requests;
         error = template_error;
@@ -3263,7 +3263,7 @@ struct LatePaymentAuditPresealSetup : TestingSetup {
             if (on_checked) on_checked(block, state);
         }
 
-        void NotifyGetNEVMBlock(CNEVMBlock&, std::string& error, std::optional<NEVMBlockReject>* = nullptr) override
+        void NotifyGetNEVMBlock(CNEVMBlock&, std::string& error, uint64_t, const uint256&, std::optional<NEVMBlockReject>* = nullptr) override
         {
             ++template_requests;
             error = "late-payment-preseal-template-probe";

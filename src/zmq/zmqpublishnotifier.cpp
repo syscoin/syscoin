@@ -52,7 +52,7 @@ static const char *MSG_HASHTX    = "hashtx";
 static const char *MSG_RAWBLOCK  = "rawblock";
 static const char *MSG_RAWTX     = "rawtx";
 // SYSCOIN
-static const char *MSG_NEVMBLOCKCONNECT  = "nevmconnect";
+static const char *MSG_NEVMBLOCKCONNECT  = "nevmconnectpair";
 static const char *MSG_NEVMPAYLOADCHECK  = "nevmvalidate";
 static const char *MSG_NEVMCOMMS  = "nevmcomms";
 static const char *MSG_NEVMBLOCKDISCONNECT  = "nevmdisconnect";
@@ -410,7 +410,7 @@ bool CZMQAbstractPublishNotifier::NotifyNEVMCommsCommon(const std::string &commM
     bResponse = false;
     // SYSCOIN: Finality delivery is a retryable status-sized exchange.
     const bool finality_command{commMessage.rfind("finality-v1:", 0) == 0};
-    const int timeout = (commMessage == "status" || commMessage == "connect-v1" || commMessage == "payload-v1" || finality_command)
+    const int timeout = (commMessage == "status" || commMessage == "connect-pair-v1" || commMessage == "payload-v1" || finality_command)
         ? NEVM_STATUS_TIMEOUT_MS : NEVM_COMMS_TIMEOUT_MS;
     if(!SetNEVMReceiveTimeout(psocketsub, timeout)) {
         return false;
@@ -437,7 +437,7 @@ bool CZMQAbstractPublishNotifier::NotifyNEVMCommsCommon(const std::string &commM
             // explicit response for each capability before relying on it.
             const std::string expected_response{
                 commMessage == "flush" ? "flushed" :
-                commMessage == "connect-v1" ? "connect-v1" :
+                commMessage == "connect-pair-v1" ? "connect-pair-v1" :
                 commMessage == "payload-v1" ? "payload-v1" :
                 // SYSCOIN: Recovery and finality must acknowledge the exact
                 // expected pair; an older engine's generic ack is insufficient.
@@ -467,9 +467,9 @@ bool CZMQPublishNEVMBlockConnectNotifier::NotifyNEVMBlockConnect(const CNEVMHead
     state = "";
     // Negotiate on every connect: the engine may have restarted or been
     // replaced since any previous request. A generic ack is insufficient.
-    bool classified_responses{false};
-    if (!NotifyNEVMCommsCommon("connect-v1", classified_responses) ||
-        !classified_responses) {
+    bool paired_connect{false};
+    if (!NotifyNEVMCommsCommon("connect-pair-v1", paired_connect) ||
+        !paired_connect) {
         // Preserve managed restart when the engine is unavailable. A live
         // legacy engine instead needs an upgrade, not a restart loop.
         bool connected{false};
@@ -496,6 +496,15 @@ bool CZMQPublishNEVMBlockConnectNotifier::NotifyNEVMBlockConnect(const CNEVMHead
     LogPrint(BCLog::ZMQ, "zmq: Publish nevm block connect %s to %s, subscriber %s\n", hash.GetHex(), this->address, this->addresssub);
     CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
 
+    // SYSCOIN: Bind delivery to the Core predecessor before Geth can queue or
+    // apply it. Execution block one extends Geth genesis, whose Syscoin hash is zero.
+    const int64_t start{Params().GetConsensus().nNEVMStartBlock};
+    if (start < 0 || static_cast<int64_t>(nHeight) < start) {
+        state = "nevm-connect-height-out-of-range";
+        return false;
+    }
+    const uint64_t number{static_cast<uint64_t>(int64_t{nHeight} - start + 1)};
+    ss << number << (number == 1 ? uint256{} : block.hashPrevBlock);
     ss << evmBlock << block.vchNEVMBlockData << nSYSBlockHash << NEVMDataVecOut << diff << btcPrevHashForNEVM;
     if(!SendZmqMessageNEVM(MSG_NEVMBLOCKCONNECT, &(*ss.begin()), ss.size())) {
         state = "nevm-connect-not-sent";

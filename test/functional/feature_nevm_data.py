@@ -15,7 +15,7 @@ from test_framework.messages import (
     MAX_NEVM_DATA_BLOB,
     NEVM_DATA_SCALE_FACTOR,
     CNEVMBlock,
-    CNEVMBlockConnect,
+    CNEVMBlockConnectPair,
     CNEVMBlockDisconnect,
     deser_string,
     hash256,
@@ -370,8 +370,8 @@ class NEVMDataTest(DashTestFramework):
                     if topic == b"nevmcomms":
                         response = b"ack"
                         command = deser_string(BytesIO(parts[1]))
-                        if parts[1] == ser_string(b"connect-v1"):
-                            response = b"connect-v1"
+                        if parts[1] == ser_string(b"connect-pair-v1"):
+                            response = b"connect-pair-v1"
                         elif parts[1] == ser_string(b"flush"):
                             # This mock applies every accepted connect inline.
                             response = b"flushed"
@@ -406,16 +406,16 @@ class NEVMDataTest(DashTestFramework):
                                 f"{applied_tip:064x}".encode(),
                             ]
                         )
-                    elif topic == b"nevmconnect":
+                    elif topic == b"nevmconnectpair":
                         self._zmq_connect_count += 1
-                        nevm_connect = CNEVMBlockConnect()
+                        nevm_connect = CNEVMBlockConnectPair()
                         nevm_connect.deserialize(BytesIO(parts[1]))
                         self._zmq_connect_events.append((nevm_connect.sysblockhash, nevm_connect.btcprevhash))
                         if nevm_connect.sysblockhash != 0:
                             exact_retry = self._zmq_applied_syshashes and self._zmq_applied_syshashes[-1] == nevm_connect.sysblockhash
                             if not exact_retry:
                                 self._zmq_applied_syshashes.append(nevm_connect.sysblockhash)
-                        sock.send_multipart([b"nevmconnect", b"connected"])
+                        sock.send_multipart([b"nevmconnectpair", b"connected"])
                     elif topic == b"nevmdisconnect":
                         nevm_disconnect = CNEVMBlockDisconnect()
                         nevm_disconnect.deserialize(BytesIO(parts[1]))

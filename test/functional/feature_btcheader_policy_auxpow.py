@@ -30,7 +30,7 @@ from test_framework.messages import (
     CAuxPow,
     CBlock,
     CNEVMBlock,
-    CNEVMBlockConnect,
+    CNEVMBlockConnectPair,
     CNEVMBlockDisconnect,
     deser_string,
     from_hex,
@@ -211,7 +211,7 @@ class ZMQNEVMResponder:
                 if topic == b"nevmcomms":
                     command = deser_string(BytesIO(payload))
                     response = b"ack"
-                    if command == b"connect-v1":
+                    if command == b"connect-pair-v1":
                         self.connect_negotiations += 1
                         response = command
                     elif command == b"flush":
@@ -243,8 +243,8 @@ class ZMQNEVMResponder:
                     tip = self.applied_syshashes[-1] if count else 0
                     socket.send_multipart([
                         topic, str(count).encode(), f"{tip:064x}".encode()])
-                elif topic == b"nevmconnect":
-                    connect = CNEVMBlockConnect()
+                elif topic == b"nevmconnectpair":
+                    connect = CNEVMBlockConnectPair()
                     connect.deserialize(BytesIO(payload))
                     self.btcprev_by_sys_hash[connect.sysblockhash] = (
                         connect.btcprevhash)

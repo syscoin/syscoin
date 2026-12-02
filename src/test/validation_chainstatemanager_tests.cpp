@@ -374,7 +374,7 @@ struct StartupNEVMSubscriber final : CValidationInterface {
     std::function<uint64_t(const CNEVMHeader&, const CBlock&, const uint256&,
                            std::string&)> wire_connect;
 
-    void NotifyGetNEVMBlock(CNEVMBlock& block, std::string& state,
+    void NotifyGetNEVMBlock(CNEVMBlock& block, std::string& state, uint64_t, const uint256&,
                             std::optional<NEVMBlockReject>* rejection = nullptr) override
     {
         state = template_error;

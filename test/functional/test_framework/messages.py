@@ -429,6 +429,23 @@ class CNEVMBlockConnect:
         return "CNEVMBlockConnect(evmBlock=%s, sysblockhash=%064x, NEVMDataVecOut=%s, diff=%s, btcprevhash=%064x)" % (
             repr(self.evmBlock), self.sysblockhash, repr(self.NEVMDataVecOut), repr(self.diff), self.btcprevhash)
 
+class CNEVMBlockConnectPair(CNEVMBlockConnect):
+    __slots__ = ("number", "parent_syshash")
+
+    def __init__(self):
+        super().__init__()
+        self.number = 0
+        self.parent_syshash = 0
+
+    def deserialize(self, f):
+        self.number = struct.unpack("<Q", f.read(8))[0]
+        self.parent_syshash = deser_uint256(f)
+        super().deserialize(f)
+
+    def serialize(self):
+        return struct.pack("<Q", self.number) + ser_uint256(self.parent_syshash) + super().serialize()
+
+
 class CNEVMBlockDisconnect:
     __slots__ = ("sysblockhash", "diff")
 
