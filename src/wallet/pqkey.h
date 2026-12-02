@@ -7,6 +7,7 @@
 
 #include <crypto/slhdsa/slhdsa.h>
 #include <wallet/crypter.h>
+#include <uint256.h>
 
 #include <cstdint>
 #include <optional>
@@ -31,6 +32,18 @@ struct PQKeyExport {
     slhdsa::PublicKey public_key{};
     CKeyingMaterial secret;
     uint8_t roles{0};
+};
+
+/** An owner backup stores the 32-byte master seed and its genesis hash.
+ * Initial and successor signing keys have independent derivation domains. */
+[[nodiscard]] std::optional<slhdsa::SecretKey> DeriveOwnerSigningKey(
+    const CKeyingMaterial& master, const uint256* pro_tx_hash = nullptr, uint32_t version = 0);
+
+struct PreparedOwnerKey {
+    slhdsa::PublicKey master_public_key{};
+    slhdsa::PublicKey opening{};
+    slhdsa::PublicKey successor_commitment{};
+    std::optional<slhdsa::SecretKey> signing_key;
 };
 
 /** Network-independent, versioned checksummed hex record for SLH-DSA-SHAKE-128s. */

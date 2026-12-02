@@ -74,7 +74,7 @@ UniValue VoteWithMasternodes(const std::map<uint256, WalletVotingKey>& keys,
                 const auto& key{dmn->pdmnState->pqVotingKey};
                 // Match the online governance signer's six-block relay floor.
                 const auto* signing_block{tip->nHeight >= 6 ? tip->GetAncestor(tip->nHeight - 6) : nullptr};
-                if (!key.HasActiveKey() || key.public_key != std::get<slhdsa::PublicKey>(selected_key)) {
+                if (!key.HasActiveKey() || key.commitment != llmq::pq::VotingAuthorityCommitment(Params().GetConsensus().hashGenesisBlock, std::get<slhdsa::PublicKey>(selected_key))) {
                     error = "Masternode voting key was rotated or revoked";
                 } else if (!signing_block || !IsPQGovernanceEnabledAtHeight(signing_block->nHeight) ||
                            key.activated_height > signing_block->nHeight) {
@@ -97,6 +97,8 @@ UniValue VoteWithMasternodes(const std::map<uint256, WalletVotingKey>& keys,
         CGovernanceVote vote(dmn->collateralOutpoint, hash, eVoteSignal, eVoteOutcome);
         std::vector<unsigned char> vchSig;
         if (const auto* public_key{std::get_if<slhdsa::PublicKey>(&selected_key)}) {
+            authorization.version = llmq::pq::GOVERNANCE_FUNDING_AUTHORIZATION_VERSION;
+            authorization.voting_public_key = *public_key;
             const auto digest{llmq::pq::GetGovernanceFundingAuthorizationHash(
                 Params().GetConsensus().hashGenesisBlock, dmn->pdmnState->pqVotingKey,
                 authorization, vote.GetSignatureHash())};
@@ -386,8 +388,8 @@ static RPCHelpMan gobject_vote_many()
     mnList.ForEachMN(true, [&](const auto& dmn) {
         if (IsPQGovernanceEnabledAtHeight(mnList.GetHeight())) {
             const auto& key{dmn.pdmnState->pqVotingKey};
-            if (key.HasActiveKey() && pwallet->HasVotingKey(key.public_key)) {
-                voting_keys.emplace(dmn.proTxHash, key.public_key);
+            if (key.HasActiveKey()) {
+                if (auto opening{pwallet->FindAuthorityOpening(PQKeyRole::VOTING, key.commitment)}) voting_keys.emplace(dmn.proTxHash, *opening);
             }
         } else {
             CKey dummy;
@@ -462,10 +464,11 @@ static RPCHelpMan gobject_vote_alias()
         if (!key.HasActiveKey()) {
             throw JSONRPCError(RPC_INVALID_PARAMETER, "Masternode has no active SLH voting key");
         }
-        if (!pwallet->HasVotingKey(key.public_key)) {
+        const auto opening{pwallet->FindAuthorityOpening(PQKeyRole::VOTING, key.commitment)};
+        if (!opening) {
             throw JSONRPCError(RPC_INVALID_PARAMETER, "Private SLH voting key not known by wallet");
         }
-        voting_keys.emplace(proTxHash, key.public_key);
+        voting_keys.emplace(proTxHash, *opening);
     } else {
         CKey dummy;
         if (!pwallet->GetKey(dmn->pdmnState->keyIDVoting, dummy)) {

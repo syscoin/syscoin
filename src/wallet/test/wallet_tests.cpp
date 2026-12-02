@@ -13,6 +13,7 @@
 #include <vector>
 
 #include <addresstype.h>
+#include <evo/pq_owner_key.h> // SYSCOIN: opening and reorg tests.
 #include <interfaces/chain.h>
 #include <key_io.h>
 #include <llmq/pq_global_auth.h>
@@ -243,7 +244,7 @@ BOOST_AUTO_TEST_CASE(pq_owner_keys_roles_and_domains)
     BOOST_CHECK((WALLET_FLAG_PQ_OWNER_KEYS >> 32) != 0);
     const uint256 digest{GetRandHash()};
     slhdsa::Signature signature;
-    for (const std::string_view context : {"SYS_PQ_OWNER_UPDATE_V1", "SYS_PQ_OWNER_PROOF_V1", "SYS_PQ_GLOBAL_OWNER_REGISTER_V2"}) {
+    for (const std::string_view context : {"SYS_PQ_OWNER_UPDATE_V1", "SYS_PQ_GLOBAL_OWNER_REGISTER_V2"}) {
         BOOST_REQUIRE(m_wallet.SignOwnerAuthorization(owner, digest, context, signature, error));
         const std::span<const uint8_t> context_bytes{reinterpret_cast<const uint8_t*>(context.data()), context.size()};
         BOOST_CHECK(slhdsa::Verify(owner, std::span{digest.begin(), digest.size()}, context_bytes, signature));
@@ -264,6 +265,29 @@ BOOST_AUTO_TEST_CASE(pq_owner_keys_roles_and_domains)
         BOOST_CHECK(!disabled.IsWalletFlagSet(WALLET_FLAG_PQ_OWNER_KEYS));
         BOOST_CHECK(replacement == slhdsa::PublicKey{});
     }
+}
+
+BOOST_AUTO_TEST_CASE(pq_owner_reorg_retains_exposure_and_allows_fresh_transfer)
+{
+    std::string error;
+    slhdsa::PublicKey master, fresh;
+    BOOST_REQUIRE(m_wallet.GenerateOwnerKey(master, error));
+    BOOST_REQUIRE(m_wallet.GenerateOwnerKey(fresh, error));
+    const auto& genesis{Params().GetConsensus().hashGenesisBlock};
+    const auto initial{llmq::pq::OwnerAuthorityCommitment(genesis, master)};
+    const uint256 pro_tx_hash{GetRandHash()};
+    PreparedOwnerKey first, second;
+    BOOST_REQUIRE(m_wallet.PrepareOwnerKey(initial, pro_tx_hash, 1, first, error));
+    BOOST_REQUIRE(m_wallet.RecordOwnerAuthorization(initial, first.successor_commitment, first, error));
+    BOOST_REQUIRE(m_wallet.RecordOwnerAuthorization(initial, first.successor_commitment, first, error));
+    BOOST_REQUIRE(m_wallet.PrepareOwnerKey(first.successor_commitment, pro_tx_hash, 2, second, error));
+    BOOST_REQUIRE(m_wallet.RecordOwnerAuthorization(first.successor_commitment, second.successor_commitment, second, error));
+
+    CWallet reloaded(m_node.chain.get(), "", DuplicateMockDatabase(m_wallet.GetDatabase()));
+    BOOST_REQUIRE_EQUAL(reloaded.LoadWallet(), DBErrors::LOAD_OK);
+    BOOST_CHECK(!reloaded.RecordOwnerAuthorization(initial, first.successor_commitment, first, error));
+    BOOST_CHECK(error.find("already used") != std::string::npos);
+    BOOST_REQUIRE(reloaded.RecordOwnerAuthorization(initial, llmq::pq::OwnerAuthorityCommitment(genesis, fresh), first, error));
 }
 
 BOOST_AUTO_TEST_CASE(pq_owner_keys_encryption_reload)
@@ -435,24 +459,19 @@ BOOST_AUTO_TEST_CASE(pq_key_management_listing_and_selective_export)
     BOOST_CHECK(selected.secret.empty());
     BOOST_CHECK_EQUAL(selected.roles, 0);
 
-    // Explicitly adding a second role coalesces listing/export, without
-    // changing the existing secret or granting roles to unrelated keys.
-    BOOST_REQUIRE(m_wallet.ImportPQKey({voting, voting_secret, OWNER}, error));
-    const auto both{listed_roles(m_wallet)};
-    BOOST_REQUIRE_EQUAL(both.size(), 2U);
-    BOOST_CHECK_EQUAL(both.at(voting), VOTING | OWNER);
-    BOOST_CHECK_EQUAL(both.at(owner), OWNER);
+    // Each key has one purpose even across backup and restore.
+    BOOST_CHECK(!m_wallet.ImportPQKey({voting, voting_secret, OWNER}, error));
+    BOOST_CHECK(listed_roles(m_wallet) == expected);
     BOOST_REQUIRE(m_wallet.ExportPQKey(voting, selected, error));
-    BOOST_CHECK_EQUAL(selected.roles, VOTING | OWNER);
+    BOOST_CHECK_EQUAL(selected.roles, VOTING);
     BOOST_CHECK(selected.secret == voting_secret);
     std::map<slhdsa::PublicKey, CKeyingMaterial> voters, owners;
     BOOST_REQUIRE(m_wallet.ExportPQKeys(voters, owners, error));
     BOOST_REQUIRE_EQUAL(voters.size(), 1U);
-    BOOST_REQUIRE_EQUAL(owners.size(), 2U);
-    BOOST_CHECK(voters.at(voting) == owners.at(voting));
+    BOOST_REQUIRE_EQUAL(owners.size(), 1U);
 
     BOOST_REQUIRE(m_wallet.EncryptWallet(SecureString{"pq-unified-test"}));
-    BOOST_CHECK(listed_roles(m_wallet) == both);
+    BOOST_CHECK(listed_roles(m_wallet) == expected);
     BOOST_CHECK(!m_wallet.ExportPQKey(voting, selected, error));
     BOOST_CHECK(selected.secret.empty());
     BOOST_CHECK_EQUAL(selected.roles, 0);
@@ -463,10 +482,10 @@ BOOST_AUTO_TEST_CASE(pq_key_management_listing_and_selective_export)
     CWallet restored(m_node.chain.get(), "", DuplicateMockDatabase(m_wallet.GetDatabase()));
     BOOST_REQUIRE_EQUAL(restored.LoadWallet(), DBErrors::LOAD_OK);
     BOOST_CHECK(restored.IsLocked());
-    BOOST_CHECK(listed_roles(restored) == both);
+    BOOST_CHECK(listed_roles(restored) == expected);
     BOOST_REQUIRE(restored.Unlock(SecureString{"pq-unified-test"}));
     BOOST_REQUIRE(restored.ExportPQKey(voting, selected, error));
-    BOOST_CHECK_EQUAL(selected.roles, VOTING | OWNER);
+    BOOST_CHECK_EQUAL(selected.roles, VOTING);
     BOOST_CHECK(selected.secret == voting_secret);
 }
 
@@ -480,7 +499,7 @@ BOOST_AUTO_TEST_CASE(pq_key_management_import_conflicts_are_atomic)
     PQKeyExport original;
     BOOST_REQUIRE(m_wallet.ExportPQKey(public_key, original, error));
     CWallet imported(m_node.chain.get(), "", CreateMockableWalletDatabase());
-    for (const uint8_t roles : {uint8_t{0}, uint8_t{4}, uint8_t{255}}) {
+    for (const uint8_t roles : {uint8_t{0}, uint8_t{3}, uint8_t{255}}) {
         auto invalid{original};
         invalid.roles = roles;
         BOOST_CHECK(!imported.ImportPQKey(invalid, error));
@@ -503,28 +522,9 @@ BOOST_AUTO_TEST_CASE(pq_key_management_import_conflicts_are_atomic)
     slhdsa::PublicKey derived;
     BOOST_REQUIRE(key->GetPublicKey(derived));
     BOOST_CHECK(derived == public_key);
-    // Full legacy backup records retain both variants; selective export must
-    // reject the ambiguity instead of dropping or changing either secret.
-    BOOST_REQUIRE(imported.ImportPQKeys({{public_key, original.secret}}, {{public_key, conflicting.secret}}, error));
-    for (const bool encrypted : {false, true}) {
-        if (encrypted) BOOST_REQUIRE(imported.EncryptWallet(SecureString{"pq-legacy-variants"}));
-        CWallet reloaded(m_node.chain.get(), "", DuplicateMockDatabase(imported.GetDatabase()));
-        BOOST_REQUIRE_EQUAL(reloaded.LoadWallet(), DBErrors::LOAD_OK);
-        if (encrypted) BOOST_REQUIRE(reloaded.Unlock(SecureString{"pq-legacy-variants"}));
-        PQKeyExport ambiguous{original};
-        BOOST_CHECK(!reloaded.ExportPQKey(public_key, ambiguous, error));
-        BOOST_CHECK(ambiguous.secret.empty());
-        BOOST_CHECK_EQUAL(ambiguous.roles, 0);
-        std::map<slhdsa::PublicKey, CKeyingMaterial> voters, owners;
-        BOOST_REQUIRE(reloaded.ExportPQKeys(voters, owners, error));
-        BOOST_CHECK(voters.at(public_key) == original.secret);
-        BOOST_CHECK(owners.at(public_key) == conflicting.secret);
-        CWallet restored(m_node.chain.get(), "", CreateMockableWalletDatabase());
-        BOOST_REQUIRE(restored.ImportPQKeys(voters, owners, error));
-        BOOST_REQUIRE(restored.ExportPQKeys(voters, owners, error));
-        BOOST_CHECK(voters.at(public_key) == original.secret);
-        BOOST_CHECK(owners.at(public_key) == conflicting.secret);
-    }
+    // Distinct secret encodings for the same public key cannot cross roles.
+    BOOST_CHECK(!imported.ImportPQKeys({{public_key, original.secret}}, {{public_key, conflicting.secret}}, error));
+    BOOST_CHECK(imported.ListPQKeys().empty());
 
     for (const bool encrypted : {false, true}) {
         CWallet target(m_node.chain.get(), "", CreateMockableWalletDatabase());
@@ -544,10 +544,10 @@ BOOST_AUTO_TEST_CASE(pq_key_management_import_conflicts_are_atomic)
         BOOST_CHECK(GetMockableDatabase(target).m_records == before);
         auto both{original};
         both.roles = VOTING | OWNER;
-        BOOST_REQUIRE(target.ImportPQKey(both, error));
+        BOOST_CHECK(!target.ImportPQKey(both, error));
         PQKeyExport exported;
         BOOST_REQUIRE(target.ExportPQKey(public_key, exported, error));
-        BOOST_CHECK_EQUAL(exported.roles, VOTING | OWNER);
+        BOOST_CHECK_EQUAL(exported.roles, VOTING);
         BOOST_CHECK(exported.secret == original.secret);
     }
     for (const auto flag : {WALLET_FLAG_DISABLE_PRIVATE_KEYS, WALLET_FLAG_EXTERNAL_SIGNER}) {
@@ -926,12 +926,6 @@ BOOST_FIXTURE_TEST_CASE(pq_voting_keys_dumpwallet_roundtrip, TestChain100Setup)
     }
     BOOST_REQUIRE(source->GenerateVotingKey(first, error));
     BOOST_REQUIRE(source->GenerateOwnerKey(first_owner, error));
-    // Preserve preexisting role-specific PRF variants through the complete RPC
-    // dump/import workflow. A single portable record cannot represent both.
-    PQKeyExport legacy_variant;
-    BOOST_REQUIRE(source->ExportPQKey(first, legacy_variant, error));
-    legacy_variant.secret[slhdsa::HEDGED_RANDOMIZER_SIZE] ^= 1;
-    BOOST_REQUIRE(source->ImportOwnerKeys({{first, legacy_variant.secret}}, error));
     BOOST_REQUIRE(source->EncryptWallet(passphrase));
     BOOST_CHECK_THROW(call_rpc(source, wallet::dumpwallet(), backup_file), UniValue);
     BOOST_CHECK(!fs::exists(fs::PathFromString(backup_file)));
@@ -974,9 +968,9 @@ BOOST_FIXTURE_TEST_CASE(pq_voting_keys_dumpwallet_roundtrip, TestChain100Setup)
         BOOST_REQUIRE(restored->ExportPQKeys(restored_votes, restored_owners, error));
         BOOST_CHECK(restored_votes == exported_keys);
         BOOST_CHECK(restored_owners == exported_owners);
-        PQKeyExport ambiguous;
-        BOOST_CHECK(!restored->ExportPQKey(first, ambiguous, error));
-        BOOST_CHECK(ambiguous.secret.empty());
+        PQKeyExport single;
+        BOOST_REQUIRE(restored->ExportPQKey(first, single, error));
+        BOOST_CHECK_EQUAL(single.roles, static_cast<uint8_t>(PQKeyRole::VOTING));
         CKey restored_spending_key;
         BOOST_REQUIRE(restored->GetKey(coinbaseKey.GetPubKey().GetID(), restored_spending_key));
         std::vector<unsigned char> spending_signature;
@@ -1205,7 +1199,7 @@ BOOST_FIXTURE_TEST_CASE(pq_voting_keys_database_reopen, TestingSetup)
     for (DatabaseFormat format : DATABASE_FORMATS) {
         const std::string name{strprintf("pq-voting-keys-%i", format)};
         slhdsa::PublicKey first, second, owner;
-        constexpr std::string_view owner_context{"SYS_PQ_OWNER_PROOF_V1"};
+        constexpr std::string_view owner_context{"SYS_PQ_OWNER_UPDATE_V1"};
         slhdsa::Signature original, restored, owner_original;
         const uint256 digest{GetRandHash()};
         std::string error;

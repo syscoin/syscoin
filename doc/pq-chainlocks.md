@@ -183,56 +183,48 @@ existing spending rules. The legacy voting identifier remains serialized for
 historical replay, but is not accepted as proposal funding authority after
 activation.
 
-Consensus does not require the owner and voting public keys to differ. Use
-separate secrets for meaningful voting delegation. Reusing the owner key for
-voting lets the voting secret holder sign owner authorizations, regardless of
-local wallet-role labels. Separate signing domains do not prevent this reuse.
-
-Existing masternodes keep their ECDSA owner authority until the owner explicitly
-migrates it. Migration is available from the configured preparation height `P`
-onward. At `A`, nodes without both an active SLH owner record and an active PQ
-voting record become payment-ineligible; late enrollment restores eligibility
-when all other payment requirements are met. It does not replace or revoke
-the operator key or child commitment.
-Operator preparation and its cutoff schedule remain separate. New registrations in block `A` or later
-require an SLH owner public key and proof of possession, rather than an ECDSA
-owner address.
-
-`protx_generate_owner_key` generates an independent SLH-DSA-SHAKE-128s owner key
-in the selected wallet and returns only its 32-byte public key as hex. Back up
-the wallet after creating it. From preparation onward, the existing owner runs:
+At preparation height `P`, an existing sentry can enroll a 32-byte owner
+commitment using its current ECDSA owner authorization. At activation `A`,
+new registrations install a hidden owner commitment through the authorized
+registration transaction. Rewards require an enrolled owner, voting delegate
+and eligible operator. The commitment hashes the network genesis, the SLH
+profile and the public key under a role-specific domain. Enrollment publishes
+the commitment alone. The wallet generates independent collateral, owner and
+voting secrets.
 
 ```text
-protx_update_owner "proTxHash" "newOwnerPublicKey" "feeSourceAddress" "votingPublicKey"
+protx_generate_owner_key
+protx_generate_voting_key
+protx_update_owner "proTxHash" "ownerCommitment" "feeSourceAddress" "votingCommitment"
 ```
 
-Generate the independent voting key with `protx_generate_voting_key` and pass
-that public key in the fourth argument to enroll both owner-side authorities
-together. Omitting the voting argument preserves its existing value; an
-owner-only migration remains valid but is insufficient for rewards at `A`.
-An already migrated owner may pass its current owner public key with an initial
-voting key to complete enrollment without rotating ownership or incrementing
-the owner-key version.
+Every action by an enrolled owner supplies the current SLH public key. Nodes
+check its commitment against the parent record and verify the signature over
+the action, the sentry, the current version and the successor commitment. The
+same state transition installs the successor and increments the owner version.
+This applies to registrar updates, collateral rollover, and installation,
+recovery or rotation of the global operator key and its child root. Routine
+operator services and individual ChainLock shares use the operator's keys.
 
-The registrar transaction is authorized by the current owner and includes the
-new key's proof of possession. Initial migration requires the old ECDSA owner;
-later owner rotation requires the current SLH owner. The selected wallet must
-hold both the current authority and the new owner secret. The update preserves
-the payout, global operator key, and child commitment, and preserves the voting
-key unless the voting argument explicitly enrolls it.
-Before activation, the narrowly scoped migration also preserves the historical
-provider version and BLS operator bytes. During preparation it may initial-enroll
-a missing PQ voting key, but cannot change an already enrolled voting key or
-payout; other PQ registrar changes remain activation-gated.
-Each ownership change increments the branch-local owner-key version. Restart
-and branch rollback restore that exact owner record with the rest of the
-deterministic masternode state.
+An empty successor argument on an enrolled owner's registrar update selects
+the wallet's next derived commitment. To transfer control, the current owner
+can explicitly authorize a fresh commitment supplied by the recipient. An
+incorrect supplied commitment can leave the sentry without a usable owner
+credential. The registrar signs the full action and the selected successor.
+An empty voting argument preserves the registered delegate. Before activation
+a registrar migration preserves the legacy provider metadata and payout and
+can enroll a missing voting commitment.
 
-After migration there is no ECDSA owner fallback. Payout changes, voting
-delegation, owner rotation, and owner-authorized operator bootstrap/recovery
-require the active SLH owner key and version. A wallet holding only a separate
-voting key cannot exercise these permissions. Collateral spending and re-registration remain
-outside this owner-key protection until collateral itself is migrated.
+Back up the owner master when it is generated. Its initial signer and subsequent
+signers use separate derivation domains. Successors include the sentry identity
+and owner version, so the wallet can recover the current signer from that
+backup after multiple automatic rotations. An explicit transfer starts with
+the receiving owner's independent backup. A public approval reveals the serving
+key even when the transaction has yet to confirm. Rollback restores the previous
+on-chain authority and version. It cannot make a previously revealed key secret
+again. Deliberate reuse of a previously disclosed credential loses the hiding
+property. A funding vote likewise reveals the delegated key, which remains valid
+until its owner changes or revokes the delegation.
 
 From preparation onward the PQ registrar can also spend the existing collateral
 and create its full replacement in the same transaction. The current owner
@@ -258,12 +250,11 @@ wallets:
 
 ```text
 listpqkeys
-dumppqkey "publicKey"
+dumppqkey "keyCommitment"
 importpqkey "syspqkey1:..."
 ```
 
-`listpqkeys` lists every locally stored PQ public key, its algorithm, and its
-`owner` or `voting` roles. It includes generated but unregistered keys and old
+`listpqkeys` lists the wallet’s authority commitments, role and algorithm, including collateral. It includes generated but unregistered keys and old
 rotated keys. `associations` describes only the current chain's masternode
 registrations using that key, with the role and key version. An empty
 association list does not mean the secret is missing. This public inventory
@@ -280,7 +271,7 @@ external signers.
 
 Selective import only changes local key storage. It does not broadcast a
 registration, migrate ownership, update a voting delegate, or restore ordinary
-coin keys. Use the relevant provider transaction to enroll a new public key on
+coin keys. Use the relevant provider transaction to enroll a new commitment on
 chain. Continue using a full wallet backup to preserve all wallet information.
 
 In the legacy protocol, `ProRegTx.pubKeyOperator` stored the BLS operator
@@ -292,9 +283,9 @@ the global PQ operator key. Before activation only the owner-change operation
 is available, optionally enrolling the voting key, with the other
 historical metadata preserved.
 The first tx86 record is the explicit owner-authorized bootstrap, with a
-proof-of-possession by the new SLH key. Subsequent active-key rotation is tx86
-authorized by the current SLH key, while owner recovery is available only
-after the separately defined revocation delay.
+proof-of-possession by the new SLH key. Subsequent tx86 rotation requires the current operator key and, after owner
+enrollment, a fresh approval by the current owner. Recovery follows the
+separately defined revocation delay.
 
 After a global PQ key is active, ECDSA alone must not be able to replace it.
 Otherwise a future attacker that forges the ECDSA authorization could replace
@@ -314,7 +305,7 @@ ChainLock seed. The customer retains the owner key and, unless delegated, the
 independent proposal voting key. The global operator key is per masternode; it
 is not a single shared provider-wide key.
 
-The provider uses its funded wallet to prepare the registration:
+The provider prepares the registration in its funded wallet.
 
 ```text
 protx_register_operator_prepare "proTxHash" "operatorKey" "chainlockSeed" "feeSourceAddress"
@@ -352,7 +343,8 @@ broadcasting. `submit=false` returns the completed transaction without
 broadcasting. Changed ownership, stale cutoffs, or spent fee inputs require
 preparing and signing a new request. Signing is local, while authority takes
 effect only after the registration is confirmed on chain. This is a one-time
-bootstrap/recovery authorization, not an owner signature on every block.
+owner approval of an administrative operation. For a hosted rotation, the provider
+uses `protx_rotate_operator_prepare` and the same owner sign and provider submit RPCs.
 
 `protx_register_operator_key` remains the combined convenience RPC when one
 wallet process intentionally holds both roles.
@@ -388,14 +380,14 @@ follows FIPS 205 exactly.
 
 ### 3.2.1 Independent proposal funding key
 
-Proposal `FUNDING` votes use the registered FIPS 205 SLH-DSA-SHAKE-128s key held by
-the owner or their voting delegate. The operator key cannot authorize those
+Proposal `FUNDING` votes open a 32-byte commitment to an independent FIPS 205
+SLH-DSA-SHAKE-128s key held by the owner or their voting delegate. The operator key cannot authorize those
 votes. Proposal `VALID`, `DELETE`, and `ENDORSED` votes, and every trigger vote,
 remain operator-authorized. The parent object's type determines the signing
 role; a trigger's `FUNDING` signal does not select the owner's key.
 
 `protx_generate_voting_key` creates an independent key in the selected wallet
-and returns only its 32-byte public key as hexadecimal. It does not derive the
+and returns its network-specific 32-byte voting commitment as hexadecimal. It does not derive the
 secret from an ECDSA key, operator key, or ChainLock seed. The wallet stores and
 encrypts this secret with its other private material. Back up the wallet after
 key creation; `backupwallet` preserves the full database for `restorewallet`.
@@ -413,14 +405,21 @@ the complete PQ key batch before adding any keys, preserves existing voting
 keys, and encrypts imported secrets when the destination wallet is encrypted.
 Both dump and import require an encrypted wallet to be unlocked.
 
-PQ3 registration and registrar payloads carry the voting public key in the
-owner-authorized transcript. In PQ mode the RPC's existing voting argument is
-the public-key hex string, not an ECDSA address. An empty registrar argument
+PQ3 registration and registrar payloads carry the 32-byte voting commitment
+in the owner-authorized transcript. The existing voting argument accepts the
+commitment hex in PQ mode. An empty registrar argument
 preserves the key; 64 zeroes explicitly revoke it. Changing or revoking the key
 increments its branch-local version and records the activation height. Repeating
 the same key is a no-op. Operator service changes, rotation, and revocation do
 not erase or replace this independent owner authority.
 
+A funding vote carries the delegate's 32-byte public key in its version 2
+authorization envelope (7,962 bytes). At admission and revalidation a node
+recomputes the registered commitment from the genesis hash, SLH profile and
+supplied key under the voting role domain. Admission also verifies the SLH
+signature. That first funding vote publicly exposes the delegate key for the
+rest of its registration. Trigger and other operator-authorized messages keep
+the 7,930-byte version 1 envelope.
 Funding signatures bind the network, masternode, voting-key version, proposal
 vote, and signing block under their own domain. ECDSA funding signatures and
 operator-key fallbacks are not accepted after activation. Reconciliation must
@@ -632,8 +631,8 @@ keyVersion, publicKey, completeChildCommitment, transactionInputsHash
 An `INITIAL` transaction uses the owner authority from the previous
 deterministic-masternode snapshot. Payload version 1 carries a canonical
 65-byte compact ECDSA signature for an unmigrated owner. Payload version 2
-carries the exact owner-key version and a 7,856-byte SLH signature for a
-migrated owner. Version 2 does not permit an ECDSA fallback. The distinct
+carries the owner version, the incumbent's 32-byte public key, the next
+32-byte commitment and a 7,856-byte SLH signature. The distinct
 version-1 transcript is:
 
 ```text
@@ -649,12 +648,12 @@ transactionInputsHash
 The owner signature bytes are excluded from the digest. `INITIAL` requires a
 current-owner signature plus the independent new-global-key SLH-DSA proof of
 possession. Version 1 requires a recoverable compact signature with header 27
-through 34. Version 2 uses `SYS_PQ_GLOBAL_OWNER_REGISTER_V2` for its digest and
-SLH context, and additionally binds the owner-key version. The same operation
-recovers an inactive key only at exact global-key version +1. `ROTATE` retains
-payload version 1 with all owner fields zero and is authorized by the current
-global SLH-DSA key; this avoids
-reintroducing an ECDSA-only PQ trust-root replacement path.
+through 34. Enrolled owners use version 2 for both operations. Its
+`SYS_PQ_GLOBAL_OWNER_REGISTER_V2` digest binds the operation, owner version,
+commitment to the supplied opening and next owner commitment. An INITIAL
+recovery advances the revoked global version by exactly one. ROTATE also
+requires a signature from the current global key. A legacy owner that has yet
+to enroll retains the version 1 operator-authorized rotation rule.
 
 Rotation additionally binds the complete old record and is signed by the old
 global key. A key-only rotation preserves the child commitment. A root-changing

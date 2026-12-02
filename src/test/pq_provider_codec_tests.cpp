@@ -74,7 +74,7 @@ BOOST_AUTO_TEST_CASE(post_anchor_registrar_codecs_omit_legacy_operator_key)
     pq_registration.collateralOutpoint.hash = NonNullHash(1);
     pq_registration.keyIDOwner = NonNullKeyID(2);
     pq_registration.keyIDVoting = NonNullKeyID(3);
-    pq_registration.pqVotingPublicKey[0] = 1;
+    pq_registration.pqVotingCommitment[0] = 1;
     pq_registration.inputsHash = NonNullHash(4);
 
     CProRegTx legacy_registration = pq_registration;
@@ -83,21 +83,19 @@ BOOST_AUTO_TEST_CASE(post_anchor_registrar_codecs_omit_legacy_operator_key)
     operator_key[0] = 1;
     BOOST_REQUIRE(legacy_registration.pubKeyOperator.SetBytes(operator_key));
     BOOST_CHECK_EQUAL(WireSize(pq_registration) + CLegacyBLSPublicKey::SERIALIZED_SIZE,
-                      WireSize(legacy_registration) +
-                          2 * llmq::pq::GLOBAL_PUBLIC_KEY_SIZE + llmq::pq::GLOBAL_SIGNATURE_SIZE);
+                      WireSize(legacy_registration) + 2 * llmq::pq::GLOBAL_PUBLIC_KEY_SIZE);
 
     CProUpRegTx pq_update;
     pq_update.nVersion = CProUpRegTx::PQ_VERSION;
     pq_update.proTxHash = NonNullHash(5);
     pq_update.keyIDVoting = NonNullKeyID(6);
-    pq_update.pqVotingPublicKey[0] = 2;
+    pq_update.pqVotingCommitment[0] = 2;
     pq_update.inputsHash = NonNullHash(7);
     CProUpRegTx legacy_update = pq_update;
     legacy_update.nVersion = CProUpRegTx::BASIC_BLS_VERSION;
     BOOST_REQUIRE(legacy_update.pubKeyOperator.SetBytes(operator_key));
     BOOST_CHECK_EQUAL(WireSize(pq_update) + CLegacyBLSPublicKey::SERIALIZED_SIZE,
-                      WireSize(legacy_update) + 2 * llmq::pq::GLOBAL_PUBLIC_KEY_SIZE +
-                          sizeof(uint32_t) + llmq::pq::GLOBAL_SIGNATURE_SIZE);
+                      WireSize(legacy_update) + 3 * llmq::pq::GLOBAL_PUBLIC_KEY_SIZE + sizeof(uint32_t));
 }
 
 BOOST_AUTO_TEST_CASE(pq_voting_provider_fields_preserve_legacy_bytes_and_bind_authorization)
@@ -107,9 +105,8 @@ BOOST_AUTO_TEST_CASE(pq_voting_provider_fields_preserve_legacy_bytes_and_bind_au
     registration.keyIDVoting = NonNullKeyID(2);
     registration.inputsHash = NonNullHash(3);
     registration.scriptPayout = GetScriptForDestination(WitnessV0KeyHash(NonNullKeyID(4)));
-    registration.pqVotingPublicKey.fill(0x31);
-    registration.pqOwnerPublicKey.fill(0x32);
-    registration.pqOwnerProof.front() = 1;
+    registration.pqVotingCommitment.fill(0x31);
+    registration.pqOwnerCommitment.fill(0x32);
     std::array<uint8_t, CLegacyBLSPublicKey::SERIALIZED_SIZE> operator_key{};
     operator_key[0] = 1;
     BOOST_REQUIRE(registration.pubKeyOperator.SetBytes(operator_key));
@@ -118,7 +115,7 @@ BOOST_AUTO_TEST_CASE(pq_voting_provider_fields_preserve_legacy_bytes_and_bind_au
     update.keyIDVoting = registration.keyIDVoting;
     update.pubKeyOperator = registration.pubKeyOperator;
     update.scriptPayout = registration.scriptPayout;
-    update.pqVotingPublicKey = registration.pqVotingPublicKey;
+    update.pqVotingCommitment = registration.pqVotingCommitment;
 
     for (uint16_t version : {uint16_t{1}, uint16_t{2}}) {
         registration.nVersion = version;
@@ -133,8 +130,8 @@ BOOST_AUTO_TEST_CASE(pq_voting_provider_fields_preserve_legacy_bytes_and_bind_au
             expected_registration.begin(), expected_registration.end()));
         CProRegTx decoded_registration = registration;
         expected_registration >> decoded_registration;
-        BOOST_CHECK(llmq::pq::IsNullVotingPublicKey(decoded_registration.pqVotingPublicKey));
-        BOOST_CHECK(llmq::pq::IsNullOwnerPublicKey(decoded_registration.pqOwnerPublicKey));
+        BOOST_CHECK(llmq::pq::IsNullVotingPublicKey(decoded_registration.pqVotingCommitment));
+        BOOST_CHECK(llmq::pq::IsNullOwnerPublicKey(decoded_registration.pqOwnerCommitment));
 
         CDataStream expected_update{SER_NETWORK, PROTOCOL_VERSION};
         expected_update << update.nVersion << update.proTxHash << update.nMode
@@ -144,7 +141,7 @@ BOOST_AUTO_TEST_CASE(pq_voting_provider_fields_preserve_legacy_bytes_and_bind_au
             expected_update.begin(), expected_update.end()));
         CProUpRegTx decoded_update = update;
         expected_update >> decoded_update;
-        BOOST_CHECK(llmq::pq::IsNullVotingPublicKey(decoded_update.pqVotingPublicKey));
+        BOOST_CHECK(llmq::pq::IsNullVotingPublicKey(decoded_update.pqVotingCommitment));
     }
 
     registration.nVersion = CProRegTx::PQ_VERSION;
@@ -153,12 +150,12 @@ BOOST_AUTO_TEST_CASE(pq_voting_provider_fields_preserve_legacy_bytes_and_bind_au
     update.pubKeyOperator.SetNull();
     const uint256 registration_hash{::SerializeHash(registration)};
     const uint256 update_hash{::SerializeHash(update)};
-    registration.pqVotingPublicKey.back() ^= 1;
-    update.pqVotingPublicKey.back() ^= 1;
+    registration.pqVotingCommitment.back() ^= 1;
+    update.pqVotingCommitment.back() ^= 1;
     BOOST_CHECK(::SerializeHash(registration) != registration_hash);
     BOOST_CHECK(::SerializeHash(update) != update_hash);
-    registration.pqVotingPublicKey.back() ^= 1;
-    update.pqVotingPublicKey.back() ^= 1;
+    registration.pqVotingCommitment.back() ^= 1;
+    update.pqVotingCommitment.back() ^= 1;
     registration.vchSig.assign(65, 1);
     update.vchSig.assign(65, 2);
     BOOST_CHECK(::SerializeHash(registration) == registration_hash);
@@ -166,11 +163,11 @@ BOOST_AUTO_TEST_CASE(pq_voting_provider_fields_preserve_legacy_bytes_and_bind_au
 
     TxValidationState valid_registration;
     BOOST_CHECK(registration.IsTriviallyValid(valid_registration, true));
-    registration.pqVotingPublicKey = {};
+    registration.pqVotingCommitment = {};
     TxValidationState null_registration;
     BOOST_CHECK(!registration.IsTriviallyValid(null_registration, true));
     BOOST_CHECK_EQUAL(null_registration.GetRejectReason(), "bad-protx-pq-voting-key");
-    update.pqVotingPublicKey = {};
+    update.pqVotingCommitment = {};
     TxValidationState revoked_update;
     BOOST_CHECK(update.IsTriviallyValid(revoked_update, true));
 }
@@ -179,24 +176,23 @@ BOOST_AUTO_TEST_CASE(pq_voting_provider_roundtrip_and_truncation)
 {
     CProRegTx registration;
     registration.nVersion = CProRegTx::PQ_VERSION;
-    registration.pqVotingPublicKey.fill(0x51);
-    registration.pqOwnerPublicKey.fill(0x52);
-    registration.pqOwnerProof.front() = 1;
+    registration.pqVotingCommitment.fill(0x51);
+    registration.pqOwnerCommitment.fill(0x52);
     CProUpRegTx update;
     update.nVersion = CProUpRegTx::PQ_VERSION;
-    update.pqVotingPublicKey.fill(0x61);
-    update.pqOwnerPublicKey.fill(0x62);
+    update.pqVotingCommitment.fill(0x61);
+    update.pqOwnerCommitment.fill(0x62);
     update.ownerKeyVersion = 7;
-    update.pqOwnerProof.front() = 2;
+    update.pqOwnerOpening.fill(0x63);
     const auto check = []<typename Payload>(const Payload& payload) {
         const auto bytes{Encoded(payload)};
         CDataStream full{bytes, SER_NETWORK, PROTOCOL_VERSION};
         Payload decoded;
         full >> decoded;
         BOOST_CHECK(full.empty());
-        BOOST_CHECK(decoded.pqVotingPublicKey == payload.pqVotingPublicKey);
-        BOOST_CHECK(decoded.pqOwnerPublicKey == payload.pqOwnerPublicKey);
-        BOOST_CHECK(decoded.pqOwnerProof == payload.pqOwnerProof);
+        BOOST_CHECK(decoded.pqVotingCommitment == payload.pqVotingCommitment);
+        BOOST_CHECK(decoded.pqOwnerCommitment == payload.pqOwnerCommitment);
+        if constexpr (std::is_same_v<Payload, CProUpRegTx>) BOOST_CHECK(decoded.pqOwnerOpening == payload.pqOwnerOpening);
         for (std::size_t size = 0; size < bytes.size(); ++size) {
             CDataStream truncated{std::vector<std::byte>(bytes.begin(), bytes.begin() + size),
                                   SER_NETWORK, PROTOCOL_VERSION};
@@ -216,32 +212,32 @@ BOOST_AUTO_TEST_CASE(pq_voting_record_lifecycle_and_overflow)
     second.fill(0x42);
     BOOST_CHECK(record.IsStructurallyValid());
     BOOST_CHECK(!record.HasActiveKey());
-    BOOST_REQUIRE(record.UpdatePublicKey({}, 100));
+    BOOST_REQUIRE(record.UpdateCommitment({}, 100));
     BOOST_CHECK_EQUAL(record.key_version, 0);
     BOOST_CHECK_EQUAL(record.activated_height, -1);
-    BOOST_REQUIRE(record.UpdatePublicKey(first, 101));
+    BOOST_REQUIRE(record.UpdateCommitment(first, 101));
     BOOST_CHECK(record.HasActiveKey());
     BOOST_CHECK_EQUAL(record.key_version, 1);
-    BOOST_REQUIRE(record.UpdatePublicKey(first, 102));
+    BOOST_REQUIRE(record.UpdateCommitment(first, 102));
     BOOST_CHECK_EQUAL(record.activated_height, 101);
-    BOOST_REQUIRE(record.UpdatePublicKey(second, 103));
-    BOOST_REQUIRE(record.UpdatePublicKey(first, 104));
+    BOOST_REQUIRE(record.UpdateCommitment(second, 103));
+    BOOST_REQUIRE(record.UpdateCommitment(first, 104));
     BOOST_CHECK_EQUAL(record.key_version, 3);
     BOOST_CHECK_EQUAL(record.activated_height, 104);
-    BOOST_REQUIRE(record.UpdatePublicKey({}, 105));
+    BOOST_REQUIRE(record.UpdateCommitment({}, 105));
     BOOST_CHECK(record.IsStructurallyValid());
     BOOST_CHECK(!record.HasActiveKey());
     BOOST_CHECK_EQUAL(record.key_version, 4);
-    BOOST_REQUIRE(record.UpdatePublicKey({}, 106));
+    BOOST_REQUIRE(record.UpdateCommitment({}, 106));
     BOOST_CHECK_EQUAL(record.activated_height, 105);
-    BOOST_REQUIRE(record.UpdatePublicKey(first, 107));
+    BOOST_REQUIRE(record.UpdateCommitment(first, 107));
     BOOST_CHECK_EQUAL(record.key_version, 5);
     record.key_version = std::numeric_limits<uint32_t>::max();
     const auto exhausted{record};
-    BOOST_REQUIRE(record.UpdatePublicKey(first, 108));
-    BOOST_CHECK(!record.UpdatePublicKey(second, 108));
-    BOOST_CHECK(!record.UpdatePublicKey({}, 108));
-    BOOST_CHECK(!record.UpdatePublicKey(first, -1));
+    BOOST_REQUIRE(record.UpdateCommitment(first, 108));
+    BOOST_CHECK(!record.UpdateCommitment(second, 108));
+    BOOST_CHECK(!record.UpdateCommitment({}, 108));
+    BOOST_CHECK(!record.UpdateCommitment(first, -1));
     BOOST_CHECK(record == exhausted);
 }
 
@@ -261,7 +257,7 @@ BOOST_AUTO_TEST_CASE(pq_voting_dmn_encoding_preserves_legacy_and_operator_reset)
         state.SerializePQStateDiagnosticV1(diagnostic);
         BOOST_CHECK(std::vector<std::byte>(diagnostic.begin(), diagnostic.end()) == legacy_bytes);
         CDeterministicMNState decoded;
-        decoded.pqVotingKey.public_key[0] = 1;
+        decoded.pqVotingKey.commitment[0] = 1;
         decoded.pqVotingKey.key_version = 1;
         decoded.pqVotingKey.activated_height = 1;
         CDataStream stream{legacy_bytes, SER_DISK, PROTOCOL_VERSION};
@@ -274,13 +270,13 @@ BOOST_AUTO_TEST_CASE(pq_voting_dmn_encoding_preserves_legacy_and_operator_reset)
     const auto legacy{state};
     llmq::pq::GlobalPublicKey key{};
     key.fill(0x73);
-    BOOST_REQUIRE(state.pqVotingKey.UpdatePublicKey(key, 20));
+    BOOST_REQUIRE(state.pqVotingKey.UpdateCommitment(key, 20));
     const auto active{state};
     state.ResetOperatorFields();
     BOOST_CHECK(state.pqVotingKey == active.pqVotingKey);
     BOOST_CHECK_EQUAL(state.nVersion, CProUpServTx::LEGACY_BLS_VERSION);
     for (bool revoke : {false, true}) {
-        if (revoke) BOOST_REQUIRE(state.pqVotingKey.UpdatePublicKey({}, 21));
+        if (revoke) BOOST_REQUIRE(state.pqVotingKey.UpdateCommitment({}, 21));
         CDataStream stream{SER_DISK, PROTOCOL_VERSION};
         stream << state;
         int32_t marker;
@@ -317,7 +313,7 @@ BOOST_AUTO_TEST_CASE(pq_voting_dmn_encoding_preserves_legacy_and_operator_reset)
 BOOST_AUTO_TEST_CASE(pq_voting_dmn_encoding_rejects_noncanonical_records)
 {
     CDeterministicMNState state;
-    state.pqVotingKey.public_key[0] = 1;
+    state.pqVotingKey.commitment[0] = 1;
     BOOST_CHECK(!state.pqVotingKey.IsStructurallyValid());
     BOOST_CHECK_THROW(Encoded(state), std::ios_base::failure);
     state.pqVotingKey.key_version = 1;
@@ -356,7 +352,7 @@ BOOST_AUTO_TEST_CASE(pq_owner_dmn_encoding_survives_operator_reset_without_ecdsa
     state.keyIDOwner = NonNullKeyID(7);
     llmq::pq::GlobalPublicKey owner{};
     owner.fill(0x76);
-    BOOST_REQUIRE(state.pqOwnerKey.UpdatePublicKey(owner, 100));
+    BOOST_REQUIRE(state.pqOwnerKey.UpdateCommitment(owner, 100));
     const auto before = state.pqOwnerKey;
     state.ResetOperatorFields();
     BOOST_CHECK(state.pqOwnerKey == before);
@@ -373,10 +369,10 @@ BOOST_AUTO_TEST_CASE(pq_owner_dmn_encoding_survives_operator_reset_without_ecdsa
     BOOST_CHECK(decoded.pqOwnerKey == before);
     BOOST_CHECK(decoded.pqVotingKey == llmq::pq::VotingKeyRecord{});
     BOOST_CHECK(decoded.keyIDOwner == state.keyIDOwner);
-    BOOST_CHECK(!decoded.pqOwnerKey.UpdatePublicKey({}, 101));
+    BOOST_CHECK(!decoded.pqOwnerKey.UpdateCommitment({}, 101));
     decoded.pqOwnerKey.key_version = std::numeric_limits<uint32_t>::max();
     owner.front() ^= 1;
-    BOOST_CHECK(!decoded.pqOwnerKey.UpdatePublicKey(owner, 101));
+    BOOST_CHECK(!decoded.pqOwnerKey.UpdateCommitment(owner, 101));
 }
 
 BOOST_AUTO_TEST_CASE(pq_service_round_trip_and_hash_excludes_signature)

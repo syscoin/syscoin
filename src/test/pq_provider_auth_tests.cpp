@@ -275,9 +275,8 @@ public:
             key.fill(1);
             assert(payload.pubKeyOperator.SetBytes(key));
         } else {
-            payload.pqVotingPublicKey.fill(0x31);
-            payload.pqOwnerPublicKey.fill(0x32);
-            payload.pqOwnerProof.front() = 1;
+            payload.pqVotingCommitment.fill(0x31);
+            payload.pqOwnerCommitment.fill(0x32);
         }
         payload.inputsHash = CalcTxInputsHash(CTransaction{transaction});
         SetTxPayload(transaction, payload);
@@ -303,7 +302,7 @@ public:
             key.fill(2);
             assert(payload.pubKeyOperator.SetBytes(key));
         } else {
-            payload.pqVotingPublicKey.fill(0x41);
+            payload.pqVotingCommitment.fill(0x41);
         }
         payload.inputsHash = CalcTxInputsHash(CTransaction{transaction});
         SetTxPayload(transaction, payload);
@@ -774,7 +773,7 @@ BOOST_AUTO_TEST_CASE(pq_voting_registrar_remains_owner_authorized)
     original->keyIDVoting = non_owner.GetPubKey().GetID();
     llmq::pq::GlobalPublicKey original_key{};
     original_key.fill(0x31);
-    BOOST_REQUIRE(original->pqVotingKey.UpdatePublicKey(original_key, parent_index.nHeight - 1));
+    BOOST_REQUIRE(original->pqVotingKey.UpdateCommitment(original_key, parent_index.nHeight - 1));
     parent_list.UpdateMN(pro_tx_hash, original);
     deterministicMNManager->m_evoDb->WriteCache(parent_hash, parent_list);
     LoadEmptyParentRegistry();
@@ -794,7 +793,7 @@ BOOST_AUTO_TEST_CASE(pq_voting_registrar_remains_owner_authorized)
         payload.nVersion = CProUpRegTx::PQ_VERSION;
         payload.proTxHash = pro_tx_hash;
         payload.keyIDVoting = original->keyIDVoting;
-        if (!revoke) payload.pqVotingPublicKey.fill(0x41);
+        if (!revoke) payload.pqVotingCommitment.fill(0x41);
         payload.scriptPayout = GetScriptForDestination(WitnessV0KeyHash{NonNullKeyID(72)});
         payload.inputsHash = CalcTxInputsHash(CTransaction{transaction});
         BOOST_REQUIRE(CHashSigner::SignHash(::SerializeHash(payload), owner, payload.vchSig));
@@ -803,7 +802,7 @@ BOOST_AUTO_TEST_CASE(pq_voting_registrar_remains_owner_authorized)
         BOOST_REQUIRE_MESSAGE(CheckProUpRegTx(CTransaction{transaction}, &parent_index,
             valid, view, false, true), valid.ToString());
 
-        payload.pqVotingPublicKey.back() ^= 1;
+        payload.pqVotingCommitment.back() ^= 1;
         SetTxPayload(transaction, payload);
         TxValidationState changed_key;
         BOOST_CHECK(!CheckProUpRegTx(CTransaction{transaction}, &parent_index,
@@ -839,7 +838,7 @@ BOOST_AUTO_TEST_CASE(pq_collateral_rollover_authenticates_and_rebinds_exact_outp
     BOOST_REQUIRE(owner);
     llmq::pq::GlobalPublicKey owner_public{};
     BOOST_REQUIRE(owner->GetPublicKey(owner_public));
-    BOOST_REQUIRE(original->pqOwnerKey.UpdatePublicKey(owner_public, parent_index.nHeight));
+    BOOST_REQUIRE(original->pqOwnerKey.UpdateCommitment(llmq::pq::OwnerAuthorityCommitment(genesis, owner_public), parent_index.nHeight));
     parent.UpdateMN(pro_tx_hash, original);
     deterministicMNManager->m_evoDb->WriteCache(parent_hash, parent);
 
@@ -853,6 +852,8 @@ BOOST_AUTO_TEST_CASE(pq_collateral_rollover_authenticates_and_rebinds_exact_outp
     payload.nMode = CProUpRegTx::COLLATERAL_ROLLOVER;
     payload.proTxHash = pro_tx_hash;
     payload.ownerKeyVersion = original->pqOwnerKey.key_version;
+    payload.pqOwnerOpening = owner_public;
+    payload.pqOwnerCommitment.fill(0x70);
     payload.keyIDVoting = original->keyIDVoting;
     payload.scriptPayout = original->scriptPayout;
     payload.collateralOutputIndex = 1;
@@ -921,7 +922,7 @@ BOOST_AUTO_TEST_CASE(pq_collateral_rollover_authenticates_and_rebinds_exact_outp
     changed.scriptPayout = tx.vout[1].scriptPubKey;
     check(tx, changed, "bad-protx-collateral-reuse");
     changed.scriptPayout = original->scriptPayout;
-    changed.pqVotingPublicKey = cold_key;
+    changed.pqOwnerOpening = cold_key;
     check(tx, changed, "bad-protx-collateral-reuse");
     consensus.nPQActivationHeight = preparation_activation;
     view.AddCoin(member->collateralOutpoint, Coin{CTxOut{nMNCollateralRequired,
@@ -1013,8 +1014,9 @@ BOOST_AUTO_TEST_CASE(pq_owner_migration_and_rotation_require_current_authority)
     auto owner_state = std::make_shared<CDeterministicMNState>(*member->pdmnState);
     owner_state->keyIDOwner = legacy_owner.GetPubKey().GetID();
     owner_state->scriptPayout = GetScriptForDestination(WitnessV0KeyHash{NonNullKeyID(72)});
+    const auto& genesis = Params().GetConsensus().hashGenesisBlock;
     // The successor secret initially has only delegated voting authority.
-    BOOST_REQUIRE(owner_state->pqVotingKey.UpdatePublicKey(successor_public, parent_index.nHeight));
+    BOOST_REQUIRE(owner_state->pqVotingKey.UpdateCommitment(llmq::pq::VotingAuthorityCommitment(genesis, successor_public), parent_index.nHeight));
     parent_list.UpdateMN(pro_tx_hash, owner_state);
     deterministicMNManager->m_evoDb->WriteCache(parent_hash, parent_list);
 
@@ -1031,10 +1033,10 @@ BOOST_AUTO_TEST_CASE(pq_owner_migration_and_rotation_require_current_authority)
     payload.nVersion = CProUpRegTx::PQ_VERSION;
     payload.proTxHash = pro_tx_hash;
     payload.keyIDVoting = owner_state->keyIDVoting;
-    payload.pqVotingPublicKey = successor_public;
+    payload.pqVotingCommitment = owner_state->pqVotingKey.commitment;
     payload.scriptPayout = GetScriptForDestination(WitnessV0KeyHash{NonNullKeyID(72)});
     payload.inputsHash = CalcTxInputsHash(CTransaction{transaction});
-    payload.pqOwnerPublicKey = owner_public;
+    payload.pqOwnerCommitment = llmq::pq::OwnerAuthorityCommitment(genesis, owner_public);
     const auto sign_slh = [](const slhdsa::SecretKey& secret, const uint256& digest,
                              std::string_view context, auto& signature) {
         return slhdsa::SignDeterministic(secret,
@@ -1053,7 +1055,6 @@ BOOST_AUTO_TEST_CASE(pq_owner_migration_and_rotation_require_current_authority)
         if (!expected) BOOST_CHECK_EQUAL(result.GetRejectReason(), reason);
     };
     auto digest = GetProUpRegOwnerAuthorizationHash(Params().GetConsensus().hashGenesisBlock, payload);
-    BOOST_REQUIRE(sign_slh(*owner, digest, llmq::pq::PQ_OWNER_PROOF_CONTEXT, payload.pqOwnerProof));
     BOOST_REQUIRE(CHashSigner::SignHash(digest, legacy_owner, payload.vchSig));
     check(payload, true);
     {
@@ -1067,7 +1068,7 @@ BOOST_AUTO_TEST_CASE(pq_owner_migration_and_rotation_require_current_authority)
         preparation_change.scriptPayout = GetScriptForDestination(WitnessV0KeyHash{NonNullKeyID(73)});
         check(preparation_change, false, "bad-protx-owner-preparation-fields");
         preparation_change = payload;
-        preparation_change.pqVotingPublicKey.front() ^= 1;
+        preparation_change.pqVotingCommitment.front() ^= 1;
         check(preparation_change, false, "bad-protx-owner-preparation-fields");
         auto not_enrolled = std::make_shared<CDeterministicMNState>(*owner_state);
         not_enrolled->pqVotingKey = {};
@@ -1077,25 +1078,25 @@ BOOST_AUTO_TEST_CASE(pq_owner_migration_and_rotation_require_current_authority)
         // authenticated owner migration, ready for activation payments.
         check(payload, true);
         preparation_change = payload;
-        preparation_change.pqVotingPublicKey.front() ^= 1;
-        check(preparation_change, false, "bad-protx-pq-owner-proof");
+        preparation_change.pqVotingCommitment.front() ^= 1;
+        check(preparation_change, false, "bad-protx-hash-sig");
         parent_list.UpdateMN(pro_tx_hash, owner_state);
         deterministicMNManager->m_evoDb->WriteCache(parent_hash, parent_list);
         consensus.nPQActivationHeight = activation;
     }
     auto changed = payload;
-    changed.pqOwnerProof.back() ^= 1;
-    check(changed, false, "bad-protx-pq-owner-proof");
+    changed.pqOwnerCommitment.back() ^= 1;
+    check(changed, false, "bad-protx-hash-sig");
     changed = payload;
     changed.vchSig.back() ^= 1;
     check(changed, false, "bad-protx-hash-sig");
 
-    BOOST_REQUIRE(owner_state->pqOwnerKey.UpdatePublicKey(owner_public, parent_index.nHeight));
+    BOOST_REQUIRE(owner_state->pqOwnerKey.UpdateCommitment(llmq::pq::OwnerAuthorityCommitment(genesis, owner_public), parent_index.nHeight));
     parent_list.UpdateMN(pro_tx_hash, owner_state);
     deterministicMNManager->m_evoDb->WriteCache(parent_hash, parent_list);
     payload.ownerKeyVersion = 1;
-    payload.pqOwnerPublicKey = {};
-    payload.pqOwnerProof = {};
+    payload.pqOwnerOpening = owner_public;
+    payload.pqOwnerCommitment = llmq::pq::OwnerAuthorityCommitment(genesis, successor_public);
     digest = GetProUpRegOwnerAuthorizationHash(Params().GetConsensus().hashGenesisBlock, payload);
     llmq::pq::GlobalSignature signature{};
     BOOST_REQUIRE(sign_slh(*owner, digest, llmq::pq::PQ_OWNER_UPDATE_CONTEXT, signature));
@@ -1110,24 +1111,146 @@ BOOST_AUTO_TEST_CASE(pq_owner_migration_and_rotation_require_current_authority)
     changed.vchSig.assign(signature.begin(), signature.end());
     check(changed, false, "bad-protx-pq-owner-sig");
     changed = payload;
-    changed.ownerKeyVersion = 0;
+    changed.ownerKeyVersion = 2;
     check(changed, false, "bad-protx-pq-owner-version");
     changed = payload;
     changed.scriptPayout = GetScriptForDestination(WitnessV0KeyHash{NonNullKeyID(73)});
     check(changed, false, "bad-protx-pq-owner-sig");
 
-    payload.pqOwnerPublicKey = successor_public;
-    digest = GetProUpRegOwnerAuthorizationHash(Params().GetConsensus().hashGenesisBlock, payload);
-    BOOST_REQUIRE(sign_slh(*successor, digest, llmq::pq::PQ_OWNER_PROOF_CONTEXT, payload.pqOwnerProof));
-    BOOST_REQUIRE(sign_slh(*owner, digest, llmq::pq::PQ_OWNER_UPDATE_CONTEXT, signature));
-    payload.vchSig.assign(signature.begin(), signature.end());
-    check(payload, true);
     changed = payload;
-    changed.pqOwnerPublicKey = owner_public;
-    check(changed, false, "bad-protx-pq-owner-proof");
+    changed.pqOwnerCommitment = {};
+    check(changed, false, "bad-protx-pq-owner-key");
+    changed.pqOwnerCommitment = owner_state->pqOwnerKey.commitment;
+    check(changed, false, "bad-protx-pq-owner-key");
+    changed = payload;
+    changed.pqOwnerOpening = successor_public;
+    check(changed, false, "bad-protx-pq-owner-opening");
+    changed = payload;
+    changed.pqVotingCommitment = llmq::pq::VotingAuthorityCommitment(genesis, owner_public);
+    check(changed, false, "bad-protx-pq-voting-reuse");
+
+    // Repair a prior setup in which one key had both roles. Leaving that
+    // voter active discloses it; revoking it while rotating the owner is safe.
+    auto shared_roles = std::make_shared<CDeterministicMNState>(*owner_state);
+    BOOST_REQUIRE(shared_roles->pqVotingKey.UpdateCommitment(changed.pqVotingCommitment, parent_index.nHeight));
+    parent_list.UpdateMN(pro_tx_hash, shared_roles);
+    deterministicMNManager->m_evoDb->WriteCache(parent_hash, parent_list);
+    check(changed, false, "bad-protx-pq-voting-reuse");
+    changed.pqVotingCommitment = {};
+    digest = GetProUpRegOwnerAuthorizationHash(genesis, changed);
+    BOOST_REQUIRE(sign_slh(*owner, digest, llmq::pq::PQ_OWNER_UPDATE_CONTEXT, signature));
+    changed.vchSig.assign(signature.begin(), signature.end());
+    check(changed, true);
+
 }
 
-BOOST_AUTO_TEST_CASE(new_pq_registration_requires_owner_proof_even_without_script_checks)
+BOOST_AUTO_TEST_CASE(global_and_registrar_cannot_consume_the_same_owner_in_one_block)
+{
+    LOCK(cs_main);
+    using namespace llmq::pq;
+    auto& consensus = const_cast<Consensus::Params&>(Params().GetConsensus());
+    consensus.nPQActivationHeight = parent_index.nHeight + 2;
+    const auto& genesis = consensus.hashGenesisBlock;
+    auto parent = deterministicMNManager->GetListForBlock(&parent_index);
+    const auto dmn = parent.GetMN(pro_tx_hash);
+    BOOST_REQUIRE(dmn);
+    auto state = std::make_shared<CDeterministicMNState>(*dmn->pdmnState);
+    GlobalPublicKey incumbent{};
+    incumbent.fill(0x41);
+    BOOST_REQUIRE(state->pqOwnerKey.UpdateCommitment(OwnerAuthorityCommitment(genesis, incumbent), parent_index.nHeight));
+    parent.UpdateMN(pro_tx_hash, state);
+    deterministicMNManager->m_evoDb->WriteCache(parent_hash, parent);
+
+    CMutableTransaction registrar{RegistrarMutation(false)};
+    CProUpRegTx update;
+    BOOST_REQUIRE(GetTxPayload(CTransaction{registrar}, update));
+    update.pqOwnerOpening = incumbent;
+    update.ownerKeyVersion = 1;
+    update.pqOwnerCommitment.fill(0x53);
+    SetTxPayload(registrar, update);
+    const auto registrar_tx = MakeTransactionRef(registrar);
+    CMutableTransaction global{RegistryTransactions().front()};
+    GlobalKeyTxPayload install;
+    BOOST_REQUIRE(GetTxPayload(CTransaction{global}, install));
+    install.version = PQ_GLOBAL_KEY_PQ_OWNER_PAYLOAD_VERSION;
+    install.owner_key_version = 1;
+    install.owner_opening = incumbent;
+    install.next_owner_commitment.fill(0x52);
+    install.owner_authorization = {};
+    install.pq_owner_authorization.front() = 1;
+    CCoinsView base_view;
+    CCoinsViewCache view{&base_view};
+    const llmq::CFinalCommitmentTxPayload no_legacy;
+    for (const auto operation : {GlobalKeyOperation::INITIAL, GlobalKeyOperation::ROTATE}) {
+        install.operation = operation;
+        install.candidate.key_version = operation == GlobalKeyOperation::INITIAL ? 1 : 2;
+        SetTxPayload(global, install);
+        const auto global_tx = MakeTransactionRef(global);
+        for (bool global_first : {false, true}) {
+            CBlock block;
+            block.vtx = {MakeTransactionRef(CMutableTransaction{}),
+                         global_first ? global_tx : registrar_tx, global_first ? registrar_tx : global_tx};
+            CDeterministicMNList next, old;
+            BlockValidationState invalid;
+            BOOST_CHECK(!deterministicMNManager->BuildNewListFromBlock(block, &parent_index, invalid, view, next, old, no_legacy));
+            BOOST_CHECK_EQUAL(invalid.GetRejectReason(), "bad-protx-owner-transition-conflict");
+        }
+    }
+    // On an unenrolled parent a legacy operator may rotate on its own. It
+    // cannot install a root in the block that closes that authority.
+    auto legacy_state = std::make_shared<CDeterministicMNState>(*state);
+    legacy_state->pqOwnerKey = {};
+    parent.UpdateMN(pro_tx_hash, legacy_state);
+    deterministicMNManager->m_evoDb->WriteCache(parent_hash, parent);
+    auto legacy_install = install;
+    legacy_install.version = PQ_GLOBAL_KEY_PAYLOAD_VERSION;
+    legacy_install.owner_key_version = 0;
+    legacy_install.owner_opening = {};
+    legacy_install.next_owner_commitment = {};
+    legacy_install.pq_owner_authorization = {};
+    CMutableTransaction legacy_tx{global};
+    SetTxPayload(legacy_tx, legacy_install);
+    auto enrollment = registrar;
+    update.ownerKeyVersion = 0;
+    update.pqOwnerOpening = {};
+    SetTxPayload(enrollment, update);
+    CBlock legacy_block;
+    legacy_block.vtx = {MakeTransactionRef(CMutableTransaction{}), MakeTransactionRef(legacy_tx)};
+    CDeterministicMNList legacy_child, legacy_parent;
+    BlockValidationState separate_block;
+    BOOST_REQUIRE_MESSAGE(deterministicMNManager->BuildNewListFromBlock(legacy_block, &parent_index, separate_block, view, legacy_child, legacy_parent, no_legacy), separate_block.ToString());
+    legacy_block.vtx.emplace_back(MakeTransactionRef(enrollment));
+    for (int order = 0; order < 2; ++order) {
+        BlockValidationState conflict;
+        BOOST_CHECK(!deterministicMNManager->BuildNewListFromBlock(legacy_block, &parent_index, conflict, view, legacy_child, legacy_parent, no_legacy));
+        BOOST_CHECK_EQUAL(conflict.GetRejectReason(), "bad-protx-owner-transition-conflict");
+        std::swap(legacy_block.vtx[1], legacy_block.vtx[2]);
+    }
+    parent.UpdateMN(pro_tx_hash, state);
+    deterministicMNManager->m_evoDb->WriteCache(parent_hash, parent);
+    // The deterministic transition is the state side of the action. The
+    // registry separately verifies the two real signatures before commit.
+    CBlock block;
+    block.vtx = {MakeTransactionRef(CMutableTransaction{}), MakeTransactionRef(global)};
+    CDeterministicMNList next, old;
+    BlockValidationState valid;
+    BOOST_REQUIRE_MESSAGE(deterministicMNManager->BuildNewListFromBlock(block, &parent_index, valid, view, next, old, no_legacy), valid.ToString());
+    BOOST_CHECK(next.GetMN(pro_tx_hash)->pdmnState->pqOwnerKey.commitment == install.next_owner_commitment);
+    BOOST_CHECK_EQUAL(next.GetMN(pro_tx_hash)->pdmnState->pqOwnerKey.key_version, 2U);
+    BOOST_CHECK(!next.HasUniqueProperty(state->pqOwnerKey.commitment));
+    BOOST_CHECK(next.HasUniqueProperty(install.next_owner_commitment));
+    BOOST_CHECK(parent.GetMN(pro_tx_hash)->pdmnState->pqOwnerKey == state->pqOwnerKey);
+
+    auto shared = std::make_shared<CDeterministicMNState>(*state);
+    BOOST_REQUIRE(shared->pqVotingKey.UpdateCommitment(VotingAuthorityCommitment(genesis, incumbent), parent_index.nHeight));
+    parent.UpdateMN(pro_tx_hash, shared);
+    deterministicMNManager->m_evoDb->WriteCache(parent_hash, parent);
+    BlockValidationState reused_voter;
+    BOOST_CHECK(!deterministicMNManager->BuildNewListFromBlock(block, &parent_index, reused_voter, view, next, old, no_legacy));
+    BOOST_CHECK_EQUAL(reused_voter.GetRejectReason(), "bad-protx-pq-voting-reuse");
+}
+
+BOOST_AUTO_TEST_CASE(new_pq_registration_keeps_the_owner_unopened_and_requires_a_commitment)
 {
     LOCK(cs_main);
     CMutableTransaction transaction{Registration(false)};
@@ -1138,25 +1261,21 @@ BOOST_AUTO_TEST_CASE(new_pq_registration_requires_owner_proof_even_without_scrip
     seed.fill(0x63);
     auto owner = slhdsa::GenerateSecretKey(seed);
     BOOST_REQUIRE(owner);
-    BOOST_REQUIRE(owner->GetPublicKey(payload.pqOwnerPublicKey));
-    auto digest = GetProRegOwnerAuthorizationHash(Params().GetConsensus().hashGenesisBlock, payload);
-    const auto context = llmq::pq::PQ_OWNER_PROOF_CONTEXT;
-    BOOST_REQUIRE(slhdsa::SignDeterministic(*owner,
-        std::span<const uint8_t>{digest.begin(), digest.size()},
-        std::span<const uint8_t>{reinterpret_cast<const uint8_t*>(context.data()), context.size()},
-        payload.pqOwnerProof));
+    llmq::pq::GlobalPublicKey opening{};
+    BOOST_REQUIRE(owner->GetPublicKey(opening));
+    payload.pqOwnerCommitment = llmq::pq::OwnerAuthorityCommitment(Params().GetConsensus().hashGenesisBlock, opening);
     SetTxPayload(transaction, payload);
     TxValidationState valid;
     BOOST_REQUIRE_MESSAGE(CheckProvider(CTransaction{transaction}, &parent_index,
         valid, false, false, SpecialTxValidationContext::NORMAL), valid.ToString());
-    payload.pqOwnerProof.back() ^= 1;
+    payload.pqOwnerCommitment = {};
     SetTxPayload(transaction, payload);
     TxValidationState invalid;
     BOOST_CHECK(!CheckProvider(CTransaction{transaction}, &parent_index,
         invalid, false, false, SpecialTxValidationContext::NORMAL));
-    BOOST_CHECK_EQUAL(invalid.GetRejectReason(), "bad-protx-pq-owner-proof");
+    BOOST_CHECK_EQUAL(invalid.GetRejectReason(), "bad-protx-pq-owner-key");
     TxValidationState precheck;
-    BOOST_CHECK(CheckProvider(CTransaction{transaction}, &parent_index,
+    BOOST_CHECK(!CheckProvider(CTransaction{transaction}, &parent_index,
         precheck, true, false, SpecialTxValidationContext::MEMPOOL_PRECHECK));
 }
 

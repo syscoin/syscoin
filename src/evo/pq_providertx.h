@@ -56,7 +56,7 @@ struct GlobalKeyTxPayload {
         COMPACT_ECDSA_SIGNATURE_SIZE + GLOBAL_SIGNATURE_SIZE};
 
     static constexpr std::size_t PQ_OWNER_WIRE_SIZE{
-        WIRE_SIZE - COMPACT_ECDSA_SIGNATURE_SIZE + sizeof(uint32_t) + GLOBAL_SIGNATURE_SIZE};
+        WIRE_SIZE - COMPACT_ECDSA_SIGNATURE_SIZE + sizeof(uint32_t) + 2 * GLOBAL_PUBLIC_KEY_SIZE + GLOBAL_SIGNATURE_SIZE};
 
     uint16_t version{PQ_GLOBAL_KEY_PAYLOAD_VERSION};
     GlobalKeyOperation operation{GlobalKeyOperation::INITIAL};
@@ -65,8 +65,10 @@ struct GlobalKeyTxPayload {
     uint256 transaction_inputs_hash;
     /** Required for INITIAL registration/recovery; verified against the owner. */
     CompactECDSAOwnerSignature owner_authorization{};
-    /** V2 INITIAL only: the enrolled parent owner version and SLH signature. */
+    /** Enrolled owners approve all root installations and atomically rotate their own authority. */
     uint32_t owner_key_version{0};
+    GlobalPublicKey owner_opening{};
+    GlobalPublicKey next_owner_commitment{};
     GlobalSignature pq_owner_authorization{};
     /** New-key PoP for INITIAL/recovery, current-key auth for ROTATE. */
     GlobalSignature authorization{};
@@ -80,11 +82,11 @@ struct GlobalKeyTxPayload {
         READWRITE(obj.version, operation, obj.pro_tx_hash, obj.candidate,
                   obj.transaction_inputs_hash);
         if (obj.version == PQ_GLOBAL_KEY_PQ_OWNER_PAYLOAD_VERSION) {
-            READWRITE(obj.owner_key_version, obj.pq_owner_authorization);
+            READWRITE(obj.owner_key_version, obj.owner_opening, obj.next_owner_commitment, obj.pq_owner_authorization);
             SER_READ(obj, obj.owner_authorization = {});
         } else {
             READWRITE(obj.owner_authorization);
-            SER_READ(obj, obj.owner_key_version = 0; obj.pq_owner_authorization = {});
+            SER_READ(obj, obj.owner_key_version = 0; obj.owner_opening = {}; obj.next_owner_commitment = {}; obj.pq_owner_authorization = {});
         }
         READWRITE(obj.authorization);
         SER_READ(obj, obj.operation = static_cast<GlobalKeyOperation>(operation));
@@ -98,7 +100,7 @@ struct GlobalKeyTxPayload {
 };
 
 /**
- * Digest for the ECDSA (V1) or enrolled PQ owner (V2) signature in an INITIAL tx86.
+ * Digest of operator registration, recovery or rotation, including the new hidden owner commitment.
  *
  * The signature bytes are excluded to avoid recursion. Consensus must first
  * check transaction_inputs_hash against CalcTxInputsHash, then verify this
@@ -120,7 +122,7 @@ GetGlobalOwnerRegistrationAuthorizationHash(
     const OwnerKeyRecord& previous_owner);
 
 static_assert(GlobalKeyTxPayload::WIRE_SIZE == 8'112);
-static_assert(GlobalKeyTxPayload::PQ_OWNER_WIRE_SIZE == 15'907);
+static_assert(GlobalKeyTxPayload::PQ_OWNER_WIRE_SIZE == 15'971);
 
 struct RecoveryReadinessTxPayload {
     static constexpr int32_t SPECIALTX_TYPE{PQ_RECOVERY_READINESS_TX_VERSION};

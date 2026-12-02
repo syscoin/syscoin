@@ -115,16 +115,19 @@ std::optional<CProUpRegTx> GetRegistrarPayload(const CTransaction& tx)
     return payload;
 }
 
-std::optional<llmq::pq::GlobalPublicKey> GetPQOwnerPublicKey(const CTransaction& tx)
+std::optional<llmq::pq::GlobalPublicKey> GetPQOwnerCommitment(const CTransaction& tx)
 {
     if (tx.nVersion == SYSCOIN_TX_VERSION_MN_REGISTER) {
         CProRegTx payload;
         if (GetTxPayload(tx, payload) && payload.nVersion == CProRegTx::PQ_VERSION &&
-            !llmq::pq::IsNullOwnerPublicKey(payload.pqOwnerPublicKey)) return payload.pqOwnerPublicKey;
+            !llmq::pq::IsNullOwnerPublicKey(payload.pqOwnerCommitment)) return payload.pqOwnerCommitment;
     } else if (const auto payload{GetRegistrarPayload(tx)};
                payload && payload->nVersion == CProUpRegTx::PQ_VERSION &&
-               !llmq::pq::IsNullOwnerPublicKey(payload->pqOwnerPublicKey)) {
-        return payload->pqOwnerPublicKey;
+               !llmq::pq::IsNullOwnerPublicKey(payload->pqOwnerCommitment)) {
+        return payload->pqOwnerCommitment;
+    } else if (const auto global{GetPQGlobalKeyPayload(tx)}; global &&
+               global->version == llmq::pq::PQ_GLOBAL_KEY_PQ_OWNER_PAYLOAD_VERSION) {
+        return global->next_owner_commitment;
     }
     return std::nullopt;
 }
@@ -687,11 +690,15 @@ bool CTxMemPool::addUnchecked(
             mapProTxRefs.emplace(*pq_operator_hash, tx_hash);
         }
     }
-    if (const auto owner_key{GetPQOwnerPublicKey(tx)}) mapPQOwnerKeys.emplace(*owner_key, tx_hash);
+    if (const auto owner_key{GetPQOwnerCommitment(tx)}) mapPQOwnerKeys.emplace(*owner_key, tx_hash);
     if (const auto registrar{GetRegistrarPayload(tx)}) {
         if (registrar->IsCollateralRollover()) mapExclusiveProviderUpdates.emplace(registrar->proTxHash, tx_hash);
-        mapProTxRegistrarRefs.emplace(registrar->proTxHash, tx_hash);
-        if (GetPQOwnerPublicKey(tx)) mapPQOwnerTransitions.emplace(registrar->proTxHash, tx_hash);
+        mapProTxOwnerConsumers.emplace(registrar->proTxHash, tx_hash);
+        if (GetPQOwnerCommitment(tx)) mapPQOwnerTransitions.emplace(registrar->proTxHash, tx_hash);
+    }
+    if (const auto global = GetPQGlobalKeyPayload(tx)) {
+        mapProTxOwnerConsumers.emplace(global->pro_tx_hash, tx_hash);
+        if (global->version == llmq::pq::PQ_GLOBAL_KEY_PQ_OWNER_PAYLOAD_VERSION) mapPQOwnerTransitions.emplace(global->pro_tx_hash, tx_hash);
     }
     if (tx.nVersion == SYSCOIN_TX_VERSION_MN_REGISTER) {
         CProRegTx proTx;
@@ -835,13 +842,16 @@ void CTxMemPool::removeUnchecked(txiter it, MemPoolRemovalReason reason)
         }
     };
     const uint256 tx_hash{it->GetTx().GetHash()};
-    if (const auto owner_key{GetPQOwnerPublicKey(it->GetTx())}) eraseExact(mapPQOwnerKeys, *owner_key, tx_hash);
-    if (const auto registrar{GetRegistrarPayload(it->GetTx())}) {
-        if (registrar->IsCollateralRollover()) eraseExact(mapExclusiveProviderUpdates, registrar->proTxHash, tx_hash);
-        eraseExact(mapPQOwnerTransitions, registrar->proTxHash, tx_hash);
-        const auto range{mapProTxRegistrarRefs.equal_range(registrar->proTxHash)};
+    if (const auto owner_key{GetPQOwnerCommitment(it->GetTx())}) eraseExact(mapPQOwnerKeys, *owner_key, tx_hash);
+    const auto registrar = GetRegistrarPayload(it->GetTx());
+    const auto global_owner = GetPQGlobalKeyPayload(it->GetTx());
+    if (registrar && registrar->IsCollateralRollover()) eraseExact(mapExclusiveProviderUpdates, registrar->proTxHash, tx_hash);
+    if (registrar || global_owner) {
+        const auto& provider_hash = registrar ? registrar->proTxHash : global_owner->pro_tx_hash;
+        eraseExact(mapPQOwnerTransitions, provider_hash, tx_hash);
+        const auto range{mapProTxOwnerConsumers.equal_range(provider_hash)};
         for (auto ref = range.first; ref != range.second;) {
-            if (ref->second == tx_hash) ref = mapProTxRegistrarRefs.erase(ref);
+            if (ref->second == tx_hash) ref = mapProTxOwnerConsumers.erase(ref);
             else ++ref;
         }
     }
@@ -1353,7 +1363,7 @@ void CTxMemPool::removeProTxConflicts(
     // A connected block can contain a conflicting provider mutation that was
     // never in this mempool. Copy ids before recursive removal mutates indexes.
     std::set<uint256> pq_conflicts;
-    const auto owner_key{GetPQOwnerPublicKey(tx)};
+    const auto owner_key{GetPQOwnerCommitment(tx)};
     if (owner_key) {
         const auto conflict{mapPQOwnerKeys.find(*owner_key)};
         if (conflict != mapPQOwnerKeys.end() && conflict->second != tx_hash) pq_conflicts.emplace(conflict->second);
@@ -1368,8 +1378,7 @@ void CTxMemPool::removeProTxConflicts(
                 const auto pending{mapTx.find(ref->second)};
                 if (pending == mapTx.end()) continue;
                 const auto global{GetPQGlobalKeyPayload(pending->GetTx())};
-                if (GetRegistrarPayload(pending->GetTx()) ||
-                    (global && global->operation == llmq::pq::GlobalKeyOperation::INITIAL)) pq_conflicts.emplace(ref->second);
+                if (GetRegistrarPayload(pending->GetTx()) || global) pq_conflicts.emplace(ref->second);
             }
         }
     }
@@ -1687,18 +1696,24 @@ std::optional<size_t> CTxMemPool::FindPackageProviderTxConflict(
     for (size_t index{0}; index < package.size(); ++index) {
         if (!package[index]) continue;
         const CTransaction& tx{*package[index]};
-        const auto owner_key{GetPQOwnerPublicKey(tx)};
+        const auto owner_key{GetPQOwnerCommitment(tx)};
         if (owner_key) {
             if (package_pq_owner_keys.count(*owner_key) || mapPQOwnerKeys.count(*owner_key)) return index;
             package_pq_owner_keys.insert(*owner_key);
         }
         if (const auto registrar{GetRegistrarPayload(tx)}) {
             if (package_owner_transitions.count(registrar->proTxHash) || mapPQOwnerTransitions.count(registrar->proTxHash) ||
-                (owner_key && (package_registrars.count(registrar->proTxHash) || mapProTxRegistrarRefs.count(registrar->proTxHash)))) return index;
+                (owner_key && (package_registrars.count(registrar->proTxHash) || mapProTxOwnerConsumers.count(registrar->proTxHash)))) return index;
             package_registrars.insert(registrar->proTxHash);
             if (owner_key) package_owner_transitions.insert(registrar->proTxHash);
         }
         const auto global{GetPQGlobalKeyPayload(tx)};
+        if (global) {
+            if (package_owner_transitions.count(global->pro_tx_hash) || mapPQOwnerTransitions.count(global->pro_tx_hash) ||
+                (owner_key && (package_registrars.count(global->pro_tx_hash) || mapProTxOwnerConsumers.count(global->pro_tx_hash)))) return index;
+            package_registrars.insert(global->pro_tx_hash);
+            if (owner_key) package_owner_transitions.insert(global->pro_tx_hash);
+        }
         if (tx.nVersion == SYSCOIN_TX_VERSION_PQ_GLOBAL_KEY && !global) {
             return index;
         }
@@ -2431,12 +2446,14 @@ bool CTxMemPool::existsProviderTxConflict(
         return true;
     }
     const auto provider_mutation{DecodeProviderMutationIdentity(tx)};
-    const auto owner_key{GetPQOwnerPublicKey(tx)};
+    const auto owner_key{GetPQOwnerCommitment(tx)};
     if (owner_key && mapPQOwnerKeys.count(*owner_key)) return true;
     if (const auto registrar{GetRegistrarPayload(tx)};
         registrar && (mapPQOwnerTransitions.count(registrar->proTxHash) ||
-                      (owner_key && mapProTxRegistrarRefs.count(registrar->proTxHash)))) return true;
+                      (owner_key && mapProTxOwnerConsumers.count(registrar->proTxHash)))) return true;
 
+    if (global &&
+        (mapPQOwnerTransitions.count(global->pro_tx_hash) || (owner_key && mapProTxOwnerConsumers.count(global->pro_tx_hash)))) return true;
     // Resolve conflicts that depend only on exact mempool reservations before
     // loading branch state. Apart from avoiding unnecessary snapshot work,
     // this preserves fail-closed conflict detection if the target DMN lookup
@@ -2762,7 +2779,7 @@ size_t CTxMemPool::DynamicMemoryUsage() const {
            memusage::DynamicUsage(mapPQOwnerKeys) +
            memusage::DynamicUsage(mapPQOwnerTransitions) +
            // map and multimap use the same uint256-pair tree-node estimate.
-           memusage::IncrementalDynamicUsage(mapPQOwnerTransitions) * mapProTxRegistrarRefs.size() +
+           memusage::IncrementalDynamicUsage(mapPQOwnerTransitions) * mapProTxOwnerConsumers.size() +
            memusage::DynamicUsage(mapProTxCollaterals) +
            cachedInnerUsage;
 }

@@ -856,39 +856,39 @@ bool ApplyDecodedUpdate(
             return SetError(error, PQRegistryResult::DUPLICATE_GLOBAL_KEY,
                             update.transaction_index, update.pro_tx_hash);
         }
-        if (global->operation == GlobalKeyOperation::INITIAL) {
-            if (check_sigs &&
-                !callbacks.verify_initial_owner_authorization) {
-                return SetError(error, PQRegistryResult::CALLBACK_MISSING,
+        if (check_sigs &&
+            !callbacks.verify_owner_authorization) {
+            return SetError(error, PQRegistryResult::CALLBACK_MISSING,
+                            update.transaction_index,
+                            update.pro_tx_hash);
+        }
+        const auto owner_hash{
+            GetGlobalOwnerRegistrationAuthorizationHash(
+                genesis_hash, *global)};
+        if (!owner_hash) {
+            return SetError(
+                error, PQRegistryResult::INVALID_GLOBAL_KEY_PAYLOAD,
+                update.transaction_index, update.pro_tx_hash);
+        }
+        if (check_sigs) {
+            bool authorized{false};
+            try {
+                authorized =
+                    callbacks.verify_owner_authorization(
+                        *global, *owner_hash);
+            } catch (...) {
+                return SetError(error, PQRegistryResult::CALLBACK_FAILED,
                                 update.transaction_index,
                                 update.pro_tx_hash);
             }
-            const auto owner_hash{
-                GetGlobalOwnerRegistrationAuthorizationHash(
-                    genesis_hash, *global)};
-            if (!owner_hash) {
+            if (!authorized) {
                 return SetError(
-                    error, PQRegistryResult::INVALID_GLOBAL_KEY_PAYLOAD,
+                    error,
+                    PQRegistryResult::OWNER_AUTHORIZATION_FAILED,
                     update.transaction_index, update.pro_tx_hash);
             }
-            if (check_sigs) {
-                bool authorized{false};
-                try {
-                    authorized =
-                        callbacks.verify_initial_owner_authorization(
-                            *global, *owner_hash);
-                } catch (...) {
-                    return SetError(error, PQRegistryResult::CALLBACK_FAILED,
-                                    update.transaction_index,
-                                    update.pro_tx_hash);
-                }
-                if (!authorized) {
-                    return SetError(
-                        error,
-                        PQRegistryResult::OWNER_AUTHORIZATION_FAILED,
-                        update.transaction_index, update.pro_tx_hash);
-                }
-            }
+        }
+        if (global->operation == GlobalKeyOperation::INITIAL) {
             transition = state.ApplyInitialGlobalKey(
                 schedule_view, genesis_hash, global->candidate,
                 global->transaction_inputs_hash, global->authorization,

@@ -20,11 +20,11 @@ namespace {
 
 constexpr std::string_view PREFIX{"syspqkey1:"};
 constexpr std::string_view KNOWN_RECORD{
-    "syspqkey1:5350514b010103"
+    "syspqkey1:5350514b010101"
     "202122232425262728292a2b2c2d2e2f89fd81fdbb5b94129b14761bdc6bf682"
     "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
     "202122232425262728292a2b2c2d2e2f89fd81fdbb5b94129b14761bdc6bf682"
-    "0ccfe2d6"};
+    "2f9551d9"};
 
 PQKeyExport KnownKey()
 {
@@ -33,7 +33,7 @@ PQKeyExport KnownKey()
         0x89, 0xfd, 0x81, 0xfd, 0xbb, 0x5b, 0x94, 0x12,
         0x9b, 0x14, 0x76, 0x1b, 0xdc, 0x6b, 0xf6, 0x82};
     PQKeyExport result;
-    result.roles = 3;
+    result.roles = static_cast<uint8_t>(PQKeyRole::VOTING);
     result.secret.resize(slhdsa::SECRET_KEY_SIZE);
     for (size_t i{0}; i < 48; ++i) result.secret[i] = i;
     std::copy(root.begin(), root.end(), result.secret.begin() + 48);
@@ -72,8 +72,13 @@ BOOST_AUTO_TEST_CASE(portable_key_known_encoding_and_all_roles)
     BOOST_CHECK_EQUAL(*known_encoded, KNOWN_RECORD);
     BOOST_CHECK(error.empty());
 
-    for (uint8_t roles{1}; roles <= 3; ++roles) {
-        original.roles = roles;
+    for (const auto role : {PQKeyRole::VOTING, PQKeyRole::OWNER, PQKeyRole::COLLATERAL}) {
+        original = KnownKey();
+        original.roles = static_cast<uint8_t>(role);
+        if (role == PQKeyRole::OWNER) {
+            const auto initial{DeriveOwnerSigningKey(original.secret)};
+            BOOST_REQUIRE(initial && initial->GetPublicKey(original.public_key));
+        }
         const auto encoded{EncodePQKey(original, error)};
         BOOST_REQUIRE(encoded);
         BOOST_CHECK_EQUAL(encoded->size(), PREFIX.size() + 214);
@@ -83,7 +88,7 @@ BOOST_AUTO_TEST_CASE(portable_key_known_encoding_and_all_roles)
         BOOST_CHECK(error.empty());
         BOOST_CHECK(decoded->public_key == original.public_key);
         BOOST_CHECK(decoded->secret == original.secret);
-        BOOST_CHECK_EQUAL(decoded->roles, roles);
+        BOOST_CHECK_EQUAL(decoded->roles, original.roles);
     }
 
     // Hex case is irrelevant; export always produces the canonical lower case.
@@ -131,7 +136,7 @@ BOOST_AUTO_TEST_CASE(portable_key_rejects_rechecksummed_unsupported_or_corrupt_r
     // A valid checksum never permits foreign magic, formats, algorithms,
     // invalid role bits, mismatched public keys, or inconsistent secret roots.
     for (const auto [offset, replacement] : std::array<std::pair<size_t, unsigned char>, 8>{{
-             {0, 'X'}, {4, 2}, {5, 2}, {6, 0}, {6, 4}, {7, 0}, {39, 1}, {102, 0}}}) {
+             {0, 'X'}, {4, 2}, {5, 2}, {6, 0}, {6, 3}, {7, 0}, {39, 1}, {102, 0}}}) {
         BOOST_CHECK(!DecodePQKey(ChangePayloadByte(offset, replacement), error));
         BOOST_CHECK(!error.empty());
     }
@@ -141,7 +146,7 @@ BOOST_AUTO_TEST_CASE(portable_key_export_rejects_invalid_records)
 {
     const auto valid{KnownKey()};
     std::string error;
-    for (const uint8_t roles : {0, 4, 255}) {
+    for (const uint8_t roles : {0, 3, 255}) {
         auto invalid{valid};
         invalid.roles = roles;
         BOOST_CHECK(!EncodePQKey(invalid, error));

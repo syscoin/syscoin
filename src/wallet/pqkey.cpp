@@ -5,6 +5,9 @@
 #include <wallet/pqkey.h>
 
 #include <hash.h>
+#include <crypto/common.h>
+#include <crypto/hmac_sha512.h>
+#include <support/cleanse.h>
 #include <span.h>
 #include <util/strencodings.h>
 
@@ -12,6 +15,27 @@
 #include <array>
 
 namespace wallet {
+std::optional<slhdsa::SecretKey> DeriveOwnerSigningKey(
+    const CKeyingMaterial& master, const uint256* pro_tx_hash, uint32_t version)
+{
+    if (master.size() != 64 || (pro_tx_hash == nullptr) != (version == 0)) return std::nullopt;
+    constexpr std::string_view INITIAL{"SYS_OWNER_WALLET_INITIAL_SLH_V1"};
+    constexpr std::string_view SUCCESSOR{"SYS_OWNER_WALLET_SUCCESSOR_SLH_V1"};
+    const auto domain{pro_tx_hash ? SUCCESSOR : INITIAL};
+    CHMAC_SHA512 kdf(master.data(), 32);
+    kdf.Write(reinterpret_cast<const unsigned char*>(domain.data()), domain.size());
+    kdf.Write(master.data() + 32, 32);
+    if (pro_tx_hash) {
+        uint8_t counter[4];
+        WriteLE32(counter, version);
+        kdf.Write(pro_tx_hash->begin(), pro_tx_hash->size()).Write(counter, sizeof(counter));
+    }
+    CKeyingMaterial seed(CHMAC_SHA512::OUTPUT_SIZE);
+    kdf.Finalize(seed.data());
+    memory_cleanse(&kdf, sizeof(kdf));
+    return slhdsa::GenerateSecretKey(std::span{seed.data(), slhdsa::KEY_GENERATION_SEED_SIZE});
+}
+
 namespace {
 
 constexpr std::string_view PREFIX{"syspqkey1:"};
@@ -30,9 +54,9 @@ constexpr size_t ENCODED_SIZE{PREFIX.size() + CHECKED_SIZE * 2};
 bool IsValidRecord(const PQKeyExport& record)
 {
     if (record.roles == 0 || (record.roles & ~VALID_ROLES) != 0 ||
-        ((record.roles & static_cast<uint8_t>(PQKeyRole::COLLATERAL)) && record.roles != static_cast<uint8_t>(PQKeyRole::COLLATERAL)) ||
+        (record.roles & (record.roles - 1)) ||
         record.secret.size() != slhdsa::SECRET_KEY_SIZE) return false;
-    const auto key{slhdsa::ImportSecretKey(record.secret)};
+    const auto key{record.roles == static_cast<uint8_t>(PQKeyRole::OWNER) ? DeriveOwnerSigningKey(record.secret) : slhdsa::ImportSecretKey(record.secret)};
     slhdsa::PublicKey derived{};
     return key && key->GetPublicKey(derived) && derived == record.public_key;
 }

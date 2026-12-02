@@ -68,6 +68,7 @@ const std::string GOBJECT{"gobject"};
 const std::string PQ_VOTING_KEY{"pqvotingkey"};
 const std::string PQ_VOTING_CRYPTED_KEY{"pqvotingckey"};
 const std::string PQ_OWNER_KEY{"pqownerkey"};
+const std::string PQ_OWNER_SUCCESSOR{"pqownersuccessor"};
 const std::string PQ_OWNER_CRYPTED_KEY{"pqownerckey"};
 const std::string PQ_COLLATERAL_KEY{"pqcollateralkey"};
 const std::string PQ_COLLATERAL_CRYPTED_KEY{"pqcollateralckey"};
@@ -170,6 +171,11 @@ static const std::string& PQRecordType(PQKeyRole role, bool encrypted)
     case PQKeyRole::COLLATERAL: return encrypted ? DBKeys::PQ_COLLATERAL_CRYPTED_KEY : DBKeys::PQ_COLLATERAL_KEY;
     }
     assert(false);
+}
+
+bool WalletBatch::WriteOwnerSuccessor(const slhdsa::PublicKey& commitment, const slhdsa::PublicKey& master_public_key, bool opened)
+{
+    return WriteIC(std::make_pair(DBKeys::PQ_OWNER_SUCCESSOR, commitment), std::make_pair(master_public_key, opened), true);
 }
 
 bool WalletBatch::WritePQKey(PQKeyRole role, const slhdsa::PublicKey& public_key, const CKeyingMaterial& secret)
@@ -1283,6 +1289,19 @@ DBErrors WalletBatch::LoadWallet(CWallet* pwallet)
         for (const auto role : {PQKeyRole::VOTING, PQKeyRole::OWNER, PQKeyRole::COLLATERAL}) {
             result = std::max(LoadPQKeys(pwallet, *m_batch, role), result);
         }
+        const auto successors{LoadRecords(pwallet, *m_batch, DBKeys::PQ_OWNER_SUCCESSOR,
+            [](CWallet* wallet, DataStream& key, CDataStream& value, std::string& error) EXCLUSIVE_LOCKS_REQUIRED(wallet->cs_wallet) {
+                slhdsa::PublicKey commitment, master_public_key;
+                bool opened;
+                key >> commitment;
+                value >> master_public_key >> opened;
+                if (!key.empty() || !value.empty() || !wallet->LoadOwnerSuccessor(commitment, master_public_key, opened)) {
+                    error = "Invalid PQ owner successor index";
+                    return DBErrors::CORRUPT;
+                }
+                return DBErrors::LOAD_OK;
+            })};
+        result = std::max(result, successors.m_result);
     } catch (...) {
         // Exceptions that can be ignored or treated as non-critical are handled by the individual loading functions.
         // Any uncaught exceptions will be caught here and treated as critical.

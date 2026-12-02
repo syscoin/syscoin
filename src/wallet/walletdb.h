@@ -101,6 +101,7 @@ extern const std::string GOBJECT;
 extern const std::string PQ_VOTING_KEY;
 extern const std::string PQ_VOTING_CRYPTED_KEY;
 extern const std::string PQ_OWNER_KEY;
+extern const std::string PQ_OWNER_SUCCESSOR;
 extern const std::string PQ_OWNER_CRYPTED_KEY;
 extern const std::string PQ_COLLATERAL_KEY;
 extern const std::string PQ_COLLATERAL_CRYPTED_KEY;
@@ -310,6 +311,7 @@ public:
     // SYSCOIN
     //! Write a CGovernanceObject to the database
     bool WriteGovernanceObject(const Governance::Object& obj);
+    bool WriteOwnerSuccessor(const slhdsa::PublicKey& commitment, const slhdsa::PublicKey& master_public_key, bool opened);
     bool WritePQKey(PQKeyRole role, const slhdsa::PublicKey& public_key, const CKeyingMaterial& secret);
     bool WriteCryptedPQKey(PQKeyRole role, const slhdsa::PublicKey& public_key,
                            const std::vector<unsigned char>& secret, bool erase_plaintext = false);

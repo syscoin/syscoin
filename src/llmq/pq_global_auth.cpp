@@ -175,7 +175,8 @@ bool VerifyRecoveryReadinessAuthorization(
 
 bool GovernanceAuthorization::IsHeaderStructurallyValid() const noexcept
 {
-    return version == GOVERNANCE_AUTHORIZATION_VERSION &&
+    return ((version == GOVERNANCE_AUTHORIZATION_VERSION && IsNullVotingPublicKey(voting_public_key)) ||
+            (version == GOVERNANCE_FUNDING_AUTHORIZATION_VERSION && !IsNullVotingPublicKey(voting_public_key))) &&
            signed_height >= 0 && !signed_block_hash.IsNull() &&
            !pro_tx_hash.IsNull() && global_key_version != 0;
 }
@@ -194,7 +195,6 @@ bool EncodeGovernanceAuthorization(
     try {
         CDataStream stream{SER_NETWORK, PROTOCOL_VERSION};
         stream << authorization;
-        if (stream.size() != GovernanceAuthorization::WIRE_SIZE) return false;
         encoded.resize(stream.size());
         std::memcpy(encoded.data(), stream.data(), stream.size());
         return true;
@@ -208,7 +208,8 @@ bool DecodeGovernanceAuthorization(
     std::span<const unsigned char> encoded,
     GovernanceAuthorization& authorization) noexcept
 {
-    if (encoded.size() != GovernanceAuthorization::WIRE_SIZE) return false;
+    if (encoded.size() != GovernanceAuthorization::WIRE_SIZE &&
+        encoded.size() != GovernanceAuthorization::FUNDING_WIRE_SIZE) return false;
     try {
         SpanReader stream{SER_NETWORK, PROTOCOL_VERSION,
                           Span<const unsigned char>{encoded.data(),
@@ -232,6 +233,7 @@ std::optional<uint256> GetGovernanceAuthorizationHash(
 {
     if (genesis_hash.IsNull() || unsigned_payload_hash.IsNull() ||
         !IsStoredGlobalKeyRecordStructurallyValid(signing_key) ||
+        authorization.version != GOVERNANCE_AUTHORIZATION_VERSION ||
         !authorization.IsHeaderStructurallyValid() ||
         authorization.global_key_version != signing_key.key_version ||
         signing_key.activated_height >
@@ -296,7 +298,8 @@ bool GovernanceAuthorizationMatchesCurrentKey(
     const GovernanceAuthorization& authorization,
     const GlobalKeyRecord& current_key) noexcept
 {
-    return authorization.IsHeaderStructurallyValid() &&
+    return authorization.version == GOVERNANCE_AUTHORIZATION_VERSION &&
+           authorization.IsHeaderStructurallyValid() &&
            IsStoredGlobalKeyRecordStructurallyValid(current_key) &&
            authorization.global_key_version == current_key.key_version &&
            current_key.activated_height <=
@@ -304,13 +307,16 @@ bool GovernanceAuthorizationMatchesCurrentKey(
 }
 
 bool GovernanceAuthorizationMatchesCurrentVotingKey(
+    const uint256& genesis_hash,
     const GovernanceAuthorization& authorization,
     const VotingKeyRecord& current_key) noexcept
 {
-    return authorization.IsHeaderStructurallyValid() &&
+    return authorization.version == GOVERNANCE_FUNDING_AUTHORIZATION_VERSION &&
+           authorization.IsHeaderStructurallyValid() &&
            current_key.HasActiveKey() &&
            authorization.global_key_version == current_key.key_version &&
-           current_key.activated_height <= authorization.signed_height;
+           current_key.activated_height <= authorization.signed_height &&
+           VotingAuthorityCommitment(genesis_hash, authorization.voting_public_key) == current_key.commitment;
 }
 
 std::optional<uint256> GetGovernanceFundingAuthorizationHash(
@@ -320,14 +326,14 @@ std::optional<uint256> GetGovernanceFundingAuthorizationHash(
     const uint256& unsigned_payload_hash)
 {
     if (genesis_hash.IsNull() || unsigned_payload_hash.IsNull() ||
-        !GovernanceAuthorizationMatchesCurrentVotingKey(authorization, signing_key)) {
+        !GovernanceAuthorizationMatchesCurrentVotingKey(genesis_hash, authorization, signing_key)) {
         return std::nullopt;
     }
     return TaggedHash(GOVERNANCE_PROPOSAL_FUNDING_VOTE_DOMAIN,
                       genesis_hash, authorization.version,
                       authorization.signed_height, authorization.signed_block_hash,
                       authorization.pro_tx_hash, authorization.global_key_version,
-                      signing_key.public_key, signing_key.activated_height,
+                      signing_key.commitment, signing_key.activated_height,
                       unsigned_payload_hash);
 }
 
@@ -340,7 +346,7 @@ bool VerifyGovernanceFundingAuthorization(
     const auto digest{GetGovernanceFundingAuthorizationHash(
         genesis_hash, signing_key, authorization, unsigned_payload_hash)};
     return digest && authorization.IsStructurallyValid() &&
-           slhdsa::Verify(signing_key.public_key,
+           slhdsa::Verify(authorization.voting_public_key,
                          std::span<const uint8_t>{digest->begin(), digest->size()},
                          GetGlobalAuthContext(GlobalAuthPurpose::GOVERNANCE_PROPOSAL_FUNDING_VOTE),
                          authorization.signature);

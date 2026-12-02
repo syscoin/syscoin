@@ -192,7 +192,11 @@ BOOST_AUTO_TEST_CASE(pq_owner_registration_has_distinct_wire_version_and_no_lega
     OwnerKeyRecord owner_record;
     GlobalPublicKey public_key{};
     BOOST_REQUIRE(owner->GetPublicKey(public_key));
-    BOOST_REQUIRE(owner_record.UpdatePublicKey(public_key, 100));
+    payload.owner_opening = public_key;
+    GlobalPublicKey successor{};
+    successor.fill(0x67);
+    payload.next_owner_commitment = OwnerAuthorityCommitment(genesis, successor);
+    BOOST_REQUIRE(owner_record.UpdateCommitment(OwnerAuthorityCommitment(genesis, public_key), 100));
     owner_record.key_version = 2;
     const auto digest = GetGlobalOwnerRegistrationAuthorizationHash(genesis, payload);
     BOOST_REQUIRE(digest);
@@ -207,6 +211,7 @@ BOOST_AUTO_TEST_CASE(pq_owner_registration_has_distinct_wire_version_and_no_lega
     GlobalKeyTxPayload decoded;
     BOOST_REQUIRE(DecodeGlobalKeyTxPayload(encoded, decoded));
     BOOST_CHECK(decoded == payload);
+    BOOST_CHECK(std::search(encoded.begin(), encoded.end(), successor.begin(), successor.end()) == encoded.end());
     BOOST_CHECK(VerifyGlobalOwnerRegistrationAuthorization(genesis, payload, CKeyID{}, owner_record));
     BOOST_CHECK(!VerifyGlobalOwnerRegistrationAuthorization(genesis, legacy_payload, CKeyID{}, owner_record));
     BOOST_CHECK(!VerifyGlobalOwnerRegistrationAuthorization(genesis, payload, CKeyID{}, OwnerKeyRecord{}));
@@ -224,8 +229,27 @@ BOOST_AUTO_TEST_CASE(pq_owner_registration_has_distinct_wire_version_and_no_lega
     changed.owner_authorization = legacy_payload.owner_authorization;
     BOOST_CHECK(!changed.IsTriviallyValid(PQ_GLOBAL_KEY_TX_VERSION));
     changed = payload;
+    changed.next_owner_commitment[1] ^= 1;
+    BOOST_CHECK(!VerifyGlobalOwnerRegistrationAuthorization(genesis, changed, CKeyID{}, owner_record));
+    changed.next_owner_commitment = owner_record.commitment;
+    BOOST_CHECK(!GetGlobalOwnerRegistrationAuthorizationHash(genesis, changed));
+    changed.next_owner_commitment = OwnerAuthorityCommitment(genesis, payload.candidate.public_key);
+    BOOST_CHECK(!GetGlobalOwnerRegistrationAuthorizationHash(genesis, changed));
+    changed = payload;
     changed.operation = GlobalKeyOperation::ROTATE;
     BOOST_CHECK(!changed.IsTriviallyValid(PQ_GLOBAL_KEY_TX_VERSION));
+    changed.candidate.key_version = 2;
+    BOOST_REQUIRE(changed.IsTriviallyValid(PQ_GLOBAL_KEY_TX_VERSION));
+    BOOST_CHECK(!VerifyGlobalOwnerRegistrationAuthorization(genesis, changed, CKeyID{}, owner_record));
+    const auto rotation_digest{GetGlobalOwnerRegistrationAuthorizationHash(genesis, changed)};
+    BOOST_REQUIRE(rotation_digest);
+    BOOST_REQUIRE(slhdsa::SignDeterministic(*owner,
+        std::span{rotation_digest->begin(), rotation_digest->size()},
+        std::span{reinterpret_cast<const uint8_t*>(PQ_GLOBAL_OWNER_REGISTER_CONTEXT.data()),
+                  PQ_GLOBAL_OWNER_REGISTER_CONTEXT.size()}, changed.pq_owner_authorization));
+    BOOST_REQUIRE(VerifyGlobalOwnerRegistrationAuthorization(genesis, changed, CKeyID{}, owner_record));
+    BOOST_REQUIRE(owner_record.UpdateCommitment(changed.next_owner_commitment, 101));
+    BOOST_CHECK(!VerifyGlobalOwnerRegistrationAuthorization(genesis, changed, CKeyID{}, owner_record));
     auto truncated = encoded;
     truncated.pop_back();
     BOOST_CHECK(!DecodeGlobalKeyTxPayload(truncated, decoded));

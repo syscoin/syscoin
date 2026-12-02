@@ -14,7 +14,7 @@
 #include <stdexcept>
 #include <utility>
 
-static_assert(llmq::pq::GovernanceAuthorization::WIRE_SIZE <=
+static_assert(llmq::pq::GovernanceAuthorization::FUNDING_WIRE_SIZE <=
               MAX_GOVERNANCE_SIGNATURE_SIZE);
 
 namespace llmq::pq {
@@ -49,7 +49,9 @@ bool CheckGovernanceAuthorizationContextImpl(
     std::string& error,
     GovernanceAuthPurpose purpose)
 {
-    if (encoded.size() != GovernanceAuthorization::WIRE_SIZE ||
+    const auto expected_size = purpose == GovernanceAuthPurpose::PROPOSAL_FUNDING_VOTE
+        ? GovernanceAuthorization::FUNDING_WIRE_SIZE : GovernanceAuthorization::WIRE_SIZE;
+    if (encoded.size() != expected_size ||
         !DecodeGovernanceAuthorization(encoded, authorization)) {
         error = "non-canonical governance SLH authorization";
         return false;
@@ -90,7 +92,7 @@ bool CheckGovernanceAuthorizationContextImpl(
     }
     if (purpose == GovernanceAuthPurpose::PROPOSAL_FUNDING_VOTE) {
         if (!GovernanceAuthorizationMatchesCurrentVotingKey(
-                authorization, dmn->pdmnState->pqVotingKey)) {
+                Params().GetConsensus().hashGenesisBlock, authorization, dmn->pdmnState->pqVotingKey)) {
             error = "governance voting key is unset, revoked, rotated, or replaced";
             return false;
         }

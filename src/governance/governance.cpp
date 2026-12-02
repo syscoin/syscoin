@@ -3360,8 +3360,8 @@ bool CGovernanceManager::ProcessVote(
             }
             missing_parent = true;
             orphan_signature_is_pq =
-                vote.GetSignatureSize() ==
-                llmq::pq::GovernanceAuthorization::WIRE_SIZE;
+                vote.GetSignatureSize() == llmq::pq::GovernanceAuthorization::WIRE_SIZE ||
+                vote.GetSignatureSize() == llmq::pq::GovernanceAuthorization::FUNDING_WIRE_SIZE;
         } else {
             CGovernanceObject& govobj{it->second};
             if (govobj.IsSetCachedDelete() || govobj.IsSetExpired()) {

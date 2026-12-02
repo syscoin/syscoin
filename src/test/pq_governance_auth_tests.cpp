@@ -430,10 +430,11 @@ BOOST_FIXTURE_TEST_CASE(
     const auto snapshot{CurrentRegistrySnapshot(
         branch.back(), CurrentOperatorState(pro_tx_hash, operator_key, true))};
     auto voting_secret{DeterministicGlobalKey(0x94)};
+    const auto& genesis{Params().GetConsensus().hashGenesisBlock};
+    GlobalPublicKey voting_public{};
+    BOOST_REQUIRE(voting_secret.GetPublicKey(voting_public));
     VotingKeyRecord voting_key;
-    BOOST_REQUIRE(voting_secret.GetPublicKey(voting_key.public_key));
-    voting_key.key_version = 1;
-    voting_key.activated_height = height;
+    BOOST_REQUIRE(voting_key.UpdateCommitment(VotingAuthorityCommitment(genesis, voting_public), height));
     const auto list{CurrentMNList(branch.back(), pro_tx_hash, collateral, voting_key)};
     CGovernanceVote vote{collateral, uint256{93}, VOTE_SIGNAL_FUNDING, VOTE_OUTCOME_YES};
     vote.SetTime(100);
@@ -442,7 +443,8 @@ BOOST_FIXTURE_TEST_CASE(
     authorization.signed_block_hash = branch[1].GetBlockHash();
     authorization.pro_tx_hash = pro_tx_hash;
     authorization.global_key_version = voting_key.key_version;
-    const auto& genesis{Params().GetConsensus().hashGenesisBlock};
+    authorization.version = GOVERNANCE_FUNDING_AUTHORIZATION_VERSION;
+    authorization.voting_public_key = voting_public;
     const auto digest{GetGovernanceFundingAuthorizationHash(
         genesis, voting_key, authorization, vote.GetSignatureHash())};
     BOOST_REQUIRE(digest);
@@ -466,6 +468,28 @@ BOOST_FIXTURE_TEST_CASE(
     BOOST_CHECK(!GetGovernanceAuthorizationHash(
         genesis, operator_key, authorization, GovernanceAuthPurpose::PROPOSAL_FUNDING_VOTE,
         vote.GetSignatureHash()));
+
+    BOOST_CHECK_EQUAL(encoded.size(), GovernanceAuthorization::FUNDING_WIRE_SIZE);
+    BOOST_CHECK(voting_key.commitment != voting_public);
+    GovernanceAuthorization decoded;
+    BOOST_REQUIRE(DecodeGovernanceAuthorization(encoded, decoded));
+    BOOST_CHECK(decoded == authorization);
+    auto wrong_opening = authorization;
+    wrong_opening.voting_public_key = operator_key.public_key;
+    BOOST_CHECK(!GetGovernanceFundingAuthorizationHash(genesis, voting_key, wrong_opening, vote.GetSignatureHash()));
+    BOOST_CHECK(!GovernanceAuthorizationMatchesCurrentVotingKey(genesis, wrong_opening, voting_key));
+    wrong_opening.version = GOVERNANCE_AUTHORIZATION_VERSION;
+    BOOST_CHECK(!wrong_opening.IsStructurallyValid());
+    wrong_opening.voting_public_key = {};
+    BOOST_CHECK(!VerifyGovernanceFundingAuthorization(genesis, voting_key, wrong_opening, vote.GetSignatureHash()));
+    auto truncated = encoded;
+    truncated.resize(GovernanceAuthorization::WIRE_SIZE);
+    BOOST_CHECK(!DecodeGovernanceAuthorization(truncated, decoded));
+    auto extended = encoded;
+    extended.push_back(0);
+    BOOST_CHECK(!DecodeGovernanceAuthorization(extended, decoded));
+    BOOST_CHECK(!VerifyGovernanceAuthorization(genesis, operator_key, authorization,
+                GovernanceAuthPurpose::TRIGGER_VOTE, vote.GetSignatureHash()));
 
     // A retained provider and voting key can cast a fresh vote after a
     // rollover. Their old outpoint and signature cannot occupy another slot.
@@ -513,7 +537,7 @@ BOOST_FIXTURE_TEST_CASE(
     BOOST_CHECK(!verify(branch.back(), CurrentMNList(
         branch.back(), pro_tx_hash, collateral, rotated_voting_key), snapshot));
     auto revoked_voting_key{rotated_voting_key};
-    revoked_voting_key.public_key = {};
+    revoked_voting_key.commitment = {};
     BOOST_CHECK(!verify(branch.back(), CurrentMNList(
         branch.back(), pro_tx_hash, collateral, revoked_voting_key), snapshot));
     BOOST_CHECK(!verify(branch.back(), CurrentMNList(
@@ -522,7 +546,7 @@ BOOST_FIXTURE_TEST_CASE(
         branch.back(), uint256{96}, collateral, voting_key), snapshot));
     auto premature_key{voting_key};
     premature_key.activated_height = height + 1;
-    BOOST_CHECK(!GovernanceAuthorizationMatchesCurrentVotingKey(authorization, premature_key));
+    BOOST_CHECK(!GovernanceAuthorizationMatchesCurrentVotingKey(genesis, authorization, premature_key));
 
     // Even a genuine operator signature in the funding domain is not a delegation.
     auto wrong_signer{authorization};
@@ -686,6 +710,8 @@ BOOST_AUTO_TEST_CASE(orphan_vote_encoding_is_signal_specific)
 {
     constexpr std::size_t compact{CPubKey::COMPACT_SIGNATURE_SIZE};
     constexpr std::size_t slh{GovernanceAuthorization::WIRE_SIZE};
+    constexpr std::size_t funding_slh{GovernanceAuthorization::FUNDING_WIRE_SIZE};
+    BOOST_CHECK(IsPotentialOrphanGovernanceVoteAuthorization(VOTE_SIGNAL_FUNDING, funding_slh));
 
     BOOST_CHECK(!IsPotentialOrphanGovernanceVoteAuthorization(
         VOTE_SIGNAL_FUNDING, compact));
@@ -693,6 +719,7 @@ BOOST_AUTO_TEST_CASE(orphan_vote_encoding_is_signal_specific)
         VOTE_SIGNAL_FUNDING, slh));
     for (const auto signal : {VOTE_SIGNAL_VALID, VOTE_SIGNAL_DELETE,
                               VOTE_SIGNAL_ENDORSED}) {
+        BOOST_CHECK(!IsPotentialOrphanGovernanceVoteAuthorization(signal, funding_slh));
         BOOST_CHECK(!IsPotentialOrphanGovernanceVoteAuthorization(
             signal, compact));
         BOOST_CHECK(IsPotentialOrphanGovernanceVoteAuthorization(
@@ -1351,7 +1378,8 @@ BOOST_FIXTURE_TEST_CASE(
     const auto operator_state{
         CurrentOperatorState(pro_tx_hash, signing_key, /*active=*/true)};
     const VotingKeyRecord voting_key{
-        signing_key.public_key, signing_key.key_version, activation_height};
+        VotingAuthorityCommitment(Params().GetConsensus().hashGenesisBlock, signing_key.public_key),
+        signing_key.key_version, activation_height};
     for (const int object_type : {GOVERNANCE_OBJECT_TRIGGER, GOVERNANCE_OBJECT_PROPOSAL}) {
     const std::string object_data = object_type == GOVERNANCE_OBJECT_TRIGGER
         ? "7b2274797065223a327d" : "7b2274797065223a317d";
@@ -1372,6 +1400,10 @@ BOOST_FIXTURE_TEST_CASE(
         authorization.signed_block_hash = signing_block.GetBlockHash();
         authorization.pro_tx_hash = pro_tx_hash;
         authorization.global_key_version = signing_key.key_version;
+        if (object_type == GOVERNANCE_OBJECT_PROPOSAL) {
+            authorization.version = GOVERNANCE_FUNDING_AUTHORIZATION_VERSION;
+            authorization.voting_public_key = signing_key.public_key;
+        }
         // Reconciliation handles previously admitted signatures and repeats
         // only their exact branch/current-key checks, as on cache startup.
         authorization.signature[0] = 1;

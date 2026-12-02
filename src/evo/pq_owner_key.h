@@ -17,7 +17,6 @@
 namespace llmq::pq {
 
 inline constexpr std::string_view PQ_OWNER_UPDATE_CONTEXT{"SYS_PQ_OWNER_UPDATE_V1"};
-inline constexpr std::string_view PQ_OWNER_PROOF_CONTEXT{"SYS_PQ_OWNER_PROOF_V1"};
 inline constexpr std::string_view PQ_GLOBAL_OWNER_REGISTER_CONTEXT{"SYS_PQ_GLOBAL_OWNER_REGISTER_V2"};
 
 [[nodiscard]] inline bool IsNullOwnerPublicKey(const GlobalPublicKey& public_key) noexcept
@@ -25,28 +24,38 @@ inline constexpr std::string_view PQ_GLOBAL_OWNER_REGISTER_CONTEXT{"SYS_PQ_GLOBA
     return std::all_of(public_key.begin(), public_key.end(), [](uint8_t byte) { return byte == 0; });
 }
 
-/** Optional one-way replacement of the legacy owner, independent of voting/operator keys. */
+/** Only the incumbent key opens on chain. Its successor stays private in the owner's wallet. */
+[[nodiscard]] inline GlobalPublicKey OwnerAuthorityCommitment(const uint256& genesis,
+                                                               const GlobalPublicKey& public_key)
+{
+    if (genesis.IsNull() || IsNullOwnerPublicKey(public_key)) return {};
+    const uint256 digest{TaggedHash("SYS_PQ_OWNER_AUTHORITY_V1", genesis,
+                                    GLOBAL_SLH_DSA_SHAKE_128S_V1, public_key)};
+    GlobalPublicKey commitment{};
+    std::copy(digest.begin(), digest.end(), commitment.begin());
+    return commitment;
+}
+
 struct OwnerKeyRecord {
-    GlobalPublicKey public_key{};
+    GlobalPublicKey commitment{};
     uint32_t key_version{0};
     int32_t activated_height{-1};
 
     [[nodiscard]] bool IsStructurallyValid() const noexcept
     {
         return key_version == 0
-            ? activated_height == -1 && IsNullOwnerPublicKey(public_key)
-            : activated_height >= 0 && !IsNullOwnerPublicKey(public_key);
+            ? activated_height == -1 && IsNullOwnerPublicKey(commitment)
+            : activated_height >= 0 && !IsNullOwnerPublicKey(commitment);
     }
     [[nodiscard]] bool HasActiveKey() const noexcept
     {
         return key_version != 0 && IsStructurallyValid();
     }
-    [[nodiscard]] bool UpdatePublicKey(const GlobalPublicKey& next_key, int32_t height) noexcept
+    [[nodiscard]] bool UpdateCommitment(const GlobalPublicKey& next, int32_t height) noexcept
     {
-        if (!IsStructurallyValid() || height < 0 || IsNullOwnerPublicKey(next_key)) return false;
-        if (public_key == next_key) return true;
-        if (key_version == std::numeric_limits<uint32_t>::max()) return false;
-        public_key = next_key;
+        if (!IsStructurallyValid() || height < 0 || IsNullOwnerPublicKey(next) ||
+            commitment == next || key_version == std::numeric_limits<uint32_t>::max()) return false;
+        commitment = next;
         ++key_version;
         activated_height = height;
         return true;
@@ -56,7 +65,7 @@ struct OwnerKeyRecord {
         SER_WRITE(obj, if (!obj.IsStructurallyValid()) {
             throw std::ios_base::failure("non-canonical PQ owner-key record");
         });
-        READWRITE(obj.public_key, obj.key_version, obj.activated_height);
+        READWRITE(obj.commitment, obj.key_version, obj.activated_height);
         SER_READ(obj, if (!obj.IsStructurallyValid()) {
             throw std::ios_base::failure("non-canonical PQ owner-key record");
         });

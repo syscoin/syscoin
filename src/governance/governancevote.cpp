@@ -132,8 +132,8 @@ bool IsPotentialOrphanGovernanceVoteAuthorization(
     if (signal <= VOTE_SIGNAL_NONE || signal > MAX_SUPPORTED_VOTE_SIGNAL) {
         return false;
     }
-    if (signature_size ==
-        llmq::pq::GovernanceAuthorization::WIRE_SIZE) {
+    if (signature_size == llmq::pq::GovernanceAuthorization::WIRE_SIZE ||
+        (signal == VOTE_SIGNAL_FUNDING && signature_size == llmq::pq::GovernanceAuthorization::FUNDING_WIRE_SIZE)) {
         return true;
     }
     return validation_height != std::numeric_limits<int32_t>::max() &&

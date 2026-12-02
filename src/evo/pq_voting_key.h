@@ -22,32 +22,44 @@ namespace llmq::pq {
                        [](uint8_t byte) { return byte == 0; });
 }
 
+/** Commitment recorded at delegation. A funding vote supplies the opening key. */
+[[nodiscard]] inline GlobalPublicKey VotingAuthorityCommitment(const uint256& genesis,
+                                                               const GlobalPublicKey& public_key)
+{
+    if (genesis.IsNull() || IsNullVotingPublicKey(public_key)) return {};
+    const uint256 digest{TaggedHash("SYS_PQ_VOTING_AUTHORITY_V1", genesis,
+                                    GLOBAL_SLH_DSA_SHAKE_128S_V1, public_key)};
+    GlobalPublicKey commitment{};
+    std::copy(digest.begin(), digest.end(), commitment.begin());
+    return commitment;
+}
+
 /** Owner-delegated funding authority, independent of the operator key lifecycle. */
 struct VotingKeyRecord {
-    GlobalPublicKey public_key{};
+    GlobalPublicKey commitment{};
     uint32_t key_version{0};
     int32_t activated_height{-1};
 
     [[nodiscard]] bool IsStructurallyValid() const noexcept
     {
         return key_version == 0
-            ? activated_height == -1 && IsNullVotingPublicKey(public_key)
+            ? activated_height == -1 && IsNullVotingPublicKey(commitment)
             : activated_height >= 0;
     }
 
     [[nodiscard]] bool HasActiveKey() const noexcept
     {
         return IsStructurallyValid() && key_version != 0 &&
-               !IsNullVotingPublicKey(public_key);
+               !IsNullVotingPublicKey(commitment);
     }
 
-    [[nodiscard]] bool UpdatePublicKey(const GlobalPublicKey& next_key,
+    [[nodiscard]] bool UpdateCommitment(const GlobalPublicKey& next_commitment,
                                       int32_t height) noexcept
     {
         if (!IsStructurallyValid() || height < 0) return false;
-        if (public_key == next_key) return true;
+        if (commitment == next_commitment) return true;
         if (key_version == std::numeric_limits<uint32_t>::max()) return false;
-        public_key = next_key;
+        commitment = next_commitment;
         ++key_version;
         activated_height = height;
         return true;
@@ -58,7 +70,7 @@ struct VotingKeyRecord {
         SER_WRITE(obj, if (!obj.IsStructurallyValid()) {
             throw std::ios_base::failure("non-canonical PQ voting-key record");
         });
-        READWRITE(obj.public_key, obj.key_version, obj.activated_height);
+        READWRITE(obj.commitment, obj.key_version, obj.activated_height);
         SER_READ(obj, if (!obj.IsStructurallyValid()) {
             throw std::ios_base::failure("non-canonical PQ voting-key record");
         });

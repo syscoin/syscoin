@@ -4269,7 +4269,7 @@ BOOST_AUTO_TEST_CASE(governance_delegated_authority_delta_tracks_voting_record)
     snapshot.height = tip.nHeight;
     snapshot.block_hash = tip_hash;
     llmq::pq::VotingKeyRecord voting_key;
-    voting_key.public_key[0] = 1;
+    voting_key.commitment[0] = 1;
     voting_key.key_version = 1;
     voting_key.activated_height = 100;
     const auto make_list = [&](const llmq::pq::VotingKeyRecord& key,
@@ -4289,11 +4289,11 @@ BOOST_AUTO_TEST_CASE(governance_delegated_authority_delta_tracks_voting_record)
     BOOST_CHECK_EQUAL(Access::ChangedDelegatedAuthorityCount(
         tip, original, make_list(voting_key, pro_tx_hash), snapshot), 0U);
     auto rotated{voting_key};
-    rotated.public_key[0] = 2;
+    rotated.commitment[0] = 2;
     ++rotated.key_version;
     rotated.activated_height = 101;
     auto revoked{rotated};
-    revoked.public_key = {};
+    revoked.commitment = {};
     for (const auto& changed : {rotated, revoked, llmq::pq::VotingKeyRecord{}}) {
         BOOST_CHECK_EQUAL(Access::ChangedDelegatedAuthorityCount(
             tip, original, make_list(changed, pro_tx_hash), snapshot), 1U);
@@ -4639,8 +4639,8 @@ static void CheckGovernanceFutureVotes(TestChain100Setup& fixture,
         GlobalPublicKey voting_key{};
         owner_key[0] = 2;
         voting_key[0] = 3;
-        BOOST_REQUIRE(member_state->pqOwnerKey.UpdatePublicKey(owner_key, preparation_height));
-        BOOST_REQUIRE(member_state->pqVotingKey.UpdatePublicKey(voting_key, preparation_height));
+        BOOST_REQUIRE(member_state->pqOwnerKey.UpdateCommitment(owner_key, preparation_height));
+        BOOST_REQUIRE(member_state->pqVotingKey.UpdateCommitment(voting_key, preparation_height));
     }
     member_state->nRegisteredHeight = preparation_height - 1;
     // SYSCOIN: model collateral created with registration, as BuildNewList
@@ -6860,7 +6860,9 @@ static void CheckGovernancePQOrphanAdmission(
     const uint256 pro_tx_hash{uint256{208}};
     const COutPoint collateral{uint256{209}, 0};
     VotingKeyRecord voting_record;
-    BOOST_REQUIRE(voting_key->GetPublicKey(voting_record.public_key));
+    GlobalPublicKey voting_public{};
+    BOOST_REQUIRE(voting_key->GetPublicKey(voting_public));
+    voting_record.commitment = VotingAuthorityCommitment(consensus.hashGenesisBlock, voting_public);
     voting_record.key_version = 1;
     voting_record.activated_height = activation_height;
     BOOST_REQUIRE(voting_record.HasActiveKey());
@@ -7012,6 +7014,10 @@ static void CheckGovernancePQOrphanAdmission(
             authorization.pro_tx_hash = pro_tx_hash;
             authorization.global_key_version = 1;
             const bool funding{purpose == GovernanceAuthPurpose::PROPOSAL_FUNDING_VOTE};
+            if (funding) {
+                authorization.version = GOVERNANCE_FUNDING_AUTHORIZATION_VERSION;
+                authorization.voting_public_key = voting_public;
+            }
             const auto digest{funding
                 ? GetGovernanceFundingAuthorizationHash(
                       consensus.hashGenesisBlock, voting_record, authorization,
@@ -7238,7 +7244,7 @@ static void CheckGovernancePQOrphanAdmission(
                 const auto retained{admit_orphan(vote)};
                 if (revoked) {
                     auto revoked_state{std::make_shared<CDeterministicMNState>(*member->pdmnState)};
-                    revoked_state->pqVotingKey.public_key = {};
+                    revoked_state->pqVotingKey.commitment = {};
                     auto revoked_member{std::make_shared<CDeterministicMN>(*member)};
                     revoked_member->pdmnState = std::move(revoked_state);
                     CDeterministicMNList revoked_list{hashes[tip_height], tip_height, 1};
@@ -7292,6 +7298,10 @@ static void CheckGovernancePQOrphanAdmission(
                 authorization.signed_block_hash = hashes[tip_height];
                 authorization.pro_tx_hash = pro_tx_hash;
                 authorization.global_key_version = 1;
+                if (voting_authority) {
+                    authorization.version = GOVERNANCE_FUNDING_AUTHORIZATION_VERSION;
+                    authorization.voting_public_key = voting_public;
+                }
                 const auto digest{voting_authority
                     ? GetGovernanceFundingAuthorizationHash(
                           consensus.hashGenesisBlock, voting_record,

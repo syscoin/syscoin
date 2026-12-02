@@ -908,7 +908,7 @@ BOOST_AUTO_TEST_CASE(payment_probation_is_reflected_in_projected_payees)
         auto state = std::make_shared<CDeterministicMNState>(*members[i]->pdmnState);
         llmq::pq::GlobalPublicKey owner{};
         owner.fill(static_cast<uint8_t>(i + 1));
-        BOOST_REQUIRE(state->pqOwnerKey.UpdatePublicKey(owner, list.GetHeight()));
+        BOOST_REQUIRE(state->pqOwnerKey.UpdateCommitment(owner, list.GetHeight()));
         list.UpdateMN(members[i]->proTxHash, state);
     }
     // An SLH owner without independent PQ voting authority remains excluded,
@@ -918,9 +918,9 @@ BOOST_AUTO_TEST_CASE(payment_probation_is_reflected_in_projected_payees)
         std::numeric_limits<int>::max(), &all_view, &pq_payment_eligible).empty());
     for (const auto& member : members) {
         auto state = std::make_shared<CDeterministicMNState>(*list.GetMN(member->proTxHash)->pdmnState);
-        llmq::pq::GlobalPublicKey voting = state->pqOwnerKey.public_key;
+        llmq::pq::GlobalPublicKey voting = state->pqOwnerKey.commitment;
         voting.back() = 1;
-        BOOST_REQUIRE(state->pqVotingKey.UpdatePublicKey(voting, list.GetHeight()));
+        BOOST_REQUIRE(state->pqVotingKey.UpdateCommitment(voting, list.GetHeight()));
         list.UpdateMN(member->proTxHash, state);
     }
     BOOST_REQUIRE(list.GetMNPayee(&all_view, &pq_payment_eligible));
@@ -1430,9 +1430,9 @@ BOOST_AUTO_TEST_CASE(payment_projection_stops_at_frozen_epoch_boundary)
         auto state = std::make_shared<CDeterministicMNState>(*member->pdmnState);
         llmq::pq::GlobalPublicKey owner{};
         owner.fill(static_cast<uint8_t>(index + 0x60));
-        BOOST_REQUIRE(state->pqOwnerKey.UpdatePublicKey(owner, preparation_height));
+        BOOST_REQUIRE(state->pqOwnerKey.UpdateCommitment(owner, preparation_height));
         owner.back() = 1;
-        BOOST_REQUIRE(state->pqVotingKey.UpdatePublicKey(owner, preparation_height));
+        BOOST_REQUIRE(state->pqVotingKey.UpdateCommitment(owner, preparation_height));
         member->pdmnState = std::move(state);
         members[index] = std::move(member);
     }
@@ -1751,14 +1751,11 @@ static void CheckEmptyPQPaymentRegistration(bool start_empty)
         provider.collateralOutpoint = COutPoint{uint256{}, 0};
         provider.keyIDOwner = owner_key.GetPubKey().GetID();
         provider.keyIDVoting = MakeAnchorKeyID(0x76);
-        provider.pqVotingPublicKey.fill(0x77);
-        provider.pqOwnerPublicKey = pq_owner_public;
+        provider.pqVotingCommitment.fill(0x77);
+        provider.pqOwnerCommitment = llmq::pq::OwnerAuthorityCommitment(consensus.hashGenesisBlock, pq_owner_public);
         provider.scriptPayout = payout;
         provider.inputsHash = CalcTxInputsHash(
             CTransaction{provider_registration});
-        BOOST_REQUIRE(sign_owner(GetProRegOwnerAuthorizationHash(
-            consensus.hashGenesisBlock, provider), llmq::pq::PQ_OWNER_PROOF_CONTEXT,
-            provider.pqOwnerProof));
         SetTxPayload(provider_registration, provider);
         provider_registration_tx = MakeTransactionRef(
             std::move(provider_registration));
@@ -1781,11 +1778,10 @@ static void CheckEmptyPQPaymentRegistration(bool start_empty)
         update.proTxHash = pro_tx_hash;
         update.keyIDVoting = member->pdmnState->keyIDVoting;
         update.scriptPayout = member->pdmnState->scriptPayout;
-        update.pqOwnerPublicKey = pq_owner_public;
-        update.pqVotingPublicKey.fill(0x77);
+        update.pqOwnerCommitment = llmq::pq::OwnerAuthorityCommitment(consensus.hashGenesisBlock, pq_owner_public);
+        update.pqVotingCommitment.fill(0x77);
         update.inputsHash = CalcTxInputsHash(CTransaction{enrollment});
         const auto digest = GetProUpRegOwnerAuthorizationHash(consensus.hashGenesisBlock, update);
-        BOOST_REQUIRE(sign_owner(digest, llmq::pq::PQ_OWNER_PROOF_CONTEXT, update.pqOwnerProof));
         BOOST_REQUIRE(CHashSigner::SignHash(digest, owner_key, update.vchSig));
         SetTxPayload(enrollment, update);
         owner_enrollment_tx = MakeTransactionRef(std::move(enrollment));
@@ -1821,6 +1817,8 @@ static void CheckEmptyPQPaymentRegistration(bool start_empty)
     llmq::pq::GlobalKeyTxPayload payload;
     payload.version = llmq::pq::PQ_GLOBAL_KEY_PQ_OWNER_PAYLOAD_VERSION;
     payload.owner_key_version = 1;
+    payload.owner_opening = pq_owner_public;
+    payload.next_owner_commitment.fill(0x76);
     payload.operation = llmq::pq::GlobalKeyOperation::INITIAL;
     payload.pro_tx_hash = pro_tx_hash;
     payload.candidate.key_version = 1;
@@ -2215,7 +2213,7 @@ BOOST_AUTO_TEST_CASE(pq_voting_authority_commits_rotation_revocation_and_undo)
     auto first{std::make_shared<CDeterministicMNState>(*member->pdmnState)};
     llmq::pq::GlobalPublicKey key{};
     key.fill(0x81);
-    BOOST_REQUIRE(first->pqVotingKey.UpdatePublicKey(key, list.GetHeight()));
+    BOOST_REQUIRE(first->pqVotingKey.UpdateCommitment(key, list.GetHeight()));
     list.UpdateMN(member->proTxHash, first);
     const uint256 first_authority{list.GetOrComputePQGovernanceAuthorityHash(genesis_hash)};
     BOOST_CHECK(first_authority != legacy_authority);
@@ -2223,16 +2221,16 @@ BOOST_AUTO_TEST_CASE(pq_voting_authority_commits_rotation_revocation_and_undo)
 
     auto payout_only{std::make_shared<CDeterministicMNState>(*first)};
     payout_only->scriptPayout = CScript{} << OP_TRUE;
-    BOOST_REQUIRE(payout_only->pqVotingKey.UpdatePublicKey(key, list.GetHeight() + 1));
+    BOOST_REQUIRE(payout_only->pqVotingKey.UpdateCommitment(key, list.GetHeight() + 1));
     list.UpdateMN(member->proTxHash, payout_only);
     BOOST_CHECK(list.GetOrComputePQGovernanceAuthorityHash(genesis_hash) == first_authority);
     auto rotated{std::make_shared<CDeterministicMNState>(*first)};
     key[0] ^= 1;
-    BOOST_REQUIRE(rotated->pqVotingKey.UpdatePublicKey(key, list.GetHeight() + 1));
+    BOOST_REQUIRE(rotated->pqVotingKey.UpdateCommitment(key, list.GetHeight() + 1));
     key[0] ^= 1;
-    BOOST_REQUIRE(rotated->pqVotingKey.UpdatePublicKey(key, list.GetHeight() + 2));
+    BOOST_REQUIRE(rotated->pqVotingKey.UpdateCommitment(key, list.GetHeight() + 2));
     list.UpdateMN(member->proTxHash, rotated);
-    BOOST_CHECK(rotated->pqVotingKey.public_key == first->pqVotingKey.public_key);
+    BOOST_CHECK(rotated->pqVotingKey.commitment == first->pqVotingKey.commitment);
     const uint256 rotated_authority{list.GetOrComputePQGovernanceAuthorityHash(genesis_hash)};
     BOOST_CHECK(rotated_authority != first_authority);
 
@@ -2245,7 +2243,7 @@ BOOST_AUTO_TEST_CASE(pq_voting_authority_commits_rotation_revocation_and_undo)
                 list.GetOrComputePQLegacyStateHash(genesis_hash));
 
     auto revoked{std::make_shared<CDeterministicMNState>(*rotated)};
-    BOOST_REQUIRE(revoked->pqVotingKey.UpdatePublicKey({}, list.GetHeight() + 3));
+    BOOST_REQUIRE(revoked->pqVotingKey.UpdateCommitment({}, list.GetHeight() + 3));
     list.UpdateMN(member->proTxHash, revoked);
     const uint256 revoked_authority{list.GetOrComputePQGovernanceAuthorityHash(genesis_hash)};
     BOOST_CHECK(revoked_authority != rotated_authority);
@@ -2268,18 +2266,18 @@ BOOST_AUTO_TEST_CASE(pq_owner_authority_commits_rotation_and_restores_exact_undo
     auto migrated = std::make_shared<CDeterministicMNState>(*member->pdmnState);
     llmq::pq::GlobalPublicKey key{};
     key.fill(0x85);
-    BOOST_REQUIRE(migrated->pqOwnerKey.UpdatePublicKey(key, list.GetHeight()));
+    BOOST_REQUIRE(migrated->pqOwnerKey.UpdateCommitment(key, list.GetHeight()));
     list.UpdateMN(member->proTxHash, migrated);
     const auto first_hash = list.GetOrComputePQLegacyStateHash(genesis_hash);
     BOOST_CHECK(first_hash != legacy_hash);
-    BOOST_CHECK(!migrated->pqOwnerKey.UpdatePublicKey({}, list.GetHeight() + 1));
+    BOOST_CHECK(!migrated->pqOwnerKey.UpdateCommitment({}, list.GetHeight() + 1));
     auto rotated = std::make_shared<CDeterministicMNState>(*migrated);
     key.front() ^= 1;
-    BOOST_REQUIRE(rotated->pqOwnerKey.UpdatePublicKey(key, list.GetHeight() + 1));
+    BOOST_REQUIRE(rotated->pqOwnerKey.UpdateCommitment(key, list.GetHeight() + 1));
     key.front() ^= 1;
-    BOOST_REQUIRE(rotated->pqOwnerKey.UpdatePublicKey(key, list.GetHeight() + 2));
+    BOOST_REQUIRE(rotated->pqOwnerKey.UpdateCommitment(key, list.GetHeight() + 2));
     list.UpdateMN(member->proTxHash, rotated);
-    BOOST_CHECK(rotated->pqOwnerKey.public_key == migrated->pqOwnerKey.public_key);
+    BOOST_CHECK(rotated->pqOwnerKey.commitment == migrated->pqOwnerKey.commitment);
     BOOST_CHECK_EQUAL(rotated->pqOwnerKey.key_version, 3U);
     BOOST_CHECK(list.GetOrComputePQLegacyStateHash(genesis_hash) != first_hash);
     CDataStream encoded{SER_DISK, PROTOCOL_VERSION};
@@ -2313,7 +2311,7 @@ BOOST_AUTO_TEST_CASE(inverse_journal_v1_rejects_unknown_versions_and_fields)
     inverse.parent_total_registered_count = 1;
     CDeterministicMNStateDiff voting_diff;
     voting_diff.fields = CDeterministicMNStateDiff::Field_pqVotingKey;
-    voting_diff.state.pqVotingKey.public_key.fill(0x91);
+    voting_diff.state.pqVotingKey.commitment.fill(0x91);
     voting_diff.state.pqVotingKey.key_version = 1;
     voting_diff.state.pqVotingKey.activated_height = 10;
     inverse.inverse_diff.updatedMNs.emplace(0, voting_diff);
@@ -2361,7 +2359,7 @@ BOOST_AUTO_TEST_CASE(inverse_journal_v1_rejects_unknown_versions_and_fields)
     owner_diff.fields |= CDeterministicMNStateDiff::Field_pqOwnerKey;
     llmq::pq::GlobalPublicKey owner_key{};
     owner_key.fill(0x92);
-    BOOST_REQUIRE(owner_diff.state.pqOwnerKey.UpdatePublicKey(owner_key, 10));
+    BOOST_REQUIRE(owner_diff.state.pqOwnerKey.UpdateCommitment(owner_key, 10));
     seal(owner_record);
     BOOST_REQUIRE(owner_record.IsStructurallyValid());
     CDataStream owner_encoded{SER_DISK, PROTOCOL_VERSION};
@@ -2469,9 +2467,9 @@ BOOST_FIXTURE_TEST_CASE(
                     payload.nVersion = CProUpRegTx::PQ_VERSION;
                     payload.proTxHash = member->proTxHash;
                     payload.keyIDVoting = member->pdmnState->keyIDVoting;
-                    payload.pqVotingPublicKey = first_key;
-                    if (update_index == 2) payload.pqVotingPublicKey.front() ^= 1;
-                    if (update_index == 3) payload.pqVotingPublicKey = {};
+                    payload.pqVotingCommitment = first_key;
+                    if (update_index == 2) payload.pqVotingCommitment.front() ^= 1;
+                    if (update_index == 3) payload.pqVotingCommitment = {};
                     payload.scriptPayout = CScript{} << (update_index == 1 ? OP_2 : OP_TRUE);
                     payload.inputsHash = CalcTxInputsHash(CTransaction{tx});
                     SetTxPayload(tx, payload);

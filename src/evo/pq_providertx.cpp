@@ -95,10 +95,14 @@ bool GlobalKeyTxPayload::IsTriviallyValid(int32_t transaction_version) const noe
         return false;
     }
     if (version == PQ_GLOBAL_KEY_PQ_OWNER_PAYLOAD_VERSION) {
-        return operation == GlobalKeyOperation::INITIAL && owner_key_version != 0 &&
-               IsAllZero(owner_authorization) && HasAuthorization(pq_owner_authorization);
+        return (operation == GlobalKeyOperation::INITIAL ||
+                (operation == GlobalKeyOperation::ROTATE && candidate.key_version > 1)) &&
+               owner_key_version != 0 && !IsNullOwnerPublicKey(owner_opening) &&
+               !IsNullOwnerPublicKey(next_owner_commitment) && IsAllZero(owner_authorization) &&
+               HasAuthorization(pq_owner_authorization);
     }
-    if (owner_key_version != 0 || !IsAllZero(pq_owner_authorization)) return false;
+    if (owner_key_version != 0 || !IsAllZero(owner_opening) || !IsAllZero(next_owner_commitment) ||
+        !IsAllZero(pq_owner_authorization)) return false;
     if (operation == GlobalKeyOperation::INITIAL) {
         // Version one is first registration. Higher versions are the same
         // owner + new-key-PoP transcript used to recover a revoked operator;
@@ -118,7 +122,7 @@ std::optional<uint256> GetGlobalOwnerRegistrationAuthorizationHash(
     if (genesis_hash.IsNull() ||
         (payload.version != PQ_GLOBAL_KEY_PAYLOAD_VERSION &&
          payload.version != PQ_GLOBAL_KEY_PQ_OWNER_PAYLOAD_VERSION) ||
-        payload.operation != GlobalKeyOperation::INITIAL ||
+        (payload.operation != GlobalKeyOperation::INITIAL && payload.operation != GlobalKeyOperation::ROTATE) ||
         payload.pro_tx_hash.IsNull() ||
         payload.transaction_inputs_hash.IsNull() ||
         !IsGlobalKeyCandidateStructurallyValid(payload.candidate)) {
@@ -135,7 +139,14 @@ std::optional<uint256> GetGlobalOwnerRegistrationAuthorizationHash(
            << payload.candidate.child_key_commitment
            << payload.candidate.activated_height
            << payload.transaction_inputs_hash;
-    if (payload.version == PQ_GLOBAL_KEY_PQ_OWNER_PAYLOAD_VERSION) writer << payload.owner_key_version;
+    if (payload.version == PQ_GLOBAL_KEY_PQ_OWNER_PAYLOAD_VERSION) {
+        const auto current{OwnerAuthorityCommitment(genesis_hash, payload.owner_opening)};
+        if (IsNullOwnerPublicKey(current) || current == payload.next_owner_commitment ||
+            payload.owner_opening == payload.candidate.public_key ||
+            payload.next_owner_commitment == OwnerAuthorityCommitment(genesis_hash, payload.candidate.public_key) ||
+            IsNullOwnerPublicKey(payload.next_owner_commitment) || payload.owner_key_version == 0) return std::nullopt;
+        writer << payload.owner_key_version << current << payload.next_owner_commitment;
+    }
     return writer.GetHash();
 }
 
@@ -150,6 +161,8 @@ bool VerifyGlobalOwnerRegistrationAuthorization(
         !digest || !payload.IsTriviallyValid(PQ_GLOBAL_KEY_TX_VERSION)) {
         return false;
     }
+    // A legacy owner delegates rotations to its operator until enrolling a hidden owner commitment.
+    if (payload.operation == GlobalKeyOperation::ROTATE) return true;
     const std::vector<unsigned char> signature{
         payload.owner_authorization.begin(),
         payload.owner_authorization.end()};
@@ -166,9 +179,10 @@ bool VerifyGlobalOwnerRegistrationAuthorization(
     }
     const auto digest = GetGlobalOwnerRegistrationAuthorizationHash(genesis_hash, payload);
     return payload.version == PQ_GLOBAL_KEY_PQ_OWNER_PAYLOAD_VERSION &&
-           payload.owner_key_version == previous_owner.key_version && digest &&
+           payload.owner_key_version == previous_owner.key_version &&
+           OwnerAuthorityCommitment(genesis_hash, payload.owner_opening) == previous_owner.commitment && digest &&
            payload.IsTriviallyValid(PQ_GLOBAL_KEY_TX_VERSION) &&
-           slhdsa::Verify(previous_owner.public_key, std::span{digest->begin(), digest->size()},
+           slhdsa::Verify(payload.owner_opening, std::span{digest->begin(), digest->size()},
                std::span{reinterpret_cast<const uint8_t*>(PQ_GLOBAL_OWNER_REGISTER_CONTEXT.data()),
                          PQ_GLOBAL_OWNER_REGISTER_CONTEXT.size()}, payload.pq_owner_authorization);
 }

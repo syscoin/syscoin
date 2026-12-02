@@ -43,7 +43,7 @@ class PQVotingKeyTest(DashTestFramework):
             self.proposal, "funding", outcome, self.mn.proTxHash)
         assert_equal(result["detail"][self.mn.proTxHash]["result"], "success")
 
-    def rotate(self, public_key, *, check_fee_bump=False):
+    def rotate(self, commitment, *, check_fee_bump=False):
         owner = self.nodes[0]
         # Proposal funding can consume the setup address's spare coins.
         # Keep registrar fees independent of that selection and MN collateral.
@@ -52,7 +52,7 @@ class PQVotingKeyTest(DashTestFramework):
         self.bump_mocktime(1)
         self.generate(owner, 1)
         txid = owner.protx_update_registrar(
-            self.mn.proTxHash, "", public_key, "", fee_address)
+            self.mn.proTxHash, "", commitment, "", fee_address)
         if check_fee_bump:
             self.log.info("Provider fee bumps fail before changing wallet replacement state")
             # Wait for the mempool notification to add the transaction to the wallet.
@@ -61,7 +61,7 @@ class PQVotingKeyTest(DashTestFramework):
             assert_equal(original["bip125-replaceable"], "yes")
             decoded = owner.decoderawtransaction(original["hex"])
             assert_equal(decoded["version"], 82)
-            assert_equal(decoded["proUpRegTx"]["pqVotingPublicKey"], self.mn.pqVotingPublicKey)
+            assert_equal(decoded["proUpRegTx"]["pqVotingCommitment"], self.mn.pqVotingPublicKey)
             assert_equal(owner.getrawtransaction(txid, True)["proUpRegTx"], decoded["proUpRegTx"])
             mempool = set(owner.getrawmempool())
             for rpc in (owner.bumpfee, owner.psbtbumpfee):
@@ -95,13 +95,13 @@ class PQVotingKeyTest(DashTestFramework):
         if not operator.listwallets():
             operator.createwallet("voting-delegate", descriptors=True)
         self.mn = self.mninfo[0]
-        public_a = self.mn.pqVotingPublicKey
-        assert_equal(len(public_a), 64)
-        assert_equal(self.state()["pqVotingPublicKey"], public_a)
+        commitment_a = self.mn.pqVotingPublicKey
+        assert_equal(len(commitment_a), 64)
+        assert_equal(self.state()["pqVotingCommitment"], commitment_a)
         assert_equal(self.state()["pqVotingKeyVersion"], 1)
         details = owner.protx_list_wallet(1)
         assert_equal(len(details), 1)
-        assert_equal(details[0]["pqVotingPublicKey"], public_a)
+        assert_equal(details[0]["pqVotingCommitment"], commitment_a)
         assert_equal(details[0]["hasVotingKey"], True)
         assert "votingKey" not in details[0]
         initial_key_height = self.state()["pqVotingKeyActivationHeight"]
@@ -184,9 +184,9 @@ class PQVotingKeyTest(DashTestFramework):
 
         # Delegation is explicit: only after the owner registers B may this
         # operator wallet, which generated B, vote on the owner's behalf.
-        public_b = operator.protx_generate_voting_key()
-        assert public_b != public_a
-        rotation_block = self.rotate(public_b)
+        commitment_b = operator.protx_generate_voting_key()
+        assert commitment_b != commitment_a
+        rotation_block = self.rotate(commitment_b)
         assert_equal(self.state()["pqVotingKeyVersion"], 2)
         self.assert_tally(0, 0)
         assert_raises_rpc_error(
@@ -201,19 +201,19 @@ class PQVotingKeyTest(DashTestFramework):
         for node in self.nodes:
             node.invalidateblock(rotation_block)
         self.sync_blocks()
-        assert_equal(self.state()["pqVotingPublicKey"], public_a)
+        assert_equal(self.state()["pqVotingCommitment"], commitment_a)
         assert_equal(self.state()["pqVotingKeyVersion"], 1)
         self.assert_tally(1, 0)
         for node in self.nodes:
             node.reconsiderblock(rotation_block)
         self.sync_blocks()
-        assert_equal(self.state()["pqVotingPublicKey"], public_b)
+        assert_equal(self.state()["pqVotingCommitment"], commitment_b)
         assert_equal(self.state()["pqVotingKeyVersion"], 2)
         self.assert_tally(0, 1)
 
         self.log.info("Returning to A creates version 3, not authority for old A votes")
         owner.walletpassphrase(passphrase, 3600)
-        self.rotate(public_a)
+        self.rotate(commitment_a)
         assert_equal(self.state()["pqVotingKeyVersion"], 3)
         self.assert_tally(0, 0)
         self.mature_key()
@@ -223,7 +223,7 @@ class PQVotingKeyTest(DashTestFramework):
 
         self.rotate("00" * 32)
         assert_equal(self.state()["pqVotingKeyVersion"], 4)
-        assert_equal(self.state()["pqVotingPublicKey"], "00" * 32)
+        assert_equal(self.state()["pqVotingCommitment"], "00" * 32)
         self.assert_tally(0, 0)
         assert_raises_rpc_error(
             -8, "Masternode has no active SLH voting key",

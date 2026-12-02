@@ -213,7 +213,7 @@ CMutableTransaction PQRegisterTransaction(
     payload.addr = service;
     payload.keyIDOwner = owner;
     payload.keyIDVoting.begin()[0] = 1;
-    payload.pqVotingPublicKey[0] = 1;
+    payload.pqVotingCommitment[0] = 1;
     payload.scriptPayout = CScript{} << OP_TRUE;
     payload.inputsHash = PQMempoolHash(40'000 + tag);
     payload.vchSig.assign(1, 1);
@@ -238,8 +238,7 @@ CMutableTransaction PQOwnerRegistration(uint32_t tag, uint8_t owner_tag)
     CProRegTx payload;
     CHECK_NONFATAL(GetTxPayload(tx, payload));
     payload.keyIDVoting = {};
-    payload.pqOwnerPublicKey = PQMempoolOwnerKey(owner_tag);
-    payload.pqOwnerProof[0] = 1;
+    payload.pqOwnerCommitment = PQMempoolOwnerKey(owner_tag);
     SetTxPayload(tx, payload);
     return tx;
 }
@@ -251,13 +250,13 @@ CMutableTransaction PQOwnerRegistrar(const uint256& pro_tx_hash,
     tx.vin[0].prevout = COutPoint{PQMempoolHash(220'000 + tag), 0};
     CProUpRegTx payload;
     CHECK_NONFATAL(GetTxPayload(tx, payload));
-    payload.ownerKeyVersion = 1;
+    payload.ownerKeyVersion = replacement_owner == 0 ? 0 : 1;
+    if (replacement_owner != 0) payload.pqOwnerOpening = PQMempoolOwnerKey(tag);
     payload.inputsHash = CalcTxInputsHash(CTransaction{tx});
-    payload.pqVotingPublicKey[0] = 1;
+    payload.pqVotingCommitment[0] = 1;
     payload.vchSig.assign(llmq::pq::GLOBAL_SIGNATURE_SIZE, 1);
     if (replacement_owner != 0) {
-        payload.pqOwnerPublicKey = PQMempoolOwnerKey(replacement_owner);
-        payload.pqOwnerProof[0] = 1;
+        payload.pqOwnerCommitment = PQMempoolOwnerKey(replacement_owner);
     }
     SetTxPayload(tx, payload);
     return tx;
@@ -274,6 +273,9 @@ CMutableTransaction PQOwnerInitialOperator(const uint256& pro_tx_hash,
     payload.operation = llmq::pq::GlobalKeyOperation::INITIAL;
     payload.candidate.key_version = 1;
     payload.owner_key_version = 1;
+    payload.owner_opening = PQMempoolOwnerKey(0xe1);
+    payload.next_owner_commitment = PQMempoolOwnerKey(0xe2);
+    payload.owner_authorization = {};
     payload.pq_owner_authorization[0] = 1;
     payload.transaction_inputs_hash = CalcTxInputsHash(CTransaction{tx});
     SetTxPayload(tx, payload);
@@ -1008,12 +1010,13 @@ BOOST_AUTO_TEST_CASE(PQOwnerTransitionOrdersAndReservationCleanup)
     };
     BOOST_CHECK(!package_conflict({MakeTransactionRef(registrar), MakeTransactionRef(second_registrar)}));
     BOOST_CHECK(!package_conflict({MakeTransactionRef(owner_update), MakeTransactionRef(unrelated)}));
-    // Tx86 INITIAL retains parent-owner authorization for atomic blocks; it is
-    // not an ordinary registrar update and must remain independently admissible.
-    BOOST_CHECK(!package_conflict({MakeTransactionRef(owner_update), MakeTransactionRef(initial)}));
-    BOOST_CHECK(!package_conflict({MakeTransactionRef(initial), MakeTransactionRef(owner_update)}));
+    // Both orderings consume the same incumbent authority. A confirmed owner
+    // operation must make the competing signature stale.
+    BOOST_CHECK(package_conflict({MakeTransactionRef(owner_update), MakeTransactionRef(initial)}));
+    BOOST_CHECK(package_conflict({MakeTransactionRef(initial), MakeTransactionRef(owner_update)}));
 
-    for (const auto& other : {registrar, other_owner_update}) {
+    auto legacy_rotation = PQGlobalKeyTransaction(pro_tx_hash, 21);
+    for (const auto& other : {registrar, other_owner_update, legacy_rotation}) {
         for (const bool reverse : {false, true}) {
             const auto& first{reverse ? other : owner_update};
             const auto& second{reverse ? owner_update : other};
@@ -1024,7 +1027,10 @@ BOOST_AUTO_TEST_CASE(PQOwnerTransitionOrdersAndReservationCleanup)
             BOOST_CHECK(pool.existsProviderTxConflict(CTransaction{second}, tip));
             BOOST_CHECK(package_conflict({MakeTransactionRef(second)}));
             pool.removeRecursive(CTransaction{first}, REMOVAL_REASON_DUMMY);
-            BOOST_CHECK(!pool.existsProviderTxConflict(CTransaction{second}, tip));
+            // The test tip contains no registered operator for a standalone global rotation.
+            if (second.nVersion != llmq::pq::PQ_GLOBAL_KEY_TX_VERSION) {
+                BOOST_CHECK(!pool.existsProviderTxConflict(CTransaction{second}, tip));
+            }
         }
     }
 
@@ -1084,14 +1090,12 @@ BOOST_AUTO_TEST_CASE(PQOwnerConfirmationEvictsOnlyStaleOwnerAuthority)
     for (const auto& tx : evicted) BOOST_CHECK(!pool.exists(GenTxid::Txid(tx.GetHash())));
     for (const auto& tx : {service, unrelated, ordinary}) BOOST_CHECK(pool.exists(GenTxid::Txid(tx.GetHash())));
 
-    // Active global-key rotation uses the operator's own SLH authority and is
-    // unaffected by an owner update. Only INITIAL bootstrap/recovery is stale.
+    // An owner enrollment makes a pending legacy operator-only root rotation stale.
     auto rotation{PQGlobalKeyTransaction(pro_tx_hash, 21)};
     rotation.vin[0].prevout = COutPoint{PQMempoolHash(240'040), 0};
     BOOST_REQUIRE(pool.addUnchecked(entry.FromTx(rotation)));
     PQMempoolTestAccess::RemoveProTxConflicts(pool, CTransaction{owner_update}, {});
-    BOOST_CHECK(pool.exists(GenTxid::Txid(rotation.GetHash())));
-    pool.removeRecursive(CTransaction{rotation}, REMOVAL_REASON_DUMMY);
+    BOOST_CHECK(!pool.exists(GenTxid::Txid(rotation.GetHash())));
 
     // Conversely, a confirmed registrar makes a prepared owner-only update's
     // copied voting/payout metadata stale, so evict it and its descendants.

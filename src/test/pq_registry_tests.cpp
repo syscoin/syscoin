@@ -1119,7 +1119,7 @@ BOOST_AUTO_TEST_CASE(authenticated_new_population_replaces_only_refreshed_recove
             const auto found{population_index.find(pro_tx_hash)};
             return found != population_index.end() && dmn_height(found->second) <= height;
         };
-        callbacks.verify_initial_owner_authorization =
+        callbacks.verify_owner_authorization =
             [&](const GlobalKeyTxPayload& payload, const uint256& digest) {
                 const auto found{population_index.find(payload.pro_tx_hash)};
                 return found != population_index.end() &&
@@ -1952,9 +1952,9 @@ BOOST_AUTO_TEST_CASE(mempool_prepass_defers_owner_and_slh_authorization)
     PQRegistryError error;
 
     auto callbacks{Member(genesis, pro_tx_hash, owner_key_id)};
-    const auto verify_owner{callbacks.verify_initial_owner_authorization};
+    const auto verify_owner{callbacks.verify_owner_authorization};
     std::size_t owner_calls{0};
-    callbacks.verify_initial_owner_authorization =
+    callbacks.verify_owner_authorization =
         [&](const GlobalKeyTxPayload& payload, const uint256& digest) {
             ++owner_calls;
             return verify_owner(payload, digest);
@@ -4507,8 +4507,8 @@ BOOST_AUTO_TEST_CASE(direct_validation_rejects_key_retained_after_revocation)
     auto callbacks{Members(genesis, {first, second}, {first, second},
                            owner_key_id)};
     std::size_t owner_calls{0};
-    const auto verify_owner{callbacks.verify_initial_owner_authorization};
-    callbacks.verify_initial_owner_authorization =
+    const auto verify_owner{callbacks.verify_owner_authorization};
+    callbacks.verify_owner_authorization =
         [&](const GlobalKeyTxPayload& payload, const uint256& digest) {
             ++owner_calls;
             return verify_owner(payload, digest);

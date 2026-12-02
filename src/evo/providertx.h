@@ -59,9 +59,8 @@ public:
     CKeyID keyIDOwner;
     CLegacyBLSPublicKey pubKeyOperator;
     CKeyID keyIDVoting;
-    llmq::pq::GlobalPublicKey pqVotingPublicKey{};
-    llmq::pq::GlobalPublicKey pqOwnerPublicKey{};
-    llmq::pq::GlobalSignature pqOwnerProof{};
+    llmq::pq::GlobalPublicKey pqVotingCommitment{};
+    llmq::pq::GlobalPublicKey pqOwnerCommitment{};
     uint16_t nOperatorReward{0};
     CScript scriptPayout;
     uint256 inputsHash; // replay protection
@@ -92,13 +91,12 @@ public:
                 obj.inputsHash
         );
         if (obj.nVersion == PQ_VERSION) {
-            READWRITE(obj.pqVotingPublicKey, obj.pqOwnerPublicKey);
+            READWRITE(obj.pqVotingCommitment, obj.pqOwnerCommitment);
         } else {
-            SER_READ(obj, obj.pqVotingPublicKey = {}; obj.pqOwnerPublicKey = {}; obj.pqOwnerProof = {});
+            SER_READ(obj, obj.pqVotingCommitment = {}; obj.pqOwnerCommitment = {});
         }
         if (!(s.GetType() & SER_GETHASH)) {
             READWRITE(obj.vchSig);
-            if (obj.nVersion == PQ_VERSION) READWRITE(obj.pqOwnerProof);
         }
     }
 
@@ -119,8 +117,8 @@ public:
         if (!keyIDOwner.IsNull()) obj.pushKV("ownerAddress", EncodeDestination(WitnessV0KeyHash(keyIDOwner)));
         obj.pushKV("votingAddress", EncodeDestination(WitnessV0KeyHash(keyIDVoting)));
         if (nVersion == PQ_VERSION) {
-            obj.pushKV("pqVotingPublicKey", HexStr(pqVotingPublicKey));
-            obj.pushKV("pqOwnerPublicKey", HexStr(pqOwnerPublicKey));
+            obj.pushKV("pqVotingCommitment", HexStr(pqVotingCommitment));
+            obj.pushKV("pqOwnerCommitment", HexStr(pqOwnerCommitment));
         }
 
         CTxDestination dest;
@@ -230,11 +228,12 @@ public:
     }
     CLegacyBLSPublicKey pubKeyOperator;
     CKeyID keyIDVoting;
-    llmq::pq::GlobalPublicKey pqVotingPublicKey{};
-    /** Zero preserves ownership; a nonzero key enrolls or rotates the owner. */
-    llmq::pq::GlobalPublicKey pqOwnerPublicKey{};
+    llmq::pq::GlobalPublicKey pqVotingCommitment{};
+    /** Opens the incumbent owner only when authorizing an update. */
+    llmq::pq::GlobalPublicKey pqOwnerOpening{};
+    /** An enrolled owner authorizes a fresh successor commitment. */
+    llmq::pq::GlobalPublicKey pqOwnerCommitment{};
     uint32_t ownerKeyVersion{0};
-    llmq::pq::GlobalSignature pqOwnerProof{};
     CScript scriptPayout;
     uint256 inputsHash; // replay protection
     std::vector<unsigned char> vchSig;
@@ -265,15 +264,14 @@ public:
                 obj.inputsHash
         );
         if (obj.nVersion == PQ_VERSION) {
-            READWRITE(obj.pqVotingPublicKey, obj.pqOwnerPublicKey, obj.ownerKeyVersion);
+            READWRITE(obj.pqVotingCommitment, obj.pqOwnerOpening, obj.pqOwnerCommitment, obj.ownerKeyVersion);
         } else {
-            SER_READ(obj, obj.pqVotingPublicKey = {}; obj.pqOwnerPublicKey = {}; obj.ownerKeyVersion = 0; obj.pqOwnerProof = {});
+            SER_READ(obj, obj.pqVotingCommitment = {}; obj.pqOwnerCommitment = {}; obj.pqOwnerOpening = {}; obj.ownerKeyVersion = 0);
         }
         if (!(s.GetType() & SER_GETHASH)) {
             READWRITE(
                     obj.vchSig
             );
-            if (obj.nVersion == PQ_VERSION) READWRITE(obj.pqOwnerProof);
         }
     }
 
@@ -292,8 +290,9 @@ public:
             obj.pushKV("collateralKeyCommitment", collateralKeyCommitment.ToString());
         }
         if (nVersion == PQ_VERSION) {
-            obj.pushKV("pqVotingPublicKey", HexStr(pqVotingPublicKey));
-            obj.pushKV("pqOwnerPublicKey", HexStr(pqOwnerPublicKey));
+            obj.pushKV("pqVotingCommitment", HexStr(pqVotingCommitment));
+            obj.pushKV("pqOwnerCommitment", HexStr(pqOwnerCommitment));
+            if (ownerKeyVersion != 0) obj.pushKV("pqOwnerOpening", HexStr(pqOwnerOpening));
             obj.pushKV("ownerKeyVersion", ownerKeyVersion);
         }
         CTxDestination dest;
@@ -310,7 +309,6 @@ public:
 };
 
 /** Domain-separated owner transcripts exclude all signatures and bind every payload field. */
-[[nodiscard]] uint256 GetProRegOwnerAuthorizationHash(const uint256& genesis_hash, const CProRegTx& payload);
 [[nodiscard]] uint256 GetProUpRegOwnerAuthorizationHash(const uint256& genesis_hash, const CProUpRegTx& payload);
 
 bool CheckProRegTx(const CTransaction& tx, const CBlockIndex* pindexPrev, TxValidationState& state, CCoinsViewCache& view, bool fJustCheck, bool check_sigs) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);

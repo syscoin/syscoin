@@ -319,6 +319,11 @@ private:
 
     // SYSCOIN END: Store and decrypt independent SLH-DSA voting keys.
     // SYSCOIN: Owner authority is separate from delegated proposal voting.
+    struct OwnerKeyAssociation {
+        slhdsa::PublicKey master_public_key{};
+        bool opened{false};
+    };
+    std::map<slhdsa::PublicKey, OwnerKeyAssociation> m_owner_successors GUARDED_BY(cs_wallet);
     std::map<slhdsa::PublicKey, CKeyingMaterial> m_owner_keys GUARDED_BY(cs_wallet);
     std::map<slhdsa::PublicKey, std::vector<unsigned char>> m_crypted_owner_keys GUARDED_BY(cs_wallet);
     using PQPlainKeyMap = std::map<slhdsa::PublicKey, CKeyingMaterial>;
@@ -931,6 +936,18 @@ public:
                    const CKeyingMaterial& secret) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     bool LoadCryptedPQKey(PQKeyRole role, const slhdsa::PublicKey& public_key,
                           const std::vector<unsigned char>& secret) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    std::optional<slhdsa::PublicKey> FindAuthorityOpening(PQKeyRole role, const slhdsa::PublicKey& commitment) const;
+    std::map<slhdsa::PublicKey, slhdsa::PublicKey> KnownOwnerMasters() const;
+    std::optional<slhdsa::PublicKey> KnownOwnerMaster(const slhdsa::PublicKey& commitment) const;
+    bool LoadOwnerSuccessor(const slhdsa::PublicKey& commitment, const slhdsa::PublicKey& master_public_key, bool opened)
+        EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    bool HasIssuedOwnerCommitment(const slhdsa::PublicKey& commitment) const;
+    bool RecordOwnerAuthorization(const slhdsa::PublicKey& current, const slhdsa::PublicKey& next,
+                                 const PreparedOwnerKey& signer, std::string& error);
+    bool PrepareOwnerKey(const slhdsa::PublicKey& commitment, const uint256& pro_tx_hash,
+                         uint32_t version, PreparedOwnerKey& key, std::string& error) const;
+    static bool SignPreparedOwner(const PreparedOwnerKey& key, const uint256& digest,
+                                  std::string_view context, slhdsa::Signature& signature, std::string& error);
     bool GenerateVotingKey(slhdsa::PublicKey& public_key, std::string& error);
     bool HasVotingKey(const slhdsa::PublicKey& public_key) const;
     // SYSCOIN BEGIN: Preserve independent PQ keys in legacy wallet dumps.

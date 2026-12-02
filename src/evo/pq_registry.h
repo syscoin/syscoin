@@ -278,7 +278,7 @@ struct PQRegistryCallbacks {
     std::function<bool(const uint256&)> dmn_exists_after;
     std::function<bool(const GlobalKeyTxPayload&,
                        const uint256& owner_authorization_hash)>
-        verify_initial_owner_authorization;
+        verify_owner_authorization;
     std::function<std::optional<uint256>(int32_t)> lookup_block_hash{};
 
     [[nodiscard]] bool HasMembershipCallbacks() const noexcept;

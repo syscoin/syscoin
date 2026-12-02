@@ -285,7 +285,7 @@ class DIP3Test(AuxPoWMiningMixin, SyscoinTestFramework):
         old_dmnState = mn.node.masternode_status()["dmnState"]
         # The payment MN was registered during legacy preparation, so it has
         # no PQ voting key until the first registrar update below.
-        old_voting_key = old_dmnState.get("pqVotingPublicKey", "0" * 64)
+        old_voting_key = old_dmnState.get("pqVotingCommitment", "0" * 64)
         new_voting_key = node.protx_generate_voting_key()
         assert old_voting_key != new_voting_key
         # also check if funds from payout address are used when no fee source address is specified
@@ -294,7 +294,7 @@ class DIP3Test(AuxPoWMiningMixin, SyscoinTestFramework):
         node.protx_update_registrar(mn.protx_hash, "", new_voting_key, "")
         self.generate(node, 1)
         new_dmnState = mn.node.masternode_status()["dmnState"]
-        assert_equal(new_dmnState["pqVotingPublicKey"], new_voting_key)
+        assert_equal(new_dmnState["pqVotingCommitment"], new_voting_key)
         assert_equal(new_dmnState["pqVotingKeyVersion"], old_dmnState.get("pqVotingKeyVersion", 0) + 1)
         # SYSCOIN END: Bound payout-input selection after PQ test acceleration.
         # make sure payoutAddress is the same as before

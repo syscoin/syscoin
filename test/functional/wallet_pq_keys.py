@@ -23,13 +23,12 @@ class WalletPQKeysTest(SyscoinTestFramework):
     @staticmethod
     def inventory(wallet):
         result = wallet.listpqkeys()
-        public_keys = [entry.get("public_key", entry.get("key_commitment")) for entry in result]
+        public_keys = [entry["key_commitment"] for entry in result]
         assert_equal(len(public_keys), len(set(public_keys)))
         for entry in result:
-            identity = "key_commitment" if entry["roles"] == ["collateral"] else "public_key"
             assert_equal(set(entry), {
-                identity, "algorithm", "roles", "has_private_key", "associations"})
-            assert_equal(len(entry[identity]), 64)
+                "key_commitment", "algorithm", "roles", "has_private_key", "associations"})
+            assert_equal(len(entry["key_commitment"]), 64)
             assert_equal(entry["algorithm"], "SLH-DSA-SHAKE-128s")
             assert_equal(entry["has_private_key"], True)
             assert set(entry["roles"]).issubset({"owner", "voting", "collateral"})
@@ -73,17 +72,17 @@ class WalletPQKeysTest(SyscoinTestFramework):
         assert voting_record.startswith("syspqkey1:")
         assert owner_record != voting_record
         assert_equal(selected.importpqkey(owner_record), {
-            "public_key": owner_public, "roles": ["owner"]})
+            "key_commitment": owner_public, "roles": ["owner"]})
         selected_inventory = self.inventory(selected)
         assert_equal(set(selected_inventory), {owner_public})
         assert_equal(selected_inventory[owner_public], initial[owner_public])
         assert_equal(selected.getaddressinfo(ordinary_address)["ismine"], False)
         assert_raises_rpc_error(None, None, selected.dumppqkey, voting_public)
         assert_equal(selected.importpqkey(voting_record), {
-            "public_key": voting_public, "roles": ["voting"]})
+            "key_commitment": voting_public, "roles": ["voting"]})
         # Repeated imports are idempotent and retain each independent role.
         assert_equal(selected.importpqkey(owner_record), {
-            "public_key": owner_public, "roles": ["owner"]})
+            "key_commitment": owner_public, "roles": ["owner"]})
         assert_equal(set(self.inventory(selected)), {owner_public, voting_public})
         assert_equal(selected.dumppqkey(owner_public), owner_record)
         assert_equal(selected.dumppqkey(voting_public), voting_record)
@@ -136,7 +135,7 @@ class WalletPQKeysTest(SyscoinTestFramework):
             cli = node.cli("-rpcwallet=selected")
             assert_equal(cli.dumppqkey(owner_public), owner_record)
             assert_equal(cli.importpqkey(voting_record), {
-                "public_key": voting_public, "roles": ["voting"]})
+                "key_commitment": voting_public, "roles": ["voting"]})
             assert_equal(cli.listpqkeys(), selected.listpqkeys())
 
         self.restart_node(0)
