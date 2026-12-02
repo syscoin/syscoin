@@ -811,10 +811,14 @@ bool CWallet::ImportPQKeys(const PQPlainKeyMap& voting_keys, const PQPlainKeyMap
         }
         openings.emplace(derived.root, PQScriptKey{PQKeyRole::OWNER, master, derived.path});
     }
-    std::erase_if(openings, [&](const auto& item) {
-        const auto existing{m_owner_successors.find(item.first)};
-        return existing != m_owner_successors.end() && existing->second.opened;
-    });
+    for (auto it = openings.begin(); it != openings.end();) {
+        const auto existing{m_owner_successors.find(it->first)};
+        if (existing != m_owner_successors.end() && existing->second.opened) {
+            it = openings.erase(it);
+        } else {
+            ++it;
+        }
+    }
     if (openings.empty() &&
         std::all_of(plain_keys.begin(), plain_keys.end(), [](const auto& keys) { return keys.empty(); }) &&
         std::all_of(encrypted_keys.begin(), encrypted_keys.end(), [](const auto& keys) { return keys.empty(); })) {
