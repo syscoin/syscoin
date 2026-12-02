@@ -265,6 +265,13 @@ static OutputType GetOutputType(TxoutType type, bool is_from_p2sh)
     }
 }
 
+// SYSCOIN: use the synced wallet height for both sides of a funded transaction.
+bool IsPrematureP2MROutput(const CWallet& wallet, const CScript& script)
+{
+    return p2mr::IsOutput(script) &&
+           !p2mr::IsActive(Params().GetConsensus().nPQPreparationHeight, wallet.GetLastBlockHeight() + 1);
+}
+
 // Fetch and validate the coin control selected inputs.
 // Coins could be internal (from the wallet) or external.
 util::Result<PreSelectedInputs> FetchSelectedInputs(const CWallet& wallet, const CCoinControl& coin_control,
@@ -293,6 +300,10 @@ util::Result<PreSelectedInputs> FetchSelectedInputs(const CWallet& wallet, const
             txout = *out;
         }
 
+        // SYSCOIN: explicitly selected wallet and external inputs bypass automatic coin selection.
+        if (IsPrematureP2MROutput(wallet, txout.scriptPubKey)) {
+            return util::Error{_("P2MR is not active at the next block height")};
+        }
         // SYSCOIN: Plain SYS transactions must not consume asset allocations.
         if (!txout.assetInfo.IsNull() && !IsSyscoinTx(coin_control.m_version)) {
             return util::Error{_("Asset inputs require an asset transaction")};
@@ -1110,15 +1121,13 @@ static util::Result<CreatedTransactionResult> CreateTransactionInternal(
     // Static vsize overhead + outputs vsize. 4 nVersion, 4 nLocktime, 1 input count, 1 witness overhead (dummy, flag, stack size)
     coin_selection_params.tx_noinputs_size = 10 + GetSizeOfCompactSize(vecSend.size()); // bytes for output count
 
-    // SYSCOIN: Use the same activation boundary for payments and change.
-    const bool p2mr_active{p2mr::IsActive(Params().GetConsensus().nPQPreparationHeight, wallet.GetLastBlockHeight() + 1)};
     // vouts to the payees
     for (const auto& recipient : vecSend)
     {
         // SYSCOIN
         const auto &destination = GetScriptForDestination(recipient.dest);
         // SYSCOIN: pre-activation witness v2 outputs have no enforceable P2MR rule.
-        if (!p2mr_active && p2mr::IsOutput(destination)) {
+        if (IsPrematureP2MROutput(wallet, destination)) {
             return util::Error{_("P2MR is not active at the next block height")};
         }
         CTxOut txout(recipient.nAmount, destination);
@@ -1175,7 +1184,7 @@ static util::Result<CreatedTransactionResult> CreateTransactionInternal(
     const CAmount change_amount = result.GetChange(coin_selection_params.min_viable_change, coin_selection_params.m_change_fee);
     if (change_amount > 0) {
         // SYSCOIN: Coin control can supply a P2MR change address independently of the payees.
-        if (!p2mr_active && p2mr::IsOutput(scriptChange)) {
+        if (IsPrematureP2MROutput(wallet, scriptChange)) {
             return util::Error{_("P2MR is not active at the next block height")};
         }
         CTxOut newTxOut(change_amount, scriptChange);

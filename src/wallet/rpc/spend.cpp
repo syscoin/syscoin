@@ -1471,7 +1471,12 @@ RPCHelpMan sendall()
 
             CMutableTransaction rawTx{ConstructTransaction(options["inputs"], recipient_key_value_pairs, options["locktime"], rbf)};
             LOCK(pwallet->cs_wallet);
-            std::vector<COutput> all_the_utxos;
+            // SYSCOIN: sendall constructs these outputs directly, before locking inputs or signing.
+            for (const CTxOut& out : rawTx.vout) {
+                if (IsPrematureP2MROutput(*pwallet, out.scriptPubKey)) {
+                    throw JSONRPCError(RPC_WALLET_ERROR, "P2MR is not active at the next block height");
+                }
+            }
 
             CAmount total_input_value(0);
             bool send_max{options.exists("send_max") ? options["send_max"].get_bool() : false};
@@ -1488,11 +1493,16 @@ RPCHelpMan sendall()
                     if (!tx || input.prevout.n >= tx->tx->vout.size() || !(pwallet->IsMine(tx->tx->vout[input.prevout.n]) & (coin_control.fAllowWatchOnly ? ISMINE_ALL : ISMINE_SPENDABLE))) {
                         throw JSONRPCError(RPC_INVALID_PARAMETER, strprintf("Input not found. UTXO (%s:%d) is not part of wallet.", input.prevout.hash.ToString(), input.prevout.n));
                     }
+                    const CTxOut& prevout{tx->tx->vout[input.prevout.n]};
+                    // SYSCOIN: a manually selected sweep input must also be active.
+                    if (IsPrematureP2MROutput(*pwallet, prevout.scriptPubKey)) {
+                        throw JSONRPCError(RPC_WALLET_ERROR, "P2MR is not active at the next block height");
+                    }
                     // SYSCOIN: A SYS sweep cannot preserve asset allocations.
-                    if (!tx->tx->vout[input.prevout.n].assetInfo.IsNull()) {
+                    if (!prevout.assetInfo.IsNull()) {
                         throw JSONRPCError(RPC_WALLET_ERROR, "Asset inputs require an asset transaction");
                     }
-                    total_input_value += tx->tx->vout[input.prevout.n].nValue;
+                    total_input_value += prevout.nValue;
                 }
             } else {
                 CoinFilterParams coins_params;

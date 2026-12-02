@@ -190,6 +190,39 @@ class PQOwnerKeyTest(PQOperatorLifecycleTest):
         draft = draft.replace(old_script, node.validateaddress(payout)["scriptPubKey"])
         assert_raises_rpc_error(-8, message, wallet.protx_register_submit, draft, "")
 
+    def check_sendall_across_preparation(self, funding):
+        node = self.nodes[0]
+        cold = node.protx_generate_collateral_key()["address"]
+        ordinary = node.getnewaddress()
+        coin = node.listunspent(1, 9999999, [funding])[0]
+        inputs = [{"txid": coin["txid"], "vout": coin["vout"]}]
+        cases = [([cold], {}), ([{cold: 1}, ordinary], {"psbt": True})]
+        locked = node.listlockunspent()
+        mempool = node.getrawmempool()
+        for recipients, options in cases:
+            assert_raises_rpc_error(-4, "P2MR is not active at the next block height",
+                                    node.sendall, recipients, fee_rate=2,
+                                    options={"inputs": inputs, "lock_unspents": True, **options})
+            assert_equal(node.listlockunspent(), locked)
+            assert_equal(node.getrawmempool(), mempool)
+
+        preparation_height = node.getblockcount() + 1
+        self.configure_pq_preparation(preparation_height=preparation_height)
+        assert_equal(node.getblockcount(), preparation_height - 1)
+        for recipients, options in cases:
+            sweep = node.sendall(recipients, fee_rate=2,
+                                 options={"inputs": inputs, "add_to_wallet": False, **options})
+            assert sweep["complete"]
+            outputs = node.decoderawtransaction(sweep["hex"])["vout"]
+            amounts = {out["scriptPubKey"]["address"]: out["value"] for out in outputs}
+            if len(recipients) == 1:
+                assert_equal(list(amounts), [cold])
+            else:
+                assert_equal(amounts[cold], 1)
+                assert amounts[ordinary] > 0
+            assert node.testmempoolaccept([sweep["hex"]])[0]["allowed"]
+        self.generate(node, 1)
+
     def check_equal_registration_change(self, probe):
         node = self.nodes[0]
         cold = self.customer.protx_generate_collateral_key()
@@ -297,7 +330,7 @@ class PQOwnerKeyTest(PQOperatorLifecycleTest):
         node.sendtoaddress(probe, Decimal("201"))
         self.generate(node, 1)
         self.check_registration_payout_before_preparation(node, probe)
-        self.configure_pq_preparation()
+        self.check_sendall_across_preparation(probe)
         node.createwallet("customer", descriptors=True)
         node.createwallet("provider", descriptors=True)
         self.wallets()

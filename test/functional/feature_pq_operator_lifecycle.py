@@ -88,15 +88,17 @@ class PQOperatorLifecycleTest(AuxPoWMiningMixin, SyscoinTestFramework):
             "paymentEligibleSinceHeight": -1,
         })
 
-    def configure_pq_preparation(self):
+    def configure_pq_preparation(self, *, preparation_height=None):
         node = self.nodes[0]
         anchor = node.protx_migration_info()
         assert_equal(anchor["height"], node.getblockcount())
+        if preparation_height is None:
+            preparation_height = anchor["height"]
         registration_cutoff_blocks = 288
         roster_snapshot_lag = 288
         assert registration_cutoff_blocks >= roster_snapshot_lag
         self.extra_args += [
-            "-pqpreparationheight=%d" % anchor["height"],
+            "-pqpreparationheight=%d" % preparation_height,
             "-pqchainlockepochorigin=1440",
             "-pqregistrationcutoffblocks=%d" % registration_cutoff_blocks,
             "-pqrostersnapshotlag=%d" % roster_snapshot_lag,

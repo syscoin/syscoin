@@ -174,6 +174,9 @@ struct PreSelectedInputs
     }
 };
 
+// SYSCOIN: wallet-created transactions apply the spending rules of the next block.
+bool IsPrematureP2MROutput(const CWallet& wallet, const CScript& script) EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet);
+
 /**
  * Fetch and validate coin control selected inputs.
  * Coins could be internal (from the wallet) or external.

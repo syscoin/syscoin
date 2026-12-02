@@ -109,6 +109,33 @@ BOOST_FIXTURE_TEST_CASE(wallet_duplicated_preset_inputs_test, TestChain100Setup)
     BOOST_CHECK(!res_tx.has_value());
 }
 
+// SYSCOIN: explicit wallet and external inputs use the same preparation check as recipients.
+BOOST_AUTO_TEST_CASE(p2mr_selected_inputs_require_preparation)
+{
+    LOCK(m_wallet.cs_wallet);
+    m_wallet.SetLastBlockProcessed(0, m_node.chainman->GetConsensus().hashGenesisBlock);
+    const CTxOut output{COIN, CScript{} << OP_2 << std::vector<unsigned char>(32, 1)};
+    CMutableTransaction parent;
+    parent.vout.push_back(output);
+    const auto* wallet_tx{m_wallet.AddToWallet(MakeTransactionRef(parent), TxStateInactive{})};
+    BOOST_REQUIRE(wallet_tx);
+
+    FastRandomContext rng{/*fDeterministic=*/true};
+    const CoinSelectionParams params{rng};
+    for (const bool external : {false, true}) {
+        const COutPoint outpoint{external ? uint256S("2a") : wallet_tx->GetHash(), 0};
+        CCoinControl control;
+        if (external) {
+            control.SelectExternal(outpoint, output);
+        } else {
+            control.Select(outpoint);
+        }
+        const auto selected{FetchSelectedInputs(m_wallet, control, params)};
+        BOOST_REQUIRE(!selected);
+        BOOST_CHECK_EQUAL(util::ErrorString(selected).original, "P2MR is not active at the next block height");
+    }
+}
+
 // SYSCOIN BEGIN: Ordinary wallet spending must preserve asset-bearing UTXOs.
 BOOST_AUTO_TEST_CASE(asset_selected_inputs_require_asset_version)
 {
