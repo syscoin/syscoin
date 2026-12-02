@@ -7,6 +7,7 @@ import random
 import time
 from threading import Event, Thread
 from io import BytesIO
+from test_framework.authproxy import JSONRPCException
 from test_framework.test_framework import DashTestFramework
 from test_framework.util import assert_equal, assert_greater_than, assert_raises_rpc_error, force_finish_mnsync
 from test_framework.messages import (
@@ -315,6 +316,19 @@ class NEVMDataTest(DashTestFramework):
         assert_equal(self.nodes[3].getnevmblobdata(vh, True)['data'], vhData)
         assert_raises_rpc_error(-32602, 'Could not find blob information for versionhash', self.nodes[0].getnevmblobdata, txid)
         assert_raises_rpc_error(-32602, 'Could not find blob information for versionhash', self.nodes[0].getnevmblobdata, txid1)
+        # Reconsideration restores Core's tip before the execution scheduler
+        # has verified the restored pair and reopened mining.
+        def mining_ready():
+            try:
+                template = self.nodes[0].getblocktemplate({"rules": ["segwit"]})
+            except JSONRPCException as error:
+                if error.error["code"] == -10 and "execution recovery" in error.error["message"]:
+                    return False
+                raise
+            assert_equal(template["previousblockhash"], nowblockhash)
+            return True
+
+        self.wait_until(mining_ready)
         self.generate_helper(self.nodes[0], 5)
         self.sync_without_finality()
         assert_raises_rpc_error(-32602, 'Could not find blob information for versionhash', self.nodes[0].getnevmblobdata, txid)
