@@ -246,6 +246,9 @@ public:
 
     [[nodiscard]] bool IsHealthy() const EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
 
+    /** Latch a signed journal row that failed the signer's cryptographic replay check. */
+    [[nodiscard]] PQSignerJournalOutcome ReportCorruptReplay() EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
+
     /**
      * Read the immutable local vote for one exact target height. A null result
      * means no signature has been reserved at that height; callers must

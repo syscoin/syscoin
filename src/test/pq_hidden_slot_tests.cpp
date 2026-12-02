@@ -646,6 +646,39 @@ BOOST_FIXTURE_TEST_CASE(reserved_hidden_slot_remains_consumed_after_restart, Bas
     BOOST_CHECK(!result.body);
 }
 
+BOOST_FIXTURE_TEST_CASE(corrupt_persisted_replay_latches_journal_failure, BasicTestingSetup)
+{
+    using Outcome = llmq::PQSignerJournalOutcome;
+    Fixture fixture;
+    const auto vote{fixture.ChainVote(230)};
+    const auto binding{profile::MakeBinding(fixture.authority, fixture.chain, vote).value()};
+    const auto key{profile::JournalKey(fixture.authority, binding.Slot(), vote.statement.height)};
+    const auto replay_hash{TaggedHash("SYS_PQ_HIDDEN_SLOT_REPLAY_V1", key.genesis_hash, key,
+                                      fixture.authority.outer_root, binding.Message())};
+    const llmq::PQSignerBranchLock branch{vote.statement.height, vote.statement.block_hash,
+        GetLogicalChainLockId(key.genesis_hash, vote.statement)};
+    const auto db{m_path_root / "hidden_corrupt_replay"};
+    {
+        llmq::CPQSignerJournal journal{db};
+        BOOST_REQUIRE(journal.Reserve(key, replay_hash, branch, std::nullopt).outcome == Outcome::RESERVED);
+        auto damaged{fixture.MakeProof(binding).body};
+        damaged.back() ^= 1;
+        BOOST_REQUIRE(journal.StoreSignature(key, replay_hash, damaged).outcome == Outcome::STORED);
+    }
+    std::vector<std::string> failures;
+    llmq::CPQSignerJournal reopened{db, 1 << 20, [&](const std::string& reason) { failures.push_back(reason); }};
+    const auto result{profile::SignChainLock(reopened, fixture.master, fixture.authority, fixture.chain,
+        vote, fixture.tree->Path(binding.Slot()).value(), fixture.outer, branch)};
+    BOOST_CHECK(result.outcome == Outcome::CORRUPT && !result.body);
+    BOOST_CHECK(!reopened.IsHealthy());
+    const auto next{fixture.ChainVote(229)};
+    const auto refused{profile::SignChainLock(reopened, fixture.master, fixture.authority, fixture.chain,
+        next, fixture.tree->Path(229).value(), fixture.outer, std::nullopt)};
+    BOOST_CHECK(refused.outcome == Outcome::CORRUPT && !refused.body);
+    BOOST_REQUIRE_EQUAL(failures.size(), 1U);
+    BOOST_CHECK(failures.front().find("stored signature") != std::string::npos);
+}
+
 BOOST_FIXTURE_TEST_CASE(journal_pins_audit_seal_and_observed_members, BasicTestingSetup)
 {
     using Outcome = llmq::PQSignerJournalOutcome;

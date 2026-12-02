@@ -35,12 +35,11 @@ SignResult SignBoundShare(CPQSignerJournal& journal, const crypto::Hash& master,
         : journal.ReservePaymentAudit(key, replay_hash, branch)};
 
     if (reservation.outcome == Outcome::REPLAY) {
-        if (!reservation.signature) return {Outcome::CORRUPT, std::nullopt};
-        const auto& body{*reservation.signature};
-        if (crypto::RecoverLeaf(context, slot, binding.OuterRoot(), binding.Message(), body) != leaf) {
-            return {Outcome::CORRUPT, std::nullopt};
+        if (!reservation.signature ||
+            crypto::RecoverLeaf(context, slot, binding.OuterRoot(), binding.Message(), *reservation.signature) != leaf) {
+            return {journal.ReportCorruptReplay(), std::nullopt};
         }
-        return {Outcome::REPLAY, body};
+        return {Outcome::REPLAY, reservation.signature};
     }
     if (reservation.outcome != Outcome::RESERVED) return {reservation.outcome, std::nullopt};
     const auto body{crypto::Sign(master, context, slot, binding.OuterRoot(), binding.Message())};

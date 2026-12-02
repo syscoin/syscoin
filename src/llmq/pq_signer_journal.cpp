@@ -302,6 +302,15 @@ void CPQSignerJournal::NotifyFailure()
     m_on_failure(reason);
 }
 
+PQSignerJournalOutcome CPQSignerJournal::ReportCorruptReplay()
+{
+    FailureNotifier notify{*this};
+    LOCK(m_mutex);
+    Fail(PQSignerJournalOutcome::CORRUPT, __func__, "stored signature does not authenticate the reserved slot");
+    m_pending.clear();
+    return *m_failure;
+}
+
 CPQSignerJournal::CPQSignerJournal(const fs::path& path, std::size_t cache_bytes,
                                  FailureCallback on_failure) :
     CPQSignerJournal(path, cache_bytes, std::move(on_failure),
