@@ -1724,11 +1724,28 @@ class PQChainLocksTest(SyscoinTestFramework):
             bundle["observer_identity"])
 
         # This is the first certificate. Authenticate the last signer's
-        # descriptor against the already prepared roster, then send only its
-        # 626-byte share as the decisive 801st vote.
+        # descriptor against the prepared roster. Its decisive share includes
+        # one sibling until the node has authenticated that pair.
         sender.wait_until(lambda: sender.rosters is not None, timeout=60)
         descriptors = chainlock_descriptors(bundle, sender.rosters)
         send_chainlock_descriptors(sender, descriptors[-1:])
+
+        # A missing sibling requests one full share. A malformed supplied
+        # signature takes the collector's normal invalid-signature path.
+        last = bundle["shares"][-1]
+        marker = "pq-warm-validation"
+        probe = self.authenticate_peer(self.connect_peer(marker), marker, bundle["observer_identity"])
+        probe.send_and_ping(msg_pqclshare(warm_share_payload(last)))
+        probe.wait_until(lambda: probe.message_count["pqclshare"] == 1, timeout=15)
+        assert_equal(probe.last_message["pqclshare"].payload, last[:34])
+        probe.send_and_ping(msg_pqclshare(warm_share_payload(last)))
+        assert_equal(probe.message_count["pqclshare"], 1)
+        invalid = bytearray(warm_share_payload(last, with_sibling=True))
+        invalid[34] ^= 1
+        with node.assert_debug_log(["bad-pq-clshare-signature"]):
+            probe.send_message(msg_pqclshare(bytes(invalid)))
+            probe.wait_for_disconnect(timeout=15)
+        self.assert_no_chainlock_rpcs(node)
 
         # A stale hint on another signer triggers a request for the same cold
         # share. Deliver that real share; it still counts exactly once.

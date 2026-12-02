@@ -44,14 +44,14 @@ public:
     [[nodiscard]] const ChainLockRelayAvailability& Availability() const noexcept { return m_availability; }
     [[nodiscard]] bool Covers(const ChainLockAnnouncement& announcement) const;
     [[nodiscard]] ChainLockSignerBitmaps NeededSiblings(const ChainLockSignerBitmaps& requested) const;
+    /** Rebuild canonical bytes for exact witness matching and normal certificate verification. */
     [[nodiscard]] bool Expand(const ChainLockScheduleConfig& schedule, const CompactFinalChainLock& compact,
                               FinalChainLock& result) const;
 private:
     friend class ChainLockRelayCache;
     friend class PartialChainLockPlan;
     [[nodiscard]] bool Covers(const ChainLockAnnouncement& announcement, const ChainLockSignerBitmaps& members) const;
-    [[nodiscard]] bool ExpandSignature(size_t slot, size_t member,
-        const ChainLockScheduleConfig& schedule, const ChainLockStatement& statement,
+    [[nodiscard]] bool AssembleSignature(size_t slot, size_t member, uint16_t leaf,
         const scheduled_wots::hidden::Body& body, const std::optional<scheduled_wots::hidden::Hash>& sibling,
         AuthenticatedChildSignature& result) const;
     ChainLockRelaySnapshot() = default;
@@ -119,7 +119,7 @@ public:
     [[nodiscard]] std::optional<ChildRelayDescriptor> Get(const uint256& id, uint16_t member) const EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
     [[nodiscard]] RelayDescriptorAdmission Accept(const uint256& id, uint16_t member,
                                                   const ChildRelayDescriptor& descriptor) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
-    [[nodiscard]] std::optional<CompactChainLockShare> ExpandShare(
+    [[nodiscard]] std::optional<CompactChainLockShare> AssembleShareCandidate(
         const DescriptorChainLockShare& share, const PreparedChainLockContext& context,
         const std::optional<scheduled_wots::hidden::Hash>& sibling = std::nullopt) const EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
     void RememberVerifiedShare(const CompactChainLockShare& share, const PreparedChainLockContext& context, const ChainLockVerifier* verifier = nullptr) const EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);

@@ -207,6 +207,36 @@ std::optional<slhdsa::PublicKey> CWallet::KnownOwnerMaster(const slhdsa::PublicK
     return FindAuthorityOpening(PQKeyRole::OWNER, commitment);
 }
 
+bool CWallet::DiscoverOwnerAssociation(const slhdsa::PublicKey& master_public_key, const uint256& id,
+                                      const llmq::pq::OwnerKeyRecord& active, std::string& error)
+{
+    error.clear();
+    if (!active.HasActiveKey() || active.derivation_nonce.IsNull()) return true;
+    CKeyingMaterial master;
+    {
+        LOCK(cs_wallet);
+        if (m_owner_successors.contains(active.commitment)) return true;
+        if (!ReadPQKey(PQKeyRole::OWNER, master_public_key, master, error)) return false;
+    }
+    const auto signer{DeriveOwnerSigningKey(master, &id, active.key_version, active.derivation_nonce)};
+    slhdsa::PublicKey opening;
+    if (!signer || !signer->GetPublicKey(opening)) {
+        error = "Unable to derive the registered owner key";
+        return false;
+    }
+    if (llmq::pq::OwnerAuthorityCommitment(Params().GetConsensus().hashGenesisBlock, opening) != active.commitment) return true;
+    LOCK(cs_wallet);
+    if (m_owner_successors.contains(active.commitment)) return true;
+    // Its past disclosure history is unavailable in a portable backup.
+    // Keeping this association as opened prevents reinstalling it later.
+    if (!WalletBatch(GetDatabase()).WriteOwnerSuccessor(active.commitment, master_public_key, true)) {
+        error = "Unable to save the recovered owner key association";
+        return false;
+    }
+    m_owner_successors.emplace(active.commitment, OwnerKeyAssociation{master_public_key, true});
+    return true;
+}
+
 bool CWallet::LoadOwnerSuccessor(const slhdsa::PublicKey& commitment, const slhdsa::PublicKey& master_public_key, bool opened)
 {
     AssertLockHeld(cs_wallet);
@@ -258,7 +288,7 @@ bool CWallet::RecordOwnerAuthorization(const slhdsa::PublicKey& current, const s
 }
 
 bool CWallet::PrepareOwnerKey(const slhdsa::PublicKey& commitment, const uint256& id, uint32_t version,
-                              PreparedOwnerKey& result, std::string& error) const
+                              const uint256& active_nonce, PreparedOwnerKey& result, std::string& error) const
 {
     result = {};
     if (version == 0 || version == std::numeric_limits<uint32_t>::max() || id.IsNull()) {
@@ -268,9 +298,9 @@ bool CWallet::PrepareOwnerKey(const slhdsa::PublicKey& commitment, const uint256
     const auto& genesis{Params().GetConsensus().hashGenesisBlock};
     std::vector<slhdsa::PublicKey> candidates;
     const auto initial{FindAuthorityOpening(PQKeyRole::OWNER, commitment)};
-    if (initial) candidates.push_back(*initial);
+    if (active_nonce.IsNull() && initial) candidates.push_back(*initial);
     else if (const auto known{KnownOwnerMaster(commitment)}) candidates.push_back(*known);
-    else if (version > 1) {
+    else if (!active_nonce.IsNull() && version > 1) {
         LOCK(cs_wallet);
         for (const auto& [pub, secret] : PQPlainKeys(PQKeyRole::OWNER)) candidates.push_back(pub);
         for (const auto& [pub, secret] : PQCryptedKeys(PQKeyRole::OWNER)) candidates.push_back(pub);
@@ -281,15 +311,19 @@ bool CWallet::PrepareOwnerKey(const slhdsa::PublicKey& commitment, const uint256
             LOCK(cs_wallet);
             if (!ReadPQKey(PQKeyRole::OWNER, pub, master, error)) return false;
         }
-        auto signer{initial ? DeriveOwnerSigningKey(master) : DeriveOwnerSigningKey(master, &id, version)};
+        auto signer{active_nonce.IsNull() ? DeriveOwnerSigningKey(master) : DeriveOwnerSigningKey(master, &id, version, active_nonce)};
         slhdsa::PublicKey opening;
         if (!signer || !signer->GetPublicKey(opening) || llmq::pq::OwnerAuthorityCommitment(genesis, opening) != commitment) continue;
-        auto next{DeriveOwnerSigningKey(master, &id, version + 1)};
+        // A stale backup can revisit this same owner and version after another branch opened its successor.
+        uint256 nonce;
+        do { nonce = GetRandHash(); } while (nonce.IsNull());
+        auto next{DeriveOwnerSigningKey(master, &id, version + 1, nonce)};
         slhdsa::PublicKey next_pub;
         if (!next || !next->GetPublicKey(next_pub)) break;
         result.master_public_key = pub;
         result.opening = opening;
         result.successor_commitment = llmq::pq::OwnerAuthorityCommitment(genesis, next_pub);
+        result.successor_nonce = nonce;
         result.signing_key = std::move(signer);
         error.clear();
         return true;

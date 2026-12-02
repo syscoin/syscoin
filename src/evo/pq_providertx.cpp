@@ -8,6 +8,7 @@
 #include <llmq/pq_global_auth.h>
 #include <hash.h>
 #include <messagesigner.h>
+#include <script/p2mr.h>
 #include <span.h>
 #include <streams.h>
 #include <version.h>
@@ -101,7 +102,7 @@ bool GlobalKeyTxPayload::IsTriviallyValid(int32_t transaction_version) const noe
                !IsNullOwnerPublicKey(next_owner_commitment) && IsAllZero(owner_authorization) &&
                HasAuthorization(pq_owner_authorization);
     }
-    if (owner_key_version != 0 || !IsAllZero(owner_opening) || !IsAllZero(next_owner_commitment) ||
+    if (owner_key_version != 0 || !IsAllZero(owner_opening) || !IsAllZero(next_owner_commitment) || !next_owner_nonce.IsNull() ||
         !IsAllZero(pq_owner_authorization)) return false;
     if (operation == GlobalKeyOperation::INITIAL) {
         // Version one is first registration. Higher versions are the same
@@ -145,7 +146,7 @@ std::optional<uint256> GetGlobalOwnerRegistrationAuthorizationHash(
             payload.owner_opening == payload.candidate.public_key ||
             payload.next_owner_commitment == OwnerAuthorityCommitment(genesis_hash, payload.candidate.public_key) ||
             IsNullOwnerPublicKey(payload.next_owner_commitment) || payload.owner_key_version == 0) return std::nullopt;
-        writer << payload.owner_key_version << current << payload.next_owner_commitment;
+        writer << payload.owner_key_version << current << payload.next_owner_commitment << payload.next_owner_nonce;
     }
     return writer.GetHash();
 }
@@ -185,6 +186,17 @@ bool VerifyGlobalOwnerRegistrationAuthorization(
            slhdsa::Verify(payload.owner_opening, std::span{digest->begin(), digest->size()},
                std::span{reinterpret_cast<const uint8_t*>(PQ_GLOBAL_OWNER_REGISTER_CONTEXT.data()),
                          PQ_GLOBAL_OWNER_REGISTER_CONTEXT.size()}, payload.pq_owner_authorization);
+}
+
+bool GlobalKeyExposesCollateral(const uint256& genesis, const GlobalKeyTxPayload& payload,
+                                const CScript& collateral_script)
+{
+    if (!p2mr::IsOutput(collateral_script)) return false;
+    const auto opens_collateral = [&](const GlobalPublicKey& key) {
+        return p2mr::CollateralScript(genesis, p2mr::KeyCommitment(genesis, key)) == collateral_script;
+    };
+    return opens_collateral(payload.candidate.public_key) ||
+           (payload.version == PQ_GLOBAL_KEY_PQ_OWNER_PAYLOAD_VERSION && opens_collateral(payload.owner_opening));
 }
 
 bool DecodeGlobalKeyTxPayload(const std::vector<unsigned char>& encoded,

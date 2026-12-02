@@ -15,6 +15,7 @@
 #include <evo/pq_registry.h>
 #include <evo/pq_payment_probation_db.h>
 #include <evo/providertx.h>
+#include <evo/specialtx.h>
 #include <saltedhasher.h>
 #include <scheduler.h>
 #include <sync.h>
@@ -1031,13 +1032,15 @@ public:
     bool ProcessBlock(const CBlock& block, const CBlockIndex* pindex, BlockValidationState& state,
                       const CCoinsViewCache& view, const llmq::CFinalCommitmentTxPayload& legacy_commitment,
                       CDeterministicMNListNEVMAddressDiff &diff, bool fJustCheck, bool ibd,
-                      bool nevm_delivery_deferred = false) EXCLUSIVE_LOCKS_REQUIRED(!cs, cs_main);
+                      bool nevm_delivery_deferred = false,
+                      SpecialTxValidationContext validation_context = SpecialTxValidationContext::NORMAL) EXCLUSIVE_LOCKS_REQUIRED(!cs, cs_main);
     bool UndoBlock(const CBlockIndex* pindex, CDeterministicMNListNEVMAddressDiff &inversedDiffNEVMAddress) EXCLUSIVE_LOCKS_REQUIRED(!cs, cs_main);
 
     // the returned list will not contain the correct block hash (we can't know it yet as the coinbase TX is not updated yet)
     bool BuildNewListFromBlock(const CBlock& block, const CBlockIndex* pindexPrev, BlockValidationState& state, const CCoinsViewCache& view,
                                 CDeterministicMNList& mnListRet, CDeterministicMNList& mnOldListRet,
-                                const llmq::CFinalCommitmentTxPayload& legacy_commitment) EXCLUSIVE_LOCKS_REQUIRED(!cs);
+                                const llmq::CFinalCommitmentTxPayload& legacy_commitment,
+                                SpecialTxValidationContext validation_context = SpecialTxValidationContext::NORMAL) EXCLUSIVE_LOCKS_REQUIRED(!cs);
     static void DecreasePoSePenalties(CDeterministicMNList& mnList, const std::vector<CDeterministicMNCPtr> &toDecrease);
 
     const CDeterministicMNList GetListForBlock(const CBlockIndex* pindex) EXCLUSIVE_LOCKS_REQUIRED(!cs);
@@ -1048,8 +1051,10 @@ public:
     bool CheckPQTransaction(const CTransaction& tx,
                             const CBlockIndex* pindexPrev,
                             TxValidationState& state,
+                            const CCoinsViewCache& view,
                             bool fJustCheck,
-                            bool check_sigs)
+                            bool check_sigs,
+                            SpecialTxValidationContext validation_context = SpecialTxValidationContext::NORMAL)
         EXCLUSIVE_LOCKS_REQUIRED(!cs, cs_main);
 
     /** SYSCOIN: Exact branch lookup used by quorum construction and MNAUTH. */

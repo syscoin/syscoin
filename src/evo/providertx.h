@@ -234,6 +234,7 @@ public:
     /** An enrolled owner authorizes a fresh successor commitment. */
     llmq::pq::GlobalPublicKey pqOwnerCommitment{};
     uint32_t ownerKeyVersion{0};
+    uint256 pqOwnerDerivationNonce;
     CScript scriptPayout;
     uint256 inputsHash; // replay protection
     std::vector<unsigned char> vchSig;
@@ -265,8 +266,13 @@ public:
         );
         if (obj.nVersion == PQ_VERSION) {
             READWRITE(obj.pqVotingCommitment, obj.pqOwnerOpening, obj.pqOwnerCommitment, obj.ownerKeyVersion);
+            if (obj.ownerKeyVersion != 0) {
+                READWRITE(obj.pqOwnerDerivationNonce);
+            } else {
+                SER_READ(obj, obj.pqOwnerDerivationNonce.SetNull());
+            }
         } else {
-            SER_READ(obj, obj.pqVotingCommitment = {}; obj.pqOwnerCommitment = {}; obj.pqOwnerOpening = {}; obj.ownerKeyVersion = 0);
+            SER_READ(obj, obj.pqVotingCommitment = {}; obj.pqOwnerCommitment = {}; obj.pqOwnerOpening = {}; obj.ownerKeyVersion = 0; obj.pqOwnerDerivationNonce.SetNull());
         }
         if (!(s.GetType() & SER_GETHASH)) {
             READWRITE(
@@ -294,6 +300,7 @@ public:
             obj.pushKV("pqOwnerCommitment", HexStr(pqOwnerCommitment));
             if (ownerKeyVersion != 0) obj.pushKV("pqOwnerOpening", HexStr(pqOwnerOpening));
             obj.pushKV("ownerKeyVersion", ownerKeyVersion);
+            if (ownerKeyVersion != 0) obj.pushKV("pqOwnerDerivationNonce", pqOwnerDerivationNonce.GetHex());
         }
         CTxDestination dest;
         if (ExtractDestination(scriptPayout, dest)) {

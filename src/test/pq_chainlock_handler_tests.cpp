@@ -1413,6 +1413,14 @@ public:
         handler.MaybeRelayLocalChainLockShares();
     }
 
+    static void RelayCollectedShare(CChainLocksHandler& handler, const pq::ChainLockShare& share)
+    {
+        const auto generation{handler.GetShareAdmissionGeneration()};
+        const auto contexts{handler.GetPublishedCurrentSigningContexts(generation)};
+        BOOST_REQUIRE(contexts);
+        handler.RelayChainLockShare(share, contexts, 0, generation, share.transcript.member_pro_tx_hash);
+    }
+
     static void CompleteRelayCollector(CChainLocksHandler& handler)
     {
         LOCK(handler.m_collector_mutex);
@@ -10262,8 +10270,9 @@ BOOST_FIXTURE_TEST_CASE(
             genesis, CatchupStoreConfig(), store_context));
     // Install already-servable bytes at the handler's normal serving seam.
     // Certificate admission and signature verification have separate tests.
-    auto certificate{std::make_shared<const FinalChainLock>(
-        MakeCatchupChainLock(2'000, 1'995, NonNullHash(921'100), 44))};
+    auto servable{MakeCatchupChainLock(2'000, 1'995, NonNullHash(921'100), 44)};
+    servable.signatures.front().inner.front().front() = 0x54;
+    auto certificate{std::make_shared<const FinalChainLock>(std::move(servable))};
     BOOST_REQUIRE(certificate->IsStructurallyValid());
     Access::SetServableHistoricalCertificate(*handler, certificate);
     const uint256 logical_id{certificate->GetLogicalId(genesis)};
@@ -10272,7 +10281,8 @@ BOOST_FIXTURE_TEST_CASE(
     BOOST_REQUIRE(offer);
     BOOST_CHECK(offer->witness_id == certificate->GetWitnessId(genesis));
     const ChainLockDataRequest full_request{logical_id, offer->witness_id, ChainLockDataRequest::FULL, 1};
-    const ChainLockDataRequest compact_request{logical_id, offer->witness_id, ChainLockDataRequest::COMPACT, 2};
+    ChainLockDataRequest compact_request{logical_id, offer->witness_id, ChainLockDataRequest::COMPACT, 2};
+    SetQuorumMember(compact_request.needed_siblings[0], 0);
 
     in_addr ipv4_addr;
     ipv4_addr.s_addr = 0xa0b0c009;
@@ -10321,18 +10331,25 @@ BOOST_FIXTURE_TEST_CASE(
         LOCK(node.cs_vSend);
         // With a null socket the one response is left in the V1 transport.
         BOOST_REQUIRE(node.vSendMsg.empty());
-        std::size_t total_bytes{0};
+        std::vector<uint8_t> wire;
         while (true) {
             const auto& [bytes, more, command]{
                 node.m_transport->GetBytesToSend(false)};
             (void)more;
             if (bytes.empty()) break;
             BOOST_CHECK_EQUAL(command, expected_command);
-            total_bytes += bytes.size();
+            wire.insert(wire.end(), bytes.begin(), bytes.end());
             node.m_transport->MarkBytesSent(bytes.size());
         }
         node.fPauseSend = false;
-        return total_bytes;
+        CDataStream payload{Span<const uint8_t>{wire}, SER_NETWORK, node.GetCommonVersion()};
+        if (expected_command[0]) {
+            CMessageHeader header;
+            payload >> header;
+            BOOST_CHECK_EQUAL(header.GetCommand(), expected_command);
+            BOOST_REQUIRE_EQUAL(payload.size(), header.nMessageSize);
+        }
+        return payload;
     };
     const auto check_score = [&](int expected) {
         LOCK(peer->m_misbehavior_mutex);
@@ -10340,11 +10357,27 @@ BOOST_FIXTURE_TEST_CASE(
         BOOST_CHECK(!peer->m_should_discourage);
         BOOST_CHECK(!node.fDisconnect);
     };
-    const std::size_t announcement_bytes{CMessageHeader::HEADER_SIZE + ChainLockAnnouncement::WIRE_SIZE};
-    const std::size_t unavailable_bytes{CMessageHeader::HEADER_SIZE + ChainLockDataRequest::WIRE_SIZE};
-    const std::size_t compact_bytes{CMessageHeader::HEADER_SIZE + CompactFinalChainLock::WIRE_SIZE};
-    const std::size_t certificate_bytes{
-        CMessageHeader::HEADER_SIZE + FinalChainLockSerializedSize()};
+    const auto check_announcement = [&] {
+        auto payload{drain_reply(NetMsgType::CLANN)};
+        BOOST_REQUIRE_EQUAL(payload.size(), ChainLockAnnouncement::WIRE_SIZE);
+        ChainLockAnnouncement announced;
+        payload >> announced;
+        BOOST_CHECK(announced == *offer);
+        BOOST_CHECK(payload.empty());
+    };
+    const auto check_unavailable = [&](const ChainLockDataRequest& expected) {
+        auto payload{drain_reply(NetMsgType::CLNOTFOUND)};
+        BOOST_REQUIRE_EQUAL(payload.size(), GetSerializeSize(expected, PROTOCOL_VERSION));
+        ChainLockDataRequest echoed;
+        payload >> echoed;
+        BOOST_CHECK(echoed.logical_id == expected.logical_id);
+        BOOST_CHECK(echoed.witness_id == expected.witness_id);
+        BOOST_CHECK_EQUAL(echoed.attempt_id, expected.attempt_id);
+        BOOST_CHECK_EQUAL(echoed.encoding, expected.encoding);
+        BOOST_CHECK(echoed.needed_siblings == expected.needed_siblings);
+        BOOST_CHECK(echoed.missing == expected.missing);
+        BOOST_CHECK(payload.empty());
+    };
 
     // Two other providers may occupy the required download lanes for sixty
     // seconds. This honest standby receives the scheduler's five-second
@@ -10352,7 +10385,7 @@ BOOST_FIXTURE_TEST_CASE(
     for (int seconds{0}; seconds <= 65; seconds += 5) {
         SetMockTime(start + std::chrono::seconds{seconds});
         dispatch(NetMsgType::GETCLSIG, logical_id);
-        BOOST_CHECK_EQUAL(drain_reply(NetMsgType::CLANN), announcement_bytes);
+        check_announcement();
         check_score(0);
         LOCK(peer->m_pq_certificate_mutex);
         BOOST_CHECK(peer->m_clsig_uploads
@@ -10361,18 +10394,35 @@ BOOST_FIXTURE_TEST_CASE(
 
     // Repeated polls left exactly one consumable payload grant.
     dispatch(NetMsgType::GETCLDATA, full_request);
-    BOOST_CHECK_EQUAL(drain_reply(NetMsgType::CLSIG), certificate_bytes);
+    {
+        auto payload{drain_reply(NetMsgType::CLSIG)};
+        BOOST_CHECK(ReadFinalChainLock(payload, payload.size()) == *certificate);
+        BOOST_CHECK(payload.empty());
+    }
     check_score(0);
     dispatch(NetMsgType::GETCLDATA, full_request);
-    BOOST_CHECK_EQUAL(drain_reply(NetMsgType::CLNOTFOUND), unavailable_bytes);
+    check_unavailable(full_request);
     check_score(0); // A duplicate can arrive during promotion to a required download.
 
     // The same verified historical object serves compact on the second grant
     // even though the serving node has no descriptors for this roster.
     dispatch(NetMsgType::GETCLSIG, logical_id);
-    BOOST_CHECK_EQUAL(drain_reply(NetMsgType::CLANN), announcement_bytes);
+    check_announcement();
     dispatch(NetMsgType::GETCLDATA, compact_request);
-    BOOST_CHECK_EQUAL(drain_reply(NetMsgType::CMPCLSIG), compact_bytes);
+    {
+        auto payload{drain_reply(NetMsgType::CMPCLSIG)};
+        uint256 witness;
+        uint64_t attempt;
+        payload >> witness >> attempt;
+        BOOST_CHECK(witness == compact_request.witness_id);
+        BOOST_CHECK_EQUAL(attempt, compact_request.attempt_id);
+        const auto compact{ReadCompactFinalChainLock(payload, payload.size(), compact_request.needed_siblings)};
+        BOOST_CHECK(compact.signer_bitmaps == certificate->signer_bitmaps);
+        BOOST_CHECK(compact.signatures.front() == certificate->signatures.front().body);
+        BOOST_REQUIRE_EQUAL(compact.siblings.size(), 1U);
+        BOOST_CHECK(compact.siblings.front() == certificate->signatures.front().inner.front());
+        BOOST_CHECK(payload.empty());
+    }
     check_score(0);
 
     // The requester may still be waiting for local verification or another
@@ -10380,18 +10430,18 @@ BOOST_FIXTURE_TEST_CASE(
     for (int seconds{70}; seconds <= 105; seconds += 5) {
         SetMockTime(start + std::chrono::seconds{seconds});
         dispatch(NetMsgType::GETCLSIG, logical_id);
-        BOOST_CHECK_EQUAL(drain_reply(""), 0U);
+        BOOST_CHECK(drain_reply("").empty());
         check_score(0);
         LOCK(peer->m_pq_certificate_mutex);
         BOOST_CHECK(!peer->m_clsig_uploads
                          .HasActiveTargetedAuthorization(logical_id));
     }
     dispatch(NetMsgType::GETCLDATA, compact_request);
-    BOOST_CHECK_EQUAL(drain_reply(NetMsgType::CLNOTFOUND), unavailable_bytes);
+    check_unavailable(compact_request);
     check_score(0);
     // Both payloads and both bounded duplicate replies have been used.
     dispatch(NetMsgType::GETCLDATA, full_request);
-    BOOST_CHECK_EQUAL(drain_reply(""), 0U);
+    BOOST_CHECK(drain_reply("").empty());
     check_score(20);
 }
 
@@ -12259,6 +12309,8 @@ BOOST_FIXTURE_TEST_CASE(chainlock_fallback_relays_only_local_cached_shares_after
     plan->authorized_recipients.insert(normal);
     plan->authorized_recipients.insert(extras.begin(), extras.end());
     auto retry{Access::FinalizationRetryState(context)};
+    // Two rows stand in for completed verifications in this relay fixture.
+    llmq_tests::ChainLockCollectorTestAccess::InsertFrom(*retry.collector, 0, 1, 2, 42);
     BOOST_REQUIRE(Access::PublishFinalizationRetry(*handler, retry, plan));
     llmq::CPQQuorumConnectionOverlay overlay{connman, cache, {}, {},
         [&](const llmq::PQShareRelayFallbackKey& key) { return handler->IsCurrentChainLockRelaySource(key); }};
@@ -12326,6 +12378,8 @@ BOOST_FIXTURE_TEST_CASE(chainlock_fallback_relays_only_local_cached_shares_after
             bytes.insert(bytes.end(), UCharCast(data.data()), UCharCast(data.data() + data.size()));
             node->m_transport->MarkBytesSent(data.size());
         }
+        // SocketSendData clears backpressure when the transport drains.
+        node->fPauseSend = false;
         return bytes;
     };
     // This seam substitutes for successful local journal-backed signing;
@@ -12364,6 +12418,7 @@ BOOST_FIXTURE_TEST_CASE(chainlock_fallback_relays_only_local_cached_shares_after
     SetQuorumMember(advertised.members[2], 0);
     ready->SetChainLockRelayAvailability(advertised);
     const auto stable{Access::RelayContextState(*handler)};
+    ready->fPauseSend = true;
     Access::RelayLocalShares(*handler);
     BOOST_CHECK(Access::RelayContextState(*handler) == stable);
     const auto check_share = [&](CNode* peer) {
@@ -12374,6 +12429,12 @@ BOOST_FIXTURE_TEST_CASE(chainlock_fallback_relays_only_local_cached_shares_after
         const auto expanded{ExpandCompactChainLockShare(compact, *context)};
         BOOST_REQUIRE(expanded); BOOST_CHECK(*expanded == own);
     };
+    const ChainLockShareRef unsent{context->StatementLogicalId(), 0};
+    BOOST_CHECK(!ready->HasShareRepair(unsent));
+    BOOST_CHECK(!ready->HasSharePossession(unsent));
+    BOOST_CHECK(drain(ready).empty());
+    check_share(ready_last); // The same retry reached the healthy link.
+    Access::RelayLocalShares(*handler);
     const auto warm_bytes{drain(ready)};
     BOOST_REQUIRE_EQUAL(warm_bytes.size(), CMessageHeader::HEADER_SIZE + DescriptorChainLockShare::WITH_SIBLING_SIZE);
     CDataStream warm_stream{std::vector<unsigned char>{warm_bytes.begin() + CMessageHeader::HEADER_SIZE, warm_bytes.end()},
@@ -12420,6 +12481,54 @@ BOOST_FIXTURE_TEST_CASE(chainlock_fallback_relays_only_local_cached_shares_after
     BOOST_CHECK(!ready->HasSharePossession(warm));
     BOOST_CHECK(drain(inbound).empty()); BOOST_CHECK(drain(normal_peer).empty());
     BOOST_CHECK(Access::RelayContextState(*handler) == stable);
+    // The only ordinary bridge cannot enqueue a forwarded share. On drain,
+    // re-read its actual verified row and use the peer's current descriptor.
+    const ChainLockShareRef remote_ref{context->StatementLogicalId(), 1};
+    normal_peer->fPauseSend = true;
+    remote.authenticated_signature.body[1] = 1;
+    Access::RelayCollectedShare(*handler, remote);
+    BOOST_CHECK(normal_peer->HasDeferredShares(SteadyClock::now()));
+    BOOST_CHECK(!normal_peer->HasShareRepair(remote_ref));
+    BOOST_CHECK(!normal_peer->HasSharePossession(remote_ref));
+    handler->MaybeRelayDeferredChainLockShares(*normal_peer);
+    BOOST_CHECK(normal_peer->HasDeferredShares(SteadyClock::now()));
+    BOOST_CHECK(drain(normal_peer).empty());
+    SetQuorumMember(advertised.members[2], 1);
+    normal_peer->SetChainLockRelayAvailability(advertised);
+    handler->MaybeRelayDeferredChainLockShares(*normal_peer);
+    const auto resumed{drain(normal_peer)};
+    BOOST_REQUIRE_EQUAL(resumed.size(), CMessageHeader::HEADER_SIZE + DescriptorChainLockShare::WITH_SIBLING_SIZE);
+    CDataStream resumed_stream{std::vector<unsigned char>{resumed.begin() + CMessageHeader::HEADER_SIZE, resumed.end()},
+                               SER_NETWORK, PROTOCOL_VERSION};
+    DescriptorChainLockShare resumed_share;
+    scheduled_wots::hidden::Hash resumed_sibling;
+    resumed_stream >> resumed_share >> resumed_sibling;
+    BOOST_CHECK(resumed_stream.empty());
+    BOOST_CHECK(static_cast<const ChainLockShareRef&>(resumed_share) == remote_ref);
+    BOOST_CHECK(resumed_share.signature == remote.authenticated_signature.body);
+    BOOST_CHECK(resumed_sibling == remote.authenticated_signature.inner.front());
+    BOOST_CHECK(normal_peer->HasShareRepair(remote_ref));
+    BOOST_CHECK(!normal_peer->HasDeferredShares(SteadyClock::now()));
+    handler->MaybeRelayDeferredChainLockShares(*normal_peer);
+    BOOST_CHECK(drain(normal_peer).empty());
+    // A second, healthy connection for the same identity receives the share
+    // immediately, and the paused link gets no duplicate deferred work.
+    auto* healthy_normal{add_peer(normal, ConnectionType::INBOUND, CMNAuthPendingPhase::COMPLETE)};
+    normal_peer->fPauseSend = true;
+    auto next_remote{remote};
+    next_remote.transcript = BuildChainLockShareTranscript(certificate, roster.descriptor, 2, roster.members[2].pro_tx_hash);
+    next_remote.authenticated_signature.body[1] = 2;
+    Access::RelayCollectedShare(*handler, next_remote);
+    BOOST_CHECK(!normal_peer->HasDeferredShares(SteadyClock::now()));
+    BOOST_CHECK(drain(normal_peer).empty());
+    const auto direct{drain(healthy_normal)};
+    BOOST_REQUIRE_EQUAL(direct.size(), CMessageHeader::HEADER_SIZE + CompactChainLockShare::WIRE_SIZE);
+    CDataStream direct_stream{std::vector<unsigned char>{direct.begin() + CMessageHeader::HEADER_SIZE, direct.end()},
+                              SER_NETWORK, PROTOCOL_VERSION};
+    CompactChainLockShare direct_share;
+    direct_stream >> direct_share;
+    BOOST_REQUIRE(direct_stream.empty());
+    BOOST_CHECK(ExpandCompactChainLockShare(direct_share, *context) == next_remote);
     Access::CompleteRelayCollector(*handler);
     const auto completed{Access::RelayContextState(*handler)};
     Access::RelayLocalShares(*handler);

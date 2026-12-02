@@ -1288,6 +1288,9 @@ public:
         const pq::PaymentAuditStoreCheckpoint& checkpoint,
         const CBlockIndex& index) const EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
+    void MaybeRelayDeferredChainLockShares(CNode& peer)
+        EXCLUSIVE_LOCKS_REQUIRED(!cs_main, !m_share_lifecycle_mutex, !m_collector_mutex,
+                                 !m_lookup_mutex, !m_btcc_preseal_mutex);
     void ProcessMessage(CNode* from,
                         const std::string& command,
                         CDataStream& payload,

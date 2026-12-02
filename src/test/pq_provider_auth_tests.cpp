@@ -9,6 +9,7 @@
 #include <evo/deterministicmns.h>
 #include <evo/providertx.h>
 #include <evo/specialtx.h>
+#include <llmq/quorums_blockprocessor.h>
 #include <llmq/quorums_commitment.h>
 #include <key.h>
 #include <messagesigner.h>
@@ -20,6 +21,7 @@
 #include <script/script.h>
 #include <test/util/pq_registry_read_error.h>
 #include <test/util/setup_common.h>
+#include <timedata.h>
 #include <validation.h>
 
 #include <boost/test/unit_test.hpp>
@@ -528,11 +530,16 @@ BOOST_AUTO_TEST_CASE(unavailable_parent_registry_is_a_local_error)
 BOOST_AUTO_TEST_CASE(registry_database_exceptions_preserve_validation_state)
 {
     LOCK(cs_main);
+    CCoinsView base_view;
+    CCoinsViewCache view{&base_view};
+    const auto member{deterministicMNManager->GetListForBlock(&parent_index).GetMN(pro_tx_hash)};
+    BOOST_REQUIRE(member);
+    view.AddCoin(member->collateralOutpoint, Coin{CTxOut{nMNCollateralRequired, CScript{} << OP_TRUE}, 1, false}, false);
     // Missing local state uses the existing false + populated-error path.
     for (const auto& transaction : RegistryTransactions()) {
         TxValidationState missing_parent;
         BOOST_CHECK(!deterministicMNManager->CheckPQTransaction(transaction,
-            &parent_index, missing_parent, false, false));
+            &parent_index, missing_parent, view, false, false));
         BOOST_CHECK(missing_parent.IsError());
         BOOST_CHECK_EQUAL(missing_parent.GetRejectReason(),
                           "failed-pq-missing-parent-snapshot");
@@ -543,8 +550,6 @@ BOOST_AUTO_TEST_CASE(registry_database_exceptions_preserve_validation_state)
         m_node.kernel->interrupt,
         {.chainparams = Params(), .fast_prune = true,
          .blocks_dir = m_args.GetBlocksDirPath(), .notifications = notifications}};
-    CCoinsView base_view;
-    CCoinsViewCache view{&base_view};
     const auto transactions{RegistryTransactions()};
     for (const auto& transaction : transactions) {
         for (const bool just_check : {false, true}) {
@@ -556,7 +561,7 @@ BOOST_AUTO_TEST_CASE(registry_database_exceptions_preserve_validation_state)
                         *deterministicMNManager);
                     TxValidationState direct;
                     BOOST_CHECK(!deterministicMNManager->CheckPQTransaction(
-                        transaction, &parent_index, direct, just_check, check_sigs));
+                        transaction, &parent_index, direct, view, just_check, check_sigs));
                     BOOST_CHECK(direct.IsError());
                     BOOST_CHECK(!direct.IsInvalid());
                     BOOST_CHECK_EQUAL(direct.GetRejectReason(),
@@ -1104,6 +1109,9 @@ BOOST_AUTO_TEST_CASE(pq_owner_migration_and_rotation_require_current_authority)
     check(payload, true);
 
     changed = payload;
+    changed.pqOwnerDerivationNonce = uint256{11};
+    check(changed, false, "bad-protx-pq-owner-sig");
+    changed = payload;
     BOOST_REQUIRE(CHashSigner::SignHash(::SerializeHash(changed), legacy_owner, changed.vchSig));
     check(changed, false, "bad-protx-pq-owner-sig");
     changed = payload;
@@ -1176,10 +1184,12 @@ BOOST_AUTO_TEST_CASE(global_and_registrar_cannot_consume_the_same_owner_in_one_b
     install.owner_key_version = 1;
     install.owner_opening = incumbent;
     install.next_owner_commitment.fill(0x52);
+    install.next_owner_nonce = uint256{52};
     install.owner_authorization = {};
     install.pq_owner_authorization.front() = 1;
     CCoinsView base_view;
     CCoinsViewCache view{&base_view};
+    view.AddCoin(dmn->collateralOutpoint, Coin{CTxOut{nMNCollateralRequired, CScript{} << OP_TRUE}, 1, false}, false);
     const llmq::CFinalCommitmentTxPayload no_legacy;
     for (const auto operation : {GlobalKeyOperation::INITIAL, GlobalKeyOperation::ROTATE}) {
         install.operation = operation;
@@ -1207,6 +1217,7 @@ BOOST_AUTO_TEST_CASE(global_and_registrar_cannot_consume_the_same_owner_in_one_b
     legacy_install.owner_key_version = 0;
     legacy_install.owner_opening = {};
     legacy_install.next_owner_commitment = {};
+    legacy_install.next_owner_nonce.SetNull();
     legacy_install.pq_owner_authorization = {};
     CMutableTransaction legacy_tx{global};
     SetTxPayload(legacy_tx, legacy_install);
@@ -1237,6 +1248,7 @@ BOOST_AUTO_TEST_CASE(global_and_registrar_cannot_consume_the_same_owner_in_one_b
     BOOST_REQUIRE_MESSAGE(deterministicMNManager->BuildNewListFromBlock(block, &parent_index, valid, view, next, old, no_legacy), valid.ToString());
     BOOST_CHECK(next.GetMN(pro_tx_hash)->pdmnState->pqOwnerKey.commitment == install.next_owner_commitment);
     BOOST_CHECK_EQUAL(next.GetMN(pro_tx_hash)->pdmnState->pqOwnerKey.key_version, 2U);
+    BOOST_CHECK(next.GetMN(pro_tx_hash)->pdmnState->pqOwnerKey.derivation_nonce == install.next_owner_nonce);
     BOOST_CHECK(!next.HasUniqueProperty(state->pqOwnerKey.commitment));
     BOOST_CHECK(next.HasUniqueProperty(install.next_owner_commitment));
     BOOST_CHECK(parent.GetMN(pro_tx_hash)->pdmnState->pqOwnerKey == state->pqOwnerKey);
@@ -1248,6 +1260,162 @@ BOOST_AUTO_TEST_CASE(global_and_registrar_cannot_consume_the_same_owner_in_one_b
     BlockValidationState reused_voter;
     BOOST_CHECK(!deterministicMNManager->BuildNewListFromBlock(block, &parent_index, reused_voter, view, next, old, no_legacy));
     BOOST_CHECK_EQUAL(reused_voter.GetRejectReason(), "bad-protx-pq-voting-reuse");
+}
+
+BOOST_AUTO_TEST_CASE(global_update_rejects_publishing_the_collateral_key)
+{
+    LOCK(cs_main);
+    using namespace llmq::pq;
+    // Exercise preparation before payment eligibility switches to PQ rosters.
+    auto& consensus{const_cast<Consensus::Params&>(Params().GetConsensus())};
+    consensus.nPQActivationHeight = parent_index.nHeight + 2;
+    LoadEmptyParentRegistry();
+    const auto& genesis{Params().GetConsensus().hashGenesisBlock};
+    auto parent{deterministicMNManager->GetListForBlock(&parent_index)};
+    const auto member{parent.GetMN(pro_tx_hash)};
+    BOOST_REQUIRE(member);
+    CMutableTransaction tx{RegistryTransactions().front()};
+    GlobalKeyTxPayload payload;
+    BOOST_REQUIRE(GetTxPayload(CTransaction{tx}, payload));
+    const auto legacy_payload{payload};
+    payload.version = PQ_GLOBAL_KEY_PQ_OWNER_PAYLOAD_VERSION;
+    payload.owner_key_version = 1;
+    payload.owner_opening.fill(0x41);
+    payload.next_owner_commitment.fill(0x42);
+    payload.owner_authorization = {};
+    payload.pq_owner_authorization.front() = 1;
+    auto enrolled{std::make_shared<CDeterministicMNState>(*member->pdmnState)};
+    BOOST_REQUIRE(enrolled->pqOwnerKey.UpdateCommitment(OwnerAuthorityCommitment(genesis, payload.owner_opening), parent_index.nHeight));
+    parent.UpdateMN(pro_tx_hash, enrolled);
+    deterministicMNManager->m_evoDb->WriteCache(parent_hash, parent);
+    const auto check = [&](const GlobalKeyTxPayload& candidate, const GlobalPublicKey& cold, bool expected) {
+        LOCK(cs_main);
+        CCoinsView base_view;
+        CCoinsViewCache view{&base_view};
+        view.AddCoin(member->collateralOutpoint, Coin{CTxOut{nMNCollateralRequired,
+            p2mr::CollateralScript(genesis, p2mr::KeyCommitment(genesis, cold))}, 1, false}, false);
+        SetTxPayload(tx, candidate);
+        TxValidationState admission;
+        BOOST_CHECK_MESSAGE(deterministicMNManager->CheckPQTransaction(CTransaction{tx}, &parent_index, admission, view,
+            false, /*check_sigs=*/false) == expected, admission.ToString());
+        CBlock block;
+        block.vtx = {MakeTransactionRef(CMutableTransaction{}), MakeTransactionRef(tx)};
+        CDeterministicMNList next, previous;
+        BlockValidationState connection;
+        BOOST_CHECK_MESSAGE(deterministicMNManager->BuildNewListFromBlock(block, &parent_index, connection, view,
+            next, previous, llmq::CFinalCommitmentTxPayload{}) == expected, connection.ToString());
+        if (!expected) {
+            BOOST_CHECK_EQUAL(admission.GetRejectReason(), "bad-protx-collateral-reuse");
+            BOOST_CHECK_EQUAL(connection.GetRejectReason(), "bad-protx-collateral-reuse");
+        }
+    };
+    GlobalPublicKey independent{};
+    independent.fill(0x64);
+    check(payload, independent, true);
+    check(payload, payload.owner_opening, false);
+    check(payload, payload.candidate.public_key, false);
+    parent.UpdateMN(pro_tx_hash, member->pdmnState);
+    deterministicMNManager->m_evoDb->WriteCache(parent_hash, parent);
+    check(legacy_payload, independent, true);
+    check(legacy_payload, legacy_payload.candidate.public_key, false);
+}
+
+BOOST_AUTO_TEST_CASE(verified_global_update_replays_after_a_later_collateral_spend_is_on_disk)
+{
+    LOCK(cs_main);
+    using namespace llmq::pq;
+    auto& consensus{const_cast<Consensus::Params&>(Params().GetConsensus())};
+    consensus.nPQActivationHeight = parent_index.nHeight + 2;
+    auto parent{deterministicMNManager->GetListForBlock(&parent_index)};
+    const auto member{parent.GetMN(pro_tx_hash)};
+    BOOST_REQUIRE(member);
+    CKey owner;
+    owner.MakeNewKey(true);
+    auto state{std::make_shared<CDeterministicMNState>(*member->pdmnState)};
+    state->keyIDOwner = owner.GetPubKey().GetID();
+    parent.UpdateMN(pro_tx_hash, state);
+    deterministicMNManager->m_evoDb->WriteCache(parent_hash, parent);
+    // The signed owner must already be in the base snapshot when the
+    // preparation block commits the inverse journal used during replay.
+    LoadEmptyParentRegistry();
+
+    CMutableTransaction tx{RegistryTransactions().front()};
+    GlobalKeyTxPayload payload;
+    BOOST_REQUIRE(GetTxPayload(CTransaction{tx}, payload));
+    slhdsa::KeyGenerationSeed seed{};
+    seed.fill(0x37);
+    const auto signer{slhdsa::GenerateSecretKey(seed)};
+    BOOST_REQUIRE(signer && signer->GetPublicKey(payload.candidate.public_key));
+    const auto operator_digest{GetGlobalRegistrationAuthorizationHash(consensus.hashGenesisBlock, pro_tx_hash,
+        payload.candidate, payload.transaction_inputs_hash)};
+    BOOST_REQUIRE(operator_digest);
+    BOOST_REQUIRE(slhdsa::SignDeterministic(*signer, {operator_digest->begin(), operator_digest->size()},
+        GetGlobalAuthContext(GlobalAuthPurpose::GLOBAL_REGISTRATION), payload.authorization));
+    const auto owner_digest{GetGlobalOwnerRegistrationAuthorizationHash(consensus.hashGenesisBlock, payload)};
+    BOOST_REQUIRE(owner_digest);
+    std::vector<unsigned char> signature;
+    BOOST_REQUIRE(CHashSigner::SignHash(*owner_digest, owner, signature));
+    BOOST_REQUIRE_EQUAL(signature.size(), payload.owner_authorization.size());
+    std::copy(signature.begin(), signature.end(), payload.owner_authorization.begin());
+    SetTxPayload(tx, payload);
+    CBlock block;
+    block.hashPrevBlock = parent_hash;
+    block.vtx = {MakeTransactionRef(CMutableTransaction{}), MakeTransactionRef(tx)};
+    const auto hash{block.GetHash()};
+    CBlockIndex index;
+    index.pprev = &parent_index;
+    index.phashBlock = &hash;
+    index.nHeight = parent_index.nHeight + 1;
+    CCoinsView base;
+    CCoinsViewCache view{&base};
+    view.AddCoin(member->collateralOutpoint, Coin{CTxOut{nMNCollateralRequired, CScript{} << OP_TRUE}, 1, false}, false);
+    const auto check = [&](SpecialTxValidationContext context, bool expected, const std::string& reason = {}) {
+        LOCK(cs_main);
+        TxValidationState tx_state;
+        BOOST_CHECK_MESSAGE(deterministicMNManager->CheckPQTransaction(CTransaction{tx}, &parent_index, tx_state,
+            view, false, /*check_sigs=*/true, context) == expected, tx_state.ToString());
+        CDeterministicMNListNEVMAddressDiff diff;
+        BlockValidationState block_state;
+        BOOST_CHECK_MESSAGE(deterministicMNManager->ProcessBlock(block, &index, block_state, view, {}, diff,
+            /*fJustCheck=*/true, /*ibd=*/true, /*nevm_delivery_deferred=*/false, context) == expected, block_state.ToString());
+        if (!expected) {
+            BOOST_CHECK_EQUAL(tx_state.GetRejectReason(), reason);
+            BOOST_CHECK_EQUAL(block_state.GetRejectReason(), reason);
+        }
+    };
+    check(SpecialTxValidationContext::NORMAL, true);
+    BOOST_REQUIRE(view.SpendCoin(member->collateralOutpoint));
+    for (auto context : {SpecialTxValidationContext::NORMAL, SpecialTxValidationContext::MEMPOOL_PRECHECK,
+                         SpecialTxValidationContext::PQ_REGISTRY_PRECHECK}) check(context, false, "bad-protx-collateral");
+    check(SpecialTxValidationContext::ALREADY_VALIDATED_ROLLFORWARD, true);
+    view.AddCoin(member->collateralOutpoint, Coin{CTxOut{nMNCollateralRequired,
+        p2mr::CollateralScript(consensus.hashGenesisBlock, p2mr::KeyCommitment(consensus.hashGenesisBlock, payload.candidate.public_key))}, 1, false}, false);
+    check(SpecialTxValidationContext::ALREADY_VALIDATED_ROLLFORWARD, false, "bad-protx-collateral-reuse");
+
+    // Exercise the dispatcher used by ConnectBlock and RollforwardBlock.
+    // It must confirm stored validation before reusing the previous check.
+    BOOST_REQUIRE(view.SpendCoin(member->collateralOutpoint));
+    kernel::Notifications notifications;
+    ChainstateManager chainman{m_node.kernel->interrupt,
+        {.chainparams = Params(), .datadir = m_path_root, .adjusted_time_callback = GetAdjustedTime, .notifications = notifications},
+        {.chainparams = Params(), .blocks_dir = m_args.GetBlocksDirPath(), .notifications = notifications}};
+    llmq::CQuorumBlockProcessor processor;
+    const auto dispatch = [&](SpecialTxValidationContext context, bool just_check) {
+        LOCK(cs_main);
+        CDeterministicMNListNEVMAddressDiff diff;
+        BlockValidationState status;
+        const auto previous = std::exchange(llmq::quorumBlockProcessor, &processor);
+        const bool accepted{ProcessSpecialTxsInBlock(chainman, block, &index, status, diff, view,
+            just_check, /*check_sigs=*/false, /*ibd=*/true, context)};
+        llmq::quorumBlockProcessor = previous;
+        if (!accepted) BOOST_CHECK_EQUAL(status.GetRejectReason(), "bad-protx-collateral");
+        return accepted;
+    };
+    BOOST_CHECK(!dispatch(SpecialTxValidationContext::ALREADY_VALIDATED_ROLLFORWARD, false));
+    BOOST_REQUIRE(index.RaiseValidity(BLOCK_VALID_SCRIPTS));
+    BOOST_CHECK(!dispatch(SpecialTxValidationContext::ALREADY_VALIDATED_ROLLFORWARD, true));
+    BOOST_CHECK(!dispatch(SpecialTxValidationContext::NORMAL, false));
+    BOOST_CHECK(dispatch(SpecialTxValidationContext::ALREADY_VALIDATED_ROLLFORWARD, false));
 }
 
 BOOST_AUTO_TEST_CASE(new_pq_registration_keeps_the_owner_unopened_and_requires_a_commitment)

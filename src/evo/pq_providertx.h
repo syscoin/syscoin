@@ -56,7 +56,7 @@ struct GlobalKeyTxPayload {
         COMPACT_ECDSA_SIGNATURE_SIZE + GLOBAL_SIGNATURE_SIZE};
 
     static constexpr std::size_t PQ_OWNER_WIRE_SIZE{
-        WIRE_SIZE - COMPACT_ECDSA_SIGNATURE_SIZE + sizeof(uint32_t) + 2 * GLOBAL_PUBLIC_KEY_SIZE + GLOBAL_SIGNATURE_SIZE};
+        WIRE_SIZE - COMPACT_ECDSA_SIGNATURE_SIZE + sizeof(uint32_t) + 2 * GLOBAL_PUBLIC_KEY_SIZE + uint256::size() + GLOBAL_SIGNATURE_SIZE};
 
     uint16_t version{PQ_GLOBAL_KEY_PAYLOAD_VERSION};
     GlobalKeyOperation operation{GlobalKeyOperation::INITIAL};
@@ -69,6 +69,7 @@ struct GlobalKeyTxPayload {
     uint32_t owner_key_version{0};
     GlobalPublicKey owner_opening{};
     GlobalPublicKey next_owner_commitment{};
+    uint256 next_owner_nonce;
     GlobalSignature pq_owner_authorization{};
     /** New-key PoP for INITIAL/recovery, current-key auth for ROTATE. */
     GlobalSignature authorization{};
@@ -82,11 +83,11 @@ struct GlobalKeyTxPayload {
         READWRITE(obj.version, operation, obj.pro_tx_hash, obj.candidate,
                   obj.transaction_inputs_hash);
         if (obj.version == PQ_GLOBAL_KEY_PQ_OWNER_PAYLOAD_VERSION) {
-            READWRITE(obj.owner_key_version, obj.owner_opening, obj.next_owner_commitment, obj.pq_owner_authorization);
+            READWRITE(obj.owner_key_version, obj.owner_opening, obj.next_owner_commitment, obj.next_owner_nonce, obj.pq_owner_authorization);
             SER_READ(obj, obj.owner_authorization = {});
         } else {
             READWRITE(obj.owner_authorization);
-            SER_READ(obj, obj.owner_key_version = 0; obj.owner_opening = {}; obj.next_owner_commitment = {}; obj.pq_owner_authorization = {});
+            SER_READ(obj, obj.owner_key_version = 0; obj.owner_opening = {}; obj.next_owner_commitment = {}; obj.next_owner_nonce.SetNull(); obj.pq_owner_authorization = {});
         }
         READWRITE(obj.authorization);
         SER_READ(obj, obj.operation = static_cast<GlobalKeyOperation>(operation));
@@ -122,7 +123,7 @@ GetGlobalOwnerRegistrationAuthorizationHash(
     const OwnerKeyRecord& previous_owner);
 
 static_assert(GlobalKeyTxPayload::WIRE_SIZE == 8'112);
-static_assert(GlobalKeyTxPayload::PQ_OWNER_WIRE_SIZE == 15'971);
+static_assert(GlobalKeyTxPayload::PQ_OWNER_WIRE_SIZE == 16'003);
 
 struct RecoveryReadinessTxPayload {
     static constexpr int32_t SPECIALTX_TYPE{PQ_RECOVERY_READINESS_TX_VERSION};
@@ -149,6 +150,10 @@ struct RecoveryReadinessTxPayload {
 };
 
 static_assert(RecoveryReadinessTxPayload::WIRE_SIZE == 7'966);
+
+/** Does either public authority in this update open the sentry's cold collateral? */
+[[nodiscard]] bool GlobalKeyExposesCollateral(const uint256& genesis, const GlobalKeyTxPayload& payload,
+                                             const CScript& collateral_script);
 
 /** Strict decoders reject truncation, oversize input, and trailing bytes. */
 [[nodiscard]] bool DecodeGlobalKeyTxPayload(

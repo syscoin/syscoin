@@ -889,6 +889,7 @@ void CheckCompactRelay(const FullDimensionFixture& fixture, const VerifiedRoster
     BOOST_CHECK(altered == full);
     BOOST_CHECK(altered.GetWitnessId(fixture.genesis_hash) == full.GetWitnessId(fixture.genesis_hash));
 
+    BOOST_CHECK(receiver.Availability().pair_members == ChainLockSignerBitmaps{});
     receiver.RememberVerifiedCertificate(full, context);
     const auto paired_snapshot{receiver.Snapshot(&announcement, &schedule)};
     BOOST_REQUIRE(paired_snapshot);
@@ -900,12 +901,16 @@ void CheckCompactRelay(const FullDimensionFixture& fixture, const VerifiedRoster
 
     auto bad_sibling{wire};
     bad_sibling.siblings.front().back() ^= 1;
-    BOOST_CHECK(!warm_snapshot->Expand(schedule, bad_sibling, altered));
+    BOOST_REQUIRE(warm_snapshot->Expand(schedule, bad_sibling, altered));
+    BOOST_CHECK(altered.GetWitnessId(fixture.genesis_hash) != announcement.witness_id);
+    auto sibling_checks{PrepareFinalChainLockVerification(altered, context)};
+    BOOST_REQUIRE(sibling_checks);
+    BOOST_CHECK(!sibling_checks->checks.front()());
     wire.signatures.front().back() ^= 1;
-    BOOST_CHECK(!warm_snapshot->Expand(schedule, wire, altered));
-    // Exercise the independent self-contained certificate verifier with the same changed body.
-    altered = full;
-    altered.signatures.front().body.back() ^= 1;
+    BOOST_REQUIRE(warm_snapshot->Expand(schedule, wire, altered));
+    auto body_checks{PrepareFinalChainLockVerification(altered, context)};
+    BOOST_REQUIRE(body_checks);
+    BOOST_CHECK(!body_checks->checks.front()());
     BOOST_CHECK(altered.GetLogicalId(fixture.genesis_hash) == full.GetLogicalId(fixture.genesis_hash));
     BOOST_CHECK(altered.GetWitnessId(fixture.genesis_hash) != full.GetWitnessId(fixture.genesis_hash));
 }

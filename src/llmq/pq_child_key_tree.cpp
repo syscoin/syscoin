@@ -400,6 +400,7 @@ bool ChildKeyTree::Save(const fs::path& path) const noexcept
             fs::remove(temporary, ignored);
             return false;
         }
+        DirectoryCommit(path.parent_path().empty() ? fs::path{"."} : path.parent_path());
         return true;
     } catch (...) {
         std::error_code ignored;

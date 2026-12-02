@@ -60,6 +60,7 @@ class CKey;
 class CKeyID;
 class CPubKey;
 class Coin;
+namespace llmq::pq { struct OwnerKeyRecord; }
 class SigningProvider;
 enum class MemPoolRemovalReason;
 enum class SigningResult;
@@ -939,13 +940,16 @@ public:
     std::optional<slhdsa::PublicKey> FindAuthorityOpening(PQKeyRole role, const slhdsa::PublicKey& commitment) const;
     std::map<slhdsa::PublicKey, slhdsa::PublicKey> KnownOwnerMasters() const;
     std::optional<slhdsa::PublicKey> KnownOwnerMaster(const slhdsa::PublicKey& commitment) const;
+    /** Discover a confirmed successor after importing a portable owner master. */
+    bool DiscoverOwnerAssociation(const slhdsa::PublicKey& master_public_key, const uint256& pro_tx_hash,
+                                  const llmq::pq::OwnerKeyRecord& active, std::string& error);
     bool LoadOwnerSuccessor(const slhdsa::PublicKey& commitment, const slhdsa::PublicKey& master_public_key, bool opened)
         EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     bool HasIssuedOwnerCommitment(const slhdsa::PublicKey& commitment) const;
     bool RecordOwnerAuthorization(const slhdsa::PublicKey& current, const slhdsa::PublicKey& next,
                                  const PreparedOwnerKey& signer, std::string& error);
     bool PrepareOwnerKey(const slhdsa::PublicKey& commitment, const uint256& pro_tx_hash,
-                         uint32_t version, PreparedOwnerKey& key, std::string& error) const;
+                         uint32_t version, const uint256& active_nonce, PreparedOwnerKey& key, std::string& error) const;
     static bool SignPreparedOwner(const PreparedOwnerKey& key, const uint256& digest,
                                   std::string_view context, slhdsa::Signature& signature, std::string& error);
     bool GenerateVotingKey(slhdsa::PublicKey& public_key, std::string& error);

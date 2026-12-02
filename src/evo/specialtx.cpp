@@ -50,7 +50,7 @@ bool CheckSpecialTx(node::BlockManager &blockman, const CTransaction& tx, const 
                 (check_sigs || validation_context ==
                                    SpecialTxValidationContext::NORMAL);
             return deterministicMNManager->CheckPQTransaction(
-                tx, pindexPrev, state, fJustCheck, verify_authorization);
+                tx, pindexPrev, state, view, fJustCheck, verify_authorization, validation_context);
         }
         default:
             return true;
@@ -72,6 +72,8 @@ bool ProcessSpecialTxsInBlock(ChainstateManager &chainman, const CBlock& block, 
 
         auto nTime1 = SystemClock::now();
         llmq::CFinalCommitmentTxPayload qcTx;
+        const bool validated_replay{validation_context == SpecialTxValidationContext::ALREADY_VALIDATED_ROLLFORWARD &&
+                                    !fJustCheck && pindex->IsValid(BLOCK_VALID_SCRIPTS)};
         for (const auto& ptr_tx : block.vtx) {
             TxValidationState txstate;
             // The registry below owns the consensus authorization and state
@@ -82,7 +84,7 @@ bool ProcessSpecialTxsInBlock(ChainstateManager &chainman, const CBlock& block, 
                 ptr_tx->nVersion == SYSCOIN_TX_VERSION_PQ_RECOVERY_READINESS ||
                 ptr_tx->nVersion == SYSCOIN_TX_VERSION_MN_UPDATE_REVOKE};
             const auto tx_validation_context{
-                registry_owned
+                registry_owned && !(validated_replay && ptr_tx->nVersion == SYSCOIN_TX_VERSION_PQ_GLOBAL_KEY)
                     ? SpecialTxValidationContext::PQ_REGISTRY_PRECHECK
                     : validation_context};
             if (!CheckSpecialTx(chainman.m_blockman, *ptr_tx, pindex->pprev,
@@ -115,7 +117,8 @@ bool ProcessSpecialTxsInBlock(ChainstateManager &chainman, const CBlock& block, 
             llmq::chainLocksHandler->ShouldDeferBTCCNEVM(*pindex)};
         if (!deterministicMNManager || !deterministicMNManager->ProcessBlock(
                 block, pindex, state, view, qcTx, diff, fJustCheck, ibd,
-                nevm_delivery_deferred)) {
+                nevm_delivery_deferred, validated_replay ? SpecialTxValidationContext::ALREADY_VALIDATED_ROLLFORWARD
+                                                        : SpecialTxValidationContext::NORMAL)) {
             // pass the state returned by the function above
             return false;
         }

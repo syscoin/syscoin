@@ -37,12 +37,13 @@ struct PQKeyExport {
 /** An owner backup stores the 32-byte master seed and its genesis hash.
  * Initial and successor signing keys have independent derivation domains. */
 [[nodiscard]] std::optional<slhdsa::SecretKey> DeriveOwnerSigningKey(
-    const CKeyingMaterial& master, const uint256* pro_tx_hash = nullptr, uint32_t version = 0);
+    const CKeyingMaterial& master, const uint256* pro_tx_hash = nullptr, uint32_t version = 0, const uint256& nonce = {});
 
 struct PreparedOwnerKey {
     slhdsa::PublicKey master_public_key{};
     slhdsa::PublicKey opening{};
     slhdsa::PublicKey successor_commitment{};
+    uint256 successor_nonce;
     std::optional<slhdsa::SecretKey> signing_key;
 };
 

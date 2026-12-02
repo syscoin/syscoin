@@ -109,6 +109,8 @@ class PQOwnerKeyTest(PQOperatorLifecycleTest):
             None, None, self.customer.protx_register_operator_sign,
             changed_output_request)
         signature = self.customer.protx_register_operator_sign(request)
+        if self.state(mn)["ownerKeyType"] == "slh-dsa":
+            self.assert_owner_nonce_bound(request, signature)
         corrupt_signature = ("00" if signature[:2] != "00" else "01") + signature[2:]
         assert_raises_rpc_error(
             None, None, self.provider.protx_register_operator_submit,
@@ -121,6 +123,14 @@ class PQOwnerKeyTest(PQOperatorLifecycleTest):
         assert_equal(node.decoderawtransaction(rawtx)["txid"], txid)
         self.generate(node, 1)
         assert_equal(node.protx_operator_key_info(mn["protx_hash"])["keyVersion"], 1)
+
+    def assert_owner_nonce_bound(self, request, signature):
+        # Hosted owner approval encodes opening, successor commitment, derivation nonce, and signature.
+        changed = bytearray.fromhex(signature)
+        assert_equal(len(changed), 32 * 3 + 7856)
+        changed[64] ^= 1
+        assert_raises_rpc_error(-8, "Invalid owner authorization",
+                                self.provider.protx_register_operator_submit, request, changed.hex(), False)
 
     def fund_customer(self):
         address = self.customer.getnewaddress()
@@ -228,9 +238,19 @@ class PQOwnerKeyTest(PQOperatorLifecycleTest):
 
         self.log.info("A migrated owner authorizes the same hosted workflow with SLH")
         owner_backup = self.customer.dumppqkey(pq_owner)
+        node.createwallet("backup_observer", blank=True, descriptors=True)
+        observer = node.get_wallet_rpc("backup_observer")
+        observer.importpqkey(owner_backup)
         self.handoff(pq_mn)
         assert_equal(self.state(pq_mn)["pqOwnerKeyVersion"], 2)
         assert self.state(pq_mn)["pqOwnerCommitment"] != pq_owner
+        assert int(self.state(pq_mn)["pqOwnerDerivationNonce"], 16) != 0
+        # This wallet never signed the rotation. Lookup by the new active
+        # commitment recovers the same portable master and saves its association.
+        assert_equal(observer.dumppqkey(self.state(pq_mn)["pqOwnerCommitment"]), owner_backup)
+        self.assert_key_association(observer, pq_owner, "owner", pq_mn, 2)
+        assert_raises_rpc_error(-8, "exactly 32 bytes", observer.dumppqkey, "00")
+        assert_raises_rpc_error(-4, "Unknown PQ key commitment", observer.dumppqkey, "ee" * 32)
         self.log.info("A split provider and owner rotate both the global operator and its ChainLock root")
         old_operator = node.protx_operator_key_info(pq_mn["protx_hash"])
         new_operator = self.provider.protx_generate_operator_keypair()
@@ -340,6 +360,10 @@ class PQOwnerKeyTest(PQOperatorLifecycleTest):
         node.createwallet("restored_owner", blank=True, descriptors=True)
         restored_owner = node.get_wallet_rpc("restored_owner")
         restored_owner.importpqkey(owner_backup)
+        active = self.state(pq_mn)
+        self.assert_key_association(restored_owner, pq_owner, "owner", pq_mn, active["pqOwnerKeyVersion"])
+        assert restored_owner.protx_info_wallet(pq_mn["protx_hash"])["wallet"]["hasOwnerKey"]
+        assert_equal(restored_owner.dumppqkey(active["pqOwnerCommitment"]), owner_backup)
         replacement = self.provider.protx_generate_operator_keypair()
         request = self.provider.protx_rotate_operator_prepare(
             pq_mn["protx_hash"], pq_mn["operator_key"], replacement["operatorKey"], pq_mn["fee_address"])["request"]
@@ -355,6 +379,7 @@ class PQOwnerKeyTest(PQOperatorLifecycleTest):
         self.generate(node, 1)
         assert node.protx_operator_key_info(pq_mn["protx_hash"])["childKeyCommitment"] == previous_operator["childKeyCommitment"]
         assert_equal(self.state(pq_mn)["pqOwnerCommitment"], next_owner)
+        assert_equal(int(self.state(pq_mn)["pqOwnerDerivationNonce"], 16), 0)
         assert_equal(self.state(pq_mn)["pqOwnerKeyVersion"], 5)
         self.assert_key_association(self.controller, next_owner, "owner", pq_mn, 5)
         final_operator = self.provider.protx_generate_operator_keypair()

@@ -216,12 +216,19 @@ a registrar migration preserves the legacy provider metadata and payout and
 can enroll a missing voting commitment.
 
 Back up the owner master when it is generated. Its initial signer and subsequent
-signers use separate derivation domains. Successors include the sentry identity
-and owner version, so the wallet can recover the current signer from that
-backup after multiple automatic rotations. An explicit transfer starts with
-the receiving owner's independent backup. A public approval reveals the serving
+signers use separate derivation domains. Each automatic approval draws a fresh
+32-byte random nonce. The owner signs it with the successor commitment. Consensus
+stores it with the sentry's owner version. A restored wallet derives the current
+signer from its master, the sentry identity, the active version and that nonce.
+Importing a portable owner master checks its derived commitments against the
+active sentry records and saves matching associations for locked-wallet queries.
+Signing again from the same parent after a rollback selects a different successor,
+including when the only backup predates the orphaned approval. An explicit transfer
+uses a zero nonce and the receiving owner's independent backup. A public approval reveals the serving
 key even when the transaction has yet to confirm. Rollback restores the previous
-on-chain authority and version. It cannot make a previously revealed key secret
+on-chain authority and version. A previously signed approval remains replayable
+when its inputs, owner and other validity conditions are restored. Replaying those
+exact bytes reinstalls the original successor. A rollback cannot make a previously revealed key secret
 again. Deliberate reuse of a previously disclosed credential loses the hiding
 property. A funding vote likewise reveals the delegated key, which remains valid
 until its owner changes or revokes the delegation.
@@ -1232,10 +1239,13 @@ A live share names the signing statement by its 32-byte logical ID and packs
 appends the 1,360-byte authenticated child signature, for 1,394 bytes total.
 When the peer advertises the exact signer's descriptor, the sender appends
 the 592-byte slot body and a 32-byte sibling, for **658 bytes**. A peer
-that advertised the exact verified pair receives **626 bytes**. These advertisements belong to the connection and its named roster. The receiver restores
-the proof using the roster for the named, locally prepared signing statement.
-It runs the same share verification and counts the same member position. A
-receiver missing the descriptor can send the 34-byte statement and position
+that advertised the exact verified pair receives **626 bytes**. Each advertisement
+belongs to one connection and its named roster. The receiver rebuilds the proof
+from cached paths, reserves the member position, and verifies the signature.
+Duplicates skip signature verification. An invalid signature is rejected, and
+only a verified share can warm the pair cache. Compact certificates likewise
+rebuild canonical bytes before the witness ID and signature checks.
+A receiver missing the descriptor or the required sibling can send the 34-byte statement and position
 back on that authenticated connection to request the full share. The sender
 can repair an offered position once from its verified collector. The
 self-contained 3,151-byte share is used in historical payment-audit evidence.
@@ -1253,6 +1263,14 @@ Locally originated shares and repair responses use individual frames. The
 receiver checks the complete frame length before processing one entry per
 regular peer scheduling turn. Eight entries carrying siblings take 5,073 bytes
 with v1 framing. Actual savings depend on shares already queued on that link.
+
+When an eligible peer's send buffer fills, an alternate healthy connection to
+the same authenticated sentry receives the share immediately. On a sole slow
+connection, the sender keeps one bit per forwarded position for each of the two
+live statements. After ordinary traffic, each scheduling pass can relay up to
+eight pending positions from the verified collector. The connection drops its
+pending positions on reauthentication, and each pending statement expires after
+15 minutes. Locally signed shares keep the existing journal-backed retry path.
 
 Scheduled-WOTS verification can process independent chains in parallel on
 supported x86-64 CPUs. Runtime CPU detection selects a supported backend.

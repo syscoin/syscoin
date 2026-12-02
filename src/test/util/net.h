@@ -19,6 +19,7 @@
 
 struct ConnmanTestMsg : public CConnman {
     using CConnman::CConnman;
+    using CConnman::SocketSendData; // SYSCOIN: exercise share batching through the actual socket writer.
     using CConnman::CreateNodeFromAcceptedSocket; // SYSCOIN: Exercise inbound onion permissions.
 
     bool IsTestMasternodeFallbackOnly(const uint256& identity)

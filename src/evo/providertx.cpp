@@ -758,7 +758,7 @@ bool CheckProUpRegTx(const CTransaction& tx, const CBlockIndex* pindexPrev, TxVa
             }
             if (enrolls_owner) {
                 auto successor = owner;
-                if (!successor.UpdateCommitment(ptx.pqOwnerCommitment, pindexPrev->nHeight + 1)) {
+                if (!successor.UpdateCommitment(ptx.pqOwnerCommitment, pindexPrev->nHeight + 1, ptx.pqOwnerDerivationNonce)) {
                     return FormatSyscoinErrorMessage(state, "bad-protx-pq-owner-key", fJustCheck);
                 }
                 if (mnList.HasUniqueProperty(ptx.pqOwnerCommitment)) {
@@ -931,6 +931,9 @@ bool CProUpRegTx::IsTriviallyValid(TxValidationState& state, bool) const
     if ((nVersion <= BASIC_BLS_VERSION && (keyIDVoting.IsNull() || !pubKeyOperator.IsValid())) ||
         (nVersion == PQ_VERSION && !pubKeyOperator.IsNull())) {
         return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-key-null");
+    }
+    if ((nVersion != PQ_VERSION || ownerKeyVersion == 0) && !pqOwnerDerivationNonce.IsNull()) {
+        return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-pq-owner-nonce");
     }
     if (nVersion == PQ_VERSION && ((ownerKeyVersion == 0) != llmq::pq::IsNullOwnerPublicKey(pqOwnerOpening))) {
         return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-pq-owner-opening");

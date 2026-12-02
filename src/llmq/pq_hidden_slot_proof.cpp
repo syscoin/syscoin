@@ -192,7 +192,24 @@ std::optional<FullProof> PairCache::Expand(const ShareBinding& binding, const cr
     if (!leaf) return std::nullopt;
     const auto neighbor{RememberPair(binding, *leaf, sibling)};
     if (!neighbor) return std::nullopt;
-    const auto upper{m_tree.Path(binding.Slot() / 2)};
+    return AssembleCandidate(binding.Slot(), body, neighbor);
+}
+
+std::optional<FullProof> PairCache::AssembleCandidate(uint32_t slot, const crypto::Body& body,
+                                                     const std::optional<crypto::Hash>& sibling) const
+{
+    if (slot >= crypto::AUTHORIZED_SLOTS) return std::nullopt;
+    auto neighbor{sibling};
+    if (!neighbor) {
+        if (const auto& pair{m_expansions[slot / 2]}) {
+            neighbor = (*pair)[1 - slot % 2];
+        } else if (slot == crypto::AUTHORIZED_SLOTS - 1) {
+            neighbor = crypto::PaddingLeaf(MakeContext(m_authority), slot + 1);
+        } else {
+            return std::nullopt;
+        }
+    }
+    const auto upper{m_tree.Path(slot / 2)};
     if (!upper) return std::nullopt;
     FullProof full{body, {}, m_outer};
     full.inner.front() = *neighbor;

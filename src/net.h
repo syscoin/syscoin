@@ -1121,6 +1121,14 @@ private:
     std::unique_ptr<ChainLockShareRelayState> m_chainlock_share_relay GUARDED_BY(m_chainlock_share_relay_mutex);
 
 public:
+    void DeferForwardedShare(const uint256& identity, const uint256& other_statement,
+                             const llmq::pq::ChainLockShareRef& ref, std::chrono::steady_clock::time_point now)
+        EXCLUSIVE_LOCKS_REQUIRED(!cs_mnauth, !m_chainlock_share_relay_mutex);
+    bool HasDeferredShares(std::chrono::steady_clock::time_point now) const
+        EXCLUSIVE_LOCKS_REQUIRED(!m_chainlock_share_relay_mutex);
+    bool TakeDeferredShare(const uint256& identity, std::chrono::steady_clock::time_point now,
+                           llmq::pq::ChainLockShareRef& ref)
+        EXCLUSIVE_LOCKS_REQUIRED(!cs_mnauth, !m_chainlock_share_relay_mutex);
     void SetChainLockRelayAvailability(const llmq::pq::ChainLockRelayAvailability& availability)
         EXCLUSIVE_LOCKS_REQUIRED(!m_chainlock_share_relay_mutex);
     bool OfferDescriptorShare(const uint256& other_statement, const uint256& roster_id,

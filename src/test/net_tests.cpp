@@ -962,6 +962,149 @@ BOOST_AUTO_TEST_CASE(pq_chainlock_requests_keep_each_peers_witness_and_coverage)
     BOOST_CHECK(!once_served.Reauthorize(first.logical_id));
 }
 
+BOOST_AUTO_TEST_CASE(pq_chainlock_socket_batches_only_adjacent_forwarded_shares)
+{
+    using namespace llmq::pq;
+    class RecordingSocket final : public StaticContentsSock {
+    public:
+        RecordingSocket() : StaticContentsSock("") {}
+        size_t max_write{0};
+        mutable std::vector<uint8_t> sent;
+        ssize_t Send(const void* buf, size_t len, int) const override
+        {
+            const size_t count{std::min(len, max_write)};
+            const auto* begin{static_cast<const uint8_t*>(buf)};
+            sent.insert(sent.end(), begin, begin + count);
+            return count;
+        }
+    };
+    auto socket{std::make_shared<RecordingSocket>()};
+    CNode node{712, socket, CAddress{LookupNumeric("192.0.2.11", 8369), NODE_NETWORK}, 7, 12,
+               CAddress{}, "", ConnectionType::OUTBOUND_FULL_RELAY, false};
+    auto& connman{static_cast<ConnmanTestMsg&>(*m_node.connman)};
+    const auto send = [&](const char* type, std::vector<uint8_t> bytes, bool forwarded) {
+        CSerializedNetMsg message;
+        message.m_type = type;
+        message.data = std::move(bytes);
+        message.m_forwarded_chainlock_share = forwarded;
+        connman.PushMessage(&node, std::move(message));
+    };
+    const auto share = [](uint8_t id, uint16_t position, size_t size) {
+        std::vector<uint8_t> bytes(size);
+        bytes.front() = id;
+        WriteLE16(bytes.data() + 32, position);
+        return bytes;
+    };
+    send(NetMsgType::PING, std::vector<uint8_t>(8), false);
+    const auto a{share(7, 1, DescriptorChainLockShare::WIRE_SIZE)};
+    const auto b{share(7, 2, DescriptorChainLockShare::WITH_SIBLING_SIZE)};
+    const auto own{share(7, 3, CompactChainLockShare::WIRE_SIZE)};
+    const auto repair{share(7, 4, CompactChainLockShare::WIRE_SIZE)};
+    const auto next{share(8, 5, DescriptorChainLockShare::WIRE_SIZE)};
+    send(NetMsgType::PQCLSHARE, a, true);
+    send(NetMsgType::PQCLSHARE, b, true);
+    send(NetMsgType::PQCLSHARE, own, false);
+    send(NetMsgType::PQCLSHARE, repair, false);
+    send(NetMsgType::PQCLSHARE, b, true);
+    send(NetMsgType::PQCLSHARE, next, true);
+    socket->max_write = 79;
+    {
+        LOCK(node.cs_vSend);
+        size_t total{0};
+        while (!node.vSendMsg.empty() || !std::get<0>(node.m_transport->GetBytesToSend(false)).empty()) {
+            const size_t sent{connman.SocketSendData(node).first};
+            BOOST_REQUIRE(sent > 0);
+            total += sent;
+            size_t queued{0};
+            for (const auto& item : node.vSendMsg) queued += item.GetMemoryUsage();
+            BOOST_CHECK_EQUAL(node.m_send_memusage, queued);
+        }
+        BOOST_CHECK_EQUAL(total, socket->sent.size());
+        BOOST_CHECK_EQUAL(node.nSendBytes, total);
+    }
+    V1Transport receiver{node.GetId(), SER_NETWORK, PROTOCOL_VERSION};
+    Span<const uint8_t> input{socket->sent};
+    std::vector<CNetMessage> messages;
+    while (!input.empty()) {
+        BOOST_REQUIRE(receiver.ReceivedBytes(input));
+        if (!receiver.ReceivedMessageComplete()) continue;
+        bool rejected{false};
+        messages.push_back(receiver.GetReceivedMessage({}, rejected));
+        BOOST_REQUIRE(!rejected);
+    }
+    BOOST_REQUIRE_EQUAL(messages.size(), 6U);
+    BOOST_CHECK_EQUAL(messages[0].m_type, NetMsgType::PING);
+    BOOST_CHECK_EQUAL(messages[1].m_type, NetMsgType::PQCLBATCH);
+    const auto unpacked{DecodeLiveShareBatch(MakeUCharSpan(messages[1].m_recv))};
+    BOOST_REQUIRE(unpacked && unpacked->size() == 2);
+    BOOST_CHECK(unpacked->at(0) == a && unpacked->at(1) == b);
+    size_t index{2};
+    for (const auto* expected : {&own, &repair, &b, &next}) {
+        const auto& message{messages[index++]};
+        BOOST_CHECK_EQUAL(message.m_type, NetMsgType::PQCLSHARE);
+        const auto bytes{MakeUCharSpan(message.m_recv)};
+        BOOST_CHECK_EQUAL_COLLECTIONS(bytes.begin(), bytes.end(), expected->begin(), expected->end());
+    }
+}
+
+BOOST_AUTO_TEST_CASE(pq_chainlock_deferred_rows_survive_competing_statements)
+{
+    using namespace llmq::pq;
+    CNode peer{713, nullptr, CAddress{LookupNumeric("192.0.2.13", 8369), NODE_NETWORK}, 7, 13,
+               CAddress{}, "", ConnectionType::OUTBOUND_FULL_RELAY, false};
+    const uint256 identity{77}, first{11}, other{12}, replacement{13};
+    const SteadyClock::time_point now{std::chrono::seconds{100}};
+    constexpr uint16_t positions{ACTIVE_QUORUMS * QUORUM_SIZE};
+    peer.SetVerifiedMasternode(identity, uint256{1}, 1);
+    ChainLockShareRef ref;
+    peer.DeferForwardedShare(uint256{78}, other, {first, 0}, now);
+    peer.DeferForwardedShare(identity, other, {first, positions}, now);
+    BOOST_CHECK(!peer.HasDeferredShares(now));
+
+    // Both statements can carry all four rosters, including identical signer positions.
+    for (uint16_t pos{0}; pos < positions; ++pos) {
+        peer.DeferForwardedShare(identity, other, {first, pos}, now);
+        peer.DeferForwardedShare(identity, first, {other, pos}, now);
+        peer.DeferForwardedShare(identity, other, {first, pos}, now);
+    }
+    BOOST_CHECK(!peer.TakeDeferredShare(uint256{78}, now, ref));
+    for (uint16_t pos{0}; pos < positions; ++pos) {
+        for (const auto& expected : {first, other}) {
+            BOOST_REQUIRE(peer.TakeDeferredShare(identity, now, ref));
+            BOOST_REQUIRE(ref.statement_logical_id == expected);
+            BOOST_REQUIRE_EQUAL(ref.signer_position, pos);
+        }
+    }
+    BOOST_CHECK(!peer.HasDeferredShares(now));
+    BOOST_CHECK(!peer.TakeDeferredShare(identity, now, ref));
+
+    // Keep the surviving statement even when its position in the pair changes.
+    peer.DeferForwardedShare(identity, other, {first, 3}, now);
+    peer.DeferForwardedShare(identity, first, {other, 4}, now);
+    peer.DeferForwardedShare(identity, other, {replacement, 5}, now);
+    std::set<uint256> remaining;
+    while (peer.TakeDeferredShare(identity, now, ref)) remaining.insert(ref.statement_logical_id);
+    const std::set<uint256> expected{other, replacement};
+    BOOST_CHECK(remaining == expected);
+
+    peer.DeferForwardedShare(identity, other, {replacement, 17}, now);
+    const auto expiry{now + std::chrono::minutes{15}};
+    BOOST_CHECK(peer.HasDeferredShares(expiry - std::chrono::seconds{1}));
+    BOOST_CHECK(!peer.HasDeferredShares(expiry));
+    BOOST_CHECK(!peer.TakeDeferredShare(identity, expiry, ref));
+    peer.DeferForwardedShare(identity, other, {replacement, 18}, expiry);
+    BOOST_REQUIRE(peer.TakeDeferredShare(identity, expiry, ref));
+    BOOST_CHECK_EQUAL(ref.signer_position, 18U);
+    BOOST_CHECK(!peer.TakeDeferredShare(identity, expiry, ref));
+
+    peer.DeferForwardedShare(identity, first, {other, 19}, expiry);
+    peer.SetVerifiedMasternode(identity, uint256{2}, 2);
+    BOOST_CHECK(!peer.HasDeferredShares(expiry));
+    peer.DeferForwardedShare(identity, first, {other, 20}, expiry);
+    peer.SetVerifiedMasternode(uint256{78}, uint256{2}, 2);
+    BOOST_CHECK(!peer.HasDeferredShares(expiry));
+}
+
 BOOST_AUTO_TEST_CASE(pq_chainlock_partial_request_formats_and_repair_credit)
 {
     using namespace llmq::pq;
@@ -974,16 +1117,28 @@ BOOST_AUTO_TEST_CASE(pq_chainlock_partial_request_formats_and_repair_credit)
         auto request{whole};
         request.encoding = encoding;
         BOOST_CHECK(!request.IsValid());
+        SetQuorumMember(request.missing[1], 13);
         SetQuorumMember(request.missing[2], 9);
+        if (request.IsCompact()) SetQuorumMember(request.needed_siblings[2], 9);
         BOOST_CHECK(request.IsValid());
         BOOST_CHECK_EQUAL(request.IsCompact(), encoding == ChainLockDataRequest::PARTIAL_COMPACT);
         CDataStream stream{SER_NETWORK, PROTOCOL_VERSION};
         stream << request;
-        BOOST_CHECK_EQUAL(stream.size(), 273U);
+        BOOST_CHECK_EQUAL(stream.size(), request.IsCompact() ? 473U : 273U);
+        // The selected rows precede the receiver's exact sibling mask.
+        BOOST_CHECK_EQUAL(std::to_integer<unsigned>(stream[73 + BITMAP_SIZE + 1]), 1U << 5);
+        if (request.IsCompact()) {
+            BOOST_CHECK_EQUAL(std::to_integer<unsigned>(stream[273 + BITMAP_SIZE + 1]), 0U);
+            BOOST_CHECK_EQUAL(std::to_integer<unsigned>(stream[273 + 2 * BITMAP_SIZE + 1]), 1U << 1);
+        }
         ChainLockDataRequest decoded;
         stream >> decoded;
         BOOST_REQUIRE(stream.empty());
         BOOST_CHECK(decoded.missing == request.missing);
+        BOOST_CHECK(decoded.needed_siblings == request.needed_siblings);
+        BOOST_CHECK(decoded.logical_id == id && decoded.witness_id == witness && decoded.attempt_id == 11);
+        SetQuorumMember(decoded.needed_siblings[0], 0);
+        BOOST_CHECK(!decoded.IsValid());
         BOOST_CHECK_EQUAL(decoded.encoding, encoding);
         for (std::size_t slot{0}; slot < REQUIRED_QUORUMS; ++slot) {
             for (std::size_t member{0}; member < QUORUM_THRESHOLD; ++member) SetQuorumMember(request.missing[slot], member);

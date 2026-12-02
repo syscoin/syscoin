@@ -84,6 +84,10 @@ public:
     [[nodiscard]] static std::optional<PairCache> Build(const FrozenAuthority&,
                                                        const PairDescriptor&);
     [[nodiscard]] bool NeedsSibling(uint32_t slot) const noexcept;
+    /** Assemble the body and path for collector verification. Only the verifier
+     * can admit this candidate or publish its pair in the relay cache. */
+    [[nodiscard]] std::optional<FullProof> AssembleCandidate(uint32_t slot, const crypto::Body& body,
+        const std::optional<crypto::Hash>& sibling) const;
     /** Authenticate both child commitments against this frozen descriptor before caching them. */
     [[nodiscard]] std::optional<crypto::Hash> RememberPair(const ShareBinding& binding,
         const crypto::Hash& leaf, const std::optional<crypto::Hash>& sibling);

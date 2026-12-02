@@ -1457,6 +1457,12 @@ ChainLockVerifier::~ChainLockVerifier()
     if (m_queue.HasThreads()) m_queue.StopWorkerThreads();
 }
 
+bool ChainLockVerifier::VerifyShare(ScheduledWOTSCheck check)
+{
+    check.UseSuccessCache(m_success_cache.get());
+    return check();
+}
+
 bool ChainLockVerifier::VerifyChecks(std::vector<ScheduledWOTSCheck>&& checks)
 {
     for (auto& check : checks) {

@@ -17651,7 +17651,7 @@ CChainLocksHandler::CollectChainLockShare(
     }
 
     try {
-        pq::ChainLockCollector::VerifyReservedShare(*reservation);
+        pq::ChainLockCollector::VerifyReservedShare(*reservation, &m_verifier);
     } catch (const std::exception&) {
         // Completion below classifies an unverified reservation as local and
         // releases its exact pending slot.
@@ -17806,7 +17806,7 @@ void CChainLocksHandler::ProcessChainLockShare(CNode* from,
         return;
     }
     if (descriptor_share) {
-        auto restored{m_chainlock_relay_cache.ExpandShare(warm, *prepared_context, warm_sibling)};
+        auto restored{m_chainlock_relay_cache.AssembleShareCandidate(warm, *prepared_context, warm_sibling)};
         if (!restored) {
             // A report can race a roster change or cache reset. Request one
             // descriptor-independent copy over the same authenticated link.
@@ -17865,7 +17865,7 @@ void CChainLocksHandler::ProcessChainLockShare(CNode* from,
         }
         return;
     }
-    if (!descriptor_share) m_chainlock_relay_cache.RememberVerifiedShare(full, *prepared_context, &m_verifier);
+    m_chainlock_relay_cache.RememberVerifiedShare(full, *prepared_context, &m_verifier);
     const auto collection_is_current = [&]() {
         if (!IsShareAdmissionGenerationCurrent(admission_generation) ||
             !IsCurrentSigningSource(contexts->source)) {
@@ -21549,6 +21549,69 @@ void CChainLocksHandler::MaybeRelayLocalChainLockShares()
     }
 }
 
+static void QueueChainLockShare(CConnman& connman, CNode& node, const pq::CompactChainLockShare& share,
+                                const uint256& other_statement, const uint256& roster_id, uint8_t leaf,
+                                bool fallback_only, bool forwarded)
+{
+    const CNetMsgMaker maker{node.GetCommonVersion()};
+    bool pair_known{false};
+    CSerializedNetMsg message;
+    if (node.OfferDescriptorShare(other_statement, roster_id, share, fallback_only, leaf, &pair_known)) {
+        const auto warm{pq::DescriptorChainLockShare::FromFull(share)};
+        message = pair_known ? maker.Make(NetMsgType::PQCLSHARE, warm)
+                             : maker.Make(NetMsgType::PQCLSHARE, warm, share.authenticated_signature.inner.front());
+    } else {
+        message = maker.Make(NetMsgType::PQCLSHARE, share);
+    }
+    message.m_forwarded_chainlock_share = forwarded;
+    connman.PushMessage(&node, std::move(message));
+}
+
+void CChainLocksHandler::MaybeRelayDeferredChainLockShares(CNode& peer)
+{
+    const auto now{SteadyClock::now()};
+    if (peer.fPauseSend || peer.fDisconnect || !peer.HasDeferredShares(now)) return;
+    const uint256 identity{peer.GetVerifiedProRegTxHash()};
+    const auto generation{GetShareAdmissionGeneration()};
+    const auto contexts{GetPublishedCurrentSigningContexts(generation)};
+    if (!contexts || !IsPQRelayPlanForActiveIdentity(contexts->relay_plan) ||
+        !contexts->relay_plan->authorized_recipients.contains(identity) ||
+        !contexts->relay_plan->relay_members.contains(identity) || !IsCurrentSigningSource(contexts->source)) return;
+    LOCK(m_share_lifecycle_mutex);
+    if (!IsShareAdmissionGenerationCurrent(generation)) return;
+    {
+        LOCK(cs_main);
+        if (IsPaymentAuditPresealActive()) return;
+    }
+    // Ordinary block and control traffic was already scheduled on this pass.
+    // Read at most one wire batch, taking turns across both live statements.
+    for (size_t i{0}; i < pq::MAX_LIVE_SHARE_BATCH && !peer.fPauseSend && !peer.fDisconnect; ++i) {
+        pq::ChainLockShareRef ref;
+        if (!peer.TakeDeferredShare(identity, now, ref)) break;
+        const auto current{contexts->Find(ref.statement_logical_id)};
+        if (!current || peer.HasSharePossession(ref)) continue;
+        const auto variant{current->variant_index};
+        const auto& prepared{contexts->prepared_contexts[variant]};
+        if (!prepared) continue;
+        std::optional<pq::CompactChainLockShare> share;
+        {
+            LOCK(m_collector_mutex);
+            if (m_current_signing_contexts != contexts) return;
+            if (m_collectors[variant]) share = m_collectors[variant]->GetVerifiedShare(ref);
+        }
+        if (!share) continue;
+        const auto signer{ref.GetSignerPosition()};
+        assert(signer);
+        const auto& roster{prepared->Rosters()[signer->quorum_slot].descriptor};
+        const auto leaf{pq::ChainLockLeafIndex(prepared->Schedule(), roster.epoch, prepared->Statement().height)};
+        if (leaf && peer.GetVerifiedProRegTxHash() == identity) {
+            QueueChainLockShare(m_connman, peer, *share, contexts->OtherStatementId(variant),
+                                pq::GetRelayRosterId(prepared->GenesisHash(), roster), *leaf,
+                                /*fallback_only=*/false, /*forwarded=*/true);
+        }
+    }
+}
+
 void CChainLocksHandler::RelayChainLockShare(
     const pq::ChainLockShare& share,
     CurrentSigningContextsPtr signing_contexts,
@@ -21601,15 +21664,20 @@ void CChainLocksHandler::RelayChainLockShare(
     assert(position);
     const auto roster_id{pq::GetRelayRosterId(prepared_context->GenesisHash(),
                                               prepared_context->Rosters()[position->quorum_slot].descriptor)};
-    const auto warm{pq::DescriptorChainLockShare::FromFull(*compact)};
     const auto leaf{pq::ChainLockLeafIndex(prepared_context->Schedule(), share.transcript.quorum_epoch, prepared_context->Statement().height)};
     if (!leaf) return;
-
+    const bool forwarded{share.transcript.member_pro_tx_hash != relay_plan->local_pro_tx_hash};
+    const auto other_statement{signing_contexts->OtherStatementId(variant_index)};
     PQRelayIdentityGate relay_gate{excluded_identity};
-    m_connman.ForEachNode([&](CNode* node) {
+    bool saw_paused{false};
+    const auto visit = [&](CNode* node, bool defer_paused) {
         if (!IsShareAdmissionGenerationCurrent(admission_generation)) return;
         if (node == nullptr || node->fDisconnect ||
-            node->GetCommonVersion() < PQ_MNAUTH_PROTO_VERSION) {
+            node->GetCommonVersion() < PQ_MNAUTH_PROTO_VERSION) return;
+        // Prefer a healthy connection to the same authenticated identity.
+        const bool paused{node->fPauseSend};
+        if (paused && !defer_paused) {
+            saw_paused = true;
             return;
         }
         // For the initiating side, receiving and verifying the response proves
@@ -21618,26 +21686,21 @@ void CChainLocksHandler::RelayChainLockShare(
         if (fallback_only && (node->IsInboundConn() ||
             node->GetMNAuthPending().phase != CMNAuthPendingPhase::COMPLETE)) return;
         const uint256 identity{node->GetVerifiedProRegTxHash()};
-        if (!relay_gate.Admit(
-                identity,
-                relay_plan->authorized_recipients.contains(identity),
-                fallback_only ? fallback_members.contains(identity)
-                              : relay_plan->relay_members.contains(identity))) {
+        if (!relay_gate.Admit(identity, relay_plan->authorized_recipients.contains(identity),
+                              fallback_only ? fallback_members.contains(identity) : relay_plan->relay_members.contains(identity))) return;
+        if (node->HasSharePossession(*compact)) return;
+        if (paused) {
+            // Only a forwarder needs a deferred row. The original signer retries
+            // its own journaled shares. Neither case consumes a repair credit.
+            node->DeferForwardedShare(identity, other_statement, *compact, SteadyClock::now());
             return;
         }
-        if (node->HasSharePossession(*compact)) return;
-        const CNetMsgMaker maker{node->GetCommonVersion()};
-        bool pair_known{false};
-        CSerializedNetMsg message;
-        if (node->OfferDescriptorShare(signing_contexts->OtherStatementId(variant_index), roster_id, *compact, fallback_only, *leaf, &pair_known)) {
-            message = pair_known ? maker.Make(NetMsgType::PQCLSHARE, warm)
-                                 : maker.Make(NetMsgType::PQCLSHARE, warm, compact->authenticated_signature.inner.front());
-        } else {
-            message = maker.Make(NetMsgType::PQCLSHARE, *compact);
-        }
-        message.m_forwarded_chainlock_share = share.transcript.member_pro_tx_hash != relay_plan->local_pro_tx_hash;
-        m_connman.PushMessage(node, std::move(message));
-    });
+        QueueChainLockShare(m_connman, *node, *compact, other_statement, roster_id, *leaf, fallback_only, forwarded);
+    };
+    m_connman.ForEachNode([&](CNode* node) { visit(node, /*defer_paused=*/false); });
+    if (forwarded && saw_paused) {
+        m_connman.ForEachNode([&](CNode* node) { visit(node, /*defer_paused=*/true); });
+    }
 }
 
 // SYSCOIN: Authentication can finish before deferred or buffered execution.

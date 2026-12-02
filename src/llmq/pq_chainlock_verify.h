@@ -559,6 +559,7 @@ public:
     ChainLockVerifier(ChainLockVerifier&&) = delete;
     ChainLockVerifier& operator=(ChainLockVerifier&&) = delete;
 
+    [[nodiscard]] bool VerifyShare(ScheduledWOTSCheck check);
     [[nodiscard]] bool VerifyChecks(std::vector<ScheduledWOTSCheck>&& checks)
         EXCLUSIVE_LOCKS_REQUIRED(!m_preflight_mutex);
 

@@ -16,9 +16,10 @@
 
 namespace wallet {
 std::optional<slhdsa::SecretKey> DeriveOwnerSigningKey(
-    const CKeyingMaterial& master, const uint256* pro_tx_hash, uint32_t version)
+    const CKeyingMaterial& master, const uint256* pro_tx_hash, uint32_t version, const uint256& nonce)
 {
-    if (master.size() != 64 || (pro_tx_hash == nullptr) != (version == 0)) return std::nullopt;
+    if (master.size() != 64 || (pro_tx_hash == nullptr) != (version == 0) ||
+        (pro_tx_hash == nullptr) != nonce.IsNull()) return std::nullopt;
     constexpr std::string_view INITIAL{"SYS_OWNER_WALLET_INITIAL_SLH_V1"};
     constexpr std::string_view SUCCESSOR{"SYS_OWNER_WALLET_SUCCESSOR_SLH_V1"};
     const auto domain{pro_tx_hash ? SUCCESSOR : INITIAL};
@@ -28,7 +29,7 @@ std::optional<slhdsa::SecretKey> DeriveOwnerSigningKey(
     if (pro_tx_hash) {
         uint8_t counter[4];
         WriteLE32(counter, version);
-        kdf.Write(pro_tx_hash->begin(), pro_tx_hash->size()).Write(counter, sizeof(counter));
+        kdf.Write(pro_tx_hash->begin(), pro_tx_hash->size()).Write(counter, sizeof(counter)).Write(nonce.begin(), nonce.size());
     }
     CKeyingMaterial seed(CHMAC_SHA512::OUTPUT_SIZE);
     kdf.Finalize(seed.data());

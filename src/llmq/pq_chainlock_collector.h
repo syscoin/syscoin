@@ -143,7 +143,7 @@ public:
 
     /** Execute child-proof and WOTS verification without collector access. */
     static void VerifyReservedShare(
-        ShareVerificationReservation& reservation);
+        ShareVerificationReservation& reservation, ChainLockVerifier* verifier = nullptr);
 
     /** Consume one exact claim and either insert its signature or release it. */
     [[nodiscard]] ShareCollectionResult CompleteShareVerification(

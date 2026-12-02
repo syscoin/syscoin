@@ -261,6 +261,19 @@ const CBlockIndex* GetAuxiliaryHistoryCommonAncestor(
     return common;
 }
 
+const char* GlobalCollateralError(const CCoinsViewCache& view, const COutPoint& collateral_outpoint,
+                                  const llmq::pq::GlobalKeyTxPayload& payload, SpecialTxValidationContext context)
+{
+    const auto& collateral{view.AccessCoin(collateral_outpoint)};
+    if (collateral.IsSpent()) {
+        // During interrupted-flush replay a later validated spend can already
+        // be on disk. Normal connection and mempool require the parent coin.
+        return context == SpecialTxValidationContext::ALREADY_VALIDATED_ROLLFORWARD ? nullptr : "bad-protx-collateral";
+    }
+    return llmq::pq::GlobalKeyExposesCollateral(Params().GetConsensus().hashGenesisBlock, payload, collateral.out.scriptPubKey)
+        ? "bad-protx-collateral-reuse" : nullptr;
+}
+
 llmq::pq::PQRegistryCallbacks MakePQRegistryCallbacks(
     const CDeterministicMNList& before,
     const CDeterministicMNList& after,
@@ -2753,7 +2766,7 @@ std::string CDeterministicMNListNEVMAddressDiff::ToString() const {
     );
 }
 
-bool CDeterministicMNManager::ProcessBlock(const CBlock& block, const CBlockIndex* pindex, BlockValidationState& _state, const CCoinsViewCache& view, const llmq::CFinalCommitmentTxPayload& legacy_commitment, CDeterministicMNListNEVMAddressDiff &diffNEVM, bool fJustCheck, bool ibd, bool nevm_delivery_deferred)
+bool CDeterministicMNManager::ProcessBlock(const CBlock& block, const CBlockIndex* pindex, BlockValidationState& _state, const CCoinsViewCache& view, const llmq::CFinalCommitmentTxPayload& legacy_commitment, CDeterministicMNListNEVMAddressDiff &diffNEVM, bool fJustCheck, bool ibd, bool nevm_delivery_deferred, SpecialTxValidationContext validation_context)
 {
     const auto& consensusParams = Params().GetConsensus();
     bool fDIP0003Active = pindex->nHeight >= consensusParams.DIP0003Height;
@@ -2769,7 +2782,7 @@ bool CDeterministicMNManager::ProcessBlock(const CBlock& block, const CBlockInde
     try {
 
         if (!BuildNewListFromBlock(block, pindex->pprev, _state, view, newList,
-                                   oldList, legacy_commitment)) {
+                                   oldList, legacy_commitment, validation_context)) {
             // pass the state returned by the function above
             return false;
         }
@@ -3099,7 +3112,7 @@ bool CDeterministicMNManager::UndoBlock(const CBlockIndex* pindex, CDeterministi
     return true;
 }
 
-bool CDeterministicMNManager::BuildNewListFromBlock(const CBlock& block, const CBlockIndex* pindexPrev, BlockValidationState& _state, const CCoinsViewCache& view, CDeterministicMNList& mnListRet, CDeterministicMNList& oldList, const llmq::CFinalCommitmentTxPayload& legacy_commitment)
+bool CDeterministicMNManager::BuildNewListFromBlock(const CBlock& block, const CBlockIndex* pindexPrev, BlockValidationState& _state, const CCoinsViewCache& view, CDeterministicMNList& mnListRet, CDeterministicMNList& oldList, const llmq::CFinalCommitmentTxPayload& legacy_commitment, SpecialTxValidationContext validation_context)
 {
 
     int nHeight = pindexPrev->nHeight + 1;
@@ -3515,7 +3528,7 @@ bool CDeterministicMNManager::BuildNewListFromBlock(const CBlock& block, const C
                         return _state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-protx-dup-owner-key");
                     }
                     if (!llmq::pq::IsNullOwnerPublicKey(proTx.pqOwnerCommitment) &&
-                        !newState->pqOwnerKey.UpdateCommitment(proTx.pqOwnerCommitment, nHeight)) {
+                        !newState->pqOwnerKey.UpdateCommitment(proTx.pqOwnerCommitment, nHeight, proTx.pqOwnerDerivationNonce)) {
                         return _state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-protx-pq-owner-key");
                     }
                 }
@@ -3545,6 +3558,9 @@ bool CDeterministicMNManager::BuildNewListFromBlock(const CBlock& block, const C
                 if (owner.HasActiveKey() != (payload.version == llmq::pq::PQ_GLOBAL_KEY_PQ_OWNER_PAYLOAD_VERSION)) {
                     return _state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-protx-pq-owner-version");
                 }
+                if (const auto* error = GlobalCollateralError(view, old_dmn->collateralOutpoint, payload, validation_context)) {
+                    return _state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, error);
+                }
                 if (!owner.HasActiveKey()) break;
                 if (payload.owner_key_version != owner.key_version ||
                     llmq::pq::OwnerAuthorityCommitment(Params().GetConsensus().hashGenesisBlock, payload.owner_opening) != owner.commitment) {
@@ -3558,7 +3574,7 @@ bool CDeterministicMNManager::BuildNewListFromBlock(const CBlock& block, const C
                     return _state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-protx-dup-owner-key");
                 }
                 auto new_state = std::make_shared<CDeterministicMNState>(*dmn->pdmnState);
-                if (!new_state->pqOwnerKey.UpdateCommitment(payload.next_owner_commitment, nHeight)) {
+                if (!new_state->pqOwnerKey.UpdateCommitment(payload.next_owner_commitment, nHeight, payload.next_owner_nonce)) {
                     return _state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-protx-pq-owner-key");
                 }
                 newList.UpdateMN(payload.pro_tx_hash, new_state);
@@ -3661,8 +3677,10 @@ bool CDeterministicMNManager::CheckPQTransaction(
     const CTransaction& tx,
     const CBlockIndex* pindexPrev,
     TxValidationState& state,
+    const CCoinsViewCache& view,
     bool fJustCheck,
-    bool check_sigs)
+    bool check_sigs,
+    SpecialTxValidationContext validation_context)
 {
     if (tx.nVersion != llmq::pq::PQ_GLOBAL_KEY_TX_VERSION &&
         tx.nVersion != llmq::pq::PQ_RECOVERY_READINESS_TX_VERSION) {
@@ -3727,6 +3745,15 @@ bool CDeterministicMNManager::CheckPQTransaction(
                       std::string{llmq::pq::PQRegistryResultString(
                           error.result)}),
             fJustCheck);
+    }
+    if (tx.nVersion == llmq::pq::PQ_GLOBAL_KEY_TX_VERSION) {
+        llmq::pq::GlobalKeyTxPayload payload;
+        if (!GetTxPayload(tx, payload)) return FormatSyscoinErrorMessage(state, "bad-protx-payload", fJustCheck);
+        const auto member{parent_list.GetMN(payload.pro_tx_hash)};
+        if (!member) return FormatSyscoinErrorMessage(state, "bad-protx-hash", fJustCheck);
+        if (const auto* error = GlobalCollateralError(view, member->collateralOutpoint, payload, validation_context)) {
+            return FormatSyscoinErrorMessage(state, error, fJustCheck);
+        }
     }
     return true;
 }

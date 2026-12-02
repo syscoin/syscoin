@@ -136,7 +136,7 @@ ChainLockCollector::ReserveShareVerification(
 }
 
 void ChainLockCollector::VerifyReservedShare(
-    ShareVerificationReservation& reservation)
+    ShareVerificationReservation& reservation, ChainLockVerifier* verifier)
 {
     if (reservation.m_verification_state !=
         ShareVerificationReservation::VerificationState::PENDING) {
@@ -159,7 +159,8 @@ void ChainLockCollector::VerifyReservedShare(
             MapReservedVerificationError(verification_error);
         return;
     }
-    if (!(*check)()) {
+    const bool valid{verifier ? verifier->VerifyShare(std::move(*check)) : (*check)()};
+    if (!valid) {
         reservation.m_verification_state =
             ShareVerificationReservation::VerificationState::INVALID;
         reservation.m_verification_error =

@@ -276,11 +276,13 @@ BOOST_AUTO_TEST_CASE(pq_owner_reorg_retains_exposure_and_allows_fresh_transfer)
     const auto& genesis{Params().GetConsensus().hashGenesisBlock};
     const auto initial{llmq::pq::OwnerAuthorityCommitment(genesis, master)};
     const uint256 pro_tx_hash{GetRandHash()};
+    CWallet restored(m_node.chain.get(), "", DuplicateMockDatabase(m_wallet.GetDatabase()));
+    BOOST_REQUIRE_EQUAL(restored.LoadWallet(), DBErrors::LOAD_OK);
     PreparedOwnerKey first, second;
-    BOOST_REQUIRE(m_wallet.PrepareOwnerKey(initial, pro_tx_hash, 1, first, error));
+    BOOST_REQUIRE(m_wallet.PrepareOwnerKey(initial, pro_tx_hash, 1, {}, first, error));
     BOOST_REQUIRE(m_wallet.RecordOwnerAuthorization(initial, first.successor_commitment, first, error));
     BOOST_REQUIRE(m_wallet.RecordOwnerAuthorization(initial, first.successor_commitment, first, error));
-    BOOST_REQUIRE(m_wallet.PrepareOwnerKey(first.successor_commitment, pro_tx_hash, 2, second, error));
+    BOOST_REQUIRE(m_wallet.PrepareOwnerKey(first.successor_commitment, pro_tx_hash, 2, first.successor_nonce, second, error));
     BOOST_REQUIRE(m_wallet.RecordOwnerAuthorization(first.successor_commitment, second.successor_commitment, second, error));
 
     CWallet reloaded(m_node.chain.get(), "", DuplicateMockDatabase(m_wallet.GetDatabase()));
@@ -288,6 +290,18 @@ BOOST_AUTO_TEST_CASE(pq_owner_reorg_retains_exposure_and_allows_fresh_transfer)
     BOOST_CHECK(!reloaded.RecordOwnerAuthorization(initial, first.successor_commitment, first, error));
     BOOST_CHECK(error.find("already used") != std::string::npos);
     BOOST_REQUIRE(reloaded.RecordOwnerAuthorization(initial, llmq::pq::OwnerAuthorityCommitment(genesis, fresh), first, error));
+
+    // This copy predates the orphaned first -> second rotation and has no local exposure history.
+    PreparedOwnerKey replacement, recovered;
+    BOOST_REQUIRE(restored.PrepareOwnerKey(initial, pro_tx_hash, 1, {}, replacement, error));
+    BOOST_CHECK(replacement.opening == first.opening);
+    BOOST_CHECK(!replacement.successor_nonce.IsNull() && replacement.successor_nonce != first.successor_nonce);
+    BOOST_CHECK(replacement.successor_commitment != first.successor_commitment);
+    BOOST_REQUIRE(restored.PrepareOwnerKey(replacement.successor_commitment, pro_tx_hash, 2,
+                                         replacement.successor_nonce, recovered, error));
+    BOOST_CHECK(llmq::pq::OwnerAuthorityCommitment(genesis, recovered.opening) == replacement.successor_commitment);
+    BOOST_CHECK(!restored.PrepareOwnerKey(replacement.successor_commitment, pro_tx_hash, 2,
+                                        first.successor_nonce, recovered, error));
 }
 
 BOOST_AUTO_TEST_CASE(pq_owner_keys_encryption_reload)

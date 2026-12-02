@@ -1861,6 +1861,13 @@ static void CheckEmptyPQPaymentRegistration(bool start_empty)
     CCoinsViewCache view(&base_view);
     const llmq::CFinalCommitmentTxPayload no_legacy_commitment;
 
+    if (!start_empty) {
+        const auto member{base_list.GetMN(pro_tx_hash)};
+        BOOST_REQUIRE(member);
+        view.AddCoin(member->collateralOutpoint, Coin{CTxOut{nMNCollateralRequired,
+            GetScriptForDestination(WitnessV0KeyHash{MakeAnchorKeyID(0x74)})},
+            member->pdmnState->nCollateralHeight, false}, false);
+    }
     for (int offset{0}; offset < block_count; ++offset) {
         const int height{preparation_height + offset};
         CBlockIndex* const parent{offset == 0
@@ -1977,6 +1984,11 @@ static void CheckEmptyPQPaymentRegistration(bool start_empty)
         BOOST_REQUIRE_MESSAGE(manager.ProcessBlock(
             block, &index, state, view, no_legacy_commitment, diff,
             /*fJustCheck=*/false, /*ibd=*/true), state.ToString());
+        if (start_empty && height == provider_registration_height) {
+            // ConnectBlock applies internal collateral outputs after the
+            // provider transition, before validating the next block.
+            AddCoins(view, *provider_registration_tx, height);
+        }
         BOOST_CHECK(state.IsValid());
         const auto current{manager.GetListForBlock(&index)};
         const auto current_member{current.GetMN(pro_tx_hash)};

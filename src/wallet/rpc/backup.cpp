@@ -135,12 +135,24 @@ static void AddPQKeyIdentity(UniValue& result, const slhdsa::PublicKey& public_k
     else result.pushKV("key_commitment", HexStr(llmq::pq::VotingAuthorityCommitment(genesis, public_key)));
 }
 
+static CDeterministicMNList ActivePQKeyMembers(const CWallet& wallet)
+{
+    auto* node{wallet.chain().context()};
+    if (!node || !node->chainman) throw JSONRPCError(RPC_INTERNAL_ERROR, "Wallet node context is unavailable");
+    LOCK(cs_main);
+    const auto* tip{node->chainman->ActiveTip()};
+    if (tip && deterministicMNManager && tip->nHeight >= Params().GetConsensus().DIP0003Height) {
+        return deterministicMNManager->GetListForBlock(tip);
+    }
+    return {};
+}
+
 RPCHelpMan listpqkeys()
 {
     return RPCHelpMan{"listpqkeys",
         "\nLists this wallet's independent PQ key commitments, local roles, and current masternode associations.\n"
         "Includes unassigned keys and retained keys from past rotations. Works while locked and with legacy or descriptor wallets.\n"
-        "Owner entries identify the backed-up master by its initial commitment. Associations include locally authorized successors.\n",
+        "Owner entries identify the backed-up master by its initial commitment. Associations include successors discovered when importing a master.\n",
         {},
         RPCResult{RPCResult::Type::ARR, "", "Public commitment inventory", {
             {RPCResult::Type::OBJ, "", "", {
@@ -162,18 +174,7 @@ RPCHelpMan listpqkeys()
             const auto wallet{GetWalletForJSONRPCRequest(request)};
             if (!wallet) return NullUniValue;
             const auto inventory{wallet->ListPQKeys()};
-            auto* node{wallet->chain().context()};
-            if (!node || !node->chainman) {
-                throw JSONRPCError(RPC_INTERNAL_ERROR, "Wallet node context is unavailable");
-            }
-            CDeterministicMNList members;
-            {
-                LOCK(cs_main);
-                const auto* tip{node->chainman->ActiveTip()};
-                if (tip && deterministicMNManager && tip->nHeight >= Params().GetConsensus().DIP0003Height) {
-                    members = deterministicMNManager->GetListForBlock(tip);
-                }
-            }
+            const auto members{ActivePQKeyMembers(*wallet)};
             std::map<slhdsa::PublicKey, UniValue> associations;
             const auto& genesis{Params().GetConsensus().hashGenesisBlock};
             std::map<slhdsa::PublicKey, slhdsa::PublicKey> openings;
@@ -243,6 +244,20 @@ RPCHelpMan dumppqkey()
                     }
                 }
             }
+            if (!public_key) {
+                const auto member{ActivePQKeyMembers(*wallet).GetUniquePropertyMN(commitment)};
+                if (member && member->pdmnState->pqOwnerKey.commitment == commitment) {
+                    for (const auto& master : wallet->ListPQKeys()) {
+                        if (master.roles != static_cast<uint8_t>(PQKeyRole::OWNER)) continue;
+                        std::string error;
+                        if (!wallet->DiscoverOwnerAssociation(master.public_key, member->proTxHash, member->pdmnState->pqOwnerKey, error)) {
+                            throw JSONRPCError(RPC_WALLET_ERROR, error);
+                        }
+                        public_key = wallet->KnownOwnerMaster(commitment);
+                        if (public_key) break;
+                    }
+                }
+            }
             if (!public_key) throw JSONRPCError(RPC_WALLET_ERROR, "Unknown PQ key commitment");
             PQKeyExport key;
             std::string error;
@@ -273,6 +288,14 @@ RPCHelpMan importpqkey()
             const auto key{DecodePQKey(request.params[0].get_str(), error)};
             if (!key) throw JSONRPCError(RPC_INVALID_PARAMETER, error);
             if (!wallet->ImportPQKey(*key, error)) throw JSONRPCError(RPC_WALLET_ERROR, error);
+            if (key->roles == static_cast<uint8_t>(PQKeyRole::OWNER)) {
+                const auto members{ActivePQKeyMembers(*wallet)};
+                members.ForEachMN(false, [&](const CDeterministicMN& member) {
+                    if (!wallet->DiscoverOwnerAssociation(key->public_key, member.proTxHash, member.pdmnState->pqOwnerKey, error)) {
+                        throw JSONRPCError(RPC_WALLET_ERROR, error);
+                    }
+                });
+            }
             UniValue result{UniValue::VOBJ};
             AddPQKeyIdentity(result, key->public_key, key->roles);
             result.pushKV("roles", PQKeyRolesJSON(key->roles));

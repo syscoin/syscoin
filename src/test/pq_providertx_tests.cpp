@@ -196,6 +196,7 @@ BOOST_AUTO_TEST_CASE(pq_owner_registration_has_distinct_wire_version_and_no_lega
     GlobalPublicKey successor{};
     successor.fill(0x67);
     payload.next_owner_commitment = OwnerAuthorityCommitment(genesis, successor);
+    payload.next_owner_nonce = uint256::ONEV;
     BOOST_REQUIRE(owner_record.UpdateCommitment(OwnerAuthorityCommitment(genesis, public_key), 100));
     owner_record.key_version = 2;
     const auto digest = GetGlobalOwnerRegistrationAuthorizationHash(genesis, payload);
@@ -228,6 +229,9 @@ BOOST_AUTO_TEST_CASE(pq_owner_registration_has_distinct_wire_version_and_no_lega
     changed = payload;
     changed.owner_authorization = legacy_payload.owner_authorization;
     BOOST_CHECK(!changed.IsTriviallyValid(PQ_GLOBAL_KEY_TX_VERSION));
+    changed = payload;
+    changed.next_owner_nonce.SetNull();
+    BOOST_CHECK(!VerifyGlobalOwnerRegistrationAuthorization(genesis, changed, CKeyID{}, owner_record));
     changed = payload;
     changed.next_owner_commitment[1] ^= 1;
     BOOST_CHECK(!VerifyGlobalOwnerRegistrationAuthorization(genesis, changed, CKeyID{}, owner_record));

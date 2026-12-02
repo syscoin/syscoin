@@ -11281,5 +11281,8 @@ bool PeerManagerImpl::SendMessages(CNode* pto)
             m_connman.PushMessage(pto, msgMaker.Make(NetMsgType::GETDATA, vGetData));
     } // release cs_main
     MaybeSendFeefilter(*pto, *peer, current_time);
+    // SYSCOIN: Give verified shares deferred by socket backpressure a bounded
+    // turn after queuing this peer's ordinary block and control traffic.
+    if (fMasternodeMode && llmq::chainLocksHandler) llmq::chainLocksHandler->MaybeRelayDeferredChainLockShares(*pto);
     return true;
 }

@@ -3945,7 +3945,7 @@ BOOST_AUTO_TEST_CASE(membership_reconciliation_is_checkpoint_only)
             after_calls.push_back(hash);
             return contains(after_members, hash);
         },
-        {}};
+        Members(genesis, {}, {}, owner_key_id).verify_owner_authorization};
 
     uint32_t block_id{555};
     int32_t height{config.preparation_height + 1};

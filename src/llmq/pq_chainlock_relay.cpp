@@ -169,7 +169,7 @@ std::shared_ptr<const ChainLockRelaySnapshot> ChainLockRelayCache::Snapshot(cons
     return {};
 }
 
-std::optional<CompactChainLockShare> ChainLockRelayCache::ExpandShare(
+std::optional<CompactChainLockShare> ChainLockRelayCache::AssembleShareCandidate(
     const DescriptorChainLockShare& share, const PreparedChainLockContext& context,
     const std::optional<scheduled_wots::hidden::Hash>& sibling) const
 {
@@ -187,7 +187,8 @@ std::optional<CompactChainLockShare> ChainLockRelayCache::ExpandShare(
     }
     if (!entry) return std::nullopt;
     CompactChainLockShare result{static_cast<const ChainLockShareRef&>(share), {}};
-    auto proof{entry->Expand(context.Schedule(), context.Statement(), share.signature, sibling)};
+    LOCK(entry->mutex);
+    auto proof{entry->cache.AssembleCandidate(*leaf, share.signature, sibling)};
     if (!proof) return std::nullopt;
     result.authenticated_signature = std::move(*proof);
     return result;
@@ -364,13 +365,14 @@ std::optional<AuthenticatedChildSignature> ChainLockRelaySnapshot::Entry::Expand
     return proof;
 }
 
-bool ChainLockRelaySnapshot::ExpandSignature(size_t slot, size_t member, const ChainLockScheduleConfig& schedule,
-    const ChainLockStatement& statement, const scheduled_wots::hidden::Body& signature,
+bool ChainLockRelaySnapshot::AssembleSignature(size_t slot, size_t member, uint16_t leaf,
+    const scheduled_wots::hidden::Body& signature,
     const std::optional<scheduled_wots::hidden::Hash>& sibling, AuthenticatedChildSignature& result) const
 {
     const auto& entry{m_entries[slot][member]};
     if (!entry) return false;
-    auto proof{entry->Expand(schedule, statement, signature, sibling)};
+    LOCK(entry->mutex);
+    auto proof{entry->cache.AssembleCandidate(leaf, signature, sibling)};
     if (!proof) return false;
     result = std::move(*proof);
     return true;
@@ -401,7 +403,7 @@ bool ChainLockRelaySnapshot::Expand(const ChainLockScheduleConfig& schedule, con
                 if (sibling_index >= compact.siblings.size()) return false;
                 sibling = compact.siblings[sibling_index++];
             }
-            if (!ExpandSignature(slot, member, schedule, compact.statement, signature, sibling, restored)) return false;
+            if (!AssembleSignature(slot, member, *leaf, signature, sibling, restored)) return false;
         }
     }
     if (sibling_index != compact.siblings.size()) return false;
@@ -479,7 +481,7 @@ bool PartialChainLockPlan::Reconstruct(CDataStream& body, const ChainLockRelaySn
                 body >> signature;
                 std::optional<scheduled_wots::hidden::Hash> sibling;
                 if (IsQuorumMemberSet(needed[slot], member)) body >> sibling.emplace();
-                if (!compact_snapshot->ExpandSignature(slot, member, m_schedule, m_statement, signature, sibling, full.signatures.emplace_back())) return false;
+                if (!compact_snapshot->AssembleSignature(slot, member, *leaf, signature, sibling, full.signatures.emplace_back())) return false;
             } else {
                 body >> full.signatures.emplace_back();
             }

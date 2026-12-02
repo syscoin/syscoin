@@ -4423,6 +4423,18 @@ struct CNode::ChainLockShareRelayState {
         std::chrono::steady_clock::time_point expires{};
     };
     std::array<Possession, 2> possession{};
+    // Store only collector row positions. The verified signatures stay in the
+    // live collector. One full roster bitmap per variant bounds a slow link.
+    struct Deferred {
+        uint256 statement;
+        MemberBits members{};
+        uint16_t count{0};
+        uint16_t cursor{0};
+        std::chrono::steady_clock::time_point expires{};
+    };
+    std::array<Deferred, 2> deferred{};
+    size_t next_variant{0};
+
 
     template<typename Entry>
     static Entry* Find(std::array<Entry, 2>& entries, const uint256& id)
@@ -4470,6 +4482,68 @@ void CNode::SetVerifiedMasternode(const uint256& identity, const uint256& key_ha
     verifiedGlobalKeyHash = key_hash;
     verifiedGlobalKeyVersion = version;
     verifiedMasternodeService = service;
+}
+
+void CNode::DeferForwardedShare(const uint256& identity, const uint256& other_statement,
+                                const llmq::pq::ChainLockShareRef& ref, std::chrono::steady_clock::time_point now)
+{
+    const auto signer{ref.GetSignerPosition()};
+    if (identity.IsNull() || ref.statement_logical_id.IsNull() || !signer) return;
+    LOCK(cs_mnauth);
+    if (verifiedProRegTxHash != identity) return;
+    LOCK(m_chainlock_share_relay_mutex);
+    if (!m_chainlock_share_relay) m_chainlock_share_relay = std::make_unique<ChainLockShareRelayState>();
+    auto& pending{ChainLockShareRelayState::ForStatement(m_chainlock_share_relay->deferred, ref.statement_logical_id, other_statement)};
+    if (!pending.count || now >= pending.expires) {
+        pending = {};
+        pending.statement = ref.statement_logical_id;
+        pending.expires = now + 15min;
+    }
+    auto& members{pending.members[signer->quorum_slot]};
+    if (!llmq::pq::IsQuorumMemberSet(members, signer->member_index)) {
+        llmq::pq::SetQuorumMember(members, signer->member_index);
+        ++pending.count;
+    }
+}
+
+bool CNode::HasDeferredShares(std::chrono::steady_clock::time_point now) const
+{
+    LOCK(m_chainlock_share_relay_mutex);
+    if (!m_chainlock_share_relay) return false;
+    for (const auto& pending : m_chainlock_share_relay->deferred) {
+        if (pending.count && now < pending.expires) return true;
+    }
+    return false;
+}
+
+bool CNode::TakeDeferredShare(const uint256& identity, std::chrono::steady_clock::time_point now,
+                              llmq::pq::ChainLockShareRef& ref)
+{
+    LOCK(cs_mnauth);
+    if (identity.IsNull() || verifiedProRegTxHash != identity) return false;
+    LOCK(m_chainlock_share_relay_mutex);
+    if (!m_chainlock_share_relay) return false;
+    auto& state{*m_chainlock_share_relay};
+    constexpr size_t positions{llmq::pq::ACTIVE_QUORUMS * llmq::pq::QUORUM_SIZE};
+    for (size_t i{0}; i < state.deferred.size(); ++i) {
+        const size_t variant{(state.next_variant + i) % state.deferred.size()};
+        auto& pending{state.deferred[variant]};
+        if (!pending.count || now >= pending.expires) continue;
+        for (size_t offset{0}; offset < positions; ++offset) {
+            const size_t index{(pending.cursor + offset) % positions};
+            auto& members{pending.members[index / llmq::pq::QUORUM_SIZE]};
+            const auto member{static_cast<uint16_t>(index % llmq::pq::QUORUM_SIZE)};
+            if (!llmq::pq::IsQuorumMemberSet(members, member)) continue;
+            members[member / 8] &= static_cast<uint8_t>(~(1U << (member % 8)));
+            --pending.count;
+            pending.cursor = static_cast<uint16_t>((index + 1) % positions);
+            state.next_variant = (variant + 1) % state.deferred.size();
+            ref = {pending.statement, static_cast<uint16_t>(index)};
+            return true;
+        }
+        assert(false); // pending.count counts exactly the marked positions.
+    }
+    return false;
 }
 
 void CNode::SetChainLockRelayAvailability(const llmq::pq::ChainLockRelayAvailability& availability)
