@@ -486,8 +486,7 @@ private:
     std::map<CService, uint256> mapProTxAddresses;
     std::map<std::vector<unsigned char>, uint256> mapProTxNEVMAddresses;
     std::map<CKeyID, uint256> mapProTxPubKeyIDs;
-    // SYSCOIN: Owner commitments and transactions authorized by the parent owner.
-    std::map<std::array<uint8_t, 32>, uint256> mapPQOwnerKeys;
+    // SYSCOIN: An owner transition conflicts with another use of that sentry's current owner.
     std::map<uint256, uint256> mapPQOwnerTransitions;
     std::multimap<uint256, uint256> mapProTxOwnerConsumers;
     std::map<COutPoint, uint256> mapProTxCollaterals;

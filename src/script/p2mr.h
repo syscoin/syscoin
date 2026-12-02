@@ -10,6 +10,7 @@
 #include <uint256.h>
 
 #include <limits>
+#include <span>
 
 struct CMutableTransaction;
 struct PrecomputedTransactionData;
@@ -46,6 +47,12 @@ CScript CollateralScript(const uint256& genesis, const uint256& key_commitment);
  *  verifies that the Merkle root matches the prevout and checks the signature. */
 bool CheckSpendLeaf(Span<const unsigned char> script, Span<const unsigned char> control,
                     Span<const unsigned char> public_key);
+
+/** Verify a signature after the caller has authenticated the leaf and key against the root.
+ *  Current sentry message formats imply SLH_LEAF_VERSION. Spend witnesses supply it explicitly. */
+[[nodiscard]] bool VerifySignature(uint8_t leaf_version, std::span<const uint8_t> public_key,
+                                   const uint256& digest, std::span<const uint8_t> context,
+                                   std::span<const uint8_t> signature) noexcept;
 
 /** Sign SIGHASH_DEFAULT using all input prevouts in txdata.Init(..., true). */
 bool SignSpend(const uint256& genesis, const slhdsa::SecretKey& secret,

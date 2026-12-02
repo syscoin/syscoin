@@ -2081,6 +2081,9 @@ BOOST_AUTO_TEST_CASE(p2mr_slh_spend)
     changed.vin[0].scriptWitness.stack.back().front() ^= 1;
     BOOST_CHECK(!verify(changed, fee_coin));
     changed = spend;
+    changed.vin[0].scriptWitness.stack.back().front() ^= 2; // SYSCOIN: different leaf version, same path and key.
+    BOOST_CHECK(!verify(changed, fee_coin));
+    changed = spend;
     changed.vin[0].scriptWitness.stack.emplace_back(1, ANNEX_TAG);
     BOOST_CHECK(!verify(changed, fee_coin));
     changed = spend;
@@ -2115,6 +2118,24 @@ BOOST_AUTO_TEST_CASE(p2mr_slh_spend)
         collateral.nValue, UCharCast(stream.data()), stream.size(), prevouts, 2, 0, syscoinconsensus_SCRIPT_FLAGS_VERIFY_P2MR, &err), 0);
     BOOST_CHECK_EQUAL(err, syscoinconsensus_ERR_INVALID_FLAGS);
 #endif
+}
+
+BOOST_AUTO_TEST_CASE(p2mr_signature_cache_binds_leaf_version)
+{
+    // SYSCOIN: A cached spend signature only authenticates the version and purpose that produced it.
+    const auto key{slhdsa::GenerateSecretKey(slhdsa::KeyGenerationSeed{})};
+    slhdsa::PublicKey pubkey;
+    BOOST_REQUIRE(key && key->GetPublicKey(pubkey));
+    const uint256 digest{uint256::ONEV};
+    const std::span<const uint8_t> context{p2mr::SPEND_CONTEXT, sizeof(p2mr::SPEND_CONTEXT) - 1};
+    slhdsa::Signature signature;
+    BOOST_REQUIRE(slhdsa::SignDeterministic(*key, {digest.begin(), digest.size()}, context, signature));
+    const CTransaction tx{CMutableTransaction{}};
+    PrecomputedTransactionData txdata;
+    const CachingTransactionSignatureChecker checker{&tx, 0, 0, true, txdata};
+    BOOST_REQUIRE(checker.VerifyP2MRSignature(p2mr::SLH_LEAF_VERSION, signature, pubkey, digest));
+    BOOST_CHECK(!checker.VerifyP2MRSignature(0xc4, signature, pubkey, digest));
+    BOOST_CHECK(!p2mr::VerifySignature(p2mr::SLH_LEAF_VERSION, pubkey, digest, {}, signature));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

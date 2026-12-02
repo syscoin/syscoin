@@ -98,6 +98,14 @@ bool CheckSpendLeaf(Span<const unsigned char> script, Span<const unsigned char> 
     return uint256{script.subspan(34, 32)} == KeyCommitment(genesis, key, role);
 }
 
+bool VerifySignature(uint8_t leaf_version, std::span<const uint8_t> public_key,
+                     const uint256& digest, std::span<const uint8_t> context,
+                     std::span<const uint8_t> signature) noexcept
+{
+    return leaf_version == SLH_LEAF_VERSION &&
+           slhdsa::Verify(public_key, {digest.begin(), digest.size()}, context, signature);
+}
+
 bool SignSpend(const uint256& genesis, const slhdsa::SecretKey& secret,
                const CMutableTransaction& tx, uint32_t input_index,
                const PrecomputedTransactionData& txdata, CScriptWitness& witness, Role role)

@@ -29,7 +29,7 @@ public:
     CachingTransactionSignatureChecker(const CTransaction* txToIn, unsigned int nInIn, const CAmount& amountIn, bool storeIn, PrecomputedTransactionData& txdataIn) : TransactionSignatureChecker(txToIn, nInIn, amountIn, txdataIn, MissingDataBehavior::ASSERT_FAIL), store(storeIn) {}
 
     bool VerifyECDSASignature(const std::vector<unsigned char>& vchSig, const CPubKey& vchPubKey, const uint256& sighash) const override;
-    bool VerifyP2MRSignature(Span<const unsigned char> sig, Span<const unsigned char> pubkey, const uint256& digest) const override; // SYSCOIN
+    bool VerifyP2MRSignature(uint8_t leaf_version, Span<const unsigned char> sig, Span<const unsigned char> pubkey, const uint256& digest) const override; // SYSCOIN
     bool VerifySchnorrSignature(Span<const unsigned char> sig, const XOnlyPubKey& pubkey, const uint256& sighash) const override;
 };
 

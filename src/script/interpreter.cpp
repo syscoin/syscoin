@@ -1715,22 +1715,22 @@ bool GenericTransactionSignatureChecker<T>::CheckSchnorrSignature(Span<const uns
 // SYSCOIN: The typed SLH leaf fixes SIGHASH_ALL, without ANYONECANPAY or a
 // caller-selected hash type. The leaf commits to its network and key role.
 template <class T>
-bool GenericTransactionSignatureChecker<T>::CheckP2MRSignature(Span<const unsigned char> sig,
+bool GenericTransactionSignatureChecker<T>::CheckP2MRSignature(uint8_t leaf_version, Span<const unsigned char> sig,
                                                              Span<const unsigned char> pubkey,
                                                              ScriptExecutionData& execdata) const
 {
     uint256 digest;
     if (!txdata || !SignatureHashSchnorr(digest, execdata, *txTo, nIn, SIGHASH_DEFAULT, SigVersion::TAPSCRIPT,
                                          *txdata, m_mdb)) return false;
-    return VerifyP2MRSignature(sig, pubkey, digest);
+    return VerifyP2MRSignature(leaf_version, sig, pubkey, digest);
 }
 
 template <class T>
-bool GenericTransactionSignatureChecker<T>::VerifyP2MRSignature(Span<const unsigned char> sig,
+bool GenericTransactionSignatureChecker<T>::VerifyP2MRSignature(uint8_t leaf_version, Span<const unsigned char> sig,
                                                                Span<const unsigned char> pubkey, const uint256& digest) const
 {
-    return slhdsa::Verify({pubkey.data(), pubkey.size()}, {digest.begin(), digest.size()},
-                          {p2mr::SPEND_CONTEXT, sizeof(p2mr::SPEND_CONTEXT) - 1}, {sig.data(), sig.size()});
+    return p2mr::VerifySignature(leaf_version, {pubkey.data(), pubkey.size()}, digest,
+                                 {p2mr::SPEND_CONTEXT, sizeof(p2mr::SPEND_CONTEXT) - 1}, {sig.data(), sig.size()});
 }
 
 template <class T>
@@ -1967,7 +1967,8 @@ static bool VerifyWitnessProgram(const CScriptWitness& witness, int witversion, 
                 (control.size() - base_size) % TAPROOT_CONTROL_NODE_SIZE != 0) {
                 return set_error(serror, SCRIPT_ERR_TAPROOT_WRONG_CONTROL_SIZE);
             }
-            execdata.m_tapleaf_hash = ComputeTapleafHash(control[0] & TAPROOT_LEAF_MASK, script);
+            const uint8_t leaf_version{static_cast<uint8_t>(control[0] & TAPROOT_LEAF_MASK)}; // SYSCOIN
+            execdata.m_tapleaf_hash = ComputeTapleafHash(leaf_version, script);
             execdata.m_tapleaf_hash_init = true;
             if (is_p2mr) {
                 // SYSCOIN: BIP360 omits the internal key and requires odd parity.
@@ -1984,18 +1985,18 @@ static bool VerifyWitnessProgram(const CScriptWitness& witness, int witversion, 
                         return set_error(serror, SCRIPT_ERR_DISCOURAGE_UPGRADABLE_TAPROOT_VERSION);
                     return set_success(serror);
                 }
-                if ((control[0] & TAPROOT_LEAF_MASK) == p2mr::SLH_LEAF_VERSION) {
+                if (leaf_version == p2mr::SLH_LEAF_VERSION) {
                     if (execdata.m_annex_present || stack.size() != 2 || stack.front().size() != slhdsa::SIGNATURE_SIZE ||
                         !p2mr::CheckSpendLeaf(script, control, stack.back())) return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
                     execdata.m_codeseparator_pos = std::numeric_limits<uint32_t>::max();
                     execdata.m_codeseparator_pos_init = true;
-                    if (!checker.CheckP2MRSignature(stack.front(), stack.back(), execdata)) return set_error(serror, SCRIPT_ERR_EVAL_FALSE);
+                    if (!checker.CheckP2MRSignature(leaf_version, stack.front(), stack.back(), execdata)) return set_error(serror, SCRIPT_ERR_EVAL_FALSE);
                     return set_success(serror);
                 }
             } else if (!VerifyTaprootCommitment(control, program, execdata.m_tapleaf_hash)) {
                 return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
             }
-            if ((control[0] & TAPROOT_LEAF_MASK) == TAPROOT_LEAF_TAPSCRIPT) {
+            if (leaf_version == TAPROOT_LEAF_TAPSCRIPT) {
                 // Tapscript (leaf version 0xc0)
                 exec_script = CScript(script.begin(), script.end());
                 execdata.m_validation_weight_left = ::GetSerializeSize(witness.stack, PROTOCOL_VERSION) + VALIDATION_WEIGHT_OFFSET;

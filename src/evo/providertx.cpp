@@ -7,7 +7,6 @@
 #include <evo/providertx.h>
 #include <evo/specialtx.h>
 #include <consensus/pq_migration_config.h>
-#include <crypto/slhdsa/slhdsa.h>
 #include <llmq/pq_global_auth.h>
 #include <llmq/quorums_utils.h>
 
@@ -159,14 +158,6 @@ bool GetProviderPayload(const CTransaction& tx,
     } catch (const std::exception&) {
         return false;
     }
-}
-
-bool VerifyOwnerSignature(const llmq::pq::GlobalPublicKey& public_key,
-                          const uint256& digest, std::string_view context,
-                          std::span<const uint8_t> signature)
-{
-    return slhdsa::Verify(public_key, std::span{digest.begin(), digest.size()},
-        std::span{reinterpret_cast<const uint8_t*>(context.data()), context.size()}, signature);
 }
 
 } // namespace
@@ -430,7 +421,6 @@ bool CheckProRegTx(const CTransaction& tx, const CBlockIndex* pindexPrev, TxVali
 
         // never allow duplicate keys, even if this ProTx would replace an existing MN
         if ((!ptx.keyIDOwner.IsNull() && mnList.HasUniqueProperty(ptx.keyIDOwner)) ||
-            (ptx.nVersion == CProRegTx::PQ_VERSION && mnList.HasUniqueProperty(ptx.pqOwnerCommitment)) ||
             (ptx.nVersion <= CProRegTx::BASIC_BLS_VERSION &&
              mnList.HasUniqueProperty(ptx.pubKeyOperator))) {
             return FormatSyscoinErrorMessage(state, "bad-protx-dup-key", fJustCheck);
@@ -788,9 +778,6 @@ bool CheckProUpRegTx(const CTransaction& tx, const CBlockIndex* pindexPrev, TxVa
                 if (!successor.UpdateCommitment(ptx.pqOwnerCommitment, pindexPrev->nHeight + 1, ptx.pqOwnerDerivationNonce)) {
                     return FormatSyscoinErrorMessage(state, "bad-protx-pq-owner-key", fJustCheck);
                 }
-                if (mnList.HasUniqueProperty(ptx.pqOwnerCommitment)) {
-                    return FormatSyscoinErrorMessage(state, "bad-protx-dup-owner-key", fJustCheck);
-                }
             }
             if ((enrolls_owner || !llmq::pq::IsNullVotingPublicKey(ptx.pqVotingCommitment)) &&
                 p2mr::IsActive(Params().GetConsensus().nPQPreparationHeight, pindexPrev->nHeight)) {
@@ -805,8 +792,9 @@ bool CheckProUpRegTx(const CTransaction& tx, const CBlockIndex* pindexPrev, TxVa
             const auto digest = GetProUpRegOwnerAuthorizationHash(genesis, ptx);
             if (ShouldCheckProviderAuthorization(registrar_era, check_sigs, validation_context)) {
                 if (owner.HasActiveKey()) {
-                    if (!VerifyOwnerSignature(ptx.pqOwnerOpening, digest,
-                            llmq::pq::PQ_OWNER_UPDATE_CONTEXT, ptx.vchSig)) {
+                    constexpr auto context{llmq::pq::PQ_OWNER_UPDATE_CONTEXT};
+                    if (!p2mr::VerifySignature(p2mr::SLH_LEAF_VERSION, ptx.pqOwnerOpening, digest,
+                            {reinterpret_cast<const uint8_t*>(context.data()), context.size()}, ptx.vchSig)) {
                         return FormatSyscoinErrorMessage(state, "bad-protx-pq-owner-sig", fJustCheck);
                     }
                 } else if ((check_sigs || enrolls_owner) &&

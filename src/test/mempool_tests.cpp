@@ -914,7 +914,7 @@ BOOST_AUTO_TEST_CASE(PQOperatorUpdateConflicts)
                          REMOVAL_REASON_DUMMY);
 }
 
-BOOST_AUTO_TEST_CASE(PQOwnerKeyReservationsAcrossRegistrationsAndUpdates)
+BOOST_AUTO_TEST_CASE(PQOwnerRootsCanBeSharedAcrossSentries)
 {
     CTxMemPool& pool{*Assert(m_node.mempool)};
     LOCK2(cs_main, pool.cs);
@@ -932,59 +932,32 @@ BOOST_AUTO_TEST_CASE(PQOwnerKeyReservationsAcrossRegistrationsAndUpdates)
     const auto owner_update{PQOwnerRegistrar(PQMempoolHash(200'001), 1, 1)};
     const auto same_owner_update{PQOwnerRegistrar(PQMempoolHash(200'002), 2, 1)};
 
-    // New registrations carry no legacy owner identifier. Two independent PQ
-    // owners must coexist, both in a package and in the actual mempool indexes.
-    for (const bool reverse : {false, true}) {
-        const auto& first{reverse ? distinct_registration : registration};
-        const auto& second{reverse ? registration : distinct_registration};
-        BOOST_CHECK(!package_conflict({MakeTransactionRef(first), MakeTransactionRef(second)}));
-        BOOST_REQUIRE(pool.addUnchecked(entry.FromTx(first)));
-        BOOST_CHECK(!pool.existsProviderTxConflict(CTransaction{second}, tip));
-        BOOST_CHECK(!package_conflict({MakeTransactionRef(second)}));
-        BOOST_REQUIRE(pool.addUnchecked(entry.FromTx(second)));
-        BOOST_CHECK_EQUAL(pool.size(), 2U);
-        pool.removeRecursive(CTransaction{first}, REMOVAL_REASON_DUMMY);
-        pool.removeRecursive(CTransaction{second}, REMOVAL_REASON_DUMMY);
-    }
-
-    const std::vector<std::pair<CMutableTransaction, CMutableTransaction>> conflicts{
+    const std::vector<std::pair<CMutableTransaction, CMutableTransaction>> independent{
+        {registration, distinct_registration},
         {registration, same_owner_registration},
         {registration, owner_update},
         {owner_update, same_owner_update},
     };
-    for (const auto& [left, right] : conflicts) {
+    for (const auto& [left, right] : independent) {
         for (const bool reverse : {false, true}) {
             const auto& first{reverse ? right : left};
             const auto& second{reverse ? left : right};
-            const auto conflict{package_conflict({MakeTransactionRef(first), MakeTransactionRef(second)})};
-            BOOST_REQUIRE(conflict);
-            BOOST_CHECK_EQUAL(*conflict, 1U);
-            BOOST_CHECK_EQUAL(pool.size(), 0U); // Package preflight must not publish a reservation.
+            BOOST_CHECK(!package_conflict({MakeTransactionRef(first), MakeTransactionRef(second)}));
             BOOST_REQUIRE(pool.addUnchecked(entry.FromTx(first)));
-            BOOST_CHECK(pool.existsProviderTxConflict(CTransaction{second}, tip));
-            const auto existing_conflict{package_conflict({MakeTransactionRef(second)})};
-            BOOST_REQUIRE(existing_conflict);
-            BOOST_CHECK_EQUAL(*existing_conflict, 0U);
-            // A confirmed competing owner reservation removes the old entry and
-            // releases its indexes, even when the block tx was never in our pool.
+            BOOST_CHECK(!pool.existsProviderTxConflict(CTransaction{second}, tip));
+            BOOST_CHECK(!package_conflict({MakeTransactionRef(second)}));
+            // Confirmation on the other sentry cannot evict this transaction or its child.
             auto child{PQMempoolBaseTransaction(2, 240'001)};
             child.vin[0].prevout = COutPoint{first.GetHash(), 0};
             BOOST_REQUIRE(pool.addUnchecked(entry.FromTx(child)));
             PQMempoolTestAccess::RemoveProTxConflicts(pool, CTransaction{second}, {});
-            BOOST_CHECK_EQUAL(pool.size(), 0U);
-            BOOST_CHECK(!pool.existsProviderTxConflict(CTransaction{first}, tip));
-            BOOST_CHECK(!package_conflict({MakeTransactionRef(first)}));
+            BOOST_CHECK_EQUAL(pool.size(), 2U);
+            BOOST_REQUIRE(pool.addUnchecked(entry.FromTx(second)));
+            pool.removeRecursive(CTransaction{first}, REMOVAL_REASON_DUMMY);
+            BOOST_CHECK(pool.exists(GenTxid::Txid(second.GetHash())));
+            pool.removeRecursive(CTransaction{second}, REMOVAL_REASON_DUMMY);
         }
     }
-
-    // Unchecked duplicate insertion is a test-only stress case: removing it
-    // must not erase the reservation held by the original transaction.
-    BOOST_REQUIRE(pool.addUnchecked(entry.FromTx(registration)));
-    BOOST_REQUIRE(pool.addUnchecked(entry.FromTx(owner_update)));
-    pool.removeRecursive(CTransaction{owner_update}, REMOVAL_REASON_DUMMY);
-    BOOST_CHECK(pool.existsProviderTxConflict(CTransaction{same_owner_registration}, tip));
-    pool.removeRecursive(CTransaction{registration}, REMOVAL_REASON_DUMMY);
-    BOOST_CHECK(!pool.existsProviderTxConflict(CTransaction{same_owner_registration}, tip));
 }
 
 BOOST_AUTO_TEST_CASE(PQOwnerTransitionOrdersAndReservationCleanup)

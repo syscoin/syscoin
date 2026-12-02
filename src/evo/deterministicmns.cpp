@@ -307,8 +307,7 @@ llmq::pq::PQRegistryCallbacks MakePQRegistryCallbacks(
                     genesis_hash, payload);
             return dmn != nullptr && actual_authorization_hash && !llmq::pq::GlobalAuthorityError(genesis_hash, payload, *dmn->pdmnState) &&
                    (payload.version != llmq::pq::PQ_GLOBAL_KEY_PQ_OWNER_PAYLOAD_VERSION ||
-                    (!before.HasUniqueProperty(payload.next_owner_commitment) &&
-                     llmq::pq::VotingAuthorityCommitment(genesis_hash, payload.owner_opening) != dmn->pdmnState->pqVotingKey.commitment)) &&
+                    llmq::pq::VotingAuthorityCommitment(genesis_hash, payload.owner_opening) != dmn->pdmnState->pqVotingKey.commitment) &&
                    *actual_authorization_hash == expected_authorization_hash &&
                    llmq::pq::VerifyGlobalOwnerRegistrationAuthorization(
                        genesis_hash, payload, dmn->pdmnState->keyIDOwner, dmn->pdmnState->pqOwnerKey);
@@ -2541,10 +2540,6 @@ void CDeterministicMNList::AddMN(const CDeterministicMNCPtr& dmn, bool fBumpTota
         throw(std::runtime_error(strprintf("%s: Can't add a masternode %s with a duplicate keyIDOwner=%s", __func__,
                 dmn->proTxHash.ToString(), EncodeDestination(WitnessV0KeyHash(dmn->pdmnState->keyIDOwner)))));
     }
-    if (dmn->pdmnState->pqOwnerKey.HasActiveKey() && !AddUniqueProperty(*dmn, dmn->pdmnState->pqOwnerKey.commitment)) {
-        mnUniquePropertyMap = mnUniquePropertyMapSaved;
-        throw std::runtime_error("duplicate PQ owner public key");
-    }
     if (dmn->pdmnState->pubKeyOperator.IsValid() && !AddUniqueProperty(*dmn, dmn->pdmnState->pubKeyOperator)) {
         mnUniquePropertyMap = mnUniquePropertyMapSaved;
         throw(std::runtime_error(strprintf("%s: Can't add a masternode %s with a duplicate pubKeyOperator=%s", __func__,
@@ -2626,10 +2621,6 @@ void CDeterministicMNList::UpdateMN(const uint256& proTxHash, const std::shared_
         mnUniquePropertyMap = mnUniquePropertyMapSaved;
         throw(std::runtime_error(strprintf("%s: Can't update a masternode %s with a duplicate keyIDOwner=%s", __func__,
                 entryProTxHash.ToString(), EncodeDestination(WitnessV0KeyHash(pdmnState->keyIDOwner)))));
-    }
-    if (!UpdateUniqueProperty(*dmn, oldState->pqOwnerKey.commitment, pdmnState->pqOwnerKey.commitment)) {
-        mnUniquePropertyMap = mnUniquePropertyMapSaved;
-        throw std::runtime_error("duplicate PQ owner public key");
     }
     if (!UpdateUniqueProperty(*dmn, oldState->pubKeyOperator, pdmnState->pubKeyOperator)) {
         mnUniquePropertyMap = mnUniquePropertyMapSaved;
@@ -2713,10 +2704,6 @@ void CDeterministicMNList::RemoveMN(const uint256& proTxHash)
         mnUniquePropertyMap = mnUniquePropertyMapSaved;
         throw(std::runtime_error(strprintf("%s: Can't delete a masternode %s with a keyIDOwner=%s", __func__,
                 proTxHash.ToString(), EncodeDestination(WitnessV0KeyHash(dmn->pdmnState->keyIDOwner)))));
-    }
-    if (dmn->pdmnState->pqOwnerKey.HasActiveKey() && !DeleteUniqueProperty(*dmn, dmn->pdmnState->pqOwnerKey.commitment)) {
-        mnUniquePropertyMap = mnUniquePropertyMapSaved;
-        throw std::runtime_error("missing PQ owner public key");
     }
     if (dmn->pdmnState->pubKeyOperator.IsValid() && !DeleteUniqueProperty(*dmn, dmn->pdmnState->pubKeyOperator)) {
         mnUniquePropertyMap = mnUniquePropertyMapSaved;
@@ -3383,7 +3370,6 @@ bool CDeterministicMNManager::BuildNewListFromBlock(const CBlock& block, const C
                     return _state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-protx-dup-addr");
                 }
                 if ((!proTx.keyIDOwner.IsNull() && newList.HasUniqueProperty(proTx.keyIDOwner)) ||
-                    (proTx.nVersion == CProRegTx::PQ_VERSION && newList.HasUniqueProperty(proTx.pqOwnerCommitment)) ||
                     (proTx.nVersion <= CProRegTx::BASIC_BLS_VERSION &&
                      newList.HasUniqueProperty(proTx.pubKeyOperator))) {
                     return _state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-protx-dup-key");
@@ -3541,10 +3527,6 @@ bool CDeterministicMNManager::BuildNewListFromBlock(const CBlock& block, const C
                         return _state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-protx-pq-voting-key");
                     }
                     if (!llmq::pq::IsNullOwnerPublicKey(proTx.pqOwnerCommitment) &&
-                        newList.HasUniqueProperty(proTx.pqOwnerCommitment)) {
-                        return _state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-protx-dup-owner-key");
-                    }
-                    if (!llmq::pq::IsNullOwnerPublicKey(proTx.pqOwnerCommitment) &&
                         !newState->pqOwnerKey.UpdateCommitment(proTx.pqOwnerCommitment, nHeight, proTx.pqOwnerDerivationNonce)) {
                         return _state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-protx-pq-owner-key");
                     }
@@ -3589,9 +3571,6 @@ bool CDeterministicMNManager::BuildNewListFromBlock(const CBlock& block, const C
                 if (llmq::pq::VotingAuthorityCommitment(Params().GetConsensus().hashGenesisBlock, payload.owner_opening) ==
                     dmn->pdmnState->pqVotingKey.commitment) {
                     return _state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-protx-pq-voting-reuse");
-                }
-                if (oldList.HasUniqueProperty(payload.next_owner_commitment) || newList.HasUniqueProperty(payload.next_owner_commitment)) {
-                    return _state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-protx-dup-owner-key");
                 }
                 auto new_state = std::make_shared<CDeterministicMNState>(*dmn->pdmnState);
                 if (!new_state->pqOwnerKey.UpdateCommitment(payload.next_owner_commitment, nHeight, payload.next_owner_nonce)) {

@@ -5,7 +5,6 @@
 #include <evo/pq_providertx.h>
 #include <evo/dmnstate.h>
 #include <evo/pq_voting_key.h>
-#include <crypto/slhdsa/slhdsa.h>
 
 #include <llmq/pq_global_auth.h>
 #include <hash.h>
@@ -185,7 +184,7 @@ bool VerifyGlobalOwnerRegistrationAuthorization(
            payload.owner_key_version == previous_owner.key_version &&
            OwnerAuthorityCommitment(genesis_hash, payload.owner_opening) == previous_owner.commitment && digest &&
            payload.IsTriviallyValid(PQ_GLOBAL_KEY_TX_VERSION) &&
-           slhdsa::Verify(payload.owner_opening, std::span{digest->begin(), digest->size()},
+           p2mr::VerifySignature(p2mr::SLH_LEAF_VERSION, payload.owner_opening, *digest,
                std::span{reinterpret_cast<const uint8_t*>(PQ_GLOBAL_OWNER_REGISTER_CONTEXT.data()),
                          PQ_GLOBAL_OWNER_REGISTER_CONTEXT.size()}, payload.pq_owner_authorization);
 }

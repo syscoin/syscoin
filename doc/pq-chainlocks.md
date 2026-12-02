@@ -187,7 +187,13 @@ The wallet generates separate collateral, owner and voting keys. All three
 addresses use the network's Bech32m encoding of a 32-byte witness-v2 P2MR root.
 Each root commits to an SLH-DSA-SHAKE-128s spending leaf for its role and the
 fixed `OP_RETURN` sibling. The owner and voting leaves have distinct role
-markers. Inside the leaf, a network- and role-specific hash hides the SLH
+markers. The root commits to leaf version `0xc2`. Spend witnesses reveal this
+version, and the current owner-update and funding-vote formats imply it.
+All three use the same leaf-version verifier with action-specific signing
+contexts. The sentry record's key version counts rotations.
+Owner roots are scoped to each sentry. Registering a public root for another
+sentry does not reserve it or authorize changes to the original sentry.
+Inside the leaf, a network- and role-specific hash hides the SLH
 public key until use. A custodian generating the addresses independently
 must use a different key for each role. Distinct address strings alone do
 not establish that the underlying secrets are independent.

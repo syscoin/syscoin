@@ -8,6 +8,7 @@
 #include <evo/pq_voting_key.h>
 #include <hash.h>
 #include <netaddress.h>
+#include <script/p2mr.h>
 #include <span.h>
 #include <streams.h>
 #include <version.h>
@@ -346,10 +347,9 @@ bool VerifyGovernanceFundingAuthorization(
     const auto digest{GetGovernanceFundingAuthorizationHash(
         genesis_hash, signing_key, authorization, unsigned_payload_hash)};
     return digest && authorization.IsStructurallyValid() &&
-           slhdsa::Verify(authorization.voting_public_key,
-                         std::span<const uint8_t>{digest->begin(), digest->size()},
-                         GetGlobalAuthContext(GlobalAuthPurpose::GOVERNANCE_PROPOSAL_FUNDING_VOTE),
-                         authorization.signature);
+           p2mr::VerifySignature(p2mr::SLH_LEAF_VERSION, authorization.voting_public_key, *digest,
+                                 GetGlobalAuthContext(GlobalAuthPurpose::GOVERNANCE_PROPOSAL_FUNDING_VOTE),
+                                 authorization.signature);
 }
 
 bool IsGlobalKeyCandidateStructurallyValid(const GlobalKeyRecord& candidate) noexcept

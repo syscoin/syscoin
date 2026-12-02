@@ -69,10 +69,10 @@ public:
     }
 
     // SYSCOIN: Cache only a successful signature under the exact P2MR context.
-    uint256 P2MREntry(const uint256& digest, Span<const unsigned char> sig, Span<const unsigned char> pubkey) const
+    uint256 P2MREntry(uint8_t leaf_version, const uint256& digest, Span<const unsigned char> sig, Span<const unsigned char> pubkey) const
     {
         uint256 entry;
-        CSHA256{m_salted_hasher_p2mr}.Write(digest.begin(), digest.size()).Write(pubkey.data(), pubkey.size())
+        CSHA256{m_salted_hasher_p2mr}.Write(&leaf_version, 1).Write(digest.begin(), digest.size()).Write(pubkey.data(), pubkey.size())
             .Write(sig.data(), sig.size()).Finalize(entry.begin());
         return entry;
     }
@@ -142,12 +142,12 @@ bool CachingTransactionSignatureChecker::VerifySchnorrSignature(Span<const unsig
 
 
 // SYSCOIN: Preserve the same cache lifecycle as ECDSA and Schnorr.
-bool CachingTransactionSignatureChecker::VerifyP2MRSignature(Span<const unsigned char> sig, Span<const unsigned char> pubkey,
+bool CachingTransactionSignatureChecker::VerifyP2MRSignature(uint8_t leaf_version, Span<const unsigned char> sig, Span<const unsigned char> pubkey,
                                                              const uint256& digest) const
 {
-    const uint256 entry{signatureCache.P2MREntry(digest, sig, pubkey)};
+    const uint256 entry{signatureCache.P2MREntry(leaf_version, digest, sig, pubkey)};
     if (signatureCache.Get(entry, !store)) return true;
-    if (!TransactionSignatureChecker::VerifyP2MRSignature(sig, pubkey, digest)) return false;
+    if (!TransactionSignatureChecker::VerifyP2MRSignature(leaf_version, sig, pubkey, digest)) return false;
     if (store) signatureCache.Set(entry);
     return true;
 }

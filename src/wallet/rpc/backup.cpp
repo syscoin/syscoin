@@ -284,18 +284,21 @@ RPCHelpMan dumppqkey()
                 }
             }
             if (!public_key) {
-                const auto member{ActivePQKeyMembers(*wallet).GetUniquePropertyMN(commitment)};
-                if (member && member->pdmnState->pqOwnerKey.commitment == commitment) {
-                    for (const auto& master : wallet->ListPQKeys()) {
+                const auto masters{wallet->ListPQKeys()};
+                const auto members{ActivePQKeyMembers(*wallet)};
+                members.ForEachMN(false, [&](const CDeterministicMN& member) {
+                    const auto& owner{member.pdmnState->pqOwnerKey};
+                    if (public_key || owner.commitment != commitment || owner.derivation_nonce.IsNull()) return;
+                    for (const auto& master : masters) {
                         if (master.roles != static_cast<uint8_t>(PQKeyRole::OWNER)) continue;
                         std::string error;
-                        if (!wallet->DiscoverOwnerAssociation(master.public_key, member->proTxHash, member->pdmnState->pqOwnerKey, error)) {
+                        if (!wallet->DiscoverOwnerAssociation(master.public_key, member.proTxHash, owner, error)) {
                             throw JSONRPCError(RPC_WALLET_ERROR, error);
                         }
                         public_key = wallet->KnownOwnerMaster(commitment);
                         if (public_key) break;
                     }
-                }
+                });
             }
             if (!public_key) throw JSONRPCError(RPC_WALLET_ERROR, "Unknown P2MR address");
             PQKeyExport key;

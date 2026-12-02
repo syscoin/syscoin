@@ -1172,6 +1172,27 @@ BOOST_AUTO_TEST_CASE(pq_owner_migration_and_rotation_require_current_authority)
     payload.vchSig.assign(signature.begin(), signature.end());
     check(payload, true);
 
+    // A different collateral holder can register the announced successor before this
+    // signed update. The update is authorized by this sentry's current owner.
+    CMutableTransaction registration{Registration(false)};
+    CProRegTx copied;
+    BOOST_REQUIRE(GetTxPayload(CTransaction{registration}, copied));
+    copied.keyIDOwner.SetNull();
+    copied.pqOwnerCommitment = payload.pqOwnerCommitment;
+    SetTxPayload(registration, copied);
+    TxValidationState registration_state;
+    BOOST_REQUIRE_MESSAGE(CheckProvider(CTransaction{registration}, &parent_index, registration_state,
+        false, false, SpecialTxValidationContext::NORMAL), registration_state.ToString());
+    auto registered{std::make_shared<CDeterministicMN>(parent_list.GetTotalRegisteredCount())};
+    registered->proTxHash = registration.GetHash();
+    registered->collateralOutpoint = {registration.GetHash(), 0};
+    auto registered_state{std::make_shared<CDeterministicMNState>(copied)};
+    BOOST_REQUIRE(registered_state->pqOwnerKey.UpdateCommitment(copied.pqOwnerCommitment, parent_index.nHeight));
+    registered->pdmnState = registered_state;
+    parent_list.AddMN(registered);
+    deterministicMNManager->m_evoDb->WriteCache(parent_hash, parent_list);
+    check(payload, true);
+
     changed = payload;
     changed.pqOwnerDerivationNonce = uint256{11};
     check(changed, false, "bad-protx-pq-owner-sig");
@@ -1319,8 +1340,6 @@ BOOST_AUTO_TEST_CASE(global_and_registrar_cannot_consume_the_same_owner_in_one_b
     BOOST_CHECK(next.GetMN(pro_tx_hash)->pdmnState->pqOwnerKey.commitment == install.next_owner_commitment);
     BOOST_CHECK_EQUAL(next.GetMN(pro_tx_hash)->pdmnState->pqOwnerKey.key_version, 2U);
     BOOST_CHECK(next.GetMN(pro_tx_hash)->pdmnState->pqOwnerKey.derivation_nonce == install.next_owner_nonce);
-    BOOST_CHECK(!next.HasUniqueProperty(state->pqOwnerKey.commitment));
-    BOOST_CHECK(next.HasUniqueProperty(install.next_owner_commitment));
     BOOST_CHECK(parent.GetMN(pro_tx_hash)->pdmnState->pqOwnerKey == state->pqOwnerKey);
 
     auto shared = std::make_shared<CDeterministicMNState>(*state);

@@ -447,7 +447,7 @@ bool CWallet::SignPreparedOwner(const PreparedOwnerKey& key, const uint256& dige
     if (!key.signing_key || digest.IsNull() ||
         (context != llmq::pq::PQ_OWNER_UPDATE_CONTEXT && context != llmq::pq::PQ_GLOBAL_OWNER_REGISTER_CONTEXT) ||
         !slhdsa::SignDeterministic(*key.signing_key, {digest.begin(), digest.size()}, bytes, signature) ||
-        !slhdsa::Verify(key.opening, {digest.begin(), digest.size()}, bytes, signature)) {
+        !p2mr::VerifySignature(p2mr::SLH_LEAF_VERSION, key.opening, digest, bytes, signature)) {
         signature = {};
         error = "Unable to sign owner authorization";
         return false;
@@ -879,7 +879,7 @@ bool CWallet::SignPQAuthorization(PQKeyRole role, const slhdsa::PublicKey& publi
     slhdsa::PublicKey derived;
     if (!key || !key->GetPublicKey(derived) || derived != public_key || context.empty() ||
         !slhdsa::SignDeterministic(*key, std::span{authorization_hash.begin(), authorization_hash.size()}, context, signature) ||
-        !slhdsa::Verify(public_key, std::span{authorization_hash.begin(), authorization_hash.size()}, context, signature)) {
+        !p2mr::VerifySignature(p2mr::SLH_LEAF_VERSION, public_key, authorization_hash, context, signature)) {
         signature = {};
         error = "Unable to sign PQ authorization";
         return false;

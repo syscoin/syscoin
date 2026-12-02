@@ -423,6 +423,12 @@ class PQOwnerKeyTest(PQOperatorLifecycleTest):
         response = bytearray.fromhex(signed)
         response[32] ^= 1
         assert_raises_rpc_error(None, None, self.provider.protx_register_operator_submit, request, response.hex(), False)
+        # Another sentry installs the announced successor before the hosted
+        # approval is submitted. Each owner's signature binds its own sentry.
+        fee_address = self.fund_customer()
+        self.customer.protx_update_owner(legacy_mn["protx_hash"], next_owner, fee_address)
+        self.generate(node, 1)
+        assert_equal(self.state(legacy_mn)["ownerAddress"], next_owner)
         previous_operator = node.protx_operator_key_info(pq_mn["protx_hash"])
         self.provider.protx_register_operator_submit(request, signed)
         self.generate(node, 1)
@@ -430,7 +436,10 @@ class PQOwnerKeyTest(PQOperatorLifecycleTest):
         assert_equal(self.state(pq_mn)["ownerAddress"], next_owner)
         assert_equal(int(self.state(pq_mn)["pqOwnerDerivationNonce"], 16), 0)
         assert_equal(self.state(pq_mn)["pqOwnerKeyVersion"], 5)
-        self.assert_key_association(self.controller, next_owner, "owner", pq_mn, 5)
+        associations = next(entry["associations"] for entry in self.controller.listpqkeys()
+                            if entry["address"] == next_owner)
+        assert_equal({entry["proTxHash"]: entry["key_version"] for entry in associations},
+                     {legacy_mn["protx_hash"]: 4, pq_mn["protx_hash"]: 5})
         node.unloadwallet("restored_owner")
         node.loadwallet("restored_owner")
         restored_owner = node.get_wallet_rpc("restored_owner")
