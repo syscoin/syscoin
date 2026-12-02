@@ -199,7 +199,8 @@ class WalletPQKeysTest(SyscoinTestFramework):
         self.log.info("Ordinary P2MR payment addresses use a distinct key and survive selective backup")
         chain_info = node.getblockchaininfo()
         assert_equal(chain_info["p2mr"], {"genesisHash": node.getblockhash(0),
-                     "nextBlockHeight": chain_info["blocks"] + 1, "preparationActive": True})
+                     "nextBlockHeight": chain_info["blocks"] + 1, "preparationActive": True,
+                     "bridgeRequiresP2MR": False, "bridgeActivationHeight": 0, "nevmStartHeight": 2050})
         payment_address = selected.getnewaddress(address_type="p2mr")
         raw_change = selected.getrawchangeaddress("p2mr")
         assert payment_address != raw_change

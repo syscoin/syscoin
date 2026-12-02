@@ -16,6 +16,7 @@
 #include <policy/policy.h>
 #include <policy/settings.h>
 #include <reverse_iterator.h>
+#include <script/p2mr.h>
 #include <util/check.h>
 #include <util/moneystr.h>
 #include <util/overflow.h>
@@ -2111,6 +2112,29 @@ void CTxMemPool::RemoveLegacyProviderTransactionsForPQActivation()
     }
 }
 // SYSCOIN END: Purge legacy provider payloads at the PQ activation boundary.
+
+void CTxMemPool::RemoveInvalidNEVMBurnsForPQActivation(CCoinsView& coins, const uint256& genesis)
+{
+    AssertLockHeld(cs_main);
+    AssertLockHeld(cs);
+    CCoinsViewMemPool inputs{&coins, *this};
+    setEntries remove;
+    for (auto it = mapTx.begin(); it != mapTx.end(); ++it) {
+        const CTransaction& tx{it->GetTx()};
+        if (tx.nVersion != SYSCOIN_TX_VERSION_ALLOCATION_BURN_TO_NEVM) continue;
+        // Admission already checked the signatures. Recheck the newly required
+        // payment opening against both confirmed and unconfirmed prevouts.
+        for (const CTxIn& input : tx.vin) {
+            Coin coin;
+            if (!inputs.GetCoin(input.prevout, coin) || !p2mr::IsPaymentSpend(genesis, coin.out.scriptPubKey, input)) {
+                CalculateDescendants(it, remove);
+                break;
+            }
+        }
+    }
+    RemoveStaged(remove, /*updateDescendants=*/false, MemPoolRemovalReason::CONFLICT);
+}
+
 /**
  * Called when a block is connected. Removes from mempool and updates the miner fee estimator.
  */

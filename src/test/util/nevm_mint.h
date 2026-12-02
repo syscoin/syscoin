@@ -16,6 +16,7 @@
 #include <cassert>
 #include <cstdint>
 #include <string>
+#include <optional>
 #include <vector>
 
 struct ValidNEVMMintFixture {
@@ -26,7 +27,8 @@ struct ValidNEVMMintFixture {
 /** A complete canonical mint proof; callers supply transaction funding. */
 inline ValidNEVMMintFixture MakeValidNEVMMintFixture(
     const Consensus::Params& params, uint32_t height,
-    const CTxDestination& destination, const uint256& source_block_hash)
+    const CTxDestination& destination, const uint256& source_block_hash,
+    std::optional<uint256> payment_commitment = std::nullopt)
 {
     const dev::bytes manager{height < static_cast<uint32_t>(params.nBridgeV2StartBlock)
         ? params.vchSyscoinVaultManagerLegacy : params.vchSyscoinVaultManager};
@@ -35,15 +37,25 @@ inline ValidNEVMMintFixture MakeValidNEVMMintFixture(
     guid.back() = 1;
     freezer.back() = 1;
     dev::RLPStream topics(3);
-    topics.append(params.vchTokenFreezeMethod);
+    if (payment_commitment) {
+        const std::string signature{"TokenFreezeP2MR(uint64,address,uint256,bytes32)"};
+        topics.append(dev::sha3(dev::bytesConstRef(reinterpret_cast<const unsigned char*>(signature.data()), signature.size())).asBytes());
+    } else {
+        topics.append(params.vchTokenFreezeMethod);
+    }
     topics.append(guid);
     topics.append(freezer);
 
     dev::bytes event_data(96 + ((address.size() + 31) & ~size_t{31}), 0);
     event_data[31] = 1;
-    event_data[63] = 64;
-    event_data[95] = address.size();
-    std::copy(address.begin(), address.end(), event_data.begin() + 96);
+    if (payment_commitment) {
+        event_data.resize(64);
+        std::copy(payment_commitment->begin(), payment_commitment->end(), event_data.begin() + 32);
+    } else {
+        event_data[63] = 64;
+        event_data[95] = address.size();
+        std::copy(address.begin(), address.end(), event_data.begin() + 96);
+    }
     dev::RLPStream log(3);
     log.append(manager);
     log.appendRaw(topics.out());

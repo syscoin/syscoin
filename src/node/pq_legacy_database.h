@@ -5,9 +5,13 @@
 #ifndef BITCOIN_NODE_PQ_LEGACY_DATABASE_H
 #define BITCOIN_NODE_PQ_LEGACY_DATABASE_H
 
+#include <cstdint>
+
 class CDBWrapper;
 
 namespace node {
+
+inline constexpr uint32_t NEVM_ROOT_SCHEMA_VERSION{2};
 
 enum class NEVMRootSchema {
     EMPTY,
@@ -19,7 +23,7 @@ enum class NEVMRootSchema {
 /**
  * Inspect an already-open roots database without initializing or changing it.
  * LEGACY requires every application record to have the exact old root layout.
- * EMPTY provides no legacy provenance. CURRENT recognizes schema version 1;
+ * EMPTY provides no legacy provenance. CURRENT recognizes the indexed ownership-undo schema;
  * the ordinary typed database remains responsible for its record validation.
  * Unsupported formats and iterator/database errors return CORRUPT.
  * The caller must exclude concurrent writes and distinguish a missing path

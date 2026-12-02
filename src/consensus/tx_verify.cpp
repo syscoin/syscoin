@@ -11,6 +11,7 @@
 #include <consensus/validation.h>
 #include <primitives/transaction.h>
 #include <script/interpreter.h>
+#include <script/p2mr.h>
 #include <util/check.h>
 #include <util/moneystr.h>
 
@@ -166,7 +167,7 @@ int64_t GetTransactionSigOpCost(const CTransaction& tx, const CCoinsViewCache& i
 }
 // SYSCOIN BEGIN: Extend Bitcoin's input-validation signature with asset totals.
 // bool Consensus::CheckTxInputs(const CTransaction& tx, TxValidationState& state, const CCoinsViewCache& inputs, int nSpendHeight, CAmount& txfee)
-bool Consensus::CheckTxInputs(const CTransaction& tx, TxValidationState& state, const CCoinsViewCache &inputs, int nSpendHeight, CAmount& txfee, CAssetsMap &mapAssetIn, CAssetsMap &mapAssetOut)
+bool Consensus::CheckTxInputs(const CTransaction& tx, TxValidationState& state, const CCoinsViewCache &inputs, int nSpendHeight, CAmount& txfee, CAssetsMap &mapAssetIn, CAssetsMap &mapAssetOut, const Consensus::Params& params)
 // SYSCOIN END: Extend the input-validation signature with asset totals.
 {
     // are the actual inputs available?
@@ -178,10 +179,17 @@ bool Consensus::CheckTxInputs(const CTransaction& tx, TxValidationState& state, 
     // SYSCOIN BEGIN: Select asset input accounting for this transaction.
     bool hasAssets = tx.HasAssets();
     // SYSCOIN END: Select asset input accounting.
+    const bool require_payment{tx.nVersion == SYSCOIN_TX_VERSION_ALLOCATION_BURN_TO_NEVM &&
+                               p2mr::IsActive(params.nPQActivationHeight, nSpendHeight)};
     for (unsigned int i = 0; i < tx.vin.size(); ++i) {
         const COutPoint &prevout = tx.vin[i].prevout;
         const Coin& coin = inputs.AccessCoin(prevout);
         assert(!coin.IsSpent());
+
+        // Includes fee-only inputs. The script interpreter verifies the SLH signature.
+        if (require_payment && !p2mr::IsPaymentSpend(params.hashGenesisBlock, coin.out.scriptPubKey, tx.vin[i])) {
+            return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-nevm-burn-payment-input");
+        }
 
         // If prev is coinbase, check that it's matured
         if (coin.IsCoinBase() && nSpendHeight - coin.nHeight < COINBASE_MATURITY) {

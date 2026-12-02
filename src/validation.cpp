@@ -1093,13 +1093,13 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws, NEVMMintTxSet& mint
     // SYSCOIN
     CAssetsMap mapAssetIn;
     CAssetsMap mapAssetOut;
-    if (!Consensus::CheckTxInputs(tx, state, m_view, m_active_chainstate.m_chain.Height() + 1, ws.m_base_fees, mapAssetIn, mapAssetOut)) {
+    const auto& params = args.m_chainparams.GetConsensus();
+    if (!Consensus::CheckTxInputs(tx, state, m_view, m_active_chainstate.m_chain.Height() + 1, ws.m_base_fees, mapAssetIn, mapAssetOut, params)) {
         return false; // state filled in by CheckTxInputs
     }
 
     // SYSCOIN
-    const auto& params = args.m_chainparams.GetConsensus();
-    if (!CheckSyscoinInputs(params, tx, hash, state, (uint32_t)m_active_chainstate.m_chain.Tip()->nHeight + 1, args.m_test_accept, mint_txs, mapAssetIn, mapAssetOut)) {
+    if (!CheckSyscoinInputs(params, tx, hash, state, (uint32_t)m_active_chainstate.m_chain.Tip()->nHeight + 1, args.m_test_accept, mint_txs, mapAssetIn, mapAssetOut, m_active_chainstate.m_chain.Tip())) {
         return false; // state filled in by CheckSyscoinInputs
     }
     if (IsSyscoinMintTx(tx.nVersion)) {
@@ -6773,7 +6773,7 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
             // SYSCOIN
             CAssetsMap mapAssetIn;
             CAssetsMap mapAssetOut;
-            if (!Consensus::CheckTxInputs(tx, tx_state, view, pindex->nHeight, txfee, mapAssetIn, mapAssetOut)) {
+            if (!Consensus::CheckTxInputs(tx, tx_state, view, pindex->nHeight, txfee, mapAssetIn, mapAssetOut, params.GetConsensus())) {
                 // Any transaction validation failure in ConnectBlock is a block consensus failure
                 state.Invalid(BlockValidationResult::BLOCK_CONSENSUS,
                             tx_state.GetRejectReason(), tx_state.GetDebugMessage());
@@ -6783,7 +6783,7 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
             // SYSCOIN
             TxValidationState tx_statesys;
             // Keep block-local reservations even in TestBlockValidity's check-only mode.
-            if (!CheckSyscoinInputs(params.GetConsensus(), tx, txHash, tx_statesys, (uint32_t)pindex->nHeight, fJustCheck, setMintTxs, mapAssetIn, mapAssetOut)){
+            if (!CheckSyscoinInputs(params.GetConsensus(), tx, txHash, tx_statesys, (uint32_t)pindex->nHeight, fJustCheck, setMintTxs, mapAssetIn, mapAssetOut, pindex->pprev)){
                 // SYSCOIN: Storage errors must not retire a valid block candidate.
                 if (tx_statesys.IsError()) {
                     FatalError(m_chainman.GetNotifications(), state,
@@ -8199,7 +8199,7 @@ bool Chainstate::ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew,
                 }
                 for (const auto& [hash, roots] : connection.nevm_tx_roots) {
                     pnevmtxrootsdb->StageConnect(pindexNew->GetBlockHash(),
-                                               pindexNew->pprev->GetBlockHash(), hash, roots);
+                                               pindexNew->pprev->GetBlockHash(), pindexNew->nHeight, hash, roots);
                 }
             }
         } catch (const dbwrapper_error& e) {
@@ -9158,7 +9158,17 @@ bool Chainstate::ActivateBestChainStep(BlockValidationState& state, CBlockIndex*
         // any disconnected transactions back to the mempool.
         MaybeUpdateMempoolForReorg(disconnectpool, true);
     }
-    if (m_mempool) m_mempool->check(this->CoinsTip(), this->m_chain.Height() + 1);
+    if (m_mempool) {
+        const auto& params{m_chainman.GetConsensus()};
+        const int next_height{m_chain.Height() + 1};
+        if (p2mr::IsActive(params.nPQActivationHeight, next_height) &&
+            (!pindexOldTip || pindexOldTip->nHeight + 1 < params.nPQActivationHeight)) {
+            // Reorg resurrection has restored any disconnected funding parents
+            // and their descendant links. Finish before releasing the mempool lock.
+            m_mempool->RemoveInvalidNEVMBurnsForPQActivation(CoinsTip(), params.hashGenesisBlock);
+        }
+        m_mempool->check(CoinsTip(), next_height);
+    }
 
     CheckForkWarningConditions();
 
@@ -12126,7 +12136,6 @@ bool Chainstate::ReplayBlocks()
             return error("RollbackBlock(): Error flushing disconnected transaction index");
         }
     }
-    NEVMTxRootMap mapNEVMTxRoots;
     vecTXIDPairs.clear();
     // Roll forward from the forking point to the new tip.
     int nForkHeight = pindexFork ? pindexFork->nHeight : 0;
@@ -12140,7 +12149,17 @@ bool Chainstate::ReplayBlocks()
         LogPrintf("Rolling forward %s (%i)\n", pindex->GetBlockHash().ToString(), nHeight);
         m_chainman.GetNotifications().progress(_("Replaying blocks…"), (int)((nHeight - nForkHeight) * 100.0 / (pindexNew->nHeight - nForkHeight)), false);
         // SYSCOIN
-        if (!RollforwardBlock(pindex, cache, mapNEVMTxRoots, setMintTxsConnect, mapPoDAConnect, vecTXIDPairs, collateral)) return false;
+        NEVMTxRootMap roots;
+        if (!RollforwardBlock(pindex, cache, roots, setMintTxsConnect, mapPoDAConnect, vecTXIDPairs, collateral)) return false;
+        if (root_recovery) {
+            try {
+                for (const auto& [hash, tuple] : roots) {
+                    pnevmtxrootsdb->StageRollforwardSource(*pindex, hash, tuple);
+                }
+            } catch (const dbwrapper_error& e) {
+                return error("ReplayBlocks(): Cannot restore NEVM source height at %d: %s", pindex->nHeight, e.what());
+            }
+        }
     }
 
     cache.SetBestBlock(pindexNew->GetBlockHash());

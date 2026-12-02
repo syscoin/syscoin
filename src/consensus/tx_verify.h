@@ -5,6 +5,7 @@
 #ifndef SYSCOIN_CONSENSUS_TX_VERIFY_H
 #define SYSCOIN_CONSENSUS_TX_VERIFY_H
 
+#include <chainparams.h>
 #include <consensus/amount.h>
 
 #include <stdint.h>
@@ -18,14 +19,14 @@ class TxValidationState;
 
 namespace Consensus {
 /**
- * Check whether all inputs of this transaction are valid (no double spends and amounts)
- * This does not modify the UTXO set. This does not check scripts and sigs.
+ * Check input availability, maturity, amounts and contextual bridge payment openings.
+ * Script execution and signature checks run separately.
  * @param[out] txfee Set to the transaction fee if successful.
  * Preconditions: tx.IsCoinBase() is false.
  */
 // SYSCOIN BEGIN: Extend Bitcoin's input-validation API with asset totals.
 // [[nodiscard]] bool CheckTxInputs(const CTransaction& tx, TxValidationState& state, const CCoinsViewCache& inputs, int nSpendHeight, CAmount& txfee);
-[[nodiscard]] bool CheckTxInputs(const CTransaction& tx, TxValidationState& state, const CCoinsViewCache& inputs, int nSpendHeight, CAmount& txfee, CAssetsMap &mapAssetIn, CAssetsMap &mapAssetOut);
+[[nodiscard]] bool CheckTxInputs(const CTransaction& tx, TxValidationState& state, const CCoinsViewCache& inputs, int nSpendHeight, CAmount& txfee, CAssetsMap &mapAssetIn, CAssetsMap &mapAssetOut, const Params& params = ::Params().GetConsensus());
 // SYSCOIN END: Extend the input-validation API with asset totals.
 } // namespace Consensus
 

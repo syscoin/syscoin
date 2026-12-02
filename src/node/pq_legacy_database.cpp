@@ -16,7 +16,6 @@ namespace node {
 namespace {
 
 constexpr uint8_t ROOT_SCHEMA_KEY{'V'};
-constexpr uint32_t ROOT_SCHEMA_VERSION{1};
 // CDBWrapper serializes the string "\0obfuscate_key" with a length prefix.
 constexpr std::array<uint8_t, 15> OBFUSCATE_METADATA_KEY{
     14, 0, 'o', 'b', 'f', 'u', 's', 'c', 'a', 't', 'e', '_', 'k', 'e', 'y'};
@@ -57,7 +56,7 @@ NEVMRootSchema InspectNEVMRootSchema(CDBWrapper& db)
             uint32_t version{0};
             return it->GetValueSize() == sizeof(version) &&
                            it->GetValueExact(version) &&
-                           version == ROOT_SCHEMA_VERSION
+                           version == NEVM_ROOT_SCHEMA_VERSION
                        ? NEVMRootSchema::CURRENT
                        : NEVMRootSchema::CORRUPT;
         }

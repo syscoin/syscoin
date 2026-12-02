@@ -617,6 +617,8 @@ public:
     // SYSCOIN: Purge legacy provider payloads before the first PQ-only block.
     void RemoveLegacyProviderTransactionsForPQActivation()
         EXCLUSIVE_LOCKS_REQUIRED(cs, cs_main);
+    void RemoveInvalidNEVMBurnsForPQActivation(CCoinsView& coins, const uint256& genesis)
+        EXCLUSIVE_LOCKS_REQUIRED(cs, cs_main);
     bool existsConflicts(const CTransaction& tx) const EXCLUSIVE_LOCKS_REQUIRED(cs, cs_main);
     bool isSyscoinConflictIsFirstSeen(const CTransaction &tx) const EXCLUSIVE_LOCKS_REQUIRED(cs);
     void removeZDAGConflicts(const CTransaction& tx) EXCLUSIVE_LOCKS_REQUIRED(cs, cs_main);

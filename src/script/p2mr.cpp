@@ -30,6 +30,18 @@ const uint256& Sibling()
     return sibling;
 }
 
+bool IsSpendControl(Span<const unsigned char> control)
+{
+    return control.size() == CONTROL_BASE_SIZE + uint256::size() &&
+           control[0] == (SLH_LEAF_VERSION | 1) &&
+           std::equal(Sibling().begin(), Sibling().end(), control.begin() + 1);
+}
+
+uint256 SpendRoot(uint8_t leaf_version, const CScript& leaf)
+{
+    return ComputeTapbranchHash(ComputeTapleafHash(leaf_version, leaf), Sibling());
+}
+
 } // namespace
 
 bool IsOutput(const CScript& script)
@@ -49,7 +61,7 @@ uint256 KeyCommitment(const uint256& genesis, const slhdsa::PublicKey& key, Role
 uint256 AuthorityRoot(const uint256& genesis, const uint256& key_commitment, Role role, uint8_t leaf_version)
 {
     if (!IsSupportedSignatureLeaf(leaf_version)) return {};
-    return ComputeTapbranchHash(ComputeTapleafHash(leaf_version, SpendLeaf(genesis, key_commitment, role)), Sibling());
+    return SpendRoot(leaf_version, SpendLeaf(genesis, key_commitment, role));
 }
 
 slhdsa::PublicKey OpenAuthority(const uint256& genesis, const slhdsa::PublicKey& key, Role role, uint8_t leaf_version)
@@ -93,8 +105,7 @@ bool MatchesAuthority(const CScript& output, const slhdsa::PublicKey& owner_root
 bool CheckSpendLeaf(Span<const unsigned char> script, Span<const unsigned char> control,
                     Span<const unsigned char> public_key)
 {
-    if (public_key.size() != slhdsa::PUBLIC_KEY_SIZE || control.size() != CONTROL_BASE_SIZE + uint256::size() ||
-        control[0] != (SLH_LEAF_VERSION | 1) || !std::equal(Sibling().begin(), Sibling().end(), control.begin() + 1)) return false;
+    if (public_key.size() != slhdsa::PUBLIC_KEY_SIZE || !IsSpendControl(control)) return false;
     Role role{Role::COLLATERAL};
     if (script.size() == 68) {
         if (script.front() == OP_1) role = Role::OWNER;
@@ -109,6 +120,21 @@ bool CheckSpendLeaf(Span<const unsigned char> script, Span<const unsigned char> 
     std::copy(public_key.begin(), public_key.end(), key.begin());
     const uint256 genesis{script.subspan(1, 32)};
     return uint256{script.subspan(34, 32)} == KeyCommitment(genesis, key, role);
+}
+
+bool IsPaymentSpend(const uint256& genesis, const CScript& prevout, const CTxIn& input)
+{
+    const auto& stack{input.scriptWitness.stack};
+    if (!IsOutput(prevout) || !input.scriptSig.empty() || stack.size() != 4 ||
+        stack[0].size() != slhdsa::SIGNATURE_SIZE || stack[1].size() != slhdsa::PUBLIC_KEY_SIZE ||
+        !IsSpendControl(stack[3])) return false;
+
+    slhdsa::PublicKey key;
+    std::copy(stack[1].begin(), stack[1].end(), key.begin());
+    const CScript leaf{SpendLeaf(genesis, KeyCommitment(genesis, key, Role::PAYMENT), Role::PAYMENT)};
+    if (!std::equal(stack[2].begin(), stack[2].end(), leaf.begin(), leaf.end())) return false;
+    const uint256 root{SpendRoot(SLH_LEAF_VERSION, leaf)};
+    return std::equal(root.begin(), root.end(), prevout.begin() + 2);
 }
 
 bool VerifySignature(uint8_t leaf_version, std::span<const uint8_t> public_key,

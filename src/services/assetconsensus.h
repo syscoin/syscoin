@@ -12,6 +12,7 @@
 
 #include <cstddef>
 #include <optional> // SYSCOIN: Persist unfinished NEVM root revocation.
+#include <set>
 #include <unordered_map>
 
 namespace nevm_cache_detail {
@@ -44,6 +45,15 @@ bool FlushCache(CDBWrapper& db, Cache& cache, std::size_t chunk_items, bool sync
 class TxValidationState;
 class CTxUndo;
 class CBlock;
+class CBlockIndex;
+
+enum class NEVMSourceEra { PRE_PQ, PQ };
+
+/** Optional mint-proof output. The parent selects the branch on which the payout is checked. */
+struct NEVMMintSource {
+    const CBlockIndex& parent;
+    std::optional<NEVMSourceEra> era{};
+};
 // The inverse belongs to one immutable Syscoin carrier. The roots themselves
 // remain opaque: an absent predecessor differs from a present zero tuple.
 struct NEVMRootUndo {
@@ -100,7 +110,13 @@ class CNEVMTxRootsDB : public CDBWrapper {
     std::optional<NEVMRootDisconnect> m_pending_disconnect GUARDED_BY(cs_cache);
     // SYSCOIN: Write-ahead branch tip for roots that may have reached disk.
     std::optional<uint256> m_published_tip GUARDED_BY(cs_cache);
-    std::unordered_map<uint256, NEVMRootUndo, StaticSaltedHasher> m_root_undo GUARDED_BY(cs_cache);
+    struct PendingUndo {
+        NEVMRootUndo undo;
+        int32_t height;
+    };
+    std::unordered_map<uint256, PendingUndo, StaticSaltedHasher> m_root_undo GUARDED_BY(cs_cache);
+    std::set<std::pair<uint256, int32_t>> m_source_heights GUARDED_BY(cs_cache);
+    void StageRootUndoLocked(const uint256& carrier, int32_t height, const NEVMRootUndo& undo) EXCLUSIVE_LOCKS_REQUIRED(cs_cache);
     bool ReadRootUndoLocked(const uint256& carrier, NEVMRootUndo& undo) EXCLUSIVE_LOCKS_REQUIRED(cs_cache);
     bool ReadTxRootsLocked(const uint256& block_hash, NEVMTxRoot& roots) EXCLUSIVE_LOCKS_REQUIRED(cs_cache);
     bool FlushRootUndoLocked(bool sync) EXCLUSIVE_LOCKS_REQUIRED(cs_cache);
@@ -120,8 +136,14 @@ public:
     std::optional<uint256> GetPublishedTip() const EXCLUSIVE_LOCKS_REQUIRED(!cs_cache);
     // Call only against the parent ownership view after successful validation.
     // Exact retries reuse the immutable inverse instead of capturing the child.
-    void StageConnect(const uint256& carrier, const uint256& parent,
+    void StageConnect(const uint256& carrier, const uint256& parent, int32_t height,
                       const uint256& block_hash, const NEVMTxRoot& roots) EXCLUSIVE_LOCKS_REQUIRED(!cs_cache);
+    void StageRollforwardSource(const CBlockIndex& carrier, const uint256& block_hash,
+                                const NEVMTxRoot& roots) EXCLUSIVE_LOCKS_REQUIRED(!cs_cache);
+    // The latest owner on parent must match both roots. An earlier exact
+    // commitment on the same branch supplies its era. Missing evidence yields nullopt.
+    std::optional<NEVMSourceEra> ReadSourceEra(const CBlockIndex& parent, const uint256& block_hash,
+                                               const NEVMTxRoot& roots, int32_t activation_height) EXCLUSIVE_LOCKS_REQUIRED(!cs_cache);
     bool ReadRootUndo(const uint256& carrier, NEVMRootUndo& undo) EXCLUSIVE_LOCKS_REQUIRED(!cs_cache);
     bool FlushRootUndo(bool sync = true) EXCLUSIVE_LOCKS_REQUIRED(!cs_cache);
     std::size_t GetRootUndoMemoryUsage() const EXCLUSIVE_LOCKS_REQUIRED(!cs_cache);
@@ -173,7 +195,8 @@ bool CheckSyscoinMint(const CTransaction& tx,
     const bool &fJustCheck, 
     NEVMMintTxSet &setMintTxs, 
     CAssetsMap &mapAssetIn, 
-    CAssetsMap &mapAssetOut);
+    CAssetsMap &mapAssetOut,
+    NEVMMintSource* source = nullptr);
 bool CheckSyscoinMintInternal(const CMintSyscoin &mintSyscoin,
     TxValidationState &state,
     const bool &fJustCheck,
@@ -182,7 +205,8 @@ bool CheckSyscoinMintInternal(const CMintSyscoin &mintSyscoin,
     NEVMMintTxSet &setMintTxs,
     uint64_t &nAssetFromLog,
     CAmount &outputAmount,
-    std::string &witnessAddress);
+    std::string &witnessAddress,
+    std::optional<uint256>* payment_commitment = nullptr);
 bool CheckSyscoinInputs(const Consensus::Params& params, 
     const CTransaction& tx, 
     const uint256& txHash, 
@@ -191,7 +215,8 @@ bool CheckSyscoinInputs(const Consensus::Params& params,
     const bool &fJustCheck, 
     NEVMMintTxSet &setMintTxs, 
     CAssetsMap& mapAssetIn, 
-    CAssetsMap& mapAssetOut);
+    CAssetsMap& mapAssetOut,
+    const CBlockIndex* parent = nullptr);
 bool CheckAssetAllocationInputs(const CTransaction &tx, 
     const uint256& txHash, 
     TxValidationState &tstate, 

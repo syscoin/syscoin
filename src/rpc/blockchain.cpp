@@ -1459,6 +1459,9 @@ RPCHelpMan getblockchaininfo()
                     {RPCResult::Type::STR_HEX, "genesisHash", "Network genesis hash"},
                     {RPCResult::Type::NUM, "nextBlockHeight", "Height for payment spending rules"},
                     {RPCResult::Type::BOOL, "preparationActive", "Whether P2MR payment spends are active for the next block"},
+                    {RPCResult::Type::NUM, "bridgeActivationHeight", "Syscoin bridge fork height, or zero when disabled"},
+                    {RPCResult::Type::NUM, "nevmStartHeight", "Syscoin height corresponding to NEVM execution block one"},
+                    {RPCResult::Type::BOOL, "bridgeRequiresP2MR", "Whether new bridge transfers require P2MR on the Syscoin side in the next block"},
                 }},
                 {RPCResult::Type::NUM, "difficulty", "the current difficulty"},
                 {RPCResult::Type::NUM_TIME, "time", "The block time expressed in " + UNIX_EPOCH_TIME},
@@ -1497,6 +1500,10 @@ RPCHelpMan getblockchaininfo()
     payment.pushKV("nextBlockHeight", next_height);
     payment.pushKV("preparationActive", next_height <= std::numeric_limits<int>::max() &&
         p2mr::IsActive(consensus.nPQPreparationHeight, static_cast<int>(next_height)));
+    payment.pushKV("bridgeActivationHeight", consensus.nPQActivationHeight == std::numeric_limits<int>::max() ? 0 : consensus.nPQActivationHeight);
+    payment.pushKV("nevmStartHeight", consensus.nNEVMStartBlock);
+    payment.pushKV("bridgeRequiresP2MR", next_height <= std::numeric_limits<int>::max() &&
+        p2mr::IsActive(consensus.nPQActivationHeight, static_cast<int>(next_height)));
     obj.pushKV("p2mr", std::move(payment));
     obj.pushKV("difficulty", GetDifficulty(&tip));
     obj.pushKV("time", tip.GetBlockTime());

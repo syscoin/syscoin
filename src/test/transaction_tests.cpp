@@ -24,6 +24,7 @@
 #include <policy/policy.h>
 #include <policy/settings.h>
 #include <pow.h>
+#include <script/p2mr.h>
 #include <script/script.h>
 #include <script/script_error.h>
 #include <script/sign.h>
@@ -37,6 +38,7 @@
 #include <test/util/script.h>
 #include <test/util/transaction_utils.h>
 #include <test/util/txmempool.h>
+#include <timedata.h>
 #include <util/strencodings.h>
 #include <util/string.h>
 #include <validation.h>
@@ -1254,6 +1256,233 @@ BOOST_AUTO_TEST_CASE(syscoin_mint_database_read_errors_are_retryable)
     invalid_mtx.LoadAssets();
     check_invalid(CTransaction{invalid_mtx}, "BadRLP");
     BOOST_CHECK(!mint_db->ExistsTx(mint.nTxHash));
+}
+
+namespace {
+CMutableTransaction MakeOutboundBurn(const std::vector<COutPoint>& inputs, uint64_t asset, CAmount amount, const CTxOut& change)
+{
+    CBurnSyscoin burn;
+    burn.voutAssets.emplace_back(asset, std::vector<CAssetOutValue>{{1, static_cast<uint64_t>(amount)}});
+    burn.vchNEVMAddress.assign(20, 1);
+    std::vector<unsigned char> payload;
+    burn.SerializeData(payload);
+    CMutableTransaction tx;
+    tx.nVersion = SYSCOIN_TX_VERSION_ALLOCATION_BURN_TO_NEVM;
+    for (const auto& prevout : inputs) tx.vin.emplace_back(prevout);
+    tx.vout = {change, CTxOut{0, CScript{} << OP_RETURN << payload}};
+    tx.LoadAssets();
+    return tx;
+}
+
+struct NEVMBurnChainSetup : TestChain100Setup {
+    NEVMBurnChainSetup()
+        : TestChain100Setup{ChainType::REGTEST, {"-pqpreparationheight=550", "-pqactivationheight=1442",
+              "-pqchainlockepochorigin=1440", "-pqregistrationcutoffblocks=144", "-pqfuturehorizonepochs=8",
+              "-clreceiptstartheight=550", "-checkmempool=1"}} {}
+};
+} // namespace
+
+BOOST_AUTO_TEST_CASE(nevm_burn_payment_opening)
+{
+    auto params{Params().GetConsensus()};
+    const int activation{600};
+    params.nPQActivationHeight = activation;
+    params.nPQPreparationHeight = activation - 10;
+    const auto& genesis{params.hashGenesisBlock};
+    const auto key{slhdsa::GenerateSecretKey(slhdsa::KeyGenerationSeed{})};
+    slhdsa::PublicKey pubkey;
+    BOOST_REQUIRE(key && key->GetPublicKey(pubkey));
+    const COutPoint prevout{uint256::ONEV, 1};
+    const auto burn{MakeOutboundBurn({prevout}, params.nSYSXAsset, CENT, CTxOut{CENT, CScript{} << OP_TRUE})};
+    const auto check_inputs = [&](const CMutableTransaction& spend, const CTxOut& coin, int height) {
+        CCoinsView base;
+        CCoinsViewCache view{&base};
+        view.AddCoin(prevout, Coin{coin, 1, false}, false);
+        CAssetsMap assets_in, assets_out;
+        CAmount fee;
+        TxValidationState state;
+        const bool valid{Consensus::CheckTxInputs(CTransaction{spend}, state, view, height, fee, assets_in, assets_out, params)};
+        if (!valid) BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-nevm-burn-payment-input");
+        return valid;
+    };
+    const auto verify_script = [&](const CMutableTransaction& spend, const CTxOut& coin) {
+        const CTransaction tx{spend};
+        PrecomputedTransactionData data;
+        data.Init(tx, {coin});
+        const TransactionSignatureChecker checker{&tx, 0, coin.nValue, data, MissingDataBehavior::FAIL};
+        return VerifyScript(tx.vin[0].scriptSig, coin.scriptPubKey, &tx.vin[0].scriptWitness,
+                            SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_WITNESS | SCRIPT_VERIFY_P2MR, checker);
+    };
+
+    for (const auto& [network, role] : {
+             std::pair{genesis, p2mr::Role::PAYMENT}, std::pair{uint256::ONEV, p2mr::Role::PAYMENT},
+             std::pair{genesis, p2mr::Role::COLLATERAL}, std::pair{genesis, p2mr::Role::OWNER},
+             std::pair{genesis, p2mr::Role::VOTING}}) {
+        CTxOut coin{2 * CENT, p2mr::AuthorityScript(network, p2mr::KeyCommitment(network, pubkey, role), role)};
+        coin.assetInfo.nAsset = params.nSYSXAsset;
+        coin.assetInfo.nValue = CENT;
+        CMutableTransaction spend{burn};
+        PrecomputedTransactionData data;
+        data.Init(spend, {coin}, true);
+        BOOST_REQUIRE(p2mr::SignSpend(network, *key, spend, 0, data, spend.vin[0].scriptWitness, role));
+        BOOST_REQUIRE(verify_script(spend, coin));
+        BOOST_CHECK(check_inputs(spend, coin, activation - 1));
+        const bool payment{network == genesis && role == p2mr::Role::PAYMENT};
+        BOOST_CHECK_EQUAL(check_inputs(spend, coin, activation), payment);
+        BOOST_CHECK_EQUAL(check_inputs(spend, coin, activation + 1), payment);
+        if (!payment) continue;
+
+        CTxOut other_root{coin};
+        other_root.scriptPubKey.back() ^= 1;
+        BOOST_CHECK(!check_inputs(spend, other_root, activation));
+        auto malformed{spend};
+        malformed.vin[0].scriptSig << OP_0;
+        BOOST_CHECK(!check_inputs(malformed, coin, activation));
+        for (size_t i{0}; i < spend.vin[0].scriptWitness.stack.size(); ++i) {
+            malformed = spend;
+            malformed.vin[0].scriptWitness.stack[i].pop_back();
+            BOOST_CHECK(!check_inputs(malformed, coin, activation));
+        }
+        malformed = spend;
+        malformed.vin[0].scriptWitness.stack.back().back() ^= 1;
+        BOOST_CHECK(!check_inputs(malformed, coin, activation));
+        malformed = spend;
+        malformed.vin[0].scriptWitness.stack.emplace_back(1, ANNEX_TAG);
+        BOOST_CHECK(!check_inputs(malformed, coin, activation));
+        malformed = spend;
+        malformed.vin[0].scriptWitness.stack.clear();
+        BOOST_CHECK(!check_inputs(malformed, coin, activation));
+    }
+
+    // A native v2 tapscript opening can pass ordinary script verification
+    // without the payment leaf. Exercise the same spend across the boundary.
+    const CScript leaf{CScript{} << OP_TRUE};
+    const uint256 sibling{ComputeTapleafHash(TAPROOT_LEAF_TAPSCRIPT, CScript{} << OP_RETURN)};
+    const uint256 root{ComputeTapbranchHash(ComputeTapleafHash(TAPROOT_LEAF_TAPSCRIPT, leaf), sibling)};
+    const CTxOut coin{2 * CENT, CScript{} << OP_2 << ToByteVector(root)};
+    CMutableTransaction spend{burn};
+    std::vector<unsigned char> control{TAPROOT_LEAF_TAPSCRIPT | 1};
+    control.insert(control.end(), sibling.begin(), sibling.end());
+    spend.vin[0].scriptWitness.stack = {{leaf.begin(), leaf.end()}, control};
+    BOOST_REQUIRE(verify_script(spend, coin));
+    BOOST_CHECK(check_inputs(spend, coin, activation - 1));
+    BOOST_CHECK(!check_inputs(spend, coin, activation));
+    for (const int version : {2, SYSCOIN_TX_VERSION_SYSCOIN_BURN_TO_ALLOCATION,
+                              SYSCOIN_TX_VERSION_ALLOCATION_BURN_TO_SYSCOIN, SYSCOIN_TX_VERSION_ALLOCATION_SEND}) {
+        spend.nVersion = version;
+        BOOST_CHECK(check_inputs(spend, coin, activation));
+        BOOST_CHECK(verify_script(spend, coin));
+    }
+    params.nPQActivationHeight = std::numeric_limits<int>::max();
+    spend.nVersion = SYSCOIN_TX_VERSION_ALLOCATION_BURN_TO_NEVM;
+    BOOST_CHECK(check_inputs(spend, coin, params.nPQActivationHeight));
+}
+
+BOOST_FIXTURE_TEST_CASE(nevm_burn_payment_block_and_mempool, NEVMBurnChainSetup)
+{
+    auto& chainman{*m_node.chainman};
+    auto& chainstate{chainman.ActiveChainstate()};
+    const auto& params{chainman.GetConsensus()};
+    mineBlocks(params.nPQActivationHeight - 2 - WITH_LOCK(cs_main, return chainman.ActiveHeight()));
+    const auto key{slhdsa::GenerateSecretKey(slhdsa::KeyGenerationSeed{})};
+    slhdsa::PublicKey pubkey;
+    BOOST_REQUIRE(key && key->GetPublicKey(pubkey));
+    const auto payment{p2mr::AuthorityScript(params.hashGenesisBlock,
+        p2mr::KeyCommitment(params.hashGenesisBlock, pubkey, p2mr::Role::PAYMENT), p2mr::Role::PAYMENT)};
+    const auto& coinbase{*m_coinbase_txns.front()};
+    const CScript ecdsa{coinbase.vout[0].scriptPubKey};
+    FillableSigningProvider keys;
+    BOOST_REQUIRE(keys.AddKey(coinbaseKey));
+    const auto sign_ecdsa = [&](CMutableTransaction& tx, unsigned int index, const CTxOut& coin) {
+        SignatureData sigdata;
+        BOOST_REQUIRE(SignSignature(keys, coin.scriptPubKey, tx, index, coin.nValue, SIGHASH_ALL, sigdata));
+    };
+
+    // An ECDSA-funded SYS-to-SYSX conversion creates two asset prevouts and
+    // separate SYS fee prevouts. Keep the funding parent in the mempool.
+    CAssetAllocation allocation;
+    allocation.voutAssets.emplace_back(params.nSYSXAsset, std::vector<CAssetOutValue>{{0, CENT}, {1, CENT}});
+    std::vector<unsigned char> payload;
+    allocation.SerializeData(payload);
+    CMutableTransaction funding;
+    funding.nVersion = SYSCOIN_TX_VERSION_SYSCOIN_BURN_TO_ALLOCATION;
+    funding.vin.emplace_back(coinbase.GetHash(), 0);
+    funding.vout = {{CENT, payment}, {CENT, payment}, {CENT, payment}, {CENT, ecdsa},
+                    {2 * CENT, CScript{} << OP_RETURN << payload},
+                    {coinbase.vout[0].nValue - 6 * CENT - 50'000, ecdsa}};
+    funding.LoadAssets();
+    sign_ecdsa(funding, 0, coinbase.vout[0]);
+    const auto make_burn = [&](unsigned int asset, unsigned int fee_input, bool payment_fee) {
+        auto tx{MakeOutboundBurn({{funding.GetHash(), asset}, {funding.GetHash(), fee_input}},
+                                 params.nSYSXAsset, CENT, {2 * CENT - 50'000, ecdsa})};
+        PrecomputedTransactionData data;
+        data.Init(tx, {funding.vout[asset], funding.vout[fee_input]}, true);
+        BOOST_REQUIRE(p2mr::SignSpend(params.hashGenesisBlock, *key, tx, 0, data, tx.vin[0].scriptWitness, p2mr::Role::PAYMENT));
+        if (payment_fee) {
+            BOOST_REQUIRE(p2mr::SignSpend(params.hashGenesisBlock, *key, tx, 1, data, tx.vin[1].scriptWitness, p2mr::Role::PAYMENT));
+        } else {
+            sign_ecdsa(tx, 1, funding.vout[fee_input]);
+        }
+        return tx;
+    };
+    const auto good{make_burn(0, 2, true)};
+    const auto mixed{make_burn(1, 3, false)};
+    CMutableTransaction child;
+    child.vin.emplace_back(mixed.GetHash(), 0);
+    child.vout.emplace_back(CENT, ecdsa);
+    sign_ecdsa(child, 0, mixed.vout[0]);
+    const auto admit = [&](const CMutableTransaction& tx) {
+        LOCK(cs_main);
+        return chainman.ProcessTransaction(MakeTransactionRef(tx));
+    };
+    const auto require_admitted = [&](const CMutableTransaction& tx) {
+        const auto result{admit(tx)};
+        BOOST_REQUIRE_MESSAGE(result.m_result_type == MempoolAcceptResult::ResultType::VALID, result.m_state.ToString());
+    };
+    const auto in_pool = [&](const CMutableTransaction& tx) { return m_node.mempool->exists(GenTxid::Txid(tx.GetHash())); };
+    const auto check_block = [&](const std::vector<CMutableTransaction>& txs, std::string_view reason) {
+        const CBlock block{CreateBlock(txs, ecdsa, chainstate)};
+        LOCK(cs_main);
+        BlockValidationState state;
+        const bool valid{TestBlockValidity(state, chainman.GetParams(), chainstate, block, chainman.ActiveTip(), GetAdjustedTime)};
+        BOOST_REQUIRE_MESSAGE(valid == reason.empty(), state.ToString());
+        BOOST_CHECK_EQUAL(state.GetRejectReason(), reason);
+    };
+
+    require_admitted(funding);
+    require_admitted(good);
+    require_admitted(mixed);
+    require_admitted(child);
+    check_block({funding, mixed}, {});
+    mineBlocks(1); // A - 1 becomes the tip, with the burns and their funding still unconfirmed.
+    auto* predecessor{WITH_LOCK(cs_main, return chainman.ActiveTip())};
+    BOOST_REQUIRE_EQUAL(predecessor->nHeight + 1, params.nPQActivationHeight);
+    BOOST_CHECK(in_pool(funding));
+    BOOST_CHECK(in_pool(good));
+    BOOST_CHECK(!in_pool(mixed));
+    BOOST_CHECK(!in_pool(child));
+    BOOST_CHECK_EQUAL(admit(mixed).m_state.GetRejectReason(), "bad-nevm-burn-payment-input");
+    check_block({funding, mixed}, "bad-nevm-burn-payment-input");
+    check_block({funding, good}, {});
+
+    auto damaged{good};
+    damaged.vin[1].scriptWitness.stack[0].back() ^= 1;
+    // Same txid, different witness. The queued block script check must fail
+    // even though admission cached successful execution for the valid spend.
+    BOOST_REQUIRE(damaged.GetHash() == good.GetHash());
+    check_block({funding, damaged}, "block-validation-failed");
+
+    BlockValidationState state;
+    BOOST_REQUIRE_MESSAGE(chainstate.InvalidateBlock(state, predecessor), state.ToString());
+    BOOST_REQUIRE_EQUAL(WITH_LOCK(cs_main, return chainman.ActiveHeight()), params.nPQActivationHeight - 2);
+    require_admitted(mixed);
+    require_admitted(child);
+    WITH_LOCK(cs_main, chainstate.ResetBlockFailureFlags(predecessor));
+    BOOST_REQUIRE_MESSAGE(chainstate.ActivateBestChain(state), state.ToString());
+    BOOST_REQUIRE(WITH_LOCK(cs_main, return chainman.ActiveTip()) == predecessor);
+    BOOST_CHECK(!in_pool(mixed));
+    BOOST_CHECK(!in_pool(child));
+    BOOST_CHECK(in_pool(good));
 }
 
 BOOST_AUTO_TEST_CASE(syscoin_bridge_raw_allocation_canonicality)

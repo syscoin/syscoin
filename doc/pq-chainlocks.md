@@ -208,6 +208,29 @@ or change address. Each address uses a fresh, independent payment key. Keep a
 current wallet backup, or export each key with `dumppqkey`, including change
 keys. Normal wallet sends automatically select ordinary P2MR payment inputs.
 
+Starting with block `nPQActivationHeight`, every input to an allocation burn
+to NEVM (transaction version 141) must spend a native P2MR output through
+the standard payment leaf for this network's genesis. This includes SYSX or
+other bridged asset inputs and any separate SYS inputs that pay the fee.
+The witness supplies the SLH-DSA-SHAKE-128s signature, public key, payment
+leaf and depth-one control block. ECDSA inputs, sentry keys used through
+their collateral, owner or voting leaves, and other witness-v2 spend paths
+cannot fund this burn. The on-chain SYS-to-SYSX conversion (version 139)
+and SYSX-to-SYS conversion (version 138) keep their existing input rules.
+
+For NEVM deposits, Core verifies the vault receipt and transaction against the
+committed NEVM roots. From activation, a newly anchored deposit must carry
+`TokenFreezeP2MR(uint64,address,uint256,bytes32)`. Its two non-indexed ABI
+words are the satoshi amount and the raw payment-key commitment. Core derives
+the network's payment script and checks that the mint pays the exact script,
+asset and amount. A legacy deposit remains claimable if those exact roots
+were anchored on the payout branch before activation.
+
+Core writes the source height and carrier undo together during validation
+and replay. The released v5.1.3 roots database contains only NEVM block hashes
+and their root pairs. The existing legacy datadir rebuild reconstructs the
+height index from validated blocks; there is no separate PQ-format migration.
+
 Both the sentry reward and operator reward accept P2MR payout addresses.
 Use fresh keys reserved for these payouts. Provider RPCs skip P2MR outputs
 when funding fees, so specify a separately funded fee address. To register

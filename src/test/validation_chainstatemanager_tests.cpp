@@ -661,6 +661,7 @@ struct StartupNEVMRecoverySetup : DeferredNEVMReplaySetup {
             BlockValidationState state;
             BOOST_REQUIRE(GetNEVMData(state, *block, header));
             pnevmtxrootsdb->StageConnect(block->GetHash(), block->hashPrevBlock,
+                WITH_LOCK(::cs_main, return chainman.ActiveTip()->nHeight),
                 header.nBlockHash, NEVMTxRoot{header.nTxRoot, header.nReceiptRoot});
         }
         SetMockTime(GetTime() + 1);
@@ -8912,7 +8913,7 @@ struct NEVMRootRollbackSetup : StartupNEVMRecoverySetup {
         chainstate.m_chain.SetTip(*index);
         // This fixture models a completed connection without invoking its
         // proof checks, so capture the same immutable undo as ConnectTip.
-        RootsDB().StageConnect(carrier.GetHash(), parent->GetHash(),
+        RootsDB().StageConnect(carrier.GetHash(), parent->GetHash(), index->nHeight,
             orphan_header.nBlockHash,
             NEVMTxRoot{orphan_header.nTxRoot, orphan_header.nReceiptRoot});
         if (lagging_coins) {
@@ -9368,6 +9369,10 @@ struct PrunedNEVMRootRecoverySetup : NEVMRootRollbackSetup {
         BOOST_CHECK(!recovered.CoinsDB().HaveCoin(COutPoint{carrier.vtx.front()->GetHash(), 0}));
         BOOST_CHECK(!RootsDB().GetPendingDisconnect());
         BOOST_CHECK(RootsDB().GetPublishedTip() == expected.GetHash());
+        const auto* payout_parent{reopened.m_blockman.LookupBlockIndex(expected.GetHash())};
+        BOOST_REQUIRE(payout_parent);
+        BOOST_CHECK(RootsDB().ReadSourceEra(*payout_parent, old_header.nBlockHash,
+            {old_header.nTxRoot, old_header.nReceiptRoot}, old_index->nHeight + 1) == NEVMSourceEra::PRE_PQ);
         NEVMTxRoot root;
         for (const auto* header : {&old_header, &expected_header}) {
             BOOST_REQUIRE(RootsDB().Read(header->nBlockHash, root));
@@ -10249,7 +10254,7 @@ struct DeferredNEVMContinuitySetup : CommittedNEVMContinuitySetup {
             CNEVMHeader header;
             BlockValidationState state;
             BOOST_REQUIRE(GetNEVMData(state, *candidate, header));
-            pnevmtxrootsdb->StageConnect(candidate->GetHash(), candidate->hashPrevBlock,
+            pnevmtxrootsdb->StageConnect(candidate->GetHash(), candidate->hashPrevBlock, candidate_index->nHeight,
                 header.nBlockHash, NEVMTxRoot{header.nTxRoot, header.nReceiptRoot});
         }
         prefix.push_back(candidate);
@@ -16534,6 +16539,17 @@ BOOST_FIXTURE_TEST_CASE(nevm_coins_replay_recovers_partial_forward_flush_locally
     BlockValidationState first_state, second_state;
     BOOST_REQUIRE(GetNEVMData(first_state, *first, first_header));
     BOOST_REQUIRE(GetNEVMData(second_state, *second, second_header));
+    const auto check_source_eras = [&] {
+        LOCK(::cs_main);
+        const auto* payout_parent{chainman.m_blockman.LookupBlockIndex(second->GetHash())};
+        BOOST_REQUIRE(payout_parent);
+        const int fork_height{payout_parent->nHeight};
+        BOOST_CHECK(pnevmtxrootsdb->ReadSourceEra(*payout_parent, first_header.nBlockHash,
+            {first_header.nTxRoot, first_header.nReceiptRoot}, fork_height) == NEVMSourceEra::PRE_PQ);
+        BOOST_CHECK(pnevmtxrootsdb->ReadSourceEra(*payout_parent, second_header.nBlockHash,
+            {second_header.nTxRoot, second_header.nReceiptRoot}, fork_height) == NEVMSourceEra::PQ);
+    };
+    check_source_eras();
     BOOST_REQUIRE(pnevmtxrootsdb->FlushErase(
         {first_header.nBlockHash, second_header.nBlockHash}));
     const uint256 retained_mint{RecoveryFixtureHash(90'001)};
@@ -16549,6 +16565,7 @@ BOOST_FIXTURE_TEST_CASE(nevm_coins_replay_recovers_partial_forward_flush_locally
     const auto flush_queries{nevm->flush_requests};
     BOOST_REQUIRE(chainstate.ReplayBlocks());
     CheckRecoveredTip(second->GetHash());
+    check_source_eras();
     {
         LOCK(::cs_main);
         BOOST_CHECK(chainstate.CoinsDB().HaveCoin(first_coin));

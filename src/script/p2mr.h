@@ -13,6 +13,7 @@
 #include <span>
 
 struct CMutableTransaction;
+class CTxIn;
 struct PrecomputedTransactionData;
 
 namespace p2mr {
@@ -32,9 +33,9 @@ enum class Role { COLLATERAL, OWNER, VOTING, PAYMENT };
 
 inline constexpr unsigned char SPEND_CONTEXT[]{"SYS_P2MR_SLH128S_SPEND_V1"};
 
-inline bool IsActive(int preparation_height, int height)
+inline bool IsActive(int activation_height, int height)
 {
-    return preparation_height != std::numeric_limits<int>::max() && height >= preparation_height;
+    return activation_height != std::numeric_limits<int>::max() && height >= activation_height;
 }
 
 bool IsOutput(const CScript& script);
@@ -52,6 +53,10 @@ CScript CollateralScript(const uint256& genesis, const uint256& key_commitment);
  *  verifies that the Merkle root matches the prevout and checks the signature. */
 bool CheckSpendLeaf(Span<const unsigned char> script, Span<const unsigned char> control,
                     Span<const unsigned char> public_key);
+
+/** Match the native prevout and canonical payment opening for this network.
+ *  The ordinary P2MR script check authenticates the signature. */
+bool IsPaymentSpend(const uint256& genesis, const CScript& prevout, const CTxIn& input);
 
 /** Verify a signature after the caller has authenticated the leaf and key against the root.
  *  Both spend witnesses and sentry message openings supply the leaf version. */
