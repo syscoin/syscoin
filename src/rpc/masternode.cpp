@@ -10,6 +10,7 @@
 #include <governance/governanceclasses.h>
 #include <node/blockstorage.h>
 #include <evo/deterministicmns.h>
+#include <evo/pq_registry.h>
 #include <net.h>
 #include <validation.h>
 #include <node/transaction.h>
@@ -36,14 +37,16 @@ static RPCHelpMan masternode_list()
             "                   (can be additionally filtered, partial match)\n"
             "  info           - Print info in format 'status payee IP'\n"
             "                   (can be additionally filtered, partial match)\n"
-            "  json           - Print info in JSON format (can be additionally filtered, partial match)\n"
+            "  json           - Print info in JSON format (can be additionally filtered, partial match).\n"
+            "                   pqpubkeyoperator is the active SLH-DSA key, when registered.\n"
             "  lastpaidblock  - Print the last block height a node was paid on the network\n"
             "  lastpaidtime   - Print the last time a node was paid on the network\n"
             "  owneraddress   - Print the masternode owner Syscoin address\n"
             "  nevmaddress    - Print the masternode registered Syscoin NEVM address\n"
             "  payee          - Print the masternode payout Syscoin address (can be additionally filtered,\n"
             "                   partial match)\n"
-            "  pubKeyOperator - Print the masternode operator public key\n"
+            "  pubKeyOperator - Print the legacy BLS key before activation, then the active SLH-DSA key\n"
+            "                   (empty if absent or revoked). Accepts partial key or outpoint matches.\n"
             "  status         - Print masternode status: ENABLED / POSE_BANNED\n"
             "                   (can be additionally filtered, partial match)\n"
             "  votingaddress  - Print the masternode voting Syscoin address\n"},     
@@ -603,7 +606,28 @@ RPCHelpMan masternodelist()
     }
 
     UniValue obj(UniValue::VOBJ);
-    auto mnList = deterministicMNManager->GetListAtChainTip();
+    CDeterministicMNList mnList;
+    llmq::pq::PQRegistryReadView registry;
+    bool pq_activated{false};
+    const CBlockIndex* tip;
+    {
+        LOCK(cs_main);
+        tip = node.chainman->ActiveTip();
+        if (!tip) return obj;
+        mnList = deterministicMNManager->GetListForBlock(tip);
+        if (strMode == "json" || strMode == "pubkeyoperator") {
+            llmq::pq::PQRegistryConfig config;
+            const auto deployment{llmq::pq::GetPQRegistryConfig(node.chainman->GetParams().GetConsensus(), config)};
+            if (deployment == llmq::pq::PQRegistryDeploymentResult::INVALID_CONFIGURATION)
+                throw JSONRPCError(RPC_INTERNAL_ERROR, "Invalid PQ registry configuration");
+            if (deployment == llmq::pq::PQRegistryDeploymentResult::VALID && tip->nHeight >= config.preparation_height) {
+                pq_activated = tip->nHeight >= config.activation_height;
+                std::string error;
+                if (!deterministicMNManager->GetPQRegistryReadView(tip, registry, error))
+                    throw JSONRPCError(RPC_INTERNAL_ERROR, strprintf("Unable to read PQ registry snapshot: %s", error));
+            }
+        }
+    }
     auto dmnToStatus = [&](auto& dmn) {
         if (mnList.IsMNValid(dmn)) {
             return "ENABLED";
@@ -618,9 +642,8 @@ RPCHelpMan masternodelist()
             return (int)0;
         }
 
-        LOCK(cs_main);
-        const CBlockIndex* pindex = node.chainman->ActiveChain()[dmn.pdmnState->nLastPaidHeight];
-        return (int)pindex->nTime;
+        const CBlockIndex* pindex{tip->GetAncestor(dmn.pdmnState->nLastPaidHeight)};
+        return pindex ? static_cast<int>(pindex->nTime) : 0;
     };
 
     mnList.ForEachMN(false, [&](auto& dmn) {
@@ -671,7 +694,15 @@ RPCHelpMan masternodelist()
             if (strFilter !="" && strInfo.find(strFilter) == std::string::npos &&
                 strOutpoint.find(strFilter) == std::string::npos) return;
             obj.pushKV(strOutpoint, strInfo);
-        } else if (strMode == "json") {
+        } else if (strMode == "json" || strMode == "pubkeyoperator") {
+            const auto* op{registry.FindOperator(dmn.proTxHash)};
+            const std::string pq_key{op && op->HasActiveGlobalKey() ? HexStr(op->global_key.public_key) : ""};
+            const std::string operator_key{pq_activated ? pq_key : dmn.pdmnState->pubKeyOperator.ToString()};
+            if (strMode == "pubkeyoperator") {
+                if (operator_key.find(strFilter) != std::string::npos || strOutpoint.find(strFilter) != std::string::npos)
+                    obj.pushKV(strOutpoint, operator_key);
+                return;
+            }
             std::ostringstream streamInfo;
             streamInfo <<  dmn.proTxHash.ToString() << " " <<
                            dmn.pdmnState->addr.ToStringAddrPort() << " " <<
@@ -682,7 +713,7 @@ RPCHelpMan masternodelist()
                            dmn.pdmnState->GetOwnerAddress() << " " <<
                            dmn.pdmnState->GetVotingAddress() << " " <<
                            collateralAddressStr << " " <<
-                           dmn.pdmnState->pubKeyOperator.ToString();
+                           operator_key << " " << pq_key;
             std::string strInfo = streamInfo.str();
             if (strFilter !="" && strInfo.find(strFilter) == std::string::npos &&
                 strOutpoint.find(strFilter) == std::string::npos) return;
@@ -699,7 +730,8 @@ RPCHelpMan masternodelist()
             objMN.pushKV("votingaddress", dmn.pdmnState->GetVotingAddress());
             objMN.pushKV("nevmaddress", dmn.pdmnState->vchNEVMAddress.empty()? "" : "0x" + HexStr(dmn.pdmnState->vchNEVMAddress));
             objMN.pushKV("collateraladdress", collateralAddressStr);
-            objMN.pushKV("pubkeyoperator", dmn.pdmnState->pubKeyOperator.ToString());
+            objMN.pushKV("pubkeyoperator", operator_key);
+            if (!pq_key.empty()) objMN.pushKV("pqpubkeyoperator", pq_key);
             obj.pushKV(strOutpoint, objMN);
         } else if (strMode == "lastpaidblock") {
             if (strFilter !="" && strOutpoint.find(strFilter) == std::string::npos) return;
@@ -714,9 +746,6 @@ RPCHelpMan masternodelist()
         } else if (strMode == "owneraddress") {
             if (strFilter !="" && strOutpoint.find(strFilter) == std::string::npos) return;
             obj.pushKV(strOutpoint, dmn.pdmnState->GetOwnerAddress());
-        } else if (strMode == "pubkeyoperator") {
-            if (strFilter !="" && strOutpoint.find(strFilter) == std::string::npos) return;
-            obj.pushKV(strOutpoint, dmn.pdmnState->pubKeyOperator.ToString());
         } else if (strMode == "status") {
             std::string strStatus = dmnToStatus(dmn);
             if (strFilter !="" && strStatus.find(strFilter) == std::string::npos &&

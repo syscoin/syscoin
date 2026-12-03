@@ -81,6 +81,19 @@ class PQOperatorLifecycleTest(AuxPoWMiningMixin, SyscoinTestFramework):
         assert_equal(info["genesisHash"], node.getblockhash(0))
 
     @staticmethod
+    def assert_operator_list(node, outpoint, operator_key, pq_key=None):
+        row = node.masternode_list("json", outpoint)[outpoint]
+        assert_equal(row["pubkeyoperator"], operator_key)
+        if pq_key is None:
+            assert "pqpubkeyoperator" not in row
+        else:
+            assert_equal(row["pqpubkeyoperator"], pq_key)
+            assert_equal(node.masternode_list("json", pq_key), {outpoint: row})
+        assert_equal(node.masternode_list("pubkeyoperator", outpoint), {outpoint: operator_key})
+        if operator_key:
+            assert_equal(node.masternode_list("pubkeyoperator", operator_key[:16]), {outpoint: operator_key})
+
+    @staticmethod
     def assert_payment_audit_clear(info):
         assert_equal(info["paymentAudit"], {
             "consecutiveMisses": 0,
@@ -162,11 +175,16 @@ class PQOperatorLifecycleTest(AuxPoWMiningMixin, SyscoinTestFramework):
         assert_equal(absent["active"], False)
         assert "publicKey" not in absent
         assert "keyVersion" not in absent
+        outpoint = f"{info['collateralHash']}-{info['collateralIndex']}"
+        legacy_key = info["state"]["pubKeyOperator"]
+        self.assert_operator_list(node, outpoint, legacy_key)
         assert_raises_rpc_error(-8, "no active global key", node.protx_operator_key_info, protx_hash)
         assert_raises_rpc_error(-8, "not found at the active tip", node.protx_operator_key_info,
                                 "ff" * 32, True)
         return {
             "protx_hash": protx_hash,
+            "outpoint": outpoint,
+            "legacy_key": legacy_key,
             "funds_address": funds_address,
             "operator_key": operator_keys["operatorKey"],
             "chainlock_seed": operator_keys["chainlockSeed"],
@@ -290,6 +308,7 @@ class PQOperatorLifecycleTest(AuxPoWMiningMixin, SyscoinTestFramework):
         assert_equal(initial_key["genesisHash"], node.getblockhash(0))
         assert_equal(len(initial_key["childKeyCommitment"]), 160)
         assert_equal(node.protx_operator_key_info(masternode["protx_hash"], True), initial_key)
+        self.assert_operator_list(node, masternode["outpoint"], masternode["legacy_key"], initial_key["publicKey"])
         return operator_rpc, initial_key
 
     def rotate_operator_on_same_root(self, operator_rpc, masternode,
@@ -310,6 +329,13 @@ class PQOperatorLifecycleTest(AuxPoWMiningMixin, SyscoinTestFramework):
         rotated_key = node.protx_operator_key_info(masternode["protx_hash"])
         assert_equal(rotated_key["keyVersion"], 2)
         assert rotated_key["publicKey"] != initial_key["publicKey"]
+        self.assert_operator_list(node, masternode["outpoint"], masternode["legacy_key"], rotated_key["publicKey"])
+        assert_equal(node.masternode_list("json", initial_key["publicKey"]), {})
+        rotation_block = node.getbestblockhash()
+        node.invalidateblock(rotation_block)
+        self.assert_operator_list(node, masternode["outpoint"], masternode["legacy_key"], initial_key["publicKey"])
+        node.reconsiderblock(rotation_block)
+        self.assert_operator_list(node, masternode["outpoint"], masternode["legacy_key"], rotated_key["publicKey"])
         masternode["operator_key"] = replacement["operatorKey"]
         return rotated_key
 
@@ -434,6 +460,8 @@ class PQOperatorLifecycleTest(AuxPoWMiningMixin, SyscoinTestFramework):
         # A is also the first authenticated Bitcoin candidate in this deployment.
         mineAuxpowBlock(node, None)
         assert_equal(node.getblockcount(), self.ACTIVATION_PREDECESSOR_HEIGHT + 1)
+        self.assert_operator_list(node, masternode["outpoint"], rotated_key["publicKey"], rotated_key["publicKey"])
+        assert_equal(node.masternode_list("json", masternode["legacy_key"]), {})
         assert_equal(node.masternode_current(), "unknown")
         node.protx_update_owner(
             masternode["protx_hash"], node.protx_generate_owner_key(),
@@ -455,6 +483,9 @@ class PQOperatorLifecycleTest(AuxPoWMiningMixin, SyscoinTestFramework):
         assert_equal(inactive["hasGlobalKey"], True)
         assert_equal(inactive["active"], False)
         assert_equal(inactive["revokedHeight"], node.getblockcount())
+        self.assert_operator_list(node, masternode["outpoint"], "")
+        assert_equal(node.masternode_list("json", retained["publicKey"]), {})
+        assert_equal(node.masternode_list("pubkeyoperator", retained["publicKey"]), {})
         for field in ("publicKey", "keyVersion", "recordVersion", "profile",
                       "activatedHeight", "childKeyCommitment"):
             assert_equal(inactive[field], retained[field])
