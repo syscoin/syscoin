@@ -48,6 +48,7 @@ static RPCHelpMan protx_capabilities()
              {RPCResult::Type::ANY, "activationHeight", "PQ activation height or null"},
              {RPCResult::Type::BOOL, "preparationActive", "PQ preparation is active for the next block"},
              {RPCResult::Type::BOOL, "boundCollateralRegistration", "Fund-first owner-bound registration is available"},
+             {RPCResult::Type::BOOL, "fundedRegistration", "PQ registration verifies the cold policy of a newly funded P2MR collateral output"},
              {RPCResult::Type::BOOL, "selectedFundingRegistration", "Explicit P2MR source selection for atomic registration is available"},
              {RPCResult::Type::BOOL, "pqActive", "PQ rules are active for the next block"}}},
         RPCExamples{HelpExampleCli("protx_capabilities", "")},
@@ -96,6 +97,7 @@ static RPCHelpMan protx_capabilities()
             result.pushKV("activationHeight", activation_height);
             result.pushKV("preparationActive", preparation_active);
             result.pushKV("boundCollateralRegistration", pq_active);
+            result.pushKV("fundedRegistration", pq_active);
             result.pushKV("selectedFundingRegistration", preparation_active);
             result.pushKV("pqActive", pq_active);
             return result;

@@ -225,7 +225,10 @@ Use a separate bootstrap owner and collateral address for each deposit.
 To register using an existing payment coin, supply its outpoint in
 `fundingOutpoints` to `protx_register_fund`, together with a fresh cold
 collateral address. The transaction spends the payment coin and creates
-the collateral. Its collateral age starts in the registration block.
+the collateral. Its collateral age starts in the registration block. For
+any new P2MR collateral funded by this RPC, supply the cold wallet's
+`key_commitment`, or use an unbound cold address generated in the funding
+wallet. After activation, Core verifies that commitment against the new output.
 Existing P2PKH and P2WPKH external collateral use their collateral message
 signature. Existing sentries can use the registrar rollover to retain seniority.
 

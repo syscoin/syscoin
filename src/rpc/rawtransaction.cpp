@@ -165,7 +165,7 @@ static std::vector<RPCResult> DecodeTxDoc(const std::string& txid_field_doc)
             {RPCResult::Type::STR_HEX, "legacyPubKeyOperator", /*optional=*/true, "Historical operator public key"},
             {RPCResult::Type::STR_HEX, "pqVotingCommitment", /*optional=*/true, "Raw P2MR voting address witness program"},
             {RPCResult::Type::STR_HEX, "pqOwnerCommitment", /*optional=*/true, "Raw P2MR owner address witness program"},
-            {RPCResult::Type::STR, "collateralMode", /*optional=*/true, "Owner-bound external registration"},
+            {RPCResult::Type::STR, "collateralMode", /*optional=*/true, "P2MR registration policy: funded-p2mr or owner-bound-external"},
             {RPCResult::Type::STR_HEX, "collateralKeyCommitment", /*optional=*/true, "Collateral-role key commitment (uint256 hex)"},
             {RPCResult::Type::STR_HEX, "bootstrapOwnerOpening", /*optional=*/true, "Public SLH bootstrap owner key"},
             {RPCResult::Type::STR, "bootstrapOwnerAddress", /*optional=*/true, "P2MR bootstrap owner address"},

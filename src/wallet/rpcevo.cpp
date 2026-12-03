@@ -1381,7 +1381,7 @@ static RPCHelpMan protx_register_fund()
                                         "If not specified, payoutAddress is the one that is going to be used.\n"
                                         "The private key belonging to this address must be known in your wallet."},
                     {"submit", RPCArg::Type::BOOL, RPCArg::Optional::OMITTED, "If true, the resulting transaction is sent to the network."},
-                    {"collateralKeyCommitment", RPCArg::Type::STR, RPCArg::Default{""}, "Optional public key_commitment from protx_generate_collateral_key to verify the dedicated cold P2MR policy before funding."},
+                    {"collateralKeyCommitment", RPCArg::Type::STR, RPCArg::Default{""}, "Public key_commitment from protx_generate_collateral_key for an unbound cold P2MR destination. Required for a remote wallet. This wallet resolves its own cold destinations."},
                     {"fundingOutpoints", RPCArg::Type::ARR, RPCArg::Optional::OMITTED, "Confirmed wallet PAYMENT or unbound collateral inputs to spend into a fresh cold collateral output. fundAddress supplies additional fees.", {
                         {"", RPCArg::Type::OBJ, RPCArg::Optional::NO, "Mandatory funding input", {
                             {"txid", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Transaction ID"},
@@ -1422,14 +1422,6 @@ static RPCHelpMan protx_register_fund()
         throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, strprintf("invalid collateral address: %s", request.params[paramIdx].get_str()));
     }
     CScript collateralScript = GetScriptForDestination(collateralDest);
-
-    // Existing funded registrations identify the output by index. A custodian
-    // may additionally supply the public opening to verify its cold policy.
-    if (!request.params[9].isNull() && !request.params[9].get_str().empty()) {
-        const auto root{DecodeP2MRAddress(request.params[paramIdx].get_str())};
-        if (!root || root->IsNull()) throw JSONRPCError(RPC_INVALID_PARAMETER, "collateralKeyCommitment requires a P2MR collateral address");
-        ResolveCollateralCommitment(*pwallet, *root, request.params[9]);
-    }
 
     CTxOut collateralTxOut(nMNCollateralRequired, collateralScript);
     tx.vout.emplace_back(collateralTxOut);
@@ -1474,6 +1466,18 @@ static RPCHelpMan protx_register_fund()
     const auto fundDest{RegistrationFundingDestination(payoutDest, request.params[paramIdx + 6])};
 
     RegistrationFunding funding;
+    const auto collateral_root{DecodeP2MRAddress(request.params[0].get_str())};
+    const bool supplied_commitment{!request.params[9].isNull() && !request.params[9].get_str().empty()};
+    if (supplied_commitment && (!collateral_root || collateral_root->IsNull())) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "collateralKeyCommitment requires a P2MR collateral address");
+    }
+    if (collateral_root && (supplied_commitment || p2mr::IsActive(Params().GetConsensus().nPQPreparationHeight, current_height + 1))) {
+        funding.target_cold_commitment = ResolveCollateralCommitment(*pwallet, *collateral_root, request.params[9]);
+        if (ptx.nVersion == CProRegTx::PQ_VERSION) {
+            ptx.nMode = CProRegTx::FUNDED_P2MR_COLLATERAL;
+            ptx.collateralKeyCommitment = funding.target_cold_commitment;
+        }
+    }
     funding.use_p2mr_address = !request.params[paramIdx + 6].isNull() && !request.params[paramIdx + 6].get_str().empty() &&
                                p2mr::IsOutput(GetScriptForDestination(fundDest));
     if (!request.params[10].isNull()) {
@@ -1484,9 +1488,7 @@ static RPCHelpMan protx_register_fund()
         }
     }
     if (funding.IsExplicit()) {
-        const auto root{DecodeP2MRAddress(request.params[0].get_str())};
-        if (!root) throw JSONRPCError(RPC_INVALID_PARAMETER, "Selected P2MR funding requires dedicated cold P2MR collateral");
-        funding.target_cold_commitment = ResolveCollateralCommitment(*pwallet, *root, request.params[9]);
+        if (funding.target_cold_commitment.IsNull()) throw JSONRPCError(RPC_INVALID_PARAMETER, "Selected P2MR funding requires dedicated cold P2MR collateral");
         if (funding.use_p2mr_address && !pwallet->CanFundColdCollateral(GetScriptForDestination(fundDest), funding.target_cold_commitment)) {
             throw JSONRPCError(RPC_INVALID_PARAMETER, "Use a separate wallet PAYMENT or unbound collateral funding address");
         }

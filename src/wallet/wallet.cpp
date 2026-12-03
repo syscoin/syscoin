@@ -3207,16 +3207,23 @@ bool CWallet::SignP2MRInput(const CMutableTransaction& tx, uint32_t index, const
 {
     AssertLockHeld(cs_wallet);
     const auto& genesis{Params().GetConsensus().hashGenesisBlock};
-    // SYSCOIN: a PAYMENT witness opens its public key. Keep the bound collateral's cold key hidden.
+    // SYSCOIN: a PAYMENT witness opens its public key. Verify the declared funded policy before exposing it.
     if (key.role == PQKeyRole::PAYMENT && tx.nVersion == CProRegTx::SPECIALTX_TYPE) {
         CProRegTx registration;
         if (!GetTxPayload(tx, registration)) {
             error = "Cannot decode the registration before signing the P2MR payment input";
             return false;
         }
-        if (registration.IsOwnerBoundExternalCollateral() &&
+        const auto& collateral{registration.collateralOutpoint};
+        if ((registration.IsFundedP2MRCollateral() && !collateral.hash.IsNull()) ||
+            (registration.nVersion == CProRegTx::PQ_VERSION && collateral.hash.IsNull() &&
+             (collateral.n >= tx.vout.size() || !registration.MatchesFundedCollateralPolicy(genesis, tx.vout[collateral.n].scriptPubKey)))) {
+            error = "Cannot verify the funded collateral policy before signing the P2MR payment input";
+            return false;
+        }
+        if ((registration.IsOwnerBoundExternalCollateral() || registration.IsFundedP2MRCollateral()) &&
             p2mr::KeyCommitment(genesis, key.public_key) == registration.collateralKeyCommitment) {
-            error = "Signing this P2MR payment input would expose the bound collateral key";
+            error = "Signing this P2MR payment input would expose the collateral key";
             return false;
         }
     }

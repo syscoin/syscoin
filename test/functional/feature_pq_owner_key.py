@@ -235,6 +235,8 @@ class PQOwnerKeyTest(PQOperatorLifecycleTest):
                 False, cold["key_commitment"])
             return node.decoderawtransaction(raw)
 
+        assert_raises_rpc_error(-8, "Supply collateralKeyCommitment", self.controller.protx_register_fund,
+                                cold["address"], "", owner, "", owner, 0, payout, probe, False)
         # Measure the fee with one confirmed input of the same script type.
         # Move that input to a fresh fee address with exactly two principals plus the measured fee.
         principal = Decimal("100")
@@ -422,6 +424,27 @@ class PQOwnerKeyTest(PQOperatorLifecycleTest):
 
         # Atomic registration spends the explicitly selected principal and supplements its fee separately.
         unbound = fee_wallet.protx_generate_collateral_key()
+        ordinary_fee = fee_wallet.getnewaddress()
+        fee_wallet.sendtoaddress(ordinary_fee, 102)
+        self.generate(node, 1)
+        fields = ["", owner.protx_generate_owner_key(), "", owner.protx_generate_voting_key(),
+                  0, payout, ordinary_fee, False]
+        for wallet in (cold, fee_wallet):
+            assert_raises_rpc_error(-8, "Supply collateralKeyCommitment", wallet.protx_register_fund,
+                                    descriptor["address"], *fields)
+            assert_raises_rpc_error(-8, "does not match", wallet.protx_register_fund,
+                                    descriptor["address"], *fields, descriptor["key_commitment"])
+        remote = cold.protx_generate_collateral_key()
+        assert_raises_rpc_error(-8, "Supply collateralKeyCommitment", fee_wallet.protx_register_fund,
+                                remote["address"], *fields)
+        assert_raises_rpc_error(-8, "does not match", fee_wallet.protx_register_fund,
+                                remote["address"], *fields, unbound["key_commitment"])
+        for target, opening in [(unbound, []), (remote, [remote["key_commitment"]])]:
+            draft = fee_wallet.protx_register_fund(target["address"], *fields, *opening)
+            registration = node.decoderawtransaction(draft)["proRegTx"]
+            assert_equal(registration["collateralMode"], "funded-p2mr")
+            assert_equal(registration["collateralKeyCommitment"], target["key_commitment"])
+            assert node.testmempoolaccept([draft])[0]["allowed"]
         for source in [fee_wallet.getnewaddress(address_type="p2mr"), unbound["address"]]:
             supplemental_fee = fee_wallet.getnewaddress()
             fee_wallet.sendmany("", {source: 100, supplemental_fee: Decimal("0.02")})
@@ -437,6 +460,8 @@ class PQOwnerKeyTest(PQOperatorLifecycleTest):
                 assert_raises_rpc_error(-8, "Selected funding must be independent", fee_wallet.protx_register_fund, *same_key, [required])
             raw = fee_wallet.protx_register_fund(*args, [required])
             tx = node.decoderawtransaction(raw)
+            assert_equal(tx["proRegTx"]["collateralMode"], "funded-p2mr")
+            assert_equal(tx["proRegTx"]["collateralKeyCommitment"], target["key_commitment"])
             assert_equal(len(tx["vin"]), 2)
             assert any(vin["txid"] == required["txid"] and vin["vout"] == required["vout"] and len(vin["txinwitness"]) == 4 for vin in tx["vin"])
             assert node.testmempoolaccept([raw])[0]["allowed"]

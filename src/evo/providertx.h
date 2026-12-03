@@ -48,6 +48,7 @@ public:
     static constexpr uint16_t BASIC_BLS_VERSION = 2;
     static constexpr uint16_t PQ_VERSION = 3;
     static constexpr uint16_t OWNER_BOUND_EXTERNAL_COLLATERAL = 1;
+    static constexpr uint16_t FUNDED_P2MR_COLLATERAL = 2;
 
     [[nodiscard]] static constexpr auto GetVersion(const bool is_basic_scheme_active) -> uint16_t
     {
@@ -63,7 +64,7 @@ public:
     CKeyID keyIDVoting;
     llmq::pq::GlobalPublicKey pqVotingCommitment{};
     llmq::pq::GlobalPublicKey pqOwnerCommitment{};
-    // SYSCOIN: open the collateral policy with a cold-key commitment and the public bootstrap owner.
+    // SYSCOIN: both P2MR modes disclose the cold policy commitment. External bound collateral also opens its bootstrap owner.
     uint256 collateralKeyCommitment;
     llmq::pq::GlobalPublicKey bootstrapOwnerOpening{};
     uint256 bootstrapOwnerNonce;
@@ -73,6 +74,8 @@ public:
     std::vector<unsigned char> vchSig;
 
     bool IsOwnerBoundExternalCollateral() const { return nVersion == PQ_VERSION && nMode == OWNER_BOUND_EXTERNAL_COLLATERAL; }
+    bool IsFundedP2MRCollateral() const { return nVersion == PQ_VERSION && nMode == FUNDED_P2MR_COLLATERAL; }
+    bool MatchesFundedCollateralPolicy(const uint256& genesis, const CScript& output) const;
 
     SERIALIZE_METHODS(CProRegTx, obj)
     {
@@ -103,10 +106,15 @@ public:
         } else {
             SER_READ(obj, obj.pqVotingCommitment = {}; obj.pqOwnerCommitment = {});
         }
-        if (obj.IsOwnerBoundExternalCollateral()) {
-            READWRITE(obj.collateralKeyCommitment, obj.bootstrapOwnerOpening, obj.bootstrapOwnerNonce);
+        if (obj.IsOwnerBoundExternalCollateral() || obj.IsFundedP2MRCollateral()) {
+            READWRITE(obj.collateralKeyCommitment);
         } else {
-            SER_READ(obj, obj.collateralKeyCommitment.SetNull(); obj.bootstrapOwnerOpening = {}; obj.bootstrapOwnerNonce.SetNull());
+            SER_READ(obj, obj.collateralKeyCommitment.SetNull());
+        }
+        if (obj.IsOwnerBoundExternalCollateral()) {
+            READWRITE(obj.bootstrapOwnerOpening, obj.bootstrapOwnerNonce);
+        } else {
+            SER_READ(obj, obj.bootstrapOwnerOpening = {}; obj.bootstrapOwnerNonce.SetNull());
         }
         if (!(s.GetType() & SER_GETHASH)) {
             READWRITE(obj.vchSig);
@@ -132,9 +140,11 @@ public:
             obj.pushKV("votingAddress", EncodeP2MRAddress(pqVotingCommitment));
             obj.pushKV("pqVotingCommitment", HexStr(pqVotingCommitment));
             obj.pushKV("pqOwnerCommitment", HexStr(pqOwnerCommitment));
-            if (IsOwnerBoundExternalCollateral()) {
-                obj.pushKV("collateralMode", "owner-bound-external");
+            if (IsOwnerBoundExternalCollateral() || IsFundedP2MRCollateral()) {
+                obj.pushKV("collateralMode", IsOwnerBoundExternalCollateral() ? "owner-bound-external" : "funded-p2mr");
                 obj.pushKV("collateralKeyCommitment", collateralKeyCommitment.GetHex());
+            }
+            if (IsOwnerBoundExternalCollateral()) {
                 obj.pushKV("bootstrapOwnerOpening", HexStr(bootstrapOwnerOpening));
                 obj.pushKV("bootstrapOwnerNonce", bootstrapOwnerNonce.GetHex());
             }

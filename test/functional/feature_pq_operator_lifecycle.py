@@ -132,6 +132,7 @@ class PQOperatorLifecycleTest(AuxPoWMiningMixin, SyscoinTestFramework):
         assert_equal(capabilities["preparationActive"], True)
         assert_equal(capabilities["activationHeight"], None)
         assert_equal(capabilities["pqActive"], False)
+        assert_equal(capabilities["fundedRegistration"], False)
         # From this point onward the configured PQ registry can publish exact
         # governance readiness, so exercise the normal fail-closed path.
         node.spork("SPORK_9_SUPERBLOCKS_ENABLED", 0)
@@ -379,6 +380,7 @@ class PQOperatorLifecycleTest(AuxPoWMiningMixin, SyscoinTestFramework):
         capabilities = node.protx_capabilities()
         assert_equal(capabilities["height"], self.ACTIVATION_PREDECESSOR_HEIGHT)
         assert_equal(capabilities["nextBlockHeight"], self.ACTIVATION_PREDECESSOR_HEIGHT + 1)
+        assert_equal(capabilities["fundedRegistration"], True)
         assert_equal(capabilities["activationHeight"], self.ACTIVATION_PREDECESSOR_HEIGHT + 1)
         assert_equal(capabilities["pqActive"], True)
         assert_equal(capabilities["servicePayloadVersion"], 4)

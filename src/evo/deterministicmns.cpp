@@ -3359,6 +3359,12 @@ bool CDeterministicMNManager::BuildNewListFromBlock(const CBlock& block, const C
 
                 // collateralOutpoint is either pointing to an external collateral or to the ProRegTx itself
                 if (proTx.collateralOutpoint.hash.IsNull()) {
+                    if (proTx.nVersion == CProRegTx::PQ_VERSION &&
+                        (proTx.collateralOutpoint.n >= tx.vout.size() ||
+                         !proTx.MatchesFundedCollateralPolicy(Params().GetConsensus().hashGenesisBlock,
+                                                              tx.vout[proTx.collateralOutpoint.n].scriptPubKey))) {
+                        return _state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-protx-funded-collateral");
+                    }
                     dmn->collateralOutpoint = COutPoint(tx.GetHash(), proTx.collateralOutpoint.n);
                 } else {
                     dmn->collateralOutpoint = proTx.collateralOutpoint;

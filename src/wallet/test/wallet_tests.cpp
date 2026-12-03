@@ -110,13 +110,26 @@ BOOST_AUTO_TEST_CASE(p2mr_payment_fee_keeps_bound_registration_collateral_key_hi
     registration.collateralOutpoint = COutPoint{uint256{4}, 0};
     registration.collateralKeyCommitment = p2mr::KeyCommitment(genesis, payment);
     SetTxPayload(tx, registration);
-    check(tx, "Signing this P2MR payment input would expose the bound collateral key");
+    check(tx, "Signing this P2MR payment input would expose the collateral key");
     registration.collateralKeyCommitment = p2mr::KeyCommitment(genesis, independent);
     SetTxPayload(tx, registration);
     check(tx);
     registration.nMode = 0;
     SetTxPayload(tx, registration);
     check(tx);
+    registration.nMode = CProRegTx::FUNDED_P2MR_COLLATERAL;
+    registration.collateralOutpoint = COutPoint{uint256{}, 0};
+    tx.vout[0].scriptPubKey = p2mr::CollateralScript(genesis, registration.collateralKeyCommitment);
+    SetTxPayload(tx, registration);
+    check(tx);
+    registration.collateralKeyCommitment = p2mr::KeyCommitment(genesis, payment);
+    SetTxPayload(tx, registration);
+    check(tx, "Cannot verify the funded collateral policy before signing the P2MR payment input");
+    tx.vout[0].scriptPubKey = p2mr::CollateralScript(genesis, registration.collateralKeyCommitment);
+    check(tx, "Signing this P2MR payment input would expose the collateral key");
+    registration.nMode = 0;
+    SetTxPayload(tx, registration);
+    check(tx, "Cannot verify the funded collateral policy before signing the P2MR payment input");
 }
 
 BOOST_AUTO_TEST_CASE(p2mr_owner_and_voting_psbt)

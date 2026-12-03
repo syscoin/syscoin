@@ -247,6 +247,12 @@ DecodeProviderMutationIdentity(const CTransaction& tx) noexcept
     }
 }
 
+bool CProRegTx::MatchesFundedCollateralPolicy(const uint256& genesis, const CScript& output) const
+{
+    if (!IsFundedP2MRCollateral()) return nMode == 0 && !p2mr::IsOutput(output);
+    return !collateralKeyCommitment.IsNull() && output == p2mr::CollateralScript(genesis, collateralKeyCommitment);
+}
+
 bool CProRegTx::IsTriviallyValid(TxValidationState& state, bool) const
 {
     if (nVersion == 0 || nVersion > PQ_VERSION) {
@@ -255,8 +261,11 @@ bool CProRegTx::IsTriviallyValid(TxValidationState& state, bool) const
     if (nType != 0) {
         return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-type");
     }
-    if (nMode != 0 && !IsOwnerBoundExternalCollateral()) {
+    if (nMode != 0 && !IsOwnerBoundExternalCollateral() && !IsFundedP2MRCollateral()) {
         return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-mode");
+    }
+    if (IsFundedP2MRCollateral() && (!collateralOutpoint.hash.IsNull() || collateralKeyCommitment.IsNull())) {
+        return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-funded-collateral");
     }
     if (IsOwnerBoundExternalCollateral() && (collateralOutpoint.hash.IsNull() || collateralKeyCommitment.IsNull() ||
         !keyIDOwner.IsNull() || !keyIDVoting.IsNull() || llmq::pq::IsNullOwnerPublicKey(bootstrapOwnerOpening) || bootstrapOwnerNonce.IsNull() ||
@@ -460,6 +469,11 @@ bool CheckProRegTx(const CTransaction& tx, const CBlockIndex* pindexPrev, TxVali
          p2mr::MatchesAuthority(GetScriptForDestination(collateralTxDest), ptx.pqOwnerCommitment, ptx.pqVotingCommitment)) ||
         collateralTxDest == CTxDestination(WitnessV0KeyHash(ptx.keyIDOwner)) || collateralTxDest == CTxDestination(WitnessV0KeyHash(ptx.keyIDVoting))) {
         return FormatSyscoinErrorMessage(state, "bad-protx-collateral-reuse", fJustCheck);
+    }
+
+    if (ptx.nVersion == CProRegTx::PQ_VERSION && ptx.collateralOutpoint.hash.IsNull() &&
+        !ptx.MatchesFundedCollateralPolicy(Params().GetConsensus().hashGenesisBlock, tx.vout[ptx.collateralOutpoint.n].scriptPubKey)) {
+        return FormatSyscoinErrorMessage(state, "bad-protx-funded-collateral", fJustCheck);
     }
 
     if (pindexPrev) {

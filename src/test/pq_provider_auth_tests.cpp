@@ -1759,6 +1759,40 @@ BOOST_AUTO_TEST_CASE(external_collateral_signs_the_registered_authority_addresse
     }
 }
 
+BOOST_AUTO_TEST_CASE(funded_pq_collateral_requires_the_canonical_cold_policy)
+{
+    LOCK(cs_main);
+    const auto& genesis{Params().GetConsensus().hashGenesisBlock};
+    const auto cold{NonNullHash(907)};
+    CMutableTransaction tx{Registration(false)};
+    CProRegTx registration;
+    BOOST_REQUIRE(GetTxPayload(tx, registration));
+    const auto ordinary{tx.vout[0].scriptPubKey};
+    const auto unbound{p2mr::CollateralScript(genesis, cold)};
+    const auto bound{p2mr::BoundCollateralScript(genesis, cold, NonNullHash(909))};
+    const auto check = [&](const CScript& collateral, const char* reason) EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
+        tx.vout[0].scriptPubKey = collateral;
+        SetTxPayload(tx, registration);
+        TxValidationState state;
+        const bool accepted{CheckProvider(CTransaction{tx}, &parent_index, state, false, true,
+                                          SpecialTxValidationContext::NORMAL)};
+        BOOST_CHECK_MESSAGE(accepted == (reason == nullptr), state.ToString());
+        if (reason) BOOST_CHECK_EQUAL(state.GetRejectReason(), reason);
+    };
+    check(ordinary, nullptr);
+    check(unbound, "bad-protx-funded-collateral");
+    check(bound, "bad-protx-funded-collateral");
+    registration.nMode = CProRegTx::FUNDED_P2MR_COLLATERAL;
+    check(unbound, "bad-protx-funded-collateral");
+    registration.collateralKeyCommitment = cold;
+    check(unbound, nullptr);
+    check(ordinary, "bad-protx-funded-collateral");
+    check(bound, "bad-protx-funded-collateral");
+    check(p2mr::CollateralScript(genesis, NonNullHash(908)), "bad-protx-funded-collateral");
+    registration.collateralOutpoint.hash = NonNullHash(910);
+    check(unbound, "bad-protx-funded-collateral");
+}
+
 BOOST_AUTO_TEST_CASE(owner_bound_external_registration_authenticates_the_transaction_and_consumes_bootstrap)
 {
     LOCK(cs_main);
