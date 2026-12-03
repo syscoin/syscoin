@@ -513,6 +513,15 @@ class PQOwnerKeyTest(PQOperatorLifecycleTest):
         assert_equal(after["state"]["pqOwnerKeyVersion"], 4)
         assert_equal(node.gettxout(old["txid"], old["vout"]), None)
         assert {"txid": rollover, "vout": 0} in cold_wallet.listlockunspent()
+        # External registration cannot prove ownership of a cold P2MR outpoint with the legacy message signature.
+        # Reject before reserving the output or trying to source fees in the registering wallet.
+        locks = self.provider.listlockunspent()
+        assert {"txid": rollover, "vout": 0} not in locks
+        for register in (self.provider.protx_register, self.provider.protx_register_prepare):
+            assert_raises_rpc_error(-5, "External P2MR collateral registration is unsupported", register,
+                                    rollover, 0, "", after["state"]["ownerAddress"], "",
+                                    after["state"]["votingAddress"], 0, self.provider.getnewaddress())
+            assert_equal(self.provider.listlockunspent(), locks)
         node.createwallet("restored_collateral", blank=True, descriptors=True)
         restored = node.get_wallet_rpc("restored_collateral")
         restored.importpqkey(cold_record)

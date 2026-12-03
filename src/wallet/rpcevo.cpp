@@ -1033,6 +1033,32 @@ static UniValue SignAndSendSpecialTx(const node::JSONRPCRequest& request, const 
 }
 
 
+// SYSCOIN: Check the collateral message-signing policy before reserving the outpoint for an external registration.
+static CTxDestination LockExternalRegistrationCollateral(CWallet& wallet, const COutPoint& outpoint)
+{
+    std::map<COutPoint, Coin> coins{{outpoint, Coin{}}};
+    wallet.chain().findCoins(coins);
+    const Coin& coin{coins.at(outpoint)};
+    if (coin.IsSpent()) {
+        throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, strprintf("collateral not found: %s", outpoint.ToStringShort()));
+    }
+    CTxDestination dest;
+    if (p2mr::IsOutput(coin.out.scriptPubKey)) {
+        throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "External P2MR collateral registration is unsupported. Use protx_register_fund to create cold collateral at registration.");
+    }
+    CKeyID key_id;
+    if (ExtractDestination(coin.out.scriptPubKey, dest)) {
+        if (const auto* witness = std::get_if<WitnessV0KeyHash>(&dest)) key_id = ToKeyID(*witness);
+        if (const auto* legacy = std::get_if<PKHash>(&dest)) key_id = ToKeyID(*legacy);
+    }
+    if (key_id.IsNull()) {
+        throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, strprintf("collateral type not supported: %s", outpoint.ToStringShort()));
+    }
+    LOCK(wallet.cs_wallet);
+    wallet.LockCoin(outpoint);
+    return dest;
+}
+
 // handles register, register_prepare and register_fund
 // SYSCOIN: provider registration is serialized for the next block's era.
 static RPCHelpMan protx_register()
@@ -1040,7 +1066,8 @@ static RPCHelpMan protx_register()
     return RPCHelpMan{"protx_register",
                 "\nSame as \"protx_register_fund\", but with an externally referenced collateral.\n"
                 "The collateral is specified through \"collateralHash\" and \"collateralIndex\" and must be an unspent\n"
-                "transaction output spendable by this wallet. It must also not be used by any other masternode.\n",
+                "P2PKH or P2WPKH output spendable by this wallet. It must also not be used by any other masternode.\n"
+                "For P2MR, use protx_register_fund.\n",
                 {
                     {"collateralHash", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The collateral transaction hash."},
                     {"collateralIndex", RPCArg::Type::NUM, RPCArg::Optional::NO, "The collateral transaction output index."},
@@ -1136,39 +1163,16 @@ static RPCHelpMan protx_register()
 
 
         fundDest = RegistrationFundingDestination(payoutDest, request.params[paramIdx + 6]);
-        pwallet->LockCoin(ptx.collateralOutpoint);
     }
     bool fSubmit{true};
     if (!request.params[paramIdx + 7].isNull()) {
         fSubmit = request.params[paramIdx + 7].get_bool();
     }
+    const CTxDestination txDest{LockExternalRegistrationCollateral(*pwallet, ptx.collateralOutpoint)};
     FundSpecialTx(*pwallet, tx, ptx, fundDest);
     UpdateSpecialTxInputsHash(tx, ptx);
 
-
-    // referencing external collateral
-    std::map<COutPoint, Coin> coins;
-    coins[ptx.collateralOutpoint]; 
-    pwallet->chain().findCoins(coins);
-    const Coin &coin = coins.at(ptx.collateralOutpoint);
-    if(coin.IsSpent()) {
-        throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, strprintf("collateral not found: %s", ptx.collateralOutpoint.ToStringShort()));
-    }
-    CTxDestination txDest;
-    ExtractDestination(coin.out.scriptPubKey, txDest);
-    CKeyID keyID;
-    if (auto witness_id = std::get_if<WitnessV0KeyHash>(&txDest)) {	
-        keyID = ToKeyID(*witness_id);
-    }	
-    else if (auto key_id = std::get_if<PKHash>(&txDest)) {	
-        keyID = ToKeyID(*key_id);
-    }	
-    if (keyID.IsNull()) {
-        throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, strprintf("collateral type not supported: %s", ptx.collateralOutpoint.ToStringShort()));
-    }
-
-    // lets prove we own the collateral
-    UpdateSpecialTxInputsHash(tx, ptx);
+    // Prove ownership of the already-funded collateral.
     ptx.vchSig.clear();
     std::string signature_b64;
     const SigningResult collateral_sign_result = pwallet->SignMessage(ptx.MakeSignString(), txDest, signature_b64);
@@ -1326,7 +1330,7 @@ static RPCHelpMan protx_register_prepare()
     return RPCHelpMan{"protx_register_prepare",
             "\nCreates an unsigned ProTx and returns it. The ProTx must be signed externally with the collateral\n"
             "key and then passed to \"protx_register_submit\". The prepared transaction will also contain inputs\n"
-            "and outputs to cover fees.\n",
+            "and outputs to cover fees. The external outpoint must be P2PKH or P2WPKH. For P2MR, use protx_register_fund.\n",
             {
                 {"collateralHash", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The collateral transaction hash."},
                 {"collateralIndex", RPCArg::Type::NUM, RPCArg::Optional::NO, "The collateral transaction output index."},
@@ -1419,31 +1423,11 @@ static RPCHelpMan protx_register_prepare()
         
 
         fundDest = RegistrationFundingDestination(payoutDest, request.params[paramIdx + 6]);
-        pwallet->LockCoin(ptx.collateralOutpoint);
     }
+    const CTxDestination txDest{LockExternalRegistrationCollateral(*pwallet, ptx.collateralOutpoint)};
     FundSpecialTx(*pwallet, tx, ptx, fundDest);
     UpdateSpecialTxInputsHash(tx, ptx);
 
-    // referencing external collateral
-    std::map<COutPoint, Coin> coins;
-    coins[ptx.collateralOutpoint]; 
-    pwallet->chain().findCoins(coins);
-    const Coin &coin = coins.at(ptx.collateralOutpoint);
-    if(coin.IsSpent()) {
-        throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, strprintf("collateral not found: %s", ptx.collateralOutpoint.ToStringShort()));
-    }
-    CTxDestination txDest;
-    ExtractDestination(coin.out.scriptPubKey, txDest);
-    CKeyID keyID;
-    if (auto witness_id = std::get_if<WitnessV0KeyHash>(&txDest)) {	
-        keyID = ToKeyID(*witness_id);
-    }	
-    else if (auto key_id = std::get_if<PKHash>(&txDest)) {	
-        keyID = ToKeyID(*key_id);
-    }	
-    if (keyID.IsNull()) {
-        throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, strprintf("collateral type not supported: %s", ptx.collateralOutpoint.ToStringShort()));
-    }
     // external signing with collateral key
     ptx.vchSig.clear();
     SetTxPayload(tx, ptx);
