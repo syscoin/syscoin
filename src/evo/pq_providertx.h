@@ -166,8 +166,10 @@ static_assert(RecoveryReadinessTxPayload::WIRE_SIZE == 7'966);
                                                const CDeterministicMNState& member);
 
 /** Does either public authority in this update open the sentry's cold collateral? */
+[[nodiscard]] bool OpensCollateral(const uint256& genesis, const CScript& collateral_script, const uint256& bound_commitment,
+                                   const GlobalPublicKey& key);
 [[nodiscard]] bool GlobalKeyExposesCollateral(const uint256& genesis, const GlobalKeyTxPayload& payload,
-                                             const CScript& collateral_script);
+                                             const CScript& collateral_script, const uint256& bound_commitment = {});
 
 /** Strict decoders reject truncation, oversize input, and trailing bytes. */
 [[nodiscard]] bool DecodeGlobalKeyTxPayload(

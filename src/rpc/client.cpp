@@ -324,6 +324,8 @@ static const CRPCConvertParam vRPCConvertParams[] =
     { "protx_register", 9, "submit" },
     { "protx_register_fund", 5, "operatorReward" },
     { "protx_register_fund", 8, "submit" },
+    { "protx_register_fund", 10, "fundingOutpoints" },
+    { "protx_prepare_bootstrap_owner", 1, "collateralIndex" },
     { "protx_register_prepare", 1, "collateralIndex" },
     { "protx_register_prepare", 6, "operatorReward" },
     { "protx_update_owner", 5, "submit" }, // SYSCOIN: permit a separate collateral signer.

@@ -68,6 +68,7 @@ const std::string GOBJECT{"gobject"};
 const std::string PQ_VOTING_KEY{"pqvotingkey"};
 const std::string PQ_VOTING_CRYPTED_KEY{"pqvotingckey"};
 const std::string PQ_OWNER_KEY{"pqownerkey"};
+const std::string PQ_BOUND_COLLATERAL{"pqboundcollateral"};
 const std::string PQ_OWNER_SUCCESSOR{"pqownersuccessor"};
 const std::string PQ_OWNER_CRYPTED_KEY{"pqownerckey"};
 const std::string PQ_COLLATERAL_KEY{"pqcollateralkey"};
@@ -174,6 +175,18 @@ static const std::string& PQRecordType(PQKeyRole role, bool encrypted)
     case PQKeyRole::PAYMENT: return encrypted ? DBKeys::PQ_PAYMENT_CRYPTED_KEY : DBKeys::PQ_PAYMENT_KEY;
     }
     assert(false);
+}
+
+bool WalletBatch::RememberBootstrapPolicy(const slhdsa::PublicKey& live_root, const uint256& digest)
+{
+    const auto key{std::make_pair(std::string{"pqbootstrappolicy"}, live_root)};
+    uint256 existing;
+    return m_batch->Read(key, existing) ? existing == digest : WriteIC(key, digest, false);
+}
+
+bool WalletBatch::WriteBoundCollateral(const slhdsa::PublicKey& cold_key, const uint256& bootstrap_owner)
+{
+    return WriteIC(std::make_pair(DBKeys::PQ_BOUND_COLLATERAL, cold_key), bootstrap_owner, true);
 }
 
 bool WalletBatch::WriteOwnerSuccessor(const slhdsa::PublicKey& commitment, const slhdsa::PublicKey& master_public_key, bool opened, const OwnerKeyDerivation& derivation)
@@ -1292,6 +1305,19 @@ DBErrors WalletBatch::LoadWallet(CWallet* pwallet)
         for (const auto role : {PQKeyRole::VOTING, PQKeyRole::OWNER, PQKeyRole::COLLATERAL, PQKeyRole::PAYMENT}) {
             result = std::max(LoadPQKeys(pwallet, *m_batch, role), result);
         }
+        const auto bindings{LoadRecords(pwallet, *m_batch, DBKeys::PQ_BOUND_COLLATERAL,
+            [](CWallet* wallet, DataStream& key, CDataStream& value, std::string& error) EXCLUSIVE_LOCKS_REQUIRED(wallet->cs_wallet) {
+                slhdsa::PublicKey cold_key;
+                uint256 bootstrap_owner;
+                key >> cold_key;
+                value >> bootstrap_owner;
+                if (!key.empty() || !value.empty() || !wallet->LoadBoundCollateral(cold_key, bootstrap_owner)) {
+                    error = "Invalid PQ collateral owner binding";
+                    return DBErrors::CORRUPT;
+                }
+                return DBErrors::LOAD_OK;
+            })};
+        result = std::max(result, bindings.m_result);
         const auto successors{LoadRecords(pwallet, *m_batch, DBKeys::PQ_OWNER_SUCCESSOR,
             [](CWallet* wallet, DataStream& key, CDataStream& value, std::string& error) EXCLUSIVE_LOCKS_REQUIRED(wallet->cs_wallet) {
                 slhdsa::PublicKey commitment, master_public_key;

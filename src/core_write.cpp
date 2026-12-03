@@ -20,6 +20,7 @@
 #include <util/strencodings.h>
 // SYSCOIN
 #include <evo/providertx.h>
+#include <chainparams.h>
 #include <evo/specialtx.h>
 #include <llmq/legacy_quorum_commitment.h>
 #include <services/assetconsensus.h>
@@ -331,6 +332,10 @@ void TxToUniv(const CTransaction& tx, const uint256& block_hash, UniValue& entry
         if (GetTxPayload(tx, proTx)) {
             UniValue obj;
             proTx.ToJson(obj);
+            if (proTx.IsOwnerBoundExternalCollateral()) {
+                const auto bootstrap{llmq::pq::OwnerAuthorityCommitment(Params().GetConsensus().hashGenesisBlock, proTx.bootstrapOwnerOpening)};
+                obj.pushKV("bootstrapOwnerAddress", EncodeP2MRAddress(bootstrap));
+            }
             entry.pushKV("proRegTx", obj);
         }
     } else if (tx.nVersion == SYSCOIN_TX_VERSION_MN_UPDATE_SERVICE) {

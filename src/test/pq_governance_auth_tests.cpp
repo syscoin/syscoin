@@ -502,6 +502,15 @@ BOOST_FIXTURE_TEST_CASE(
         collateral, GovernanceAuthPurpose::PROPOSAL_FUNDING_VOTE,
         vote.GetSignatureHash(), encoded, reuse_error));
     BOOST_CHECK_EQUAL(reuse_error, "governance voting key exposes the owner key");
+    auto bound_list{list};
+    auto bound_state{std::make_shared<CDeterministicMNState>(*bound_list.GetMN(pro_tx_hash)->pdmnState)};
+    bound_state->boundCollateralOwnerRoot = uint256{1};
+    bound_state->boundCollateralKeyCommitment = p2mr::KeyCommitment(genesis, voting_public);
+    bound_state->pqOwnerKey.derivation_nonce = uint256{2};
+    bound_list.UpdateMN(pro_tx_hash, bound_state);
+    BOOST_CHECK(!VerifyGovernanceAuthorizationForBranch(branch.back(), bound_list, snapshot,
+        collateral, GovernanceAuthPurpose::PROPOSAL_FUNDING_VOTE, vote.GetSignatureHash(), encoded, reuse_error));
+    BOOST_CHECK_EQUAL(reuse_error, "governance voting key exposes the bound collateral key");
     BOOST_CHECK(verify(branch.back(), list, snapshot)); // An independent owner can still cast the vote.
     BOOST_CHECK(!verify(branch.back(), CurrentMNList(branch.back(), pro_tx_hash, collateral, voting_key, {}, {}), snapshot));
     BOOST_CHECK(!verify(branch.back(), CurrentMNList(branch.back(), pro_tx_hash, collateral, voting_key, {},

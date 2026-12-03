@@ -2392,6 +2392,23 @@ BOOST_AUTO_TEST_CASE(inverse_journal_v1_rejects_unknown_versions_and_fields)
     BOOST_CHECK_EQUAL(decoded.version, 1U);
     BOOST_CHECK(decoded.inverse_diff.updatedMNs.at(0).state.pqOwnerKey == owner_diff.state.pqOwnerKey);
 
+    auto bound_record{owner_record};
+    auto& bound_diff{bound_record.inverse_diff.updatedMNs.at(0)};
+    bound_diff.fields |= CDeterministicMNStateDiff::Field_boundCollateralKeyCommitment |
+                         CDeterministicMNStateDiff::Field_boundCollateralOwnerRoot;
+    bound_diff.state.boundCollateralKeyCommitment = uint256{1};
+    bound_diff.state.boundCollateralOwnerRoot = uint256{2};
+    bound_diff.state.pqOwnerKey.derivation_nonce = uint256{3};
+    seal(bound_record);
+    CDataStream bound_encoded{SER_DISK, PROTOCOL_VERSION};
+    bound_encoded << bound_record;
+    bound_encoded >> decoded;
+    BOOST_CHECK(bound_encoded.empty());
+    const auto& decoded_state{decoded.inverse_diff.updatedMNs.at(0).state};
+    BOOST_CHECK(decoded_state.boundCollateralKeyCommitment == bound_diff.state.boundCollateralKeyCommitment);
+    BOOST_CHECK(decoded_state.boundCollateralOwnerRoot == bound_diff.state.boundCollateralOwnerRoot);
+    BOOST_CHECK(decoded_state.pqOwnerKey == bound_diff.state.pqOwnerKey);
+
     // Recompute each commitment so rejection proves the schema gate, rather
     // than merely detecting a stale hash after an in-memory mutation.
     for (uint16_t version : std::array<uint16_t, 3>{0, 2, 0xffff}) {
@@ -2403,7 +2420,7 @@ BOOST_AUTO_TEST_CASE(inverse_journal_v1_rejects_unknown_versions_and_fields)
         auto malformed{encode_unchecked(unsupported)};
         BOOST_CHECK_THROW(malformed >> decoded, std::ios_base::failure);
     }
-    for (uint32_t field : std::array<uint32_t, 2>{0x100000, 0x80000000}) {
+    for (uint32_t field : std::array<uint32_t, 2>{0x400000, 0x80000000}) {
         auto unsupported{inverse};
         unsupported.inverse_diff.updatedMNs.at(0).fields |= field;
         seal(unsupported);

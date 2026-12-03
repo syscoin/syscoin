@@ -39,6 +39,9 @@ class WalletPQKeysTest(SyscoinTestFramework):
             fields = {"address", "algorithm", "roles", "has_private_key", "associations"}
             if entry["roles"] == ["collateral"]:
                 fields.add("key_commitment")
+                if "bootstrap_owner_address" in entry:
+                    fields.update({"bootstrap_owner_address", "bootstrap_owner_root"})
+                    assert_equal(wallet.validateaddress(entry["bootstrap_owner_address"])["witness_program"], entry["bootstrap_owner_root"])
             assert_equal(set(entry), fields)
             info = wallet.validateaddress(entry["address"])
             assert_equal(info["witness_version"], 2)
@@ -281,11 +284,15 @@ class WalletPQKeysTest(SyscoinTestFramework):
         source.walletlock()
 
         self.log.info("Payment keys survive complete wallet backup and encryption")
+        bound = selected.protx_generate_collateral_key(selected.protx_generate_owner_key())
+        bound_record = selected.dumppqkey(bound["address"])
+        assert_equal(self.inventory(selected)[bound["address"]]["bootstrap_owner_root"], bound["bootstrap_owner_root"])
         payment_backup = node.datadir_path / "payment-pq-wallet.bak"
         selected.backupwallet(payment_backup)
         node.restorewallet("payment-restore", str(payment_backup))
         payment_restored = node.get_wallet_rpc("payment-restore")
         assert_equal(payment_restored.dumppqkey(payment_address), payment_record)
+        assert_equal(payment_restored.dumppqkey(bound["address"]), bound_record)
         assert payment_restored.getaddressinfo(raw_change)["ischange"]
         change_record = payment_restored.dumppqkey(raw_change)
         selected.encryptwallet(passphrase)
@@ -301,6 +308,8 @@ class WalletPQKeysTest(SyscoinTestFramework):
             imported = node.get_wallet_rpc("payment-dump-restore")
             imported.importwallet(str(dump))
             assert_equal(imported.dumppqkey(payment_address), payment_record)
+            assert_equal(imported.dumppqkey(bound["address"]), bound_record)
+            assert imported.getaddressinfo(bound["address"])["ismine"]
 
         self.log.info("P2MR can be the wallet's default receive and change type")
         self.restart_node(0, extra_args=self.extra_args[0] + ["-addresstype=p2mr"])

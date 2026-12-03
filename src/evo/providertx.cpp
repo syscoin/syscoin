@@ -162,6 +162,31 @@ bool GetProviderPayload(const CTransaction& tx,
 
 } // namespace
 
+std::optional<uint256> GetProRegCollateralOwnerAuthorizationHash(
+    const uint256& genesis, const CMutableTransaction& tx, const CProRegTx& payload)
+{
+    if (genesis.IsNull() || tx.nVersion != CProRegTx::SPECIALTX_TYPE || !payload.IsOwnerBoundExternalCollateral()) return std::nullopt;
+    int index{-1};
+    std::vector<unsigned char> data;
+    if (!GetSyscoinData(tx, data, index) || tx.vout[index].scriptPubKey != (CScript{} << OP_RETURN << data)) return std::nullopt;
+    CDataStream encoded{SER_NETWORK, PROTOCOL_VERSION};
+    encoded << payload;
+    const auto bytes{MakeUCharSpan(encoded)};
+    if (!std::equal(data.begin(), data.end(), bytes.begin(), bytes.end())) return std::nullopt;
+    // SYSCOIN: fee inputs sign the finalized transaction separately. Bind their outpoints and
+    // sequences and every output, including the position and amount of the registration payload.
+    CMutableTransaction unsigned_tx{tx};
+    for (auto& input : unsigned_tx.vin) {
+        input.scriptSig.clear();
+        input.scriptWitness.SetNull();
+    }
+    auto unsigned_payload{payload};
+    unsigned_payload.vchSig.clear();
+    SetTxPayload(unsigned_tx, unsigned_payload);
+    return (CHashWriter{SER_GETHASH, PROTOCOL_VERSION} << std::string{PQ_BOUND_COLLATERAL_REGISTER_CONTEXT}
+            << genesis << unsigned_tx).GetHash();
+}
+
 uint256 GetProUpRegOwnerAuthorizationHash(const uint256& genesis_hash, const CProUpRegTx& payload)
 {
     CHashWriter writer{SER_GETHASH, 0};
@@ -230,8 +255,13 @@ bool CProRegTx::IsTriviallyValid(TxValidationState& state, bool) const
     if (nType != 0) {
         return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-type");
     }
-    if (nMode != 0) {
+    if (nMode != 0 && !IsOwnerBoundExternalCollateral()) {
         return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-mode");
+    }
+    if (IsOwnerBoundExternalCollateral() && (collateralOutpoint.hash.IsNull() || collateralKeyCommitment.IsNull() ||
+        !keyIDOwner.IsNull() || !keyIDVoting.IsNull() || llmq::pq::IsNullOwnerPublicKey(bootstrapOwnerOpening) || bootstrapOwnerNonce.IsNull() ||
+        vchSig.size() != slhdsa::SIGNATURE_SIZE)) {
+        return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-bound-collateral");
     }
 
     if ((nVersion <= BASIC_BLS_VERSION &&
@@ -370,16 +400,38 @@ bool CheckProRegTx(const CTransaction& tx, const CBlockIndex* pindexPrev, TxVali
             return FormatSyscoinErrorMessage(state, "bad-protx-collateral-dest", fJustCheck);
         }
 
-        // Extract key from collateral. This only works for P2PK and P2PKH collaterals and will fail for P2SH.
-        // Issuer of this ProRegTx must prove ownership with this key by signing the ProRegTx
-        if (auto witness_id = std::get_if<WitnessV0KeyHash>(&collateralTxDest)) {	
-            keyForPayloadSig = ToKeyID(*witness_id);
-        }	
-        else if (auto key_id = std::get_if<PKHash>(&collateralTxDest)) {	
-            keyForPayloadSig = ToKeyID(*key_id);
-        }	
-        if (keyForPayloadSig.IsNull()) {
-            return FormatSyscoinErrorMessage(state, "bad-protx-collateral-pkh", fJustCheck);
+        if (ptx.IsOwnerBoundExternalCollateral()) {
+            const uint256& genesis{Params().GetConsensus().hashGenesisBlock};
+            const auto& opening{ptx.bootstrapOwnerOpening};
+            const auto bootstrap{llmq::pq::OwnerAuthorityCommitment(genesis, opening)};
+            const auto cold_script{p2mr::BoundCollateralScript(genesis, ptx.collateralKeyCommitment, uint256{Span{bootstrap}})};
+            if (cold_script != coin.out.scriptPubKey ||
+                std::any_of(tx.vin.begin(), tx.vin.end(), [&](const CTxIn& in) { return in.prevout == ptx.collateralOutpoint; })) {
+                return FormatSyscoinErrorMessage(state, "bad-protx-bound-collateral", fJustCheck);
+            }
+            if (bootstrap == ptx.pqOwnerCommitment || bootstrap == ptx.pqVotingCommitment ||
+                llmq::pq::VotingAuthorityCommitment(genesis, opening) == ptx.pqVotingCommitment ||
+                p2mr::KeyCommitment(genesis, opening) == ptx.collateralKeyCommitment ||
+                p2mr::MatchesRoot(ptx.scriptPayout, bootstrap) || ptx.scriptPayout == cold_script ||
+                ptx.scriptPayout == p2mr::AuthorityScript(genesis, p2mr::KeyCommitment(genesis, opening, p2mr::Role::PAYMENT), p2mr::Role::PAYMENT)) {
+                return FormatSyscoinErrorMessage(state, "bad-protx-bound-key-reuse", fJustCheck);
+            }
+            const auto digest{GetProRegCollateralOwnerAuthorizationHash(genesis, CMutableTransaction{tx}, ptx)};
+            if (!digest || (ShouldCheckProviderAuthorization(auth_era, check_sigs, validation_context) &&
+                !p2mr::VerifySignature(p2mr::SLH_LEAF_VERSION, opening, *digest,
+                    {reinterpret_cast<const uint8_t*>(PQ_BOUND_COLLATERAL_REGISTER_CONTEXT.data()), PQ_BOUND_COLLATERAL_REGISTER_CONTEXT.size()}, ptx.vchSig))) {
+                return FormatSyscoinErrorMessage(state, "bad-protx-bootstrap-owner-sig", fJustCheck);
+            }
+        } else {
+            // Independent legacy collateral is authorized by its ECDSA message signature.
+            if (const auto* witness_id = std::get_if<WitnessV0KeyHash>(&collateralTxDest)) {
+                keyForPayloadSig = ToKeyID(*witness_id);
+            } else if (const auto* key_id = std::get_if<PKHash>(&collateralTxDest)) {
+                keyForPayloadSig = ToKeyID(*key_id);
+            }
+            if (keyForPayloadSig.IsNull()) {
+                return FormatSyscoinErrorMessage(state, "bad-protx-collateral-pkh", fJustCheck);
+            }
         }
 
         collateralOutpoint = ptx.collateralOutpoint;
@@ -413,6 +465,10 @@ bool CheckProRegTx(const CTransaction& tx, const CBlockIndex* pindexPrev, TxVali
     if (pindexPrev) {
         CDeterministicMNList mnList;
         if (!GetParentMNList(*pindexPrev, mnList, state)) return false;
+        const auto incumbent{mnList.GetMNByCollateral(collateralOutpoint)};
+        if (incumbent && (ptx.IsOwnerBoundExternalCollateral() || !incumbent->pdmnState->boundCollateralKeyCommitment.IsNull())) {
+            return FormatSyscoinErrorMessage(state, "bad-protx-collateral-already-registered", fJustCheck);
+        }
 
         // only allow reusing of addresses when it's for the same collateral (which replaces the old MN)
         if (mnList.HasUniqueProperty(ptx.addr) && mnList.GetUniquePropertyMN(ptx.addr)->collateralOutpoint != collateralOutpoint) {
@@ -439,7 +495,7 @@ bool CheckProRegTx(const CTransaction& tx, const CBlockIndex* pindexPrev, TxVali
             // pass the state returned by the function above
             return false;
         }
-    } else {
+    } else if (!ptx.IsOwnerBoundExternalCollateral()) {
         // collateral is part of this ProRegTx, so we know the collateral is owned by the issuer
         if (!ptx.vchSig.empty()) {
             return FormatSyscoinErrorMessage(state, "bad-protx-sig", fJustCheck);
@@ -666,6 +722,10 @@ bool CheckProUpRegTx(const CTransaction& tx, const CBlockIndex* pindexPrev, TxVa
         }
 
         if (ptx.nVersion == CProUpRegTx::PQ_VERSION) {
+            if (!dmn->pdmnState->boundCollateralOwnerRoot.IsNull() &&
+                dmn->pdmnState->boundCollateralOwnerRoot == uint256{Span{ptx.pqOwnerCommitment}}) {
+                return FormatSyscoinErrorMessage(state, "bad-protx-bootstrap-owner-reuse", fJustCheck);
+            }
             if (p2mr::MatchesAuthority(dmn->pdmnState->scriptOperatorPayout, ptx.pqOwnerCommitment, ptx.pqVotingCommitment)) {
                 return FormatSyscoinErrorMessage(state, "bad-protx-payee-reuse", fJustCheck);
             }
@@ -716,6 +776,7 @@ bool CheckProUpRegTx(const CTransaction& tx, const CBlockIndex* pindexPrev, TxVa
                     p2mr::KeyCommitment(consensus.hashGenesisBlock, key) == ptx.collateralKeyCommitment;
             };
             if (p2mr::MatchesAuthority(replacement.scriptPubKey, ptx.pqOwnerCommitment, ptx.pqVotingCommitment) ||
+                ptx.collateralKeyCommitment == dmn->pdmnState->boundCollateralKeyCommitment ||
                 replacement.scriptPubKey == coin.out.scriptPubKey ||
                 replacement.scriptPubKey == ptx.scriptPayout ||
                 replacement.scriptPubKey == dmn->pdmnState->scriptOperatorPayout ||
@@ -728,8 +789,7 @@ bool CheckProUpRegTx(const CTransaction& tx, const CBlockIndex* pindexPrev, TxVa
             p2mr::IsOutput(coin.out.scriptPubKey)) {
             const auto& genesis = Params().GetConsensus().hashGenesisBlock;
             const auto names_cold_key = [&](const llmq::pq::GlobalPublicKey& key) {
-                return !llmq::pq::IsNullOwnerPublicKey(key) &&
-                    coin.out.scriptPubKey == p2mr::CollateralScript(genesis, p2mr::KeyCommitment(genesis, key));
+                return llmq::pq::OpensCollateral(genesis, coin.out.scriptPubKey, dmn->pdmnState->boundCollateralKeyCommitment, key);
             };
             if (p2mr::MatchesAuthority(coin.out.scriptPubKey, ptx.pqOwnerCommitment, ptx.pqVotingCommitment) ||
                 ptx.scriptPayout == coin.out.scriptPubKey || names_cold_key(ptx.pqOwnerOpening)) {

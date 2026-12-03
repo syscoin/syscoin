@@ -23,6 +23,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <string_view>
 
 class CBlockIndex;
 class CCoinsViewCache;
@@ -46,6 +47,7 @@ public:
     static constexpr uint16_t LEGACY_BLS_VERSION = 1;
     static constexpr uint16_t BASIC_BLS_VERSION = 2;
     static constexpr uint16_t PQ_VERSION = 3;
+    static constexpr uint16_t OWNER_BOUND_EXTERNAL_COLLATERAL = 1;
 
     [[nodiscard]] static constexpr auto GetVersion(const bool is_basic_scheme_active) -> uint16_t
     {
@@ -53,7 +55,7 @@ public:
     }
     uint16_t nVersion{LEGACY_BLS_VERSION};                 // message version
     uint16_t nType{0};                                     // only 0 supported for now
-    uint16_t nMode{0};                                     // only 0 supported for now
+    uint16_t nMode{0};
     COutPoint collateralOutpoint{uint256(), (uint32_t)-1}; // if hash is null, we refer to a ProRegTx output
     CService addr;
     CKeyID keyIDOwner;
@@ -61,10 +63,16 @@ public:
     CKeyID keyIDVoting;
     llmq::pq::GlobalPublicKey pqVotingCommitment{};
     llmq::pq::GlobalPublicKey pqOwnerCommitment{};
+    // SYSCOIN: open the collateral policy with a cold-key commitment and the public bootstrap owner.
+    uint256 collateralKeyCommitment;
+    llmq::pq::GlobalPublicKey bootstrapOwnerOpening{};
+    uint256 bootstrapOwnerNonce;
     uint16_t nOperatorReward{0};
     CScript scriptPayout;
     uint256 inputsHash; // replay protection
     std::vector<unsigned char> vchSig;
+
+    bool IsOwnerBoundExternalCollateral() const { return nVersion == PQ_VERSION && nMode == OWNER_BOUND_EXTERNAL_COLLATERAL; }
 
     SERIALIZE_METHODS(CProRegTx, obj)
     {
@@ -95,6 +103,11 @@ public:
         } else {
             SER_READ(obj, obj.pqVotingCommitment = {}; obj.pqOwnerCommitment = {});
         }
+        if (obj.IsOwnerBoundExternalCollateral()) {
+            READWRITE(obj.collateralKeyCommitment, obj.bootstrapOwnerOpening, obj.bootstrapOwnerNonce);
+        } else {
+            SER_READ(obj, obj.collateralKeyCommitment.SetNull(); obj.bootstrapOwnerOpening = {}; obj.bootstrapOwnerNonce.SetNull());
+        }
         if (!(s.GetType() & SER_GETHASH)) {
             READWRITE(obj.vchSig);
         }
@@ -119,6 +132,12 @@ public:
             obj.pushKV("votingAddress", EncodeP2MRAddress(pqVotingCommitment));
             obj.pushKV("pqVotingCommitment", HexStr(pqVotingCommitment));
             obj.pushKV("pqOwnerCommitment", HexStr(pqOwnerCommitment));
+            if (IsOwnerBoundExternalCollateral()) {
+                obj.pushKV("collateralMode", "owner-bound-external");
+                obj.pushKV("collateralKeyCommitment", collateralKeyCommitment.GetHex());
+                obj.pushKV("bootstrapOwnerOpening", HexStr(bootstrapOwnerOpening));
+                obj.pushKV("bootstrapOwnerNonce", bootstrapOwnerNonce.GetHex());
+            }
         } else {
             if (!keyIDOwner.IsNull()) obj.pushKV("ownerAddress", EncodeDestination(WitnessV0KeyHash(keyIDOwner)));
             obj.pushKV("votingAddress", EncodeDestination(WitnessV0KeyHash(keyIDVoting)));
@@ -137,6 +156,10 @@ public:
     }
     bool IsTriviallyValid(TxValidationState& state, bool is_basic_scheme_active) const;
 };
+
+inline constexpr std::string_view PQ_BOUND_COLLATERAL_REGISTER_CONTEXT{"SYS_PQ_BOUND_COLLATERAL_REGISTER_V1"};
+[[nodiscard]] std::optional<uint256> GetProRegCollateralOwnerAuthorizationHash(
+    const uint256& genesis, const CMutableTransaction& tx, const CProRegTx& payload);
 class CProUpServTx
 {
 public:

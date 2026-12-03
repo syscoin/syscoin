@@ -30,6 +30,14 @@ const uint256& Sibling()
     return sibling;
 }
 
+CScript BoundCollateralLeaf(const uint256& genesis, const uint256& cold_commitment,
+                            const uint256& bootstrap_owner_root)
+{
+    if (genesis.IsNull() || cold_commitment.IsNull() || bootstrap_owner_root.IsNull()) return {};
+    return CScript{} << OP_4 << ToByteVector(genesis) << ToByteVector(cold_commitment)
+                     << ToByteVector(bootstrap_owner_root) << OP_CHECKSIG;
+}
+
 bool IsSpendControl(Span<const unsigned char> control)
 {
     return control.size() == CONTROL_BASE_SIZE + uint256::size() &&
@@ -90,6 +98,21 @@ CScript CollateralScript(const uint256& genesis, const uint256& key_commitment)
     return AuthorityScript(genesis, key_commitment, Role::COLLATERAL);
 }
 
+uint256 BoundCollateralRoot(const uint256& genesis, const uint256& cold_commitment,
+                            const uint256& bootstrap_owner_root)
+{
+    const CScript leaf{BoundCollateralLeaf(genesis, cold_commitment, bootstrap_owner_root)};
+    return leaf.empty() ? uint256{} : SpendRoot(SLH_LEAF_VERSION, leaf);
+}
+
+CScript BoundCollateralScript(const uint256& genesis, const uint256& cold_commitment,
+                              const uint256& bootstrap_owner_root)
+{
+    const uint256 root{BoundCollateralRoot(genesis, cold_commitment, bootstrap_owner_root)};
+    if (root.IsNull()) return {};
+    return CScript{} << OP_2 << ToByteVector(root);
+}
+
 bool MatchesRoot(const CScript& output, const slhdsa::PublicKey& root)
 {
     return IsOutput(output) && std::equal(root.begin(), root.end(), output.begin() + 2) &&
@@ -106,6 +129,14 @@ bool CheckSpendLeaf(Span<const unsigned char> script, Span<const unsigned char> 
                     Span<const unsigned char> public_key)
 {
     if (public_key.size() != slhdsa::PUBLIC_KEY_SIZE || !IsSpendControl(control)) return false;
+    slhdsa::PublicKey key;
+    std::copy(public_key.begin(), public_key.end(), key.begin());
+    if (script.size() == BOUND_COLLATERAL_LEAF_SIZE) {
+        const uint256 genesis{script.subspan(2, 32)};
+        const CScript expected{BoundCollateralLeaf(genesis, KeyCommitment(genesis, key),
+                                                  uint256{script.subspan(68, 32)})};
+        return std::equal(script.begin(), script.end(), expected.begin(), expected.end());
+    }
     Role role{Role::COLLATERAL};
     if (script.size() == 68) {
         if (script.front() == OP_1) role = Role::OWNER;
@@ -116,8 +147,6 @@ bool CheckSpendLeaf(Span<const unsigned char> script, Span<const unsigned char> 
     }
     if (script.size() != 67 || script[0] != 32 || script[33] != 32 || script[66] != OP_CHECKSIG) return false;
 
-    slhdsa::PublicKey key;
-    std::copy(public_key.begin(), public_key.end(), key.begin());
     const uint256 genesis{script.subspan(1, 32)};
     return uint256{script.subspan(34, 32)} == KeyCommitment(genesis, key, role);
 }
@@ -149,7 +178,8 @@ bool VerifySignature(uint8_t leaf_version, std::span<const uint8_t> public_key,
 
 bool SignSpend(const uint256& genesis, const slhdsa::SecretKey& secret,
                const CMutableTransaction& tx, uint32_t input_index,
-               const PrecomputedTransactionData& txdata, CScriptWitness& witness, Role role)
+               const PrecomputedTransactionData& txdata, CScriptWitness& witness, Role role,
+               const uint256& bootstrap_owner_root)
 {
     if (input_index >= tx.vin.size() || !txdata.m_bip341_taproot_ready ||
         !txdata.m_spent_outputs_ready || txdata.m_spent_outputs.size() != tx.vin.size()) return false;
@@ -157,9 +187,12 @@ bool SignSpend(const uint256& genesis, const slhdsa::SecretKey& secret,
     slhdsa::PublicKey key;
     if (!secret.GetPublicKey(key)) return false;
     const uint256 commitment{KeyCommitment(genesis, key, role)};
-    if (txdata.m_spent_outputs[input_index].scriptPubKey != AuthorityScript(genesis, commitment, role)) return false;
-
-    const CScript leaf{SpendLeaf(genesis, commitment, role)};
+    if (!bootstrap_owner_root.IsNull() && role != Role::COLLATERAL) return false;
+    const CScript leaf{bootstrap_owner_root.IsNull() ? SpendLeaf(genesis, commitment, role)
+                                                     : BoundCollateralLeaf(genesis, commitment, bootstrap_owner_root)};
+    if (leaf.empty()) return false;
+    const CScript output{CScript{} << OP_2 << ToByteVector(SpendRoot(SLH_LEAF_VERSION, leaf))};
+    if (txdata.m_spent_outputs[input_index].scriptPubKey != output) return false;
     ScriptExecutionData execdata;
     execdata.m_tapleaf_hash = ComputeTapleafHash(SLH_LEAF_VERSION, leaf);
     execdata.m_tapleaf_hash_init = true;

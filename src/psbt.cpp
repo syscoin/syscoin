@@ -23,11 +23,13 @@ const PSBTProprietary& P2MRPartialKey()
 bool VerifyPendingP2MRWitness(const PSBTProprietary& entry, const CMutableTransaction& tx, unsigned int index,
                               const CTxOut& utxo, const PrecomputedTransactionData& txdata, CScriptWitness& witness)
 {
-    // Fixed concatenation of the four witness items. Check the only two possible
+    // Fixed concatenation of the four witness items. Check the canonical
     // lengths before splitting, so attacker-supplied lengths cannot trigger allocations.
     constexpr size_t key_end{slhdsa::SIGNATURE_SIZE + slhdsa::PUBLIC_KEY_SIZE};
     constexpr size_t control_size{p2mr::CONTROL_BASE_SIZE + uint256::size()};
-    if (entry.value.size() != key_end + 67 + control_size && entry.value.size() != key_end + 68 + control_size) return false;
+    if (entry.value.size() != key_end + 67 + control_size &&
+        entry.value.size() != key_end + 68 + control_size &&
+        entry.value.size() != key_end + p2mr::BOUND_COLLATERAL_LEAF_SIZE + control_size) return false;
     const auto start{entry.value.begin()}, control{entry.value.end() - control_size};
     witness.stack = {{start, start + slhdsa::SIGNATURE_SIZE}, {start + slhdsa::SIGNATURE_SIZE, start + key_end},
                      {start + key_end, control}, {control, entry.value.end()}};

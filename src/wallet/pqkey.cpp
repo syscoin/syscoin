@@ -24,7 +24,8 @@ std::optional<slhdsa::SecretKey> DeriveOwnerSigningKey(
         (pro_tx_hash == nullptr) != nonce.IsNull()) return std::nullopt;
     constexpr std::string_view INITIAL{"SYS_OWNER_WALLET_INITIAL_SLH_V1"};
     constexpr std::string_view SUCCESSOR{"SYS_OWNER_WALLET_SUCCESSOR_SLH_V1"};
-    const auto domain{pro_tx_hash ? SUCCESSOR : INITIAL};
+    constexpr std::string_view BOOTSTRAP{"SYS_OWNER_WALLET_BOOTSTRAP_SLH_V1"};
+    const auto domain{version == 1 ? BOOTSTRAP : pro_tx_hash ? SUCCESSOR : INITIAL};
     CHMAC_SHA512 kdf(master.data(), 32);
     kdf.Write(reinterpret_cast<const unsigned char*>(domain.data()), domain.size());
     kdf.Write(master.data() + 32, 32);
@@ -70,6 +71,7 @@ bool IsValidRecord(const PQKeyExport& record)
     if (record.roles == 0 || (record.roles & ~VALID_ROLES) != 0 ||
         (record.roles & (record.roles - 1)) ||
         record.secret.size() != slhdsa::SECRET_KEY_SIZE ||
+        (record.collateral_bootstrap_owner && (record.roles != static_cast<uint8_t>(PQKeyRole::COLLATERAL) || record.collateral_bootstrap_owner->IsNull())) ||
         (record.initial_owner_opened && record.roles != static_cast<uint8_t>(PQKeyRole::OWNER))) return false;
     const auto key{record.roles == static_cast<uint8_t>(PQKeyRole::OWNER) ? DeriveOwnerSigningKey(record.secret) : slhdsa::ImportSecretKey(record.secret)};
     slhdsa::PublicKey derived{};
@@ -93,6 +95,7 @@ std::optional<std::string> EncodePQKey(const PQKeyExport& record, std::string& e
     payload.push_back(record.roles);
     payload.insert(payload.end(), record.public_key.begin(), record.public_key.end());
     payload.insert(payload.end(), record.secret.begin(), record.secret.end());
+    if (record.collateral_bootstrap_owner) payload.insert(payload.end(), record.collateral_bootstrap_owner->begin(), record.collateral_bootstrap_owner->end());
     if (record.derived_owner) {
         CDataStream path{SER_NETWORK, 0};
         path << *record.derived_owner;
@@ -125,7 +128,8 @@ std::optional<PQKeyExport> DecodePQKey(std::string_view encoded, std::string& er
     encoded.remove_prefix(PREFIX.size());
     const bool opened{encoded.size() == 2 * (CHECKED_SIZE + 1) || encoded.size() == 2 * (CHECKED_SIZE + DERIVED_OWNER_SIZE + 1)};
     const bool has_path{encoded.size() == 2 * (CHECKED_SIZE + DERIVED_OWNER_SIZE) || encoded.size() == 2 * (CHECKED_SIZE + DERIVED_OWNER_SIZE + 1)};
-    if (encoded.size() != 2 * CHECKED_SIZE && !opened && !has_path) return std::nullopt;
+    const bool bound{encoded.size() == 2 * (CHECKED_SIZE + uint256::size())};
+    if (encoded.size() != 2 * CHECKED_SIZE && !opened && !has_path && !bound) return std::nullopt;
     CKeyingMaterial checked(encoded.size() / 2, 0);
     const size_t payload_size{checked.size() - 4};
     for (size_t i{0}; i < checked.size(); ++i) {
@@ -145,6 +149,7 @@ std::optional<PQKeyExport> DecodePQKey(std::string_view encoded, std::string& er
     std::copy_n(checked.begin() + HEADER_SIZE, record.public_key.size(), record.public_key.begin());
     record.secret.assign(checked.begin() + HEADER_SIZE + record.public_key.size(),
                          checked.begin() + PAYLOAD_SIZE);
+    if (bound) record.collateral_bootstrap_owner.emplace(Span{checked}.subspan(PAYLOAD_SIZE, uint256::size()));
     if (opened) {
         if (checked[payload_size - 1] != 1) return std::nullopt;
         record.initial_owner_opened = true;

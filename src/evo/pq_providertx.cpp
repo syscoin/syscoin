@@ -204,6 +204,8 @@ const char* GlobalAuthorityError(const uint256& genesis, const GlobalKeyTxPayloa
     const bool rotates_owner{payload.owner_type == GlobalKeyOwner::P2MR};
     const auto& owner{rotates_owner ? payload.next_owner_commitment : member.pqOwnerKey.commitment};
     const auto& voter{member.pqVotingKey.commitment};
+    if (rotates_owner && !member.boundCollateralOwnerRoot.IsNull() &&
+        member.boundCollateralOwnerRoot == uint256{Span{owner}}) return "bad-protx-bootstrap-owner-reuse";
     if (rotates_owner && owner == voter) return "bad-protx-pq-authority-reuse";
     if (p2mr::MatchesRoot(member.scriptPayout, owner) || p2mr::MatchesRoot(member.scriptOperatorPayout, owner)) {
         return "bad-protx-payee-reuse";
@@ -226,12 +228,20 @@ const char* GlobalAuthorityError(const uint256& genesis, const GlobalKeyTxPayloa
     return nullptr;
 }
 
+bool OpensCollateral(const uint256& genesis, const CScript& collateral_script, const uint256& bound_commitment,
+                     const GlobalPublicKey& key)
+{
+    if (IsNullOwnerPublicKey(key) || !p2mr::IsOutput(collateral_script)) return false;
+    const uint256 commitment{p2mr::KeyCommitment(genesis, key)};
+    return bound_commitment.IsNull() ? p2mr::CollateralScript(genesis, commitment) == collateral_script : commitment == bound_commitment;
+}
+
 bool GlobalKeyExposesCollateral(const uint256& genesis, const GlobalKeyTxPayload& payload,
-                                const CScript& collateral_script)
+                                const CScript& collateral_script, const uint256& bound_commitment)
 {
     if (!p2mr::IsOutput(collateral_script)) return false;
     const auto opens_collateral = [&](const GlobalPublicKey& key) {
-        return p2mr::CollateralScript(genesis, p2mr::KeyCommitment(genesis, key)) == collateral_script;
+        return OpensCollateral(genesis, collateral_script, bound_commitment, key);
     };
     return opens_collateral(payload.candidate.public_key) ||
            (payload.owner_type == GlobalKeyOwner::P2MR &&

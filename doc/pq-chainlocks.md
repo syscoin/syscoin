@@ -209,11 +209,25 @@ current wallet backup, or export each key with `dumppqkey`, including change
 keys. Normal wallet sends automatically select ordinary P2MR payment inputs.
 
 Both the sentry reward and operator reward accept P2MR payout addresses.
-Use fresh keys reserved for these payouts. Provider RPCs skip P2MR outputs
-when funding fees, so specify a separately funded fee address. To register
-with P2MR collateral, create it in the registration with `protx_register_fund`.
-An existing sentry can use the registrar rollover. External registration
-of an already-funded outpoint requires the legacy collateral message signature.
+Use fresh keys reserved for these payouts. Specify a separately funded fee
+address when the selected collateral source contains exactly the principal.
+
+To fund collateral before registering, generate a fresh bootstrap owner with
+`protx_generate_owner_key`. Give its P2MR address to the cold custodian, who
+calls `protx_generate_collateral_key` with that address. Fund the returned
+collateral address and keep the public descriptor with the cold-key backup.
+At PQ activation, `protx_register` can reference this confirmed outpoint. The
+bootstrap owner signs the exact registration and fee transaction. The sentry
+starts with a fresh live owner and the original collateral height. The cold
+key holder can withdraw the principal independently of the sentry owner.
+Use a separate bootstrap owner and collateral address for each deposit.
+
+To register using an existing payment coin, supply its outpoint in
+`fundingOutpoints` to `protx_register_fund`, together with a fresh cold
+collateral address. The transaction spends the payment coin and creates
+the collateral. Its collateral age starts in the registration block.
+Existing P2PKH and P2WPKH external collateral use their collateral message
+signature. Existing sentries can use the registrar rollover to retain seniority.
 
 For an explicitly selected P2MR input, `send` and `walletprocesspsbt` use
 `SIGHASH_DEFAULT` and commit to every prevout. The wallet obtains the full

@@ -58,6 +58,10 @@ void CDeterministicMNState::ToJson(UniValue& obj) const
     obj.pushKV("PoSeBanHeight", nPoSeBanHeight);
     obj.pushKV("revocationReason", nRevocationReason);
     obj.pushKV("ownerAddress", GetOwnerAddress());
+    if (!boundCollateralKeyCommitment.IsNull()) {
+        obj.pushKV("boundCollateralKeyCommitment", boundCollateralKeyCommitment.GetHex());
+        obj.pushKV("boundCollateralOwnerRoot", HexStr(boundCollateralOwnerRoot));
+    }
     obj.pushKV("votingAddress", GetVotingAddress());
     obj.pushKV("ownerKeyType", pqOwnerKey.HasActiveKey() ? "slh-dsa" : "ecdsa");
     if (pqOwnerKey.HasActiveKey()) {
@@ -103,6 +107,12 @@ UniValue CDeterministicMNStateDiff::ToJson() const
     if (fields & Field_collateralOutpoint) {
         obj.pushKV("collateralHash", collateralOutpoint.hash.ToString());
         obj.pushKV("collateralIndex", collateralOutpoint.n);
+    }
+    if (fields & Field_boundCollateralKeyCommitment) {
+        obj.pushKV("boundCollateralKeyCommitment", state.boundCollateralKeyCommitment.GetHex());
+    }
+    if (fields & Field_boundCollateralOwnerRoot) {
+        obj.pushKV("boundCollateralOwnerRoot", HexStr(state.boundCollateralOwnerRoot));
     }
     if (fields & Field_nCollateralHeight) {
         obj.pushKV("collateralHight", state.nCollateralHeight);

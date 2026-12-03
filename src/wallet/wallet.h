@@ -343,7 +343,9 @@ private:
         PQKeyRole role;
         slhdsa::PublicKey public_key; // For owners, the stored master.
         OwnerKeyDerivation derivation{};
+        uint256 bootstrap_owner{};
     };
+    std::map<slhdsa::PublicKey, uint256> m_collateral_bootstrap_owners GUARDED_BY(cs_wallet);
     std::map<CScript, PQScriptKey> m_pq_scripts GUARDED_BY(cs_wallet);
     bool SignP2MRInput(const CMutableTransaction& tx, uint32_t index, const PrecomputedTransactionData& txdata,
                        const PQScriptKey& key, CScriptWitness& witness, std::string& error) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
@@ -359,7 +361,7 @@ private:
     bool ReadPQKey(PQKeyRole role, const slhdsa::PublicKey& public_key, CKeyingMaterial& secret,
                    std::string& error) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     bool CheckPQDecryptionKey(const CKeyingMaterial& master_key) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
-    bool GeneratePQKey(PQKeyRole role, slhdsa::PublicKey& public_key, std::string& error);
+    bool GeneratePQKey(PQKeyRole role, slhdsa::PublicKey& public_key, std::string& error, const std::optional<uint256>& bootstrap_owner = {});
     bool SignPQAuthorization(PQKeyRole role, const slhdsa::PublicKey& public_key,
                              const uint256& authorization_hash, std::span<const uint8_t> context,
                              slhdsa::Signature& signature, std::string& error) const;
@@ -960,7 +962,7 @@ public:
     std::optional<slhdsa::PublicKey> KnownOwnerMaster(const slhdsa::PublicKey& commitment) const;
     /** Discover a confirmed successor after importing a portable owner master. */
     bool DiscoverOwnerAssociation(const slhdsa::PublicKey& master_public_key, const uint256& pro_tx_hash,
-                                  const llmq::pq::OwnerKeyRecord& active, std::string& error);
+                                  const llmq::pq::OwnerKeyRecord& active, std::string& error, const COutPoint& collateral = {}, const uint256& bound_owner = {});
     std::optional<int64_t> PQInputWeight(const CScript& script) const;
     bool IsPaymentP2MRScript(const CScript& script) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     bool IsOwnerP2MRScript(const CScript& script) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
@@ -972,7 +974,7 @@ public:
     bool RecordOwnerAuthorization(const slhdsa::PublicKey& current, const slhdsa::PublicKey& next,
                                  const PreparedOwnerKey& signer, std::string& error);
     bool PrepareOwnerKey(const slhdsa::PublicKey& commitment, const uint256& pro_tx_hash,
-                         uint32_t version, const uint256& active_nonce, PreparedOwnerKey& key, std::string& error) const;
+                         uint32_t version, const uint256& active_nonce, PreparedOwnerKey& key, std::string& error, const COutPoint& collateral = {}) const;
     static bool SignPreparedOwner(const PreparedOwnerKey& key, const uint256& digest,
                                   std::string_view context, slhdsa::Signature& signature, std::string& error);
     bool GenerateVotingKey(slhdsa::PublicKey& public_key, std::string& error);
@@ -986,7 +988,13 @@ public:
     bool SignVotingAuthorization(const slhdsa::PublicKey& public_key, const uint256& authorization_hash,
                                  slhdsa::Signature& signature, std::string& error) const;
     /** Independent owner authority; never derived from a voting or spending key. */
-    bool GenerateCollateralKey(slhdsa::PublicKey& public_key, std::string& error);
+    bool GenerateCollateralKey(slhdsa::PublicKey& public_key, std::string& error, const std::optional<uint256>& bootstrap_owner = {});
+    std::optional<uint256> CollateralBootstrapOwner(const slhdsa::PublicKey& cold_key) const;
+    bool LoadBoundCollateral(const slhdsa::PublicKey& cold_key, const uint256& bootstrap_owner) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    bool RecordBootstrapPolicy(const slhdsa::PublicKey& live_root, const uint256& digest, std::string& error);
+    bool CanFundColdCollateral(const CScript& source, const uint256& target_cold_commitment) const;
+    bool PrepareBootstrapOwner(const slhdsa::PublicKey& bootstrap_root, const COutPoint& collateral, const uint256& nonce,
+                               PreparedOwnerKey& key, std::string& error) const;
     bool GeneratePaymentKey(slhdsa::PublicKey& public_key, std::string& error);
     util::Result<CTxDestination> GeneratePaymentDestination(bool internal);
     bool GenerateOwnerKey(slhdsa::PublicKey& public_key, std::string& error);
@@ -999,7 +1007,8 @@ public:
                       const std::map<slhdsa::PublicKey, CKeyingMaterial>& collateral_keys = {},
                       const std::set<slhdsa::PublicKey>& opened_owners = {},
                       const std::vector<OwnerDumpPath>& owner_paths = {},
-                      const std::map<slhdsa::PublicKey, CKeyingMaterial>& payment_keys = {});
+                      const std::map<slhdsa::PublicKey, CKeyingMaterial>& payment_keys = {},
+                      const std::map<slhdsa::PublicKey, uint256>& bound_collateral = {});
     /** All locally stored public keys, including unregistered keys; safe while locked. */
     std::vector<PQKeyInfo> ListPQKeys() const;
     /** Export one key and its roles, or clear the output on failure. Requires unlock. */

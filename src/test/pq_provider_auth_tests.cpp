@@ -17,6 +17,7 @@
 #include <node/blockstorage.h>
 #include <node/kernel_notifications.h>
 #include <primitives/block.h>
+#include <policy/policy.h>
 #include <script/p2mr.h>
 #include <script/script.h>
 #include <test/util/pq_registry_read_error.h>
@@ -1024,8 +1025,25 @@ BOOST_AUTO_TEST_CASE(pq_collateral_rollover_authenticates_and_rebinds_exact_outp
     changed.pqOwnerOpening = cold_key;
     check(tx, changed, "bad-protx-collateral-reuse");
     consensus.nPQActivationHeight = preparation_activation;
-    view.AddCoin(member->collateralOutpoint, Coin{CTxOut{nMNCollateralRequired,
-        GetScriptForDestination(WitnessV0KeyHash{NonNullKeyID(70)})}, parent_index.nHeight - 100, false}, true);
+    // A bound script differs from an ordinary collateral script even when they hide the same cold key.
+    const auto set_bound = [&](const uint256& old_commitment) EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
+        auto bound{std::make_shared<CDeterministicMNState>(*original)};
+        bound->boundCollateralKeyCommitment = old_commitment;
+        bound->boundCollateralOwnerRoot = NonNullHash(905);
+        bound->pqOwnerKey.derivation_nonce = NonNullHash(907);
+        parent.UpdateMN(pro_tx_hash, bound);
+        deterministicMNManager->m_evoDb->WriteCache(parent_hash, parent);
+        const auto script{p2mr::BoundCollateralScript(genesis, old_commitment, bound->boundCollateralOwnerRoot)};
+        view.AddCoin(member->collateralOutpoint, Coin{CTxOut{nMNCollateralRequired, script}, parent_index.nHeight - 100, false}, true);
+    };
+    set_bound(payload.collateralKeyCommitment);
+    check(tx, payload, "bad-protx-collateral-reuse");
+    set_bound(NonNullHash(906));
+    check(tx, payload, "");
+    changed = payload;
+    const auto old_root{NonNullHash(905)};
+    std::copy(old_root.begin(), old_root.end(), changed.pqOwnerCommitment.begin());
+    check(tx, changed, "bad-protx-bootstrap-owner-reuse");
 
     SetTxPayload(tx, payload);
     const auto rollover = MakeTransactionRef(tx);
@@ -1071,6 +1089,10 @@ BOOST_AUTO_TEST_CASE(pq_collateral_rollover_authenticates_and_rebinds_exact_outp
     BOOST_CHECK(recovered.GetPQLegacyStateHash(genesis) == parent.GetPQLegacyStateHash(genesis));
     BOOST_CHECK(recovered.GetOrComputePQGovernanceAuthorityHash(genesis) == parent.GetOrComputePQGovernanceAuthorityHash(genesis));
     BOOST_CHECK(recovered.GetMNByCollateral(member->collateralOutpoint));
+    BOOST_CHECK(rebound->pdmnState->boundCollateralKeyCommitment.IsNull());
+    BOOST_CHECK(rebound->pdmnState->boundCollateralOwnerRoot.IsNull());
+    BOOST_CHECK(recovered.GetMN(pro_tx_hash)->pdmnState->boundCollateralKeyCommitment == NonNullHash(906));
+    BOOST_CHECK(recovered.GetMN(pro_tx_hash)->pdmnState->boundCollateralOwnerRoot == old_root);
     BOOST_CHECK(!recovered.GetMNByCollateral(new_collateral));
 
     for (bool rollover_first : {false, true}) {
@@ -1523,12 +1545,14 @@ BOOST_AUTO_TEST_CASE(global_update_rejects_publishing_the_collateral_key)
     parent.UpdateMN(pro_tx_hash, enrolled);
     deterministicMNManager->m_evoDb->WriteCache(parent_hash, parent);
     const auto check = [&](const GlobalKeyTxPayload& candidate, const GlobalPublicKey& cold, bool expected,
-                           const char* reason = "bad-protx-collateral-reuse") {
+                           const char* reason = "bad-protx-collateral-reuse", const uint256& bootstrap = {}) {
         LOCK(cs_main);
         CCoinsView base_view;
         CCoinsViewCache view{&base_view};
-        view.AddCoin(member->collateralOutpoint, Coin{CTxOut{nMNCollateralRequired,
-            p2mr::CollateralScript(genesis, p2mr::KeyCommitment(genesis, cold))}, 1, false}, false);
+        const auto cold_key{p2mr::KeyCommitment(genesis, cold)};
+        const auto script{bootstrap.IsNull() ? p2mr::CollateralScript(genesis, cold_key)
+            : p2mr::BoundCollateralScript(genesis, cold_key, bootstrap)};
+        view.AddCoin(member->collateralOutpoint, Coin{CTxOut{nMNCollateralRequired, script}, 1, false}, false);
         SetTxPayload(tx, candidate);
         TxValidationState admission;
         BOOST_CHECK_MESSAGE(deterministicMNManager->CheckPQTransaction(CTransaction{tx}, &parent_index, admission, view,
@@ -1549,6 +1573,19 @@ BOOST_AUTO_TEST_CASE(global_update_rejects_publishing_the_collateral_key)
     check(payload, independent, true);
     check(payload, payload.owner_opening, false);
     check(payload, payload.candidate.public_key, false);
+    const uint256 bootstrap{Span{payload.next_owner_commitment}};
+    auto bound{std::make_shared<CDeterministicMNState>(*enrolled)};
+    bound->pqOwnerKey.derivation_nonce = NonNullHash(908);
+    bound->boundCollateralOwnerRoot = bootstrap;
+    for (const auto& cold : {independent, payload.owner_opening, payload.candidate.public_key}) {
+        bound->boundCollateralKeyCommitment = p2mr::KeyCommitment(genesis, cold);
+        parent.UpdateMN(pro_tx_hash, std::make_shared<CDeterministicMNState>(*bound));
+        deterministicMNManager->m_evoDb->WriteCache(parent_hash, parent);
+        auto fresh{payload};
+        fresh.next_owner_commitment.fill(0x43);
+        check(fresh, cold, cold == independent, "bad-protx-collateral-reuse", bootstrap);
+        if (cold == independent) check(payload, cold, false, "bad-protx-bootstrap-owner-reuse", bootstrap);
+    }
     const auto reused_payment_script{p2mr::AuthorityScript(genesis,
         p2mr::KeyCommitment(genesis, payload.candidate.public_key, p2mr::Role::PAYMENT), p2mr::Role::PAYMENT)};
     auto reused_payee{std::make_shared<CDeterministicMNState>(*enrolled)};
@@ -1720,6 +1757,167 @@ BOOST_AUTO_TEST_CASE(external_collateral_signs_the_registered_authority_addresse
             BOOST_CHECK_EQUAL(changed.GetRejectReason(), "bad-protx-message-sig");
         }
     }
+}
+
+BOOST_AUTO_TEST_CASE(owner_bound_external_registration_authenticates_the_transaction_and_consumes_bootstrap)
+{
+    LOCK(cs_main);
+    // Connect preparation and the registration cutoff so payment eligibility
+    // at activation uses a real, empty epoch-zero registry.
+    auto& consensus{const_cast<Consensus::Params&>(Params().GetConsensus())};
+    consensus.nPQActivationHeight = consensus.nPQChainLockEpochOrigin;
+    consensus.nPQRegistrationCutoffBlocks = 1;
+    auto fixture_parent{deterministicMNManager->GetListForBlock(&parent_index)};
+    parent_index.nHeight = consensus.nPQPreparationHeight = consensus.nPQActivationHeight - 2;
+    previous_index.nHeight = consensus.DIP0003Height = parent_index.nHeight - 1;
+    fixture_parent.SetHeight(parent_index.nHeight);
+    deterministicMNManager->m_evoDb->WriteCache(parent_hash, std::move(fixture_parent));
+    LoadEmptyParentRegistry();
+    CBlock cutoff;
+    cutoff.hashPrevBlock = parent_hash;
+    cutoff.nTime = parent_index.nHeight + 1;
+    cutoff.vtx.emplace_back(MakeTransactionRef(CMutableTransaction{}));
+    const auto cutoff_hash{cutoff.GetHash()};
+    CBlockIndex registration_parent;
+    registration_parent.phashBlock = &cutoff_hash;
+    registration_parent.pprev = &parent_index;
+    registration_parent.nHeight = parent_index.nHeight + 1;
+    CCoinsView base;
+    CCoinsViewCache view{&base};
+    const llmq::CFinalCommitmentTxPayload no_legacy;
+    BlockValidationState cutoff_state;
+    CDeterministicMNListNEVMAddressDiff diff;
+    BOOST_REQUIRE_MESSAGE(deterministicMNManager->ProcessBlock(cutoff, &registration_parent,
+        cutoff_state, view, no_legacy, diff, /*fJustCheck=*/false, /*ibd=*/true), cutoff_state.ToString());
+    const auto& genesis{Params().GetConsensus().hashGenesisBlock};
+    slhdsa::KeyGenerationSeed seed{};
+    seed.fill(0x91);
+    const auto owner{slhdsa::GenerateSecretKey(seed)};
+    BOOST_REQUIRE(owner);
+    CMutableTransaction tx{Registration(false)};
+    CProRegTx payload;
+    BOOST_REQUIRE(GetTxPayload(tx, payload));
+    payload.nMode = CProRegTx::OWNER_BOUND_EXTERNAL_COLLATERAL;
+    payload.keyIDOwner.SetNull();
+    payload.keyIDVoting.SetNull();
+    payload.collateralOutpoint = COutPoint{NonNullHash(910), 2};
+    payload.collateralKeyCommitment = NonNullHash(911);
+    payload.bootstrapOwnerNonce = NonNullHash(912);
+    BOOST_REQUIRE(owner->GetPublicKey(payload.bootstrapOwnerOpening));
+    const auto bootstrap{llmq::pq::OwnerAuthorityCommitment(genesis, payload.bootstrapOwnerOpening)};
+    const uint256 root{Span{bootstrap}};
+    const CScript cold{p2mr::BoundCollateralScript(genesis, payload.collateralKeyCommitment, root)};
+    const unsigned int coin_height{85};
+    view.AddCoin(payload.collateralOutpoint, Coin{CTxOut{nMNCollateralRequired, cold}, coin_height, false}, false);
+    tx.vout[0].nValue = COIN;
+    const auto sign = [&](CMutableTransaction& registration) {
+        SetTxPayload(registration, payload);
+        auto digest{GetProRegCollateralOwnerAuthorizationHash(genesis, registration, payload)};
+        BOOST_REQUIRE(digest);
+        llmq::pq::GlobalSignature signature{};
+        BOOST_REQUIRE(slhdsa::SignDeterministic(*owner, {digest->begin(), digest->size()},
+            {reinterpret_cast<const uint8_t*>(PQ_BOUND_COLLATERAL_REGISTER_CONTEXT.data()), PQ_BOUND_COLLATERAL_REGISTER_CONTEXT.size()}, signature));
+        payload.vchSig.assign(signature.begin(), signature.end());
+        SetTxPayload(registration, payload);
+    };
+    sign(tx);
+    const auto check = [&](const CMutableTransaction& registration, const CBlockIndex& parent, const char* reason) EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
+        TxValidationState state;
+        const bool accepted{CheckProRegTx(CTransaction{registration}, &parent, state, view, false, false, SpecialTxValidationContext::NORMAL)};
+        BOOST_CHECK_MESSAGE(accepted == (reason == nullptr), state.ToString());
+        if (reason) BOOST_CHECK_EQUAL(state.GetRejectReason(), reason);
+    };
+    check(tx, registration_parent, nullptr);
+    check(tx, parent_index, "bad-protx-version");
+    std::string standard_reason;
+    BOOST_CHECK_MESSAGE(IsStandardTx(CTransaction{tx}, MAX_OP_RETURN_RELAY, true, CFeeRate{3000}, standard_reason, true), standard_reason);
+    auto changed{tx};
+    ++changed.vout[0].nValue;
+    check(changed, registration_parent, "bad-protx-bootstrap-owner-sig");
+    changed = tx;
+    changed.vout[0].scriptPubKey = payload.scriptPayout;
+    check(changed, registration_parent, "bad-protx-bootstrap-owner-sig");
+    changed = tx;
+    --changed.vin[0].nSequence;
+    check(changed, registration_parent, "bad-protx-bootstrap-owner-sig");
+    changed = tx;
+    int payload_index{-1};
+    std::vector<unsigned char> raw_payload;
+    BOOST_REQUIRE(GetSyscoinData(changed, raw_payload, payload_index));
+    changed.vout[payload_index].scriptPubKey << OP_NOP;
+    check(changed, registration_parent, "bad-protx-payload");
+    raw_payload.push_back(0);
+    changed.vout[payload_index].scriptPubKey = CScript{} << OP_RETURN << raw_payload;
+    CProRegTx decoded;
+    BOOST_REQUIRE(GetTxPayload(changed, decoded));
+    BOOST_CHECK(!GetProRegCollateralOwnerAuthorizationHash(genesis, changed, decoded));
+    check(changed, registration_parent, "bad-protx-payload");
+    changed = tx;
+    changed.vin[0].scriptSig << OP_1;
+    check(changed, registration_parent, nullptr); // The fee-input script signs after bootstrap approval.
+    changed = tx;
+    changed.vin[0].prevout = payload.collateralOutpoint;
+    check(changed, registration_parent, "bad-protx-bound-collateral");
+    const CProRegTx valid_payload{payload};
+    changed = tx;
+    payload.pqOwnerCommitment = bootstrap;
+    SetTxPayload(changed, payload);
+    check(changed, registration_parent, "bad-protx-bound-key-reuse");
+    payload = valid_payload;
+    payload.pqVotingCommitment = llmq::pq::VotingAuthorityCommitment(genesis, payload.bootstrapOwnerOpening);
+    SetTxPayload(changed, payload);
+    check(changed, registration_parent, "bad-protx-bound-key-reuse");
+    payload = valid_payload;
+    payload.scriptPayout = p2mr::AuthorityScript(genesis,
+        p2mr::KeyCommitment(genesis, payload.bootstrapOwnerOpening, p2mr::Role::PAYMENT), p2mr::Role::PAYMENT);
+    SetTxPayload(changed, payload);
+    check(changed, registration_parent, "bad-protx-bound-key-reuse");
+    payload = valid_payload;
+    payload.bootstrapOwnerNonce.SetNull();
+    SetTxPayload(changed, payload);
+    check(changed, registration_parent, "bad-protx-bound-collateral");
+    payload = valid_payload;
+    payload.collateralKeyCommitment = NonNullHash(913);
+    SetTxPayload(changed, payload);
+    check(changed, registration_parent, "bad-protx-bound-collateral");
+    payload = valid_payload;
+    changed = tx;
+    ++changed.nLockTime;
+    sign(changed);
+    check(changed, registration_parent, nullptr);
+    CBlock block;
+    block.vtx = {MakeTransactionRef(CMutableTransaction{}), MakeTransactionRef(tx)};
+    CDeterministicMNList next, parent;
+    BlockValidationState connected;
+    BOOST_REQUIRE_MESSAGE(deterministicMNManager->BuildNewListFromBlock(block, &registration_parent, connected, view, next, parent, no_legacy), connected.ToString());
+    const auto registered{next.GetMNByCollateral(payload.collateralOutpoint)};
+    BOOST_REQUIRE(registered);
+    const auto& state{*registered->pdmnState};
+    BOOST_CHECK_EQUAL(state.nCollateralHeight, coin_height);
+    BOOST_CHECK_EQUAL(state.pqOwnerKey.key_version, 1U);
+    BOOST_CHECK(state.pqOwnerKey.commitment == payload.pqOwnerCommitment);
+    BOOST_CHECK(state.pqOwnerKey.derivation_nonce == payload.bootstrapOwnerNonce);
+    BOOST_CHECK(state.boundCollateralKeyCommitment == payload.collateralKeyCommitment);
+    BOOST_CHECK(state.boundCollateralOwnerRoot == root);
+    CDataStream stream{SER_DISK, PROTOCOL_VERSION};
+    stream << state;
+    CDeterministicMNState restored;
+    stream >> restored;
+    BOOST_CHECK(stream.empty());
+    BOOST_CHECK(restored.pqOwnerKey == state.pqOwnerKey);
+    BOOST_CHECK(restored.boundCollateralKeyCommitment == state.boundCollateralKeyCommitment);
+    BOOST_CHECK(restored.boundCollateralOwnerRoot == state.boundCollateralOwnerRoot);
+    block.vtx.push_back(MakeTransactionRef(changed));
+    for (int order{0}; order < 2; ++order) {
+        BlockValidationState duplicate;
+        BOOST_CHECK(!deterministicMNManager->BuildNewListFromBlock(block, &registration_parent, duplicate, view, next, parent, no_legacy));
+        BOOST_CHECK_EQUAL(duplicate.GetRejectReason(), "bad-protx-collateral-already-registered");
+        std::swap(block.vtx[1], block.vtx[2]);
+    }
+    // Parent-scoped validation also rejects use of this already registered outpoint in a later block.
+    parent.AddMN(registered);
+    deterministicMNManager->m_evoDb->WriteCache(cutoff_hash, parent);
+    check(changed, registration_parent, "bad-protx-collateral-already-registered");
 }
 
 BOOST_AUTO_TEST_CASE(new_pq_registration_keeps_the_owner_unopened_and_requires_a_commitment)

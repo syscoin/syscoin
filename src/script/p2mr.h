@@ -30,6 +30,8 @@ inline constexpr size_t CONTROL_BASE_SIZE{1};
 inline constexpr int64_t COLLATERAL_INPUT_WEIGHT{41 * 4 + 1 + 3 + slhdsa::SIGNATURE_SIZE +
                                                   1 + slhdsa::PUBLIC_KEY_SIZE + 1 + 67 + 1 + 33};
 inline constexpr int64_t AUTHORITY_INPUT_WEIGHT{COLLATERAL_INPUT_WEIGHT + 1};
+inline constexpr size_t BOUND_COLLATERAL_LEAF_SIZE{101};
+inline constexpr int64_t BOUND_COLLATERAL_INPUT_WEIGHT{COLLATERAL_INPUT_WEIGHT + BOUND_COLLATERAL_LEAF_SIZE - 67};
 enum class Role { COLLATERAL, OWNER, VOTING, PAYMENT };
 
 inline constexpr unsigned char SPEND_CONTEXT[]{"SYS_P2MR_SLH128S_SPEND_V1"};
@@ -49,6 +51,10 @@ bool MatchesAuthority(const CScript& output, const slhdsa::PublicKey& owner_root
                       const slhdsa::PublicKey& voting_root);
 uint256 CollateralRoot(const uint256& genesis, const uint256& key_commitment);
 CScript CollateralScript(const uint256& genesis, const uint256& key_commitment);
+uint256 BoundCollateralRoot(const uint256& genesis, const uint256& cold_commitment,
+                            const uint256& bootstrap_owner_root);
+CScript BoundCollateralScript(const uint256& genesis, const uint256& cold_commitment,
+                              const uint256& bootstrap_owner_root);
 
 /** Check the unique depth-one SLH policy opening. The interpreter separately
  *  verifies that the Merkle root matches the prevout and checks the signature. */
@@ -68,7 +74,8 @@ bool IsValidNEVMBurnInput(const uint256& genesis, const CTxOut& prevout, const C
 /** Sign SIGHASH_DEFAULT using all input prevouts in txdata.Init(..., true). */
 bool SignSpend(const uint256& genesis, const slhdsa::SecretKey& secret,
                const CMutableTransaction& tx, uint32_t input_index,
-               const PrecomputedTransactionData& txdata, CScriptWitness& witness, Role role = Role::COLLATERAL);
+               const PrecomputedTransactionData& txdata, CScriptWitness& witness, Role role = Role::COLLATERAL,
+               const uint256& bootstrap_owner_root = {});
 
 } // namespace p2mr
 

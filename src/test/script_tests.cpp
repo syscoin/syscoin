@@ -10,6 +10,7 @@
 #include <key.h>
 #include <key_io.h>
 #include <policy/policy.h>
+#include <psbt.h> // SYSCOIN: finalize bound-collateral witnesses.
 #include <rpc/util.h>
 #include <script/script.h>
 #include <script/script_error.h>
@@ -1929,6 +1930,10 @@ BOOST_AUTO_TEST_CASE(p2mr_commitment_vector)
     }
     BOOST_CHECK(p2mr::KeyCommitment(uint256{}, key) != commitment);
     BOOST_CHECK(p2mr::CollateralScript(uint256{}, commitment) != script);
+    const uint256 bootstrap_root{ParseHex("202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f")};
+    BOOST_CHECK_EQUAL(HexStr(p2mr::BoundCollateralScript(genesis, commitment, bootstrap_root)),
+                      "522061bd359d51576840b967ccbfb494be1cf71b5be7e2d8baf61d25b9478d4fd37f");
+    BOOST_CHECK(p2mr::BoundCollateralScript(genesis, commitment, {}).empty());
     BOOST_CHECK(!p2mr::IsActive(10, 9));
     BOOST_CHECK(p2mr::IsActive(10, 10));
     BOOST_CHECK(!p2mr::IsActive(std::numeric_limits<int>::max(), std::numeric_limits<int>::max()));
@@ -2013,6 +2018,46 @@ BOOST_AUTO_TEST_CASE(p2mr_owner_and_voting_spends)
         witness.stack[0].front() ^= 1;
         BOOST_CHECK(!verify());
     }
+}
+
+BOOST_AUTO_TEST_CASE(p2mr_bound_collateral_spend)
+{
+    const uint256 genesis{uint256::ONEV};
+    const auto cold{slhdsa::GenerateSecretKey(slhdsa::KeyGenerationSeed{})};
+    slhdsa::KeyGenerationSeed owner_seed{};
+    owner_seed[0] = 1;
+    const auto owner{slhdsa::GenerateSecretKey(owner_seed)};
+    slhdsa::PublicKey cold_key, owner_key;
+    BOOST_REQUIRE(cold && cold->GetPublicKey(cold_key));
+    BOOST_REQUIRE(owner && owner->GetPublicKey(owner_key));
+    const auto owner_root{p2mr::AuthorityRoot(genesis, p2mr::KeyCommitment(genesis, owner_key, p2mr::Role::OWNER), p2mr::Role::OWNER)};
+    const CTxOut coin{COIN, p2mr::BoundCollateralScript(genesis, p2mr::KeyCommitment(genesis, cold_key), owner_root)};
+    CMutableTransaction spend;
+    spend.vin.emplace_back(uint256::ONEV, 1);
+    spend.vout.emplace_back(COIN / 2, CScript{} << OP_TRUE);
+    PrecomputedTransactionData txdata;
+    txdata.Init(spend, {coin}, true);
+    CScriptWitness witness;
+    BOOST_CHECK(!p2mr::SignSpend(genesis, *owner, spend, 0, txdata, witness, p2mr::Role::COLLATERAL, owner_root));
+    BOOST_CHECK(!p2mr::SignSpend(genesis, *cold, spend, 0, txdata, witness));
+    BOOST_REQUIRE(p2mr::SignSpend(genesis, *cold, spend, 0, txdata, witness, p2mr::Role::COLLATERAL, owner_root));
+    BOOST_CHECK_EQUAL(41 * 4 + GetSerializeSize(witness.stack, PROTOCOL_VERSION), p2mr::BOUND_COLLATERAL_INPUT_WEIGHT);
+
+    auto finalize = [&](const CScriptWitness& pending) {
+        PartiallySignedTransaction psbt{spend};
+        psbt.inputs[0].witness_utxo = coin;
+        psbt.inputs[0].SetP2MRPartialWitness(pending);
+        return FinalizePSBT(psbt);
+    };
+    BOOST_REQUIRE(finalize(witness));
+    for (size_t index : {0U, 1U, 34U, 67U, 100U}) {
+        auto changed{witness};
+        changed.stack[2].at(index) ^= 1;
+        BOOST_CHECK(!p2mr::CheckSpendLeaf(changed.stack[2], changed.stack[3], cold_key));
+        BOOST_CHECK(!finalize(changed));
+    }
+    witness.stack[2][68] ^= 1;
+    BOOST_CHECK(!finalize(witness));
 }
 
 BOOST_AUTO_TEST_CASE(p2mr_slh_spend)

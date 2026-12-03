@@ -82,6 +82,25 @@ static constexpr std::string_view PQ_OWNER_DUMP_PREFIX{"pqownerkey="};
 static constexpr std::string_view PQ_OWNER_PATH_PREFIX{"pqownerpath="};
 static constexpr std::string_view PQ_OWNER_OPENED_PREFIX{"pqowneropened="};
 
+static constexpr std::string_view PQ_BOUND_COLLATERAL_PREFIX{"pqboundcollateral="};
+
+static bool ParseBoundCollateral(std::string_view line, std::map<slhdsa::PublicKey, uint256>& bindings)
+{
+    line = TrimStringView(line.substr(0, line.find('#')));
+    if (!line.starts_with("pqboundcollateral")) return false;
+    if (!line.starts_with(PQ_BOUND_COLLATERAL_PREFIX)) throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid collateral binding");
+    line.remove_prefix(PQ_BOUND_COLLATERAL_PREFIX.size());
+    if (line.size() != 2 * (slhdsa::PUBLIC_KEY_SIZE + uint256::size()) || !IsHex(line)) throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid collateral binding");
+    slhdsa::PublicKey key;
+    uint256 owner;
+    const auto bytes{ParseHex(line)};
+    CDataStream stream{bytes, SER_NETWORK, 0};
+    stream >> key >> owner;
+    const auto [it, inserted]{bindings.emplace(key, owner)};
+    if (owner.IsNull() || (!inserted && it->second != owner)) throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid or conflicting collateral binding");
+    return true;
+}
+
 static bool ParseOpenedOwner(std::string_view line, std::set<slhdsa::PublicKey>& masters)
 {
     line = TrimStringView(line.substr(0, line.find('#')));
@@ -159,13 +178,17 @@ static UniValue PQKeyRolesJSON(uint8_t roles)
     return result;
 }
 
-static void AddPQKeyIdentity(UniValue& result, const slhdsa::PublicKey& public_key, uint8_t roles)
+static void AddPQKeyIdentity(UniValue& result, const slhdsa::PublicKey& public_key, uint8_t roles, const std::optional<uint256>& bootstrap_owner = {})
 {
     const auto& genesis{Params().GetConsensus().hashGenesisBlock};
     if (roles == static_cast<uint8_t>(PQKeyRole::COLLATERAL)) {
         const auto commitment{p2mr::KeyCommitment(genesis, public_key)};
-        result.pushKV("address", EncodeP2MRAddress(p2mr::CollateralRoot(genesis, commitment)));
+        result.pushKV("address", EncodeP2MRAddress(bootstrap_owner ? p2mr::BoundCollateralRoot(genesis, commitment, *bootstrap_owner) : p2mr::CollateralRoot(genesis, commitment)));
         result.pushKV("key_commitment", commitment.GetHex());
+        if (bootstrap_owner) {
+            result.pushKV("bootstrap_owner_address", EncodeP2MRAddress(*bootstrap_owner));
+            result.pushKV("bootstrap_owner_root", HexStr(*bootstrap_owner));
+        }
     } else if (roles == static_cast<uint8_t>(PQKeyRole::OWNER)) {
         result.pushKV("address", EncodeP2MRAddress(llmq::pq::OwnerAuthorityCommitment(genesis, public_key)));
     } else if (roles == static_cast<uint8_t>(PQKeyRole::PAYMENT)) {
@@ -199,6 +222,8 @@ RPCHelpMan listpqkeys()
             {RPCResult::Type::OBJ, "", "", {
                 {RPCResult::Type::STR, "address", "P2MR address for this role"},
                 {RPCResult::Type::STR_HEX, "key_commitment", /*optional=*/true, "Public inner commitment for a cold collateral address"},
+                {RPCResult::Type::STR, "bootstrap_owner_address", true, "Initial owner bound to this collateral"},
+                {RPCResult::Type::STR_HEX, "bootstrap_owner_root", true, "Raw bootstrap owner witness program"},
                 {RPCResult::Type::STR, "algorithm", "SLH-DSA-SHAKE-128s"},
                 {RPCResult::Type::ARR, "roles", "Local wallet roles", {{RPCResult::Type::STR, "", "owner, voting or collateral"}}},
                 {RPCResult::Type::BOOL, "has_private_key", "Whether this wallet stores the private key, including when encrypted and locked"},
@@ -246,7 +271,7 @@ RPCHelpMan listpqkeys()
             UniValue result{UniValue::VARR};
             for (const auto& key : inventory) {
                 UniValue entry{UniValue::VOBJ};
-                AddPQKeyIdentity(entry, key.public_key, key.roles);
+                AddPQKeyIdentity(entry, key.public_key, key.roles, wallet->CollateralBootstrapOwner(key.public_key));
                 entry.pushKV("algorithm", "SLH-DSA-SHAKE-128s");
                 entry.pushKV("roles", PQKeyRolesJSON(key.roles));
                 entry.pushKV("has_private_key", true);
@@ -284,8 +309,10 @@ RPCHelpMan dumppqkey()
                     const bool collateral{candidate.roles == static_cast<uint8_t>(PQKeyRole::COLLATERAL)};
                     const bool payment{candidate.roles == static_cast<uint8_t>(PQKeyRole::PAYMENT)};
                     const auto role{payment ? p2mr::Role::PAYMENT : p2mr::Role::COLLATERAL};
-                    if ((collateral || payment) &&
-                        p2mr::AuthorityRoot(genesis, p2mr::KeyCommitment(genesis, candidate.public_key, role), role) == *root) {
+                    const auto inner{p2mr::KeyCommitment(genesis, candidate.public_key, role)};
+                    const auto bootstrap{collateral ? wallet->CollateralBootstrapOwner(candidate.public_key) : std::nullopt};
+                    if ((collateral || payment) && (p2mr::AuthorityRoot(genesis, inner, role) == *root ||
+                        (bootstrap && p2mr::BoundCollateralRoot(genesis, inner, *bootstrap) == *root))) {
                         public_key = candidate.public_key;
                         break;
                     }
@@ -300,7 +327,7 @@ RPCHelpMan dumppqkey()
                     for (const auto& master : masters) {
                         if (master.roles != static_cast<uint8_t>(PQKeyRole::OWNER)) continue;
                         std::string error;
-                        if (!wallet->DiscoverOwnerAssociation(master.public_key, member.proTxHash, owner, error)) {
+                        if (!wallet->DiscoverOwnerAssociation(master.public_key, member.proTxHash, owner, error, member.collateralOutpoint, member.pdmnState->boundCollateralOwnerRoot)) {
                             throw JSONRPCError(RPC_WALLET_ERROR, error);
                         }
                         public_key = wallet->KnownOwnerMaster(commitment);
@@ -337,6 +364,8 @@ RPCHelpMan importpqkey()
         RPCResult{RPCResult::Type::OBJ, "", "Imported public identity and local roles", {
             {RPCResult::Type::STR, "address", "P2MR address for this role"},
             {RPCResult::Type::STR_HEX, "key_commitment", /*optional=*/true, "Public inner commitment for a cold collateral address"},
+            {RPCResult::Type::STR, "bootstrap_owner_address", true, "Initial owner bound to this collateral"},
+            {RPCResult::Type::STR_HEX, "bootstrap_owner_root", true, "Raw bootstrap owner witness program"},
             {RPCResult::Type::ARR, "roles", "Roles carried by the imported record", {{RPCResult::Type::STR, "", "owner, voting, collateral or payment"}}},
         }},
         RPCExamples{HelpExampleCli("importpqkey", "\"record\"")},
@@ -351,14 +380,14 @@ RPCHelpMan importpqkey()
             if (key->roles == static_cast<uint8_t>(PQKeyRole::OWNER)) {
                 const auto members{ActivePQKeyMembers(*wallet)};
                 members.ForEachMN(false, [&](const CDeterministicMN& member) {
-                    if (!wallet->DiscoverOwnerAssociation(key->public_key, member.proTxHash, member.pdmnState->pqOwnerKey, error)) {
+                    if (!wallet->DiscoverOwnerAssociation(key->public_key, member.proTxHash, member.pdmnState->pqOwnerKey, error, member.collateralOutpoint, member.pdmnState->boundCollateralOwnerRoot)) {
                         throw JSONRPCError(RPC_WALLET_ERROR, error);
                     }
                 });
             }
             UniValue result{UniValue::VOBJ};
             if (key->derived_owner) result.pushKV("address", EncodeP2MRAddress(key->derived_owner->root));
-            else AddPQKeyIdentity(result, key->public_key, key->roles);
+            else AddPQKeyIdentity(result, key->public_key, key->roles, key->collateral_bootstrap_owner);
             result.pushKV("roles", PQKeyRolesJSON(key->roles));
             return result;
         }};
@@ -858,6 +887,7 @@ RPCHelpMan importwallet()
         std::vector<std::pair<CScript, int64_t>> scripts;
         // SYSCOIN BEGIN: Parse and validate PQ records before importing any keys.
         std::map<slhdsa::PublicKey, CKeyingMaterial> voting_keys, owner_keys, collateral_keys, payment_keys;
+        std::map<slhdsa::PublicKey, uint256> bindings;
         std::vector<OwnerDumpPath> owner_paths;
         std::set<slhdsa::PublicKey> opened_owners;
         // SYSCOIN END: Parse and validate PQ records before importing any keys.
@@ -869,7 +899,7 @@ RPCHelpMan importwallet()
             std::getline(file, line);
             const std::string_view line_view{line.data(), line.size()};
             try {
-                if (ParseOpenedOwner(line_view, opened_owners) || ParseOwnerDumpPath(line_view, owner_paths) ||
+                if (ParseBoundCollateral(line_view, bindings) || ParseOpenedOwner(line_view, opened_owners) || ParseOwnerDumpPath(line_view, owner_paths) ||
                     ParsePQKeyDumpRecord(line_view, PQ_VOTING_DUMP_PREFIX, voting_keys) ||
                     ParsePQKeyDumpRecord(line_view, PQ_OWNER_DUMP_PREFIX, owner_keys) ||
                     ParsePQKeyDumpRecord(line_view, PQ_COLLATERAL_DUMP_PREFIX, collateral_keys) ||
@@ -942,7 +972,7 @@ RPCHelpMan importwallet()
         }
         // SYSCOIN BEGIN: Validate all PQ keys and atomically persist their mandatory flag.
         std::string voting_error;
-        if (!pwallet->ImportPQKeys(voting_keys, owner_keys, voting_error, collateral_keys, opened_owners, owner_paths, payment_keys)) {
+        if (!pwallet->ImportPQKeys(voting_keys, owner_keys, voting_error, collateral_keys, opened_owners, owner_paths, payment_keys, bindings)) {
             pwallet->chain().showProgress("", 100, false);
             throw JSONRPCError(RPC_WALLET_ERROR, voting_error);
         }
@@ -1219,6 +1249,13 @@ RPCHelpMan dumpwallet()
             file << ' ' << HexStr(public_key) << '\n';
         }
         file << '\n';
+    }
+    for (const auto& [cold_key, secret] : collateral_keys) {
+        if (const auto owner{wallet.CollateralBootstrapOwner(cold_key)}) {
+            CDataStream stream{SER_NETWORK, 0};
+            stream << cold_key << *owner;
+            file << PQ_BOUND_COLLATERAL_PREFIX << HexStr(stream) << '\n';
+        }
     }
     for (const auto& [master, _] : owner_keys) {
         const auto initial_root{llmq::pq::OwnerAuthorityCommitment(Params().GetConsensus().hashGenesisBlock, master)};

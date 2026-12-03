@@ -51,6 +51,9 @@ public:
     CKeyID keyIDVoting;
     llmq::pq::VotingKeyRecord pqVotingKey;
     llmq::pq::OwnerKeyRecord pqOwnerKey;
+    // SYSCOIN: compare future public authority openings to this hidden cold key until rollover.
+    uint256 boundCollateralKeyCommitment;
+    uint256 boundCollateralOwnerRoot;
     CService addr;
     CScript scriptPayout;
     CScript scriptOperatorPayout;
@@ -79,7 +82,9 @@ public:
         // SYSCOIN: Owner and voting enrollment survive operator resets.
         static constexpr int32_t PQ_STATE_SENTINEL{-1};
         SER_WRITE(obj, if (obj.nVersion < 0 || !obj.pqVotingKey.IsStructurallyValid() ||
-                           !obj.pqOwnerKey.IsStructurallyValid()) {
+                           !obj.pqOwnerKey.IsStructurallyValid() ||
+                           (obj.boundCollateralKeyCommitment.IsNull() != obj.boundCollateralOwnerRoot.IsNull()) ||
+                           (!obj.boundCollateralKeyCommitment.IsNull() && !obj.pqOwnerKey.HasActiveKey())) {
             throw std::ios_base::failure("non-canonical DMN PQ-key state");
         });
         int32_t encoded_version{obj.pqVotingKey.key_version == 0 && obj.pqOwnerKey.key_version == 0
@@ -88,12 +93,12 @@ public:
         if (encoded_version < PQ_STATE_SENTINEL) {
             throw std::ios_base::failure("invalid DMN state encoding");
         }
-        uint8_t schema{1};
+        uint8_t schema{static_cast<uint8_t>(obj.boundCollateralKeyCommitment.IsNull() ? 1 : 2)};
         uint8_t has_owner{static_cast<uint8_t>(obj.pqOwnerKey.key_version != 0)};
         const bool extended{encoded_version == PQ_STATE_SENTINEL};
         if (extended) {
             READWRITE(schema, has_owner);
-            if (schema != 1 || has_owner > 1) {
+            if ((schema != 1 && schema != 2) || has_owner > 1 || (schema == 2 && !has_owner)) {
                 throw std::ios_base::failure("unknown DMN PQ-key schema");
             }
             READWRITE(obj.nVersion);
@@ -128,6 +133,17 @@ public:
                 SER_READ(obj, obj.pqOwnerKey = {});
                 if (obj.pqVotingKey.key_version == 0) throw std::ios_base::failure("empty extended DMN voting-key state");
             }
+        }
+        if (extended && schema == 2) {
+            READWRITE(obj.boundCollateralKeyCommitment, obj.boundCollateralOwnerRoot);
+            if (obj.boundCollateralKeyCommitment.IsNull() || obj.boundCollateralOwnerRoot.IsNull()) {
+                throw std::ios_base::failure("empty bound collateral policy");
+            }
+        } else {
+            SER_READ(obj, obj.boundCollateralKeyCommitment.SetNull(); obj.boundCollateralOwnerRoot.SetNull());
+        }
+        if (obj.pqOwnerKey.key_version == 1 && obj.boundCollateralKeyCommitment.IsNull() != obj.pqOwnerKey.derivation_nonce.IsNull()) {
+            throw std::ios_base::failure("invalid first owner derivation policy");
         }
     }
 
@@ -188,6 +204,7 @@ public:
                << static_cast<int32_t>(nCollateralHeight) << vchNEVMAddress;
         llmq::pq::SerializeVotingKeyCommitment(stream, pqVotingKey);
         llmq::pq::SerializeOwnerKeyCommitment(stream, pqOwnerKey);
+        if (!boundCollateralKeyCommitment.IsNull()) stream << boundCollateralKeyCommitment << boundCollateralOwnerRoot;
     }
 
 public:
@@ -221,6 +238,8 @@ public:
         Field_pqVotingKey = 0x20000,
         Field_pqOwnerKey = 0x40000,
         Field_collateralOutpoint = 0x80000,
+        Field_boundCollateralKeyCommitment = 0x100000,
+        Field_boundCollateralOwnerRoot = 0x200000,
     };
 
 #define DMN_STATE_DIFF_ALL_FIELDS                      \
@@ -242,7 +261,9 @@ public:
     DMN_STATE_DIFF_LINE(nVersion)                      \
     DMN_STATE_DIFF_LINE(vchNEVMAddress)                \
     DMN_STATE_DIFF_LINE(pqVotingKey)                    \
-    DMN_STATE_DIFF_LINE(pqOwnerKey)
+    DMN_STATE_DIFF_LINE(pqOwnerKey)                     \
+    DMN_STATE_DIFF_LINE(boundCollateralKeyCommitment)   \
+    DMN_STATE_DIFF_LINE(boundCollateralOwnerRoot)
 
 public:
     uint32_t fields{0};

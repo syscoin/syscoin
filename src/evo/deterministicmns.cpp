@@ -120,6 +120,7 @@ DataStream SerializePQGovernanceAuthorityElement(
     // A first enrollment changes governance eligibility even when the voter and operator stay the same.
     // Subsequent owner key rotations retain the same governance authority.
     if (dmn.pdmnState->pqOwnerKey.HasActiveKey()) stream << dmn.pdmnState->pqOwnerKey.enrolled_height;
+    if (!dmn.pdmnState->boundCollateralKeyCommitment.IsNull()) stream << dmn.pdmnState->boundCollateralKeyCommitment;
     return stream;
 }
 // SYSCOIN END: Incremental branch-local deterministic-state commitment.
@@ -264,16 +265,17 @@ const CBlockIndex* GetAuxiliaryHistoryCommonAncestor(
     return common;
 }
 
-const char* GlobalCollateralError(const CCoinsViewCache& view, const COutPoint& collateral_outpoint,
+const char* GlobalCollateralError(const CCoinsViewCache& view, const CDeterministicMN& dmn,
                                   const llmq::pq::GlobalKeyTxPayload& payload, SpecialTxValidationContext context)
 {
-    const auto& collateral{view.AccessCoin(collateral_outpoint)};
+    const auto& collateral{view.AccessCoin(dmn.collateralOutpoint)};
     if (collateral.IsSpent()) {
         // During interrupted-flush replay a later validated spend can already
         // be on disk. Normal connection and mempool require the parent coin.
         return context == SpecialTxValidationContext::ALREADY_VALIDATED_ROLLFORWARD ? nullptr : "bad-protx-collateral";
     }
-    return llmq::pq::GlobalKeyExposesCollateral(Params().GetConsensus().hashGenesisBlock, payload, collateral.out.scriptPubKey)
+    return llmq::pq::GlobalKeyExposesCollateral(Params().GetConsensus().hashGenesisBlock, payload, collateral.out.scriptPubKey,
+                                                dmn.pdmnState->boundCollateralKeyCommitment)
         ? "bad-protx-collateral-reuse" : nullptr;
 }
 
@@ -622,7 +624,7 @@ bool CDeterministicMNListInverse::IsStructurallyValid() const
         }
     }
     constexpr uint32_t inverse_state_diff_fields{
-        (static_cast<uint32_t>(CDeterministicMNStateDiff::Field_collateralOutpoint) << 1) - 1};
+        (static_cast<uint32_t>(CDeterministicMNStateDiff::Field_boundCollateralOwnerRoot) << 1) - 1};
     for (const auto& [internal_id, state_diff] : inverse_diff.updatedMNs) {
         if (internal_id >= parent_total_registered_count ||
             state_diff.fields == 0 ||
@@ -2597,6 +2599,7 @@ void CDeterministicMNList::UpdateMN(const uint256& proTxHash, const std::shared_
         oldDmn->collateralOutpoint != dmn->collateralOutpoint ||
         oldDmn->pdmnState->keyIDVoting != pdmnState->keyIDVoting ||
         oldDmn->pdmnState->pqVotingKey != pdmnState->pqVotingKey ||
+        oldDmn->pdmnState->boundCollateralKeyCommitment != pdmnState->boundCollateralKeyCommitment ||
         oldDmn->pdmnState->pqOwnerKey.enrolled_height != pdmnState->pqOwnerKey.enrolled_height ||
         IsMNValid(*oldDmn) != IsMNValid(*dmn)};
     const bool nevm_address_changed{
@@ -3368,8 +3371,24 @@ bool CDeterministicMNManager::BuildNewListFromBlock(const CBlock& block, const C
                     return _state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-protx-collateral");
                 }
 
+                uint256 bootstrap_root;
+                if (proTx.IsOwnerBoundExternalCollateral()) {
+                    const auto& genesis{Params().GetConsensus().hashGenesisBlock};
+                    const auto bootstrap{llmq::pq::OwnerAuthorityCommitment(genesis, proTx.bootstrapOwnerOpening)};
+                    bootstrap_root = uint256{Span{bootstrap}};
+                    if (proTx.collateralOutpoint.hash.IsNull() ||
+                        coin.out.scriptPubKey != p2mr::BoundCollateralScript(genesis, proTx.collateralKeyCommitment, bootstrap_root)) {
+                        return _state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-protx-bound-collateral");
+                    }
+                    if (oldList.GetMNByCollateral(dmn->collateralOutpoint)) {
+                        return _state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-protx-collateral-already-registered");
+                    }
+                }
                 auto replacedDmn = newList.GetMNByCollateral(dmn->collateralOutpoint);
                 if (replacedDmn != nullptr) {
+                    if (proTx.IsOwnerBoundExternalCollateral() || !replacedDmn->pdmnState->boundCollateralKeyCommitment.IsNull()) {
+                        return _state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-protx-collateral-already-registered");
+                    }
                     // This might only happen with a ProRegTx that refers an external collateral
                     // In that case the new ProRegTx will replace the old one. This means the old one is removed
                     // and the new one is added like a completely fresh one, which is also at the bottom of the payment list
@@ -3390,13 +3409,19 @@ bool CDeterministicMNManager::BuildNewListFromBlock(const CBlock& block, const C
                 dmn->pdmnState = std::make_shared<CDeterministicMNState>(proTx);
                 auto dmnState = std::make_shared<CDeterministicMNState>(*dmn->pdmnState);
                 dmnState->nRegisteredHeight = nHeight;
+                if (proTx.IsOwnerBoundExternalCollateral()) {
+                    dmnState->boundCollateralKeyCommitment = proTx.collateralKeyCommitment;
+                    dmnState->boundCollateralOwnerRoot = bootstrap_root;
+                }
                 if (proTx.nVersion == CProRegTx::PQ_VERSION &&
                     (llmq::pq::IsNullVotingPublicKey(proTx.pqVotingCommitment) ||
                      !dmnState->pqVotingKey.UpdateCommitment(proTx.pqVotingCommitment, nHeight))) {
                     return _state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-protx-pq-voting-key");
                 }
                 if (proTx.nVersion == CProRegTx::PQ_VERSION &&
-                    !dmnState->pqOwnerKey.UpdateCommitment(proTx.pqOwnerCommitment, nHeight)) {
+                    !(proTx.IsOwnerBoundExternalCollateral()
+                        ? dmnState->pqOwnerKey.EnrollBoundOwner(proTx.pqOwnerCommitment, nHeight, proTx.bootstrapOwnerNonce)
+                        : dmnState->pqOwnerKey.UpdateCommitment(proTx.pqOwnerCommitment, nHeight))) {
                     return _state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-protx-pq-owner-key");
                 }
                 // if using external collateral,  height from when collateral was created
@@ -3561,6 +3586,10 @@ bool CDeterministicMNManager::BuildNewListFromBlock(const CBlock& block, const C
 
                 newState->keyIDVoting = proTx.keyIDVoting;
                 newState->scriptPayout = proTx.scriptPayout;
+                if (proTx.IsCollateralRollover()) {
+                    newState->boundCollateralKeyCommitment.SetNull();
+                    newState->boundCollateralOwnerRoot.SetNull();
+                }
                 // The ordinary spent-collateral pass now sees the replacement
                 // binding. Spending that output, even in this block, removes the MN.
                 newList.UpdateMN(proTx.proTxHash, newState, proTx.IsCollateralRollover()
@@ -3587,7 +3616,7 @@ bool CDeterministicMNManager::BuildNewListFromBlock(const CBlock& block, const C
                 if (owner.HasActiveKey() != (payload.owner_type == llmq::pq::GlobalKeyOwner::P2MR)) {
                     return _state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-protx-pq-owner-version");
                 }
-                if (const auto* error = GlobalCollateralError(view, old_dmn->collateralOutpoint, payload, validation_context)) {
+                if (const auto* error = GlobalCollateralError(view, *old_dmn, payload, validation_context)) {
                     return _state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, error);
                 }
                 if (const auto* error = llmq::pq::GlobalAuthorityError(Params().GetConsensus().hashGenesisBlock, payload, *dmn->pdmnState)) {
@@ -3783,7 +3812,7 @@ bool CDeterministicMNManager::CheckPQTransaction(
         if (const auto* error = llmq::pq::GlobalAuthorityError(Params().GetConsensus().hashGenesisBlock, payload, *member->pdmnState)) {
             return FormatSyscoinErrorMessage(state, error, fJustCheck);
         }
-        if (const auto* error = GlobalCollateralError(view, member->collateralOutpoint, payload, validation_context)) {
+        if (const auto* error = GlobalCollateralError(view, *member, payload, validation_context)) {
             return FormatSyscoinErrorMessage(state, error, fJustCheck);
         }
     }

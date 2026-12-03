@@ -35,11 +35,12 @@ struct PQKeyInfo {
 
 /** Public coordinates needed to spend a derived owner output after that authority rotates away. */
 struct OwnerKeyDerivation {
+    // Version one uses the serialized collateral outpoint hash. Later versions use the ProRegTx hash.
     uint256 pro_tx_hash;
     uint32_t version{0};
     uint256 nonce;
     bool IsValid() const {
-        return nonce.IsNull() ? pro_tx_hash.IsNull() && version == 0 : !pro_tx_hash.IsNull() && version > 1;
+        return nonce.IsNull() ? pro_tx_hash.IsNull() && version == 0 : !pro_tx_hash.IsNull() && version >= 1;
     }
     SERIALIZE_METHODS(OwnerKeyDerivation, obj) { READWRITE(obj.pro_tx_hash, obj.version, obj.nonce); }
 };
@@ -66,6 +67,7 @@ struct PQKeyExport {
     uint8_t roles{0};
     std::optional<DerivedOwnerAddress> derived_owner{};
     bool initial_owner_opened{false};
+    std::optional<uint256> collateral_bootstrap_owner{};
 };
 
 struct PreparedOwnerKey {

@@ -47,7 +47,7 @@ struct OwnerKeyRecord {
         return key_version == 0
             ? activated_height == -1 && enrolled_height == -1 && IsNullOwnerPublicKey(commitment) && derivation_nonce.IsNull()
             : enrolled_height >= 0 && enrolled_height <= activated_height && !IsNullOwnerPublicKey(commitment) &&
-              (key_version > 1 || (enrolled_height == activated_height && derivation_nonce.IsNull()));
+              (key_version > 1 || enrolled_height == activated_height);
     }
     [[nodiscard]] bool HasActiveKey() const noexcept
     {
@@ -68,16 +68,31 @@ struct OwnerKeyRecord {
         activated_height = height;
         return true;
     }
+    [[nodiscard]] bool EnrollBoundOwner(const GlobalPublicKey& next, int32_t height, const uint256& nonce) noexcept
+    {
+        if (key_version != 0 || nonce.IsNull() || !UpdateCommitment(next, height)) return false;
+        derivation_nonce = nonce;
+        return true;
+    }
     SERIALIZE_METHODS(OwnerKeyRecord, obj)
     {
         SER_WRITE(obj, if (!obj.IsStructurallyValid()) {
             throw std::ios_base::failure("non-canonical PQ owner-key record");
         });
-        READWRITE(obj.commitment, obj.key_version, obj.activated_height);
-        if (obj.key_version > 1) {
+        // SYSCOIN: an impossible activation height tags a derived first owner. Other records
+        // retain their exact bytes so pre-enrollment checkpoints and state roots stay stable.
+        constexpr int32_t BOUND_OWNER_HEIGHT_TAG{-2};
+        int32_t height{obj.key_version == 1 && !obj.derivation_nonce.IsNull() ? BOUND_OWNER_HEIGHT_TAG : obj.activated_height};
+        READWRITE(obj.commitment, obj.key_version, height);
+        if (height == BOUND_OWNER_HEIGHT_TAG && obj.key_version == 1) {
+            READWRITE(obj.activated_height, obj.derivation_nonce);
+            if (obj.derivation_nonce.IsNull()) throw std::ios_base::failure("missing bound owner nonce");
+            SER_READ(obj, obj.enrolled_height = obj.activated_height);
+        } else if (obj.key_version > 1) {
+            SER_READ(obj, obj.activated_height = height);
             READWRITE(obj.derivation_nonce, obj.enrolled_height);
         } else {
-            SER_READ(obj, obj.derivation_nonce.SetNull(); obj.enrolled_height = obj.activated_height);
+            SER_READ(obj, obj.activated_height = height; obj.derivation_nonce.SetNull(); obj.enrolled_height = height);
         }
         SER_READ(obj, if (!obj.IsStructurallyValid()) {
             throw std::ios_base::failure("non-canonical PQ owner-key record");

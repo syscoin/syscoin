@@ -106,6 +106,11 @@ bool CheckGovernanceAuthorizationContextImpl(
             error = "governance voting key exposes the owner key";
             return false;
         }
+        if (!dmn->pdmnState->boundCollateralKeyCommitment.IsNull() &&
+            p2mr::KeyCommitment(genesis, authorization.voting_public_key) == dmn->pdmnState->boundCollateralKeyCommitment) {
+            error = "governance voting key exposes the bound collateral key";
+            return false;
+        }
         error.clear();
         return true;
     }

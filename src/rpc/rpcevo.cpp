@@ -47,6 +47,8 @@ static RPCHelpMan protx_capabilities()
              {RPCResult::Type::ANY, "preparationHeight", "PQ preparation height or null"},
              {RPCResult::Type::ANY, "activationHeight", "PQ activation height or null"},
              {RPCResult::Type::BOOL, "preparationActive", "PQ preparation is active for the next block"},
+             {RPCResult::Type::BOOL, "boundCollateralRegistration", "Fund-first owner-bound registration is available"},
+             {RPCResult::Type::BOOL, "selectedFundingRegistration", "Explicit P2MR source selection for atomic registration is available"},
              {RPCResult::Type::BOOL, "pqActive", "PQ rules are active for the next block"}}},
         RPCExamples{HelpExampleCli("protx_capabilities", "")},
         [](const RPCHelpMan&, const node::JSONRPCRequest& request) -> UniValue {
@@ -93,6 +95,8 @@ static RPCHelpMan protx_capabilities()
             result.pushKV("preparationHeight", preparation_height);
             result.pushKV("activationHeight", activation_height);
             result.pushKV("preparationActive", preparation_active);
+            result.pushKV("boundCollateralRegistration", pq_active);
+            result.pushKV("selectedFundingRegistration", preparation_active);
             result.pushKV("pqActive", pq_active);
             return result;
         }};

@@ -320,6 +320,141 @@ class PQOwnerKeyTest(PQOperatorLifecycleTest):
         self.empty_customer()
         return migration_block, new_owner
 
+    def check_bound_registration(self):
+        node = self.nodes[0]
+        fee_wallet, owner = self.controller, self.customer
+        node.createwallet("boundcold", descriptors=True)
+        cold = node.get_wallet_rpc("boundcold")
+        bootstrap = owner.protx_generate_owner_key()
+        original_owner_record = owner.dumppqkey(bootstrap)
+        descriptor = cold.protx_generate_collateral_key(bootstrap)
+        assert_equal(descriptor["bootstrap_owner_address"], bootstrap)
+        assert_equal(descriptor["bootstrap_owner_root"], node.validateaddress(bootstrap)["witness_program"])
+        assert_raises_rpc_error(-4, "already has a cold collateral destination", cold.protx_generate_collateral_key, bootstrap)
+        cold_record = cold.dumppqkey(descriptor["address"])
+        fee = fee_wallet.getnewaddress()
+        payout = fee_wallet.getnewaddress()
+        voter = owner.protx_generate_voting_key()
+        funding_txid = fee_wallet.sendmany("", {descriptor["address"]: 100, fee: Decimal("0.75")})
+        self.generate(node, 1)
+        original_height = node.getblockcount()
+        collateral = cold.listunspent(1, 1, [descriptor["address"]])[0]
+        outpoint = {"txid": funding_txid, "vout": collateral["vout"]}
+        self.generate(node, 4)
+        fields = owner.protx_prepare_bootstrap_owner(funding_txid, collateral["vout"], bootstrap, descriptor["key_commitment"])
+        assert fields["ownerAddress"] != bootstrap
+        assert_equal(fields, owner.protx_prepare_bootstrap_owner(funding_txid, collateral["vout"], bootstrap, descriptor["key_commitment"]))
+        request = fee_wallet.protx_register_prepare(
+            funding_txid, collateral["vout"], "", fields["ownerAddress"], "", voter, 0, payout,
+            fee, descriptor["key_commitment"], fields["bootstrapOwnerOpening"], fields["bootstrapOwnerNonce"])
+        assert_equal(request["ownerAddress"], fields["ownerAddress"])
+        signature = owner.protx_register_sign(request["tx"])
+        node.unloadwallet("customer")
+        node.loadwallet("customer")
+        assert_equal(owner.protx_register_sign(request["tx"]), signature)
+        alternate_fee = fee_wallet.getnewaddress()
+        alternate_payout = fee_wallet.getnewaddress()
+        spent_fee = node.decoderawtransaction(request["tx"])["vin"][0]
+        fee_outpoint = {"txid": spent_fee["txid"], "vout": spent_fee["vout"]}
+        fee_value = node.gettxout(fee_outpoint["txid"], fee_outpoint["vout"])["value"]
+        conflict = node.createrawtransaction([fee_outpoint], {alternate_fee: fee_value - Decimal("0.001")})
+        node.sendrawtransaction(fee_wallet.signrawtransactionwithwallet(conflict)["hex"])
+        self.generate(node, 1)
+        assert_raises_rpc_error(-4, "fee inputs are unavailable", owner.protx_register_sign, request["tx"])
+
+        def prepare_again(to):
+            return fee_wallet.protx_register_prepare(
+                funding_txid, collateral["vout"], "", fields["ownerAddress"], "", voter, 0, to,
+                alternate_fee, descriptor["key_commitment"], fields["bootstrapOwnerOpening"], fields["bootstrapOwnerNonce"])
+        altered = prepare_again(alternate_payout)
+        assert_raises_rpc_error(-4, "different registration", owner.protx_register_sign, altered["tx"])
+        request = prepare_again(payout)
+        replacement = owner.protx_register_sign(request["tx"])
+        assert replacement != signature
+        protx = fee_wallet.protx_register_submit(request["tx"], replacement)
+        registration_block = self.generate(node, 1)[0]
+        info = node.protx_info(protx)
+        assert_equal((info["collateralHash"], info["collateralIndex"]), (funding_txid, collateral["vout"]))
+        assert_equal(info["state"]["collateralHeight"], original_height)
+        assert info["state"]["registeredHeight"] > original_height
+        assert_equal(info["state"]["ownerAddress"], fields["ownerAddress"])
+        assert_equal(info["state"]["pqOwnerKeyVersion"], 1)
+        assert_equal(info["state"]["pqOwnerDerivationNonce"], fields["bootstrapOwnerNonce"])
+        assert_equal(info["state"]["boundCollateralKeyCommitment"], descriptor["key_commitment"])
+
+        # A backup taken before the collateral existed discovers its live v1 child at the current tip.
+        node.createwallet("boundownerrestore", descriptors=True)
+        restored_owner = node.get_wallet_rpc("boundownerrestore")
+        restored_owner.importpqkey(original_owner_record)
+        derived_backup = restored_owner.dumppqkey(fields["ownerAddress"])
+        assert_equal(len(bytes.fromhex(derived_backup.split(":")[1])), 208)
+        fee2 = restored_owner.getnewaddress()
+        fee_wallet.sendtoaddress(fee2, Decimal("0.01"))
+        self.generate(node, 1)
+        # The operational owner starts at v1 on the collateral anchor. Its v2 successor uses the ProRegTx ID.
+        restored_owner.protx_update_owner(protx, "", fee2)
+        self.generate(node, 1)
+        rotated = node.protx_info(protx)
+        assert_equal(rotated["state"]["pqOwnerKeyVersion"], 2)
+        assert rotated["state"]["ownerAddress"] != fields["ownerAddress"]
+        assert_equal(rotated["state"]["collateralHeight"], original_height)
+        node.invalidateblock(registration_block)
+        assert_raises_rpc_error(-4, "successor was already used", owner.protx_prepare_bootstrap_owner,
+                                funding_txid, collateral["vout"], bootstrap, descriptor["key_commitment"])
+        node.reconsiderblock(registration_block)
+        assert_equal(node.protx_info(protx)["state"]["ownerAddress"], rotated["state"]["ownerAddress"])
+
+        node.createwallet("boundcoldrestore", blank=True, descriptors=True)
+        restored_cold = node.get_wallet_rpc("boundcoldrestore")
+        assert_equal(restored_cold.importpqkey(cold_record)["address"], descriptor["address"])
+        node.unloadwallet("boundcoldrestore")
+        node.loadwallet("boundcoldrestore")
+        assert_equal(restored_cold.dumppqkey(descriptor["address"]), cold_record)
+        withdrawal = node.createrawtransaction([outpoint], {payout: Decimal("99.99")})
+        signed = restored_cold.signrawtransactionwithwallet(withdrawal)
+        assert signed["complete"]
+        witness = node.decoderawtransaction(signed["hex"])["vin"][0]["txinwitness"]
+        assert_equal(len(bytes.fromhex(witness[2])), 101)
+        assert node.testmempoolaccept([signed["hex"]])[0]["allowed"]
+        node.sendrawtransaction(signed["hex"])
+        self.generate(node, 1)
+        assert_equal(node.gettxout(funding_txid, collateral["vout"]), None)
+
+        # Atomic registration spends the explicitly selected principal and supplements its fee separately.
+        unbound = fee_wallet.protx_generate_collateral_key()
+        for source in [fee_wallet.getnewaddress(address_type="p2mr"), unbound["address"]]:
+            supplemental_fee = fee_wallet.getnewaddress()
+            fee_wallet.sendmany("", {source: 100, supplemental_fee: Decimal("0.02")})
+            self.generate(node, 1)
+            coin = fee_wallet.listunspent(1, 1, [source])[0]
+            required = {"txid": coin["txid"], "vout": coin["vout"]}
+            target = cold.protx_generate_collateral_key()
+            args = [target["address"], "", owner.protx_generate_owner_key(), "", owner.protx_generate_voting_key(),
+                    0, payout, supplemental_fee, False, target["key_commitment"]]
+            assert_raises_rpc_error(-8, "duplicate selected", fee_wallet.protx_register_fund, *args, [required, required])
+            if source == unbound["address"]:
+                same_key = [source, *args[1:-1], unbound["key_commitment"]]
+                assert_raises_rpc_error(-8, "Selected funding must be independent", fee_wallet.protx_register_fund, *same_key, [required])
+            raw = fee_wallet.protx_register_fund(*args, [required])
+            tx = node.decoderawtransaction(raw)
+            assert_equal(len(tx["vin"]), 2)
+            assert any(vin["txid"] == required["txid"] and vin["vout"] == required["vout"] and len(vin["txinwitness"]) == 4 for vin in tx["vin"])
+            assert node.testmempoolaccept([raw])[0]["allowed"]
+
+        # With the fee and bootstrap owner in one wallet, the existing registration RPC derives and signs automatically.
+        local_owner = fee_wallet.protx_generate_owner_key()
+        local_cold = cold.protx_generate_collateral_key(local_owner)
+        local_fee = fee_wallet.getnewaddress()
+        fee_wallet.sendmany("", {local_cold["address"]: 100, local_fee: Decimal("0.03")})
+        self.generate(node, 1)
+        coin = cold.listunspent(1, 1, [local_cold["address"]])[0]
+        raw = fee_wallet.protx_register(coin["txid"], coin["vout"], "", local_owner, "", owner.protx_generate_voting_key(),
+                                        0, payout, local_fee, False, local_cold["key_commitment"])
+        local_payload = node.decoderawtransaction(raw)["proRegTx"]
+        assert local_payload["ownerAddress"] != local_owner
+        assert_equal(local_payload["collateralHash"], coin["txid"])
+        assert node.testmempoolaccept([raw])[0]["allowed"]
+
     def run_test(self):
         self.extra_args.append("-blockfilterindex=1")
         node = self.nodes[0]
@@ -518,7 +653,7 @@ class PQOwnerKeyTest(PQOperatorLifecycleTest):
         locks = self.provider.listlockunspent()
         assert {"txid": rollover, "vout": 0} not in locks
         for register in (self.provider.protx_register, self.provider.protx_register_prepare):
-            assert_raises_rpc_error(-5, "External P2MR collateral registration is unsupported", register,
+            assert_raises_rpc_error(-8, "bound to this collateral outpoint", register,
                                     rollover, 0, "", after["state"]["ownerAddress"], "",
                                     after["state"]["votingAddress"], 0, self.provider.getnewaddress())
             assert_equal(self.provider.listlockunspent(), locks)
@@ -672,6 +807,7 @@ class PQOwnerKeyTest(PQOperatorLifecycleTest):
         assert not mixed["complete"]
         assert_equal(len(node.decoderawtransaction(mixed["hex"])["vin"][0]["txinwitness"]), 4)
         assert node.testmempoolaccept([signed_spend["hex"]])[0]["allowed"]
+        self.check_bound_registration()
         expected_operator = node.protx_operator_key_info(pq_mn["protx_hash"])
         self.check_restart_and_fresh_replay(
             pq_mn, self.consensus_protx_info(node.protx_info(pq_mn["protx_hash"])),

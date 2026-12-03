@@ -15,6 +15,7 @@
 #include <util/moneystr.h>
 #include <validation.h>
 
+#include <random.h>
 #include <wallet/coincontrol.h>
 #include <script/descriptor.h>
 #include <wallet/pq_key_schedule.h>
@@ -447,13 +448,17 @@ static llmq::pq::GlobalPublicKey ParseAuthorityAddress(const std::string& addres
     return commitment;
 }
 
-static std::optional<uint256> LocalCollateralCommitment(const CWallet& wallet, const uint256& root)
+static std::optional<uint256> LocalCollateralCommitment(const CWallet& wallet, const uint256& root, bool include_bound = true)
 {
     const auto& genesis{Params().GetConsensus().hashGenesisBlock};
     for (const auto& key : wallet.ListPQKeys()) {
         if (key.roles != static_cast<uint8_t>(PQKeyRole::COLLATERAL)) continue;
         const auto commitment{p2mr::KeyCommitment(genesis, key.public_key)};
         if (p2mr::CollateralRoot(genesis, commitment) == root) return commitment;
+        if (include_bound) {
+            const auto bootstrap{wallet.CollateralBootstrapOwner(key.public_key)};
+            if (bootstrap && p2mr::BoundCollateralRoot(genesis, commitment, *bootstrap) == root) return commitment;
+        }
     }
     return std::nullopt;
 }
@@ -470,7 +475,7 @@ static uint256 ResolveCollateralCommitment(const CWallet& wallet, const uint256&
         }
         return commitment;
     }
-    if (auto commitment{LocalCollateralCommitment(wallet, root)}) return *commitment;
+    if (auto commitment{LocalCollateralCommitment(wallet, root, /*include_bound=*/false)}) return *commitment;
     throw JSONRPCError(RPC_INVALID_PARAMETER, "Supply collateralKeyCommitment from the cold wallet for this collateral address");
 }
 
@@ -545,15 +550,16 @@ static void CheckUnsignedRegistrar(const CWallet& wallet, const CMutableTransact
     }
 }
 
-static void SignRegistrarOwner(CWallet& wallet, const CDeterministicMNState& state,
+static void SignRegistrarOwner(CWallet& wallet, const CDeterministicMN& dmn,
                                const CMutableTransaction& tx, CProUpRegTx& payload)
 {
+    const auto& state{*dmn.pdmnState};
     payload.vchSig.clear();
     CheckLocalOwnerCommitment(wallet, payload.pqOwnerCommitment);
     if (state.pqOwnerKey.HasActiveKey()) {
         PreparedOwnerKey signer;
         std::string error;
-        if (!wallet.PrepareOwnerKey(state.pqOwnerKey.commitment, payload.proTxHash, state.pqOwnerKey.key_version, state.pqOwnerKey.derivation_nonce, signer, error)) {
+        if (!wallet.PrepareOwnerKey(state.pqOwnerKey.commitment, payload.proTxHash, state.pqOwnerKey.key_version, state.pqOwnerKey.derivation_nonce, signer, error, dmn.collateralOutpoint)) {
             throw JSONRPCError(RPC_WALLET_ERROR, error);
         }
         payload.pqOwnerLeafVersion = p2mr::SLH_LEAF_VERSION;
@@ -664,15 +670,24 @@ static void EnsureCurrentChildKeyCommitmentSchedule(
     }
 }
 
+struct RegistrationFunding {
+    bool use_p2mr_address{false};
+    uint256 target_cold_commitment;
+    std::set<COutPoint> required;
+    bool IsExplicit() const { return use_p2mr_address || !required.empty(); }
+};
+
 template<typename SpecialTxPayload>
 static int FundSpecialTx(wallet::CWallet& pwallet, CMutableTransaction& tx, const SpecialTxPayload& payload, const CTxDestination& fundDest,
                           const std::optional<std::pair<COutPoint, CTxOut>>& collateral = std::nullopt,
-                          const std::string& collateral_descriptor = {})
+                          const std::string& collateral_descriptor = {}, const RegistrationFunding& funding = {}, bool bound_rollover = false)
 {
 
     // Make sure the results are valid at least up to the most recent block
     // the user could have gotten from another RPC command prior to now
     pwallet.BlockUntilSyncedToCurrentChain();
+    const bool selected_funding{funding.IsExplicit()};
+    const auto registered{selected_funding ? deterministicMNManager->GetListAtChainTip() : CDeterministicMNList{}};
     {
         LOCK(pwallet.cs_wallet);
 
@@ -691,6 +706,7 @@ static int FundSpecialTx(wallet::CWallet& pwallet, CMutableTransaction& tx, cons
         }
 
         CCoinControl coinControl;
+        if (selected_funding) coinControl.m_allow_other_inputs = false;
         coinControl.destChange = fundDest;
         if (!collateral_descriptor.empty()) {
             if (!collateral) throw JSONRPCError(RPC_INVALID_PARAMETER, "A collateral input descriptor requires a rollover");
@@ -708,14 +724,25 @@ static int FundSpecialTx(wallet::CWallet& pwallet, CMutableTransaction& tx, cons
         std::vector<COutput> vecOutputs;
         vecOutputs = AvailableCoins(pwallet).All();
 
+        std::set<COutPoint> remaining{funding.required};
         for (const auto& out : vecOutputs) {
-            if (p2mr::IsOutput(out.txout.scriptPubKey) || (collateral && out.outpoint == collateral->first)) continue;
+            if (remaining.erase(out.outpoint)) {
+                if (!out.spendable || out.depth < 1 || registered.HasMNByCollateral(out.outpoint) ||
+                    !pwallet.CanFundColdCollateral(out.txout.scriptPubKey, funding.target_cold_commitment)) {
+                    throw JSONRPCError(RPC_INVALID_PARAMETER, "Selected funding must be independent, confirmed, unregistered wallet PAYMENT or unbound collateral");
+                }
+                coinControl.Select(out.outpoint);
+                continue;
+            }
+            if (collateral && out.outpoint == collateral->first) continue;
+            if (p2mr::IsOutput(out.txout.scriptPubKey) && (!funding.use_p2mr_address || registered.HasMNByCollateral(out.outpoint))) continue;
             CTxDestination txDest;
             if (ExtractDestination(out.txout.scriptPubKey, txDest) && txDest == fundDest) {
                 coinControl.Select(COutPoint(out.outpoint.hash, out.outpoint.n));
             }
         }
 
+        if (!remaining.empty()) throw JSONRPCError(RPC_INVALID_PARAMETER, "Selected funding outpoint is unavailable, locked or not in the wallet");
         if (!coinControl.HasSelected()) {
             throw JSONRPCError(RPC_INTERNAL_ERROR, "No funds at specified address");
         }
@@ -734,12 +761,12 @@ static int FundSpecialTx(wallet::CWallet& pwallet, CMutableTransaction& tx, cons
             } else if (std::holds_alternative<WitnessV0KeyHash>(old_destination)) {
                 coinControl.SetInputWeight(outpoint, 41 * WITNESS_SCALE_FACTOR + 1 + 1 + 73 + 1 + 33);
             } else if (p2mr::IsOutput(output.scriptPubKey)) {
-                coinControl.SetInputWeight(outpoint, p2mr::COLLATERAL_INPUT_WEIGHT);
+                coinControl.SetInputWeight(outpoint, bound_rollover ? p2mr::BOUND_COLLATERAL_INPUT_WEIGHT : p2mr::COLLATERAL_INPUT_WEIGHT);
             }
         }
         constexpr int RANDOM_CHANGE_POSITION = -1;
         CTransactionRef wtx;
-        auto res = CreateTransaction(pwallet, vecSend, collateral ? static_cast<int>(vecSend.size()) : RANDOM_CHANGE_POSITION, coinControl, /*sign=*/!collateral);
+        auto res = CreateTransaction(pwallet, vecSend, collateral ? static_cast<int>(vecSend.size()) : RANDOM_CHANGE_POSITION, coinControl, /*sign=*/!collateral && !selected_funding);
         if (!res) {
             throw JSONRPCError(RPC_WALLET_INSUFFICIENT_FUNDS, util::ErrorString(res).original);
         }
@@ -822,7 +849,7 @@ static void CheckWalletGlobalCollateral(CWallet& wallet, const CDeterministicMN&
     wallet.chain().findCoins(coins);
     const Coin& collateral{coins.at(dmn.collateralOutpoint)};
     if (collateral.IsSpent()) throw JSONRPCError(RPC_INVALID_PARAMETER, "Masternode collateral is unavailable");
-    if (llmq::pq::GlobalKeyExposesCollateral(Params().GetConsensus().hashGenesisBlock, payload, collateral.out.scriptPubKey)) {
+    if (llmq::pq::GlobalKeyExposesCollateral(Params().GetConsensus().hashGenesisBlock, payload, collateral.out.scriptPubKey, dmn.pdmnState->boundCollateralKeyCommitment)) {
         throw JSONRPCError(RPC_INVALID_PARAMETER, "Operator registration would reveal the cold collateral key");
     }
 }
@@ -846,7 +873,7 @@ static void SignHiddenGlobalOwner(CWallet& wallet, const CDeterministicMN& dmn,
     }
     PreparedOwnerKey signer;
     std::string error;
-    if (!wallet.PrepareOwnerKey(state.pqOwnerKey.commitment, payload.pro_tx_hash, payload.owner_key_version, state.pqOwnerKey.derivation_nonce, signer, error)) {
+    if (!wallet.PrepareOwnerKey(state.pqOwnerKey.commitment, payload.pro_tx_hash, payload.owner_key_version, state.pqOwnerKey.derivation_nonce, signer, error, dmn.collateralOutpoint)) {
         throw JSONRPCError(RPC_WALLET_ERROR, error);
     }
     CheckLocalOwnerCommitment(wallet, explicit_successor);
@@ -958,6 +985,34 @@ static void SignGlobalKeyRotationPayload(
                            "Failed to sign PQ global-key rotation");
     }
 }
+static void CheckSpecialTxFeeInputs(const CWallet& wallet, const CTransaction& tx, CAmount max_raw_tx_fee)
+{
+    std::map<COutPoint, Coin> coins;
+    for (const auto& input : tx.vin) {
+        if (!coins.emplace(input.prevout, Coin{}).second) {
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "Operator registration contains duplicate fee inputs");
+        }
+    }
+    wallet.chain().findCoins(coins);
+    CAmount input_value{0};
+    for (const auto& [outpoint, coin] : coins) {
+        if (coin.IsSpent() || !MoneyRange(coin.out.nValue) || coin.out.nValue > MAX_MONEY - input_value) {
+            throw JSONRPCError(RPC_WALLET_ERROR, "Operator registration fee inputs are unavailable or invalid");
+        }
+        input_value += coin.out.nValue;
+    }
+    CAmount output_value{0};
+    for (const auto& output : tx.vout) {
+        if (!MoneyRange(output.nValue) || output.nValue > MAX_MONEY - output_value) {
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "Operator registration output amounts are invalid");
+        }
+        output_value += output.nValue;
+    }
+    if (input_value < output_value || input_value - output_value > max_raw_tx_fee) {
+        throw JSONRPCError(RPC_WALLET_ERROR, "Operator registration fee is invalid or exceeds the maximum fee rate");
+    }
+}
+
 static UniValue SignAndSendSpecialTx(const node::JSONRPCRequest& request, const wallet::CWallet& pwallet, const CMutableTransaction& tx, bool fSubmit = true,
                                     const std::function<void()>& check_prepared = {}, bool check_fee_cap = false,
                                     std::optional<COutPoint> external_collateral = std::nullopt)
@@ -991,34 +1046,7 @@ static UniValue SignAndSendSpecialTx(const node::JSONRPCRequest& request, const 
     if (txRef) {
         max_raw_tx_fee = node::DEFAULT_MAX_RAW_TX_FEE_RATE.GetFee(GetVirtualTransactionSize(*txRef));
     }
-    if (check_fee_cap) {
-        // A provider request may be signed by a different operator. Protect the
-        // funding wallet even when the caller requests offline transaction hex.
-        std::map<COutPoint, Coin> coins;
-        for (const auto& input : txRef->vin) {
-            if (!coins.emplace(input.prevout, Coin{}).second) {
-                throw JSONRPCError(RPC_INVALID_PARAMETER, "Operator registration contains duplicate fee inputs");
-            }
-        }
-        pwallet.chain().findCoins(coins);
-        CAmount input_value{0};
-        for (const auto& [outpoint, coin] : coins) {
-            if (coin.IsSpent() || !MoneyRange(coin.out.nValue) || coin.out.nValue > MAX_MONEY - input_value) {
-                throw JSONRPCError(RPC_WALLET_ERROR, "Operator registration fee inputs are unavailable or invalid");
-            }
-            input_value += coin.out.nValue;
-        }
-        CAmount output_value{0};
-        for (const auto& output : txRef->vout) {
-            if (!MoneyRange(output.nValue) || output.nValue > MAX_MONEY - output_value) {
-                throw JSONRPCError(RPC_INVALID_PARAMETER, "Operator registration output amounts are invalid");
-            }
-            output_value += output.nValue;
-        }
-        if (input_value < output_value || input_value - output_value > max_raw_tx_fee) {
-            throw JSONRPCError(RPC_WALLET_ERROR, "Operator registration fee is invalid or exceeds the maximum fee rate");
-        }
-    }
+    if (check_fee_cap) CheckSpecialTxFeeInputs(pwallet, *txRef, max_raw_tx_fee);
     // Funding, wallet signing and fee checks can cross a cutoff. Check even
     // the offline result immediately before exposing the signed transaction.
     if (check_prepared) check_prepared();
@@ -1033,29 +1061,160 @@ static UniValue SignAndSendSpecialTx(const node::JSONRPCRequest& request, const 
 }
 
 
-// SYSCOIN: Check the collateral message-signing policy before reserving the outpoint for an external registration.
-static CTxDestination LockExternalRegistrationCollateral(CWallet& wallet, const COutPoint& outpoint)
+static Coin ExternalRegistrationCoin(CWallet& wallet, const COutPoint& outpoint)
 {
     std::map<COutPoint, Coin> coins{{outpoint, Coin{}}};
     wallet.chain().findCoins(coins);
     const Coin& coin{coins.at(outpoint)};
-    if (coin.IsSpent()) {
-        throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, strprintf("collateral not found: %s", outpoint.ToStringShort()));
+    if (coin.IsSpent() || coin.out.nValue != nMNCollateralRequired) {
+        throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, strprintf("collateral not found or incorrect amount: %s", outpoint.ToStringShort()));
     }
+    return coin;
+}
+
+static uint256 BoundColdCommitment(const CWallet& wallet, const CScript& script, const slhdsa::PublicKey& owner,
+                                   const UniValue& supplied)
+{
+    const auto& genesis{Params().GetConsensus().hashGenesisBlock};
+    const uint256 bootstrap{Span{owner}};
+    if (!supplied.isNull() && !supplied.get_str().empty()) {
+        const auto cold{ParseHashV(supplied, "collateralKeyCommitment")};
+        if (!cold.IsNull() && script == p2mr::BoundCollateralScript(genesis, cold, bootstrap)) return cold;
+    } else {
+        for (const auto& key : wallet.ListPQKeys()) {
+            if (wallet.CollateralBootstrapOwner(key.public_key) != bootstrap) continue;
+            const auto cold{p2mr::KeyCommitment(genesis, key.public_key)};
+            if (script == p2mr::BoundCollateralScript(genesis, cold, bootstrap)) return cold;
+        }
+    }
+    throw JSONRPCError(RPC_INVALID_PARAMETER, "Supply the cold key commitment and bootstrap owner bound to this collateral outpoint");
+}
+
+static uint256 BootstrapNonce(const CWallet& wallet, const slhdsa::PublicKey& root, const COutPoint& outpoint)
+{
+    const auto master{wallet.FindAuthorityOpening(PQKeyRole::OWNER, root)};
+    if (master && wallet.HasIssuedOwnerCommitment(root)) {
+        const auto anchor{SerializeHash(outpoint)};
+        for (const auto& [live, parent] : wallet.KnownOwnerMasters()) {
+            const auto path{wallet.GetOwnerDerivation(live)};
+            if (parent == *master && path && path->version == 1 && path->pro_tx_hash == anchor) return path->nonce;
+        }
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "This bootstrap owner was already used");
+    }
+    uint256 nonce;
+    do { nonce = GetRandHash(); } while (nonce.IsNull());
+    return nonce;
+}
+
+static PreparedOwnerKey PrepareBoundOwner(CWallet& wallet, const slhdsa::PublicKey& root, const COutPoint& outpoint, const uint256& nonce)
+{
+    PreparedOwnerKey signer;
+    std::string error;
+    if (!wallet.PrepareBootstrapOwner(root, outpoint, nonce, signer, error)) throw JSONRPCError(RPC_WALLET_ERROR, error);
+    return signer;
+}
+
+static void ReserveBoundOwner(CWallet& wallet, const PreparedOwnerKey& signer)
+{
+    const auto bootstrap{llmq::pq::OwnerAuthorityCommitment(Params().GetConsensus().hashGenesisBlock, signer.opening)};
+    const auto& genesis{Params().GetConsensus().hashGenesisBlock};
+    const auto voting{llmq::pq::VotingAuthorityCommitment(genesis, signer.opening)};
+    const auto cold{p2mr::KeyCommitment(genesis, signer.opening)};
+    const auto members{deterministicMNManager->GetListAtChainTip()};
+    members.ForEachMN(false, [&](const CDeterministicMN& member) {
+        const auto& state{*member.pdmnState};
+        if (state.pqOwnerKey.commitment == bootstrap || state.pqVotingKey.commitment == voting ||
+            state.boundCollateralKeyCommitment == cold || state.boundCollateralOwnerRoot == uint256{Span{bootstrap}}) {
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "The bootstrap key is already assigned to a registered sentry");
+        }
+    });
+    LOCK(wallet.cs_wallet);
+    if (wallet.HasIssuedOwnerCommitment(bootstrap) && !wallet.HasIssuedOwnerCommitment(signer.successor_commitment)) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "This bootstrap owner was already used");
+    }
+    std::string error;
+    if (!wallet.RecordOwnerAuthorization(bootstrap, signer.successor_commitment, signer, error)) throw JSONRPCError(RPC_WALLET_ERROR, error);
+}
+
+static void CheckBoundRegistration(const CWallet& wallet, const CMutableTransaction& tx, const CProRegTx& ptx, bool signed_payload)
+{
+    auto checked_tx{tx};
+    auto checked_payload{ptx};
+    if (!signed_payload) checked_payload.vchSig.resize(slhdsa::SIGNATURE_SIZE);
+    SetTxPayload(checked_tx, checked_payload);
+    const CTransaction registration{checked_tx};
+    CheckSpecialTxFeeInputs(wallet, registration, node::DEFAULT_MAX_RAW_TX_FEE_RATE.GetFee(GetVirtualTransactionSize(registration)));
+    auto& chainman{*GetWalletNodeContext(wallet).chainman};
+    TxValidationState state;
+    LOCK(cs_main);
+    if (!CheckProRegTx(registration, chainman.ActiveTip(), state, chainman.ActiveChainstate().CoinsTip(),
+                       true, signed_payload, SpecialTxValidationContext::MEMPOOL_PRECHECK)) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, state.ToString());
+    }
+}
+
+static std::vector<unsigned char> SignBoundRegistration(CWallet& wallet, const CMutableTransaction& tx, const CProRegTx& ptx)
+{
+    if (!ptx.IsOwnerBoundExternalCollateral() || !ptx.vchSig.empty()) throw JSONRPCError(RPC_INVALID_PARAMETER, "Expected an unsigned bound collateral registration");
+    CheckBoundRegistration(wallet, tx, ptx, false);
+    const auto& genesis{Params().GetConsensus().hashGenesisBlock};
+    const auto bootstrap{llmq::pq::OwnerAuthorityCommitment(genesis, ptx.bootstrapOwnerOpening)};
+    const auto signer{PrepareBoundOwner(wallet, bootstrap, ptx.collateralOutpoint, ptx.bootstrapOwnerNonce)};
+    if (signer.successor_commitment != ptx.pqOwnerCommitment) throw JSONRPCError(RPC_INVALID_PARAMETER, "Live owner does not match the authorized bootstrap derivation");
+    const auto digest{GetProRegCollateralOwnerAuthorizationHash(genesis, tx, ptx)};
+    if (!digest) throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid bound registration transaction");
+    ReserveBoundOwner(wallet, signer);
+    std::string error;
+    // Fee replacement is an explicitly authorized new full transaction. Keep the bound registration
+    // fields fixed across retries, including recipients and authorities, even when funding outpoints change.
+    auto policy{ptx};
+    policy.inputsHash.SetNull();
+    policy.vchSig.clear();
+    if (!wallet.RecordBootstrapPolicy(signer.successor_commitment, SerializeHash(policy), error)) throw JSONRPCError(RPC_WALLET_ERROR, error);
+    slhdsa::Signature sig;
+    if (!wallet.SignPreparedOwner(signer, *digest, PQ_BOUND_COLLATERAL_REGISTER_CONTEXT, sig, error)) throw JSONRPCError(RPC_WALLET_ERROR, error);
+    return {sig.begin(), sig.end()};
+}
+
+static CTxDestination ConfigureExternalCollateral(CWallet& wallet, CProRegTx& ptx, const UniValue& cold,
+                                                 const UniValue& opening, const UniValue& nonce)
+{
+    const auto coin{ExternalRegistrationCoin(wallet, ptx.collateralOutpoint)};
     CTxDestination dest;
+    if (!ExtractDestination(coin.out.scriptPubKey, dest)) throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Unsupported collateral destination");
     if (p2mr::IsOutput(coin.out.scriptPubKey)) {
-        throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "External P2MR collateral registration is unsupported. Use protx_register_fund to create cold collateral at registration.");
-    }
-    CKeyID key_id;
-    if (ExtractDestination(coin.out.scriptPubKey, dest)) {
-        if (const auto* witness = std::get_if<WitnessV0KeyHash>(&dest)) key_id = ToKeyID(*witness);
-        if (const auto* legacy = std::get_if<PKHash>(&dest)) key_id = ToKeyID(*legacy);
-    }
-    if (key_id.IsNull()) {
-        throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, strprintf("collateral type not supported: %s", outpoint.ToStringShort()));
+        if (ptx.nVersion != CProRegTx::PQ_VERSION) throw JSONRPCError(RPC_INVALID_PARAMETER, "Owner-bound registration requires PQ activation");
+        const auto& genesis{Params().GetConsensus().hashGenesisBlock};
+        const bool explicit_opening{!opening.isNull() && !opening.get_str().empty()};
+        if (explicit_opening != (!nonce.isNull() && !nonce.get_str().empty())) throw JSONRPCError(RPC_INVALID_PARAMETER, "Supply both bootstrapOwnerOpening and bootstrapOwnerNonce");
+        auto root{ptx.pqOwnerCommitment};
+        if (explicit_opening) {
+            const auto bytes{ParseHexV(opening, "bootstrapOwnerOpening")};
+            if (bytes.size() != ptx.bootstrapOwnerOpening.size()) throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid bootstrap owner opening");
+            std::copy(bytes.begin(), bytes.end(), ptx.bootstrapOwnerOpening.begin());
+            root = llmq::pq::OwnerAuthorityCommitment(genesis, ptx.bootstrapOwnerOpening);
+            ptx.bootstrapOwnerNonce = ParseHashV(nonce, "bootstrapOwnerNonce");
+        }
+        ptx.collateralKeyCommitment = BoundColdCommitment(wallet, coin.out.scriptPubKey, root, cold);
+        if (!explicit_opening) {
+            ptx.bootstrapOwnerNonce = BootstrapNonce(wallet, root, ptx.collateralOutpoint);
+            const auto signer{PrepareBoundOwner(wallet, root, ptx.collateralOutpoint, ptx.bootstrapOwnerNonce)};
+            ptx.pqOwnerCommitment = signer.successor_commitment;
+            ptx.bootstrapOwnerOpening = signer.opening;
+        }
+        ptx.nMode = CProRegTx::OWNER_BOUND_EXTERNAL_COLLATERAL;
+        ptx.vchSig.resize(slhdsa::SIGNATURE_SIZE);
+    } else {
+        if ((!cold.isNull() && !cold.get_str().empty()) || (!opening.isNull() && !opening.get_str().empty()) || (!nonce.isNull() && !nonce.get_str().empty())) {
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "Bootstrap registration requires an owner-bound P2MR outpoint");
+        }
+        if (!std::holds_alternative<WitnessV0KeyHash>(dest) && !std::holds_alternative<PKHash>(dest)) {
+            throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "collateral type not supported");
+        }
+        CheckLocalOwnerCommitment(wallet, ptx.pqOwnerCommitment);
     }
     LOCK(wallet.cs_wallet);
-    wallet.LockCoin(outpoint);
+    wallet.LockCoin(ptx.collateralOutpoint);
     return dest;
 }
 
@@ -1067,7 +1226,7 @@ static RPCHelpMan protx_register()
                 "\nSame as \"protx_register_fund\", but with an externally referenced collateral.\n"
                 "The collateral is specified through \"collateralHash\" and \"collateralIndex\" and must be an unspent\n"
                 "P2PKH or P2WPKH output spendable by this wallet. It must also not be used by any other masternode.\n"
-                "For P2MR, use protx_register_fund.\n",
+                "To register a funded P2MR outpoint, supply the bound bootstrap owner and cold commitment.\n",
                 {
                     {"collateralHash", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The collateral transaction hash."},
                     {"collateralIndex", RPCArg::Type::NUM, RPCArg::Optional::NO, "The collateral transaction output index."},
@@ -1084,6 +1243,7 @@ static RPCHelpMan protx_register()
                                         "If not specified, payoutAddress is the one that is going to be used.\n"
                                         "The private key belonging to this address must be known in your wallet."},
                     {"submit", RPCArg::Type::BOOL, RPCArg::Optional::OMITTED, "If true, the resulting transaction is sent to the network."},
+                    {"collateralKeyCommitment", RPCArg::Type::STR, RPCArg::Default{""}, "Public commitment of the owner-bound cold collateral key."},
                 },
                 RPCResult{RPCResult::Type::STR_HEX, "", "The transaction hash in hex"},
                 RPCExamples{
@@ -1139,7 +1299,7 @@ static RPCHelpMan protx_register()
         ConfigureProviderOwnerKey(ptx, request.params[paramIdx + 1].get_str());
         ConfigureProviderVotingKey(ptx, request.params[paramIdx + 3].get_str());
         CheckLocalVotingAddress(*pwallet, ptx.pqVotingCommitment);
-        CheckLocalOwnerCommitment(*pwallet, ptx.pqOwnerCommitment);
+
 
         int64_t operatorReward;
         if (!ParseFixedPoint(request.params[paramIdx + 4].getValStr(), 2, &operatorReward)) {
@@ -1168,12 +1328,18 @@ static RPCHelpMan protx_register()
     if (!request.params[paramIdx + 7].isNull()) {
         fSubmit = request.params[paramIdx + 7].get_bool();
     }
-    const CTxDestination txDest{LockExternalRegistrationCollateral(*pwallet, ptx.collateralOutpoint)};
+    const CTxDestination txDest{ConfigureExternalCollateral(*pwallet, ptx, request.params[10], NullUniValue, NullUniValue)};
     FundSpecialTx(*pwallet, tx, ptx, fundDest);
     UpdateSpecialTxInputsHash(tx, ptx);
 
     // Prove ownership of the already-funded collateral.
     ptx.vchSig.clear();
+    if (ptx.IsOwnerBoundExternalCollateral()) {
+        SetTxPayload(tx, ptx);
+        ptx.vchSig = SignBoundRegistration(*pwallet, tx, ptx);
+        SetTxPayload(tx, ptx);
+        return SignAndSendSpecialTx(request, *pwallet, tx, fSubmit, [&] { CheckBoundRegistration(*pwallet, tx, ptx, true); }, true);
+    }
     std::string signature_b64;
     const SigningResult collateral_sign_result = pwallet->SignMessage(ptx.MakeSignString(), txDest, signature_b64);
     if (collateral_sign_result == SigningResult::PRIVATE_KEY_NOT_AVAILABLE) {
@@ -1216,6 +1382,12 @@ static RPCHelpMan protx_register_fund()
                                         "The private key belonging to this address must be known in your wallet."},
                     {"submit", RPCArg::Type::BOOL, RPCArg::Optional::OMITTED, "If true, the resulting transaction is sent to the network."},
                     {"collateralKeyCommitment", RPCArg::Type::STR, RPCArg::Default{""}, "Optional public key_commitment from protx_generate_collateral_key to verify the dedicated cold P2MR policy before funding."},
+                    {"fundingOutpoints", RPCArg::Type::ARR, RPCArg::Optional::OMITTED, "Confirmed wallet PAYMENT or unbound collateral inputs to spend into a fresh cold collateral output. fundAddress supplies additional fees.", {
+                        {"", RPCArg::Type::OBJ, RPCArg::Optional::NO, "Mandatory funding input", {
+                            {"txid", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Transaction ID"},
+                            {"vout", RPCArg::Type::NUM, RPCArg::Optional::NO, "Output index"},
+                        }},
+                    }},
                 },
                 RPCResult{RPCResult::Type::STR_HEX, "", "The transaction hash in hex"},
                 RPCExamples{
@@ -1301,7 +1473,25 @@ static RPCHelpMan protx_register_fund()
 
     const auto fundDest{RegistrationFundingDestination(payoutDest, request.params[paramIdx + 6])};
 
-    const int change_position{FundSpecialTx(*pwallet, tx, ptx, fundDest)};
+    RegistrationFunding funding;
+    funding.use_p2mr_address = !request.params[paramIdx + 6].isNull() && !request.params[paramIdx + 6].get_str().empty() &&
+                               p2mr::IsOutput(GetScriptForDestination(fundDest));
+    if (!request.params[10].isNull()) {
+        for (const auto& input : request.params[10].get_array().getValues()) {
+            RPCTypeCheckObj(input, {{"txid", UniValue::VSTR}, {"vout", UniValue::VNUM}}, false, true);
+            COutPoint outpoint{ParseHashV(input["txid"], "txid"), input["vout"].getInt<uint32_t>()};
+            if (outpoint.hash.IsNull() || !funding.required.insert(outpoint).second) throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid or duplicate selected funding outpoint");
+        }
+    }
+    if (funding.IsExplicit()) {
+        const auto root{DecodeP2MRAddress(request.params[0].get_str())};
+        if (!root) throw JSONRPCError(RPC_INVALID_PARAMETER, "Selected P2MR funding requires dedicated cold P2MR collateral");
+        funding.target_cold_commitment = ResolveCollateralCommitment(*pwallet, *root, request.params[9]);
+        if (funding.use_p2mr_address && !pwallet->CanFundColdCollateral(GetScriptForDestination(fundDest), funding.target_cold_commitment)) {
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "Use a separate wallet PAYMENT or unbound collateral funding address");
+        }
+    }
+    const int change_position{FundSpecialTx(*pwallet, tx, ptx, fundDest, std::nullopt, {}, funding)};
     UpdateSpecialTxInputsHash(tx, ptx);
 
     bool fSubmit{true};
@@ -1314,7 +1504,16 @@ static RPCHelpMan protx_register_fund()
     CHECK_NONFATAL(ptx.collateralOutpoint.n < tx.vout.size() && tx.vout[ptx.collateralOutpoint.n] == collateralTxOut);
 
     SetTxPayload(tx, ptx);
-    UniValue res = SignAndSendSpecialTx(request, *pwallet, tx, fSubmit);
+    UniValue res = SignAndSendSpecialTx(request, *pwallet, tx, fSubmit, [&] {
+        if (!funding.IsExplicit()) return;
+        const auto registered{deterministicMNManager->GetListAtChainTip()};
+        LOCK(pwallet->cs_wallet);
+        for (const auto& input : tx.vin) {
+            if (pwallet->IsLockedCoin(input.prevout) || registered.HasMNByCollateral(input.prevout)) {
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Selected funding became locked or registered");
+            }
+        }
+    }, funding.IsExplicit());
     if(fSubmit) {
         uint256 txid = ParseHashV(res,"txhash");
         LOCK(pwallet->cs_wallet);
@@ -1330,7 +1529,7 @@ static RPCHelpMan protx_register_prepare()
     return RPCHelpMan{"protx_register_prepare",
             "\nCreates an unsigned ProTx and returns it. The ProTx must be signed externally with the collateral\n"
             "key and then passed to \"protx_register_submit\". The prepared transaction will also contain inputs\n"
-            "and outputs to cover fees. The external outpoint must be P2PKH or P2WPKH. For P2MR, use protx_register_fund.\n",
+            "and outputs to cover fees. An owner-bound P2MR outpoint uses protx_register_sign. Legacy collateral uses signmessage.\n",
             {
                 {"collateralHash", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The collateral transaction hash."},
                 {"collateralIndex", RPCArg::Type::NUM, RPCArg::Optional::NO, "The collateral transaction output index."},
@@ -1346,6 +1545,9 @@ static RPCHelpMan protx_register_prepare()
                 {"fundAddress", RPCArg::Type::STR, RPCArg::Default{""}, "If specified wallet will only use coins from this address to fund ProTx.\n"
                                     "If not specified, payoutAddress is the one that is going to be used.\n"
                                     "The private key belonging to this address must be known in your wallet."},
+                {"collateralKeyCommitment", RPCArg::Type::STR, RPCArg::Default{""}, "Public commitment of the owner-bound cold collateral key."},
+                {"bootstrapOwnerOpening", RPCArg::Type::STR, RPCArg::Default{""}, "Public bootstrap opening for independent owner custody. Supply the derived live owner in ownerAddress."},
+                {"bootstrapOwnerNonce", RPCArg::Type::STR, RPCArg::Default{""}, "Public recovery nonce from protx_prepare_bootstrap_owner."},
             },
             RPCResult{RPCResult::Type::ANY, "", "Unsigned ProTX transaction object"},
             RPCExamples{
@@ -1398,7 +1600,7 @@ static RPCHelpMan protx_register_prepare()
         ConfigureProviderOwnerKey(ptx, request.params[paramIdx + 1].get_str());
         ConfigureProviderVotingKey(ptx, request.params[paramIdx + 3].get_str());
         CheckLocalVotingAddress(*pwallet, ptx.pqVotingCommitment);
-        CheckLocalOwnerCommitment(*pwallet, ptx.pqOwnerCommitment);
+
 
         int64_t operatorReward;
         if (!ParseFixedPoint(request.params[paramIdx + 4].getValStr(), 2, &operatorReward)) {
@@ -1424,7 +1626,7 @@ static RPCHelpMan protx_register_prepare()
 
         fundDest = RegistrationFundingDestination(payoutDest, request.params[paramIdx + 6]);
     }
-    const CTxDestination txDest{LockExternalRegistrationCollateral(*pwallet, ptx.collateralOutpoint)};
+    const CTxDestination txDest{ConfigureExternalCollateral(*pwallet, ptx, request.params[9], request.params[10], request.params[11])};
     FundSpecialTx(*pwallet, tx, ptx, fundDest);
     UpdateSpecialTxInputsHash(tx, ptx);
 
@@ -1436,13 +1638,83 @@ static RPCHelpMan protx_register_prepare()
     UniValue ret(UniValue::VOBJ);
     ret.pushKV("tx", EncodeHexTx(CTransaction(tx)));
     ret.pushKV("collateralAddress", EncodeDestination(txDest));
-    ret.pushKV("signMessage", ptx.MakeSignString());
+    if (ptx.IsOwnerBoundExternalCollateral()) {
+        CheckBoundRegistration(*pwallet, tx, ptx, false);
+        if (request.params[10].isNull() || request.params[10].get_str().empty()) {
+            const auto root{llmq::pq::OwnerAuthorityCommitment(Params().GetConsensus().hashGenesisBlock, ptx.bootstrapOwnerOpening)};
+            ReserveBoundOwner(*pwallet, PrepareBoundOwner(*pwallet, root, ptx.collateralOutpoint, ptx.bootstrapOwnerNonce));
+        }
+        const auto digest{GetProRegCollateralOwnerAuthorizationHash(Params().GetConsensus().hashGenesisBlock, tx, ptx)};
+        CHECK_NONFATAL(digest.has_value());
+        ret.pushKV("authorizationHash", digest->GetHex());
+        ret.pushKV("ownerAddress", EncodeP2MRAddress(ptx.pqOwnerCommitment));
+    } else {
+        ret.pushKV("signMessage", ptx.MakeSignString());
+    }
     return ret;
 },
     };
 }
 
 // SYSCOIN: submit only canonical PQ provider registrations.
+static RPCHelpMan protx_register_sign()
+{
+    return RPCHelpMan{"protx_register_sign", "Authorizes a funded owner-bound collateral registration using the bootstrap owner wallet.",
+        {{"tx", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Unsigned transaction from protx_register_prepare"}},
+        RPCResult{RPCResult::Type::STR, "", "Base64 authorization for protx_register_submit"},
+        RPCExamples{HelpExampleCli("protx_register_sign", "<tx>")},
+        [](const RPCHelpMan&, const node::JSONRPCRequest& request) -> UniValue {
+            const auto wallet{GetWalletForJSONRPCRequest(request)};
+            if (!wallet) return NullUniValue;
+            wallet->BlockUntilSyncedToCurrentChain();
+            EnsureWalletIsUnlocked(*wallet);
+            CMutableTransaction tx;
+            CProRegTx ptx;
+            if (!DecodeHexTx(tx, request.params[0].get_str()) || tx.nVersion != CProRegTx::SPECIALTX_TYPE || !GetTxPayload(tx, ptx)) {
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Expected a canonical ProRegTx");
+            }
+            return EncodeBase64(SignBoundRegistration(*wallet, tx, ptx));
+        }};
+}
+
+static RPCHelpMan protx_prepare_bootstrap_owner()
+{
+    return RPCHelpMan{"protx_prepare_bootstrap_owner", "Reserves the recoverable live owner for an already funded owner-bound collateral registration.",
+        {{"collateralHash", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Collateral transaction ID"},
+         {"collateralIndex", RPCArg::Type::NUM, RPCArg::Optional::NO, "Collateral output index"},
+         {"bootstrapOwnerAddress", RPCArg::Type::STR, RPCArg::Optional::NO, "Initial owner bound to this collateral"},
+         {"collateralKeyCommitment", RPCArg::Type::STR, RPCArg::Default{""}, "Cold wallet's public commitment"}},
+        RPCResult{RPCResult::Type::OBJ, "", "Public fields for protx_register_prepare", {
+            {RPCResult::Type::STR_HEX, "bootstrapOwnerOpening", "Public bootstrap opening"},
+            {RPCResult::Type::STR_HEX, "bootstrapOwnerNonce", "Recovery nonce"},
+            {RPCResult::Type::STR, "ownerAddress", "Fresh live owner address"}}},
+        RPCExamples{HelpExampleCli("protx_prepare_bootstrap_owner", "<txid> 0 <bootstrap-address> <cold-commitment>")},
+        [](const RPCHelpMan&, const node::JSONRPCRequest& request) -> UniValue {
+            const auto wallet{GetWalletForJSONRPCRequest(request)};
+            if (!wallet) return NullUniValue;
+            wallet->BlockUntilSyncedToCurrentChain();
+            EnsureWalletIsUnlocked(*wallet);
+            const COutPoint outpoint{ParseHashV(request.params[0], "collateralHash"), request.params[1].getInt<uint32_t>()};
+            const auto root{ParseAuthorityAddress(request.params[2].get_str())};
+            const auto coin{ExternalRegistrationCoin(*wallet, outpoint)};
+            BoundColdCommitment(*wallet, coin.out.scriptPubKey, root, request.params[3]);
+            {
+                LOCK(cs_main);
+                const auto* tip{GetWalletNodeContext(*wallet).chainman->ActiveTip()};
+                if (!tip || Consensus::CheckPQLegacyReplay(Params().GetConsensus(), tip->nHeight + 1) != Consensus::PQLegacyReplayResult::RETIRED ||
+                    deterministicMNManager->GetListForBlock(tip).HasMNByCollateral(outpoint))
+                    throw JSONRPCError(RPC_INVALID_PARAMETER, "Bound registration requires PQ activation and unused collateral");
+            }
+            const auto signer{PrepareBoundOwner(*wallet, root, outpoint, BootstrapNonce(*wallet, root, outpoint))};
+            ReserveBoundOwner(*wallet, signer);
+            UniValue result{UniValue::VOBJ};
+            result.pushKV("bootstrapOwnerOpening", HexStr(signer.opening));
+            result.pushKV("bootstrapOwnerNonce", signer.successor_nonce.GetHex());
+            result.pushKV("ownerAddress", EncodeP2MRAddress(signer.successor_commitment));
+            return result;
+        }};
+}
+
 static RPCHelpMan protx_register_submit()
 {
    return RPCHelpMan{"protx_register_submit",
@@ -1490,7 +1762,8 @@ static RPCHelpMan protx_register_submit()
     ptx.vchSig = *signature;
 
     SetTxPayload(tx, ptx);
-    UniValue result{SignAndSendSpecialTx(request, *pwallet, tx)};
+    if (ptx.IsOwnerBoundExternalCollateral()) CheckBoundRegistration(*pwallet, tx, ptx, true);
+    UniValue result{SignAndSendSpecialTx(request, *pwallet, tx, true, {}, ptx.IsOwnerBoundExternalCollateral())};
     // SYSCOIN: lock the authorized external coin, or the final txid for an internally funded output.
     const auto collateral{ptx.collateralOutpoint.hash.IsNull()
         ? COutPoint{ParseHashV(result, "txhash"), ptx.collateralOutpoint.n}
@@ -1612,7 +1885,7 @@ static CheckedOperatorRegistration CheckOperatorRegistrationRequest(
         RequireEnrolledOwnerAfterActivation(*result.dmn, tip->nHeight);
         const auto& collateral{node.chainman->ActiveChainstate().CoinsTip().AccessCoin(result.dmn->collateralOutpoint)};
         if (collateral.IsSpent() ||
-            llmq::pq::GlobalKeyExposesCollateral(Params().GetConsensus().hashGenesisBlock, payload, collateral.out.scriptPubKey)) {
+            llmq::pq::GlobalKeyExposesCollateral(Params().GetConsensus().hashGenesisBlock, payload, collateral.out.scriptPubKey, result.dmn->pdmnState->boundCollateralKeyCommitment)) {
             throw JSONRPCError(RPC_INVALID_PARAMETER, "Operator request has unavailable or reused cold collateral");
         }
         const auto& owner{result.dmn->pdmnState->pqOwnerKey};
@@ -1994,8 +2267,10 @@ static RPCHelpMan protx_generate_collateral_key()
 {
     return RPCHelpMan{"protx_generate_collateral_key",
         "Creates an independent SLH cold key in this wallet. Back up this wallet after generation. Only the commitment and its P2MR address are needed to roll collateral.\n",
-        {}, RPCResult{RPCResult::Type::OBJ, "", "Cold collateral destination", {
+        {{"bootstrapOwnerAddress", RPCArg::Type::STR, RPCArg::Default{""}, "Initial P2MR owner for an independently funded, owner-bound collateral outpoint. Omit for atomic registration or collateral rollover."}}, RPCResult{RPCResult::Type::OBJ, "", "Cold collateral destination", {
             {RPCResult::Type::STR_HEX, "key_commitment", "Public policy opening for a separate wallet to verify this collateral address"},
+            {RPCResult::Type::STR_HEX, "bootstrap_owner_root", true, "Raw 32-byte bootstrap owner witness program"},
+            {RPCResult::Type::STR, "bootstrap_owner_address", true, "Initial owner bound to this cold collateral"},
             {RPCResult::Type::STR, "address", "Verify that the replacement collateral pays this address"},
         }},
         RPCExamples{HelpExampleCli("protx_generate_collateral_key", "")},
@@ -2005,14 +2280,24 @@ static RPCHelpMan protx_generate_collateral_key()
             EnsureWalletIsUnlocked(*wallet);
             slhdsa::PublicKey public_key{};
             std::string error;
-            if (!wallet->GenerateCollateralKey(public_key, error)) throw JSONRPCError(RPC_WALLET_ERROR, error);
+            std::optional<uint256> bootstrap;
+            if (!request.params[0].isNull() && !request.params[0].get_str().empty()) {
+                const auto root{ParseAuthorityAddress(request.params[0].get_str())};
+                CheckLocalOwnerCommitment(*wallet, root);
+                bootstrap.emplace(Span{root});
+            }
+            if (!wallet->GenerateCollateralKey(public_key, error, bootstrap)) throw JSONRPCError(RPC_WALLET_ERROR, error);
             const auto& genesis{Params().GetConsensus().hashGenesisBlock};
             const auto commitment{p2mr::KeyCommitment(genesis, public_key)};
             CTxDestination destination;
-            if (!ExtractDestination(p2mr::CollateralScript(genesis, commitment), destination)) {
+            if (!ExtractDestination(bootstrap ? p2mr::BoundCollateralScript(genesis, commitment, *bootstrap) : p2mr::CollateralScript(genesis, commitment), destination)) {
                 throw JSONRPCError(RPC_INTERNAL_ERROR, "Unable to encode collateral destination");
             }
             UniValue result{UniValue::VOBJ};
+            if (bootstrap) {
+                result.pushKV("bootstrap_owner_address", EncodeP2MRAddress(*bootstrap));
+                result.pushKV("bootstrap_owner_root", HexStr(*bootstrap));
+            }
             result.pushKV("key_commitment", commitment.GetHex());
             result.pushKV("address", EncodeDestination(destination));
             return result;
@@ -2110,9 +2395,9 @@ static RPCHelpMan protx_update_owner()
                 tx.vout.emplace_back(old.out.nValue, replacement);
             }
             FundSpecialTx(*wallet, tx, payload, fee_source, collateral,
-                          request.params[6].isNull() ? "" : request.params[6].get_str());
+                          request.params[6].isNull() ? "" : request.params[6].get_str(), {}, !state.boundCollateralKeyCommitment.IsNull());
             UpdateSpecialTxInputsHash(tx, payload);
-            SignRegistrarOwner(*wallet, state, tx, payload);
+            SignRegistrarOwner(*wallet, *dmn, tx, payload);
             SetTxPayload(tx, payload);
             return SignAndSendSpecialTx(request, *wallet, tx, submit, [&]() {
                 LOCK(cs_main);
@@ -2694,7 +2979,7 @@ static RPCHelpMan protx_update_service()
         }
         FundSpecialTx(*pwallet, tx, ptx, feeSourceDest);
         UpdateSpecialTxInputsHash(tx, ptx);
-        SignRegistrarOwner(*pwallet, *dmn->pdmnState, tx, ptx);
+        SignRegistrarOwner(*pwallet, *dmn, tx, ptx);
         SetTxPayload(tx, ptx);
 
         return SignAndSendSpecialTx(request, *pwallet, tx);
@@ -3008,6 +3293,8 @@ Span<const CRPCCommand> wallet::GetEvoWalletRPCCommands()
         {"evowallet", &protx_register_fund},
         {"evowallet", &protx_register_prepare},
         {"evowallet", &protx_register_submit},
+        {"evowallet", &protx_register_sign},
+        {"evowallet", &protx_prepare_bootstrap_owner},
         {"evowallet", &protx_generate_voting_key},
         {"evowallet", &protx_generate_owner_key},
         {"evowallet", &protx_update_owner},
