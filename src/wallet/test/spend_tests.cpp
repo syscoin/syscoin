@@ -153,19 +153,23 @@ BOOST_FIXTURE_TEST_CASE(payment_inventory_and_automatic_spends_across_preparatio
     context.args = &m_args;
     auto wallet{std::make_shared<CWallet>(m_node.chain.get(), "", CreateMockableWalletDatabase())};
     wallet->LoadWallet();
+    slhdsa::PublicKey key;
+    std::string error;
+    BOOST_REQUIRE_MESSAGE(wallet->GeneratePaymentKey(key, error), error);
+    const auto sync_wallet_tip = [&] {
+        const auto* tip{WITH_LOCK(cs_main, return m_node.chainman->ActiveChain().Tip())};
+        WITH_LOCK(wallet->cs_wallet, wallet->SetLastBlockProcessed(tip->nHeight, tip->GetBlockHash()));
+        return tip->nHeight;
+    };
+    sync_wallet_tip();
     const auto& genesis{m_node.chainman->GetConsensus().hashGenesisBlock};
     CMutableTransaction funding;
     CTxDestination recipient;
     {
-        LOCK2(cs_main, wallet->cs_wallet);
-        const auto* tip{m_node.chainman->ActiveChain().Tip()};
-        wallet->SetLastBlockProcessed(tip->nHeight, tip->GetBlockHash());
+        LOCK(wallet->cs_wallet);
         wallet->SetWalletFlag(WALLET_FLAG_DESCRIPTORS);
         wallet->SetupDescriptorScriptPubKeyMans();
         recipient = getNewDestination(*wallet, OutputType::BECH32);
-        slhdsa::PublicKey key;
-        std::string error;
-        BOOST_REQUIRE_MESSAGE(wallet->GeneratePaymentKey(key, error), error);
         funding.vin.emplace_back(uint256::ONEV, 0);
         funding.vout.emplace_back(COIN, GetScriptForDestination(recipient));
         funding.vout.emplace_back(2 * COIN, p2mr::AuthorityScript(genesis,
@@ -191,11 +195,9 @@ BOOST_FIXTURE_TEST_CASE(payment_inventory_and_automatic_spends_across_preparatio
 
     for (const bool prepared : {false, true}) {
         if (prepared) CreateAndProcessBlock({}, GetScriptForRawPubKey(coinbaseKey.GetPubKey()));
+        BOOST_REQUIRE_EQUAL(sync_wallet_tip(), prepared ? 101 : 100);
         {
-            LOCK2(cs_main, wallet->cs_wallet);
-            const auto* tip{m_node.chainman->ActiveChain().Tip()};
-            BOOST_REQUIRE_EQUAL(tip->nHeight, prepared ? 101 : 100);
-            wallet->SetLastBlockProcessed(tip->nHeight, tip->GetBlockHash());
+            LOCK(wallet->cs_wallet);
             BOOST_CHECK_EQUAL(AvailableCoinsListUnspent(*wallet).Size(), 2U);
         }
         const auto funded{CreateTransaction(*wallet, {{recipient, COIN + COIN / 2, false}}, -1, control, /*sign=*/false)};

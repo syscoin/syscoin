@@ -247,6 +247,8 @@ class WalletPQKeysTest(SyscoinTestFramework):
 
         self.log.info("Normal sends and PSBTs spend P2MR payment outputs")
         self.generatetoaddress(node, 101, ordinary_address)
+        # Keep the funding wallet unlocked for this spend section on instrumented builds.
+        source.walletpassphrase(passphrase, 60 * 60)
         source.sendtoaddress(payment_address, Decimal("3"))
         source.sendtoaddress(raw_change, Decimal("3"))
         self.generatetoaddress(node, 1, ordinary_address)
@@ -272,6 +274,7 @@ class WalletPQKeysTest(SyscoinTestFramework):
         self.generatetoaddress(node, 1, ordinary_address)
         assert_raises_rpc_error(-6, "Insufficient funds", selected.sendtoaddress,
                                 source.getnewaddress(), Decimal("9"))
+        source.walletlock()
 
         self.log.info("Payment keys survive complete wallet backup and encryption")
         payment_backup = node.datadir_path / "payment-pq-wallet.bak"
