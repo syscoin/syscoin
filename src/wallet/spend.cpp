@@ -521,19 +521,18 @@ const CTxOut& FindNonChangeParentOutput(const CWallet& wallet, const COutPoint& 
     AssertLockHeld(wallet.cs_wallet);
     const CWalletTx* wtx{Assert(wallet.GetWalletTx(outpoint.hash))};
 
-    const CTransaction* ptx = wtx->tx.get();
-    int n = outpoint.n;
-    while (OutputIsChange(wallet, ptx->vout[n]) && ptx->vin.size() > 0) {
-        const COutPoint& prevout = ptx->vin[0].prevout;
+    uint32_t n = outpoint.n;
+    while (OutputIsChange(wallet, *wtx, n) && !wtx->tx->vin.empty()) {
+        const COutPoint& prevout = wtx->tx->vin[0].prevout;
         const CWalletTx* it = wallet.GetWalletTx(prevout.hash);
         if (!it || it->tx->vout.size() <= prevout.n ||
             !wallet.IsMine(it->tx->vout[prevout.n])) {
             break;
         }
-        ptx = it->tx.get();
+        wtx = it;
         n = prevout.n;
     }
-    return ptx->vout[n];
+    return wtx->tx->vout[n];
 }
 
 std::map<CTxDestination, std::vector<COutput>> ListCoins(const CWallet& wallet)

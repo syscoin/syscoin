@@ -1724,6 +1724,10 @@ void CWallet::SyncMetaData(std::pair<TxSpends::iterator, TxSpends::iterator> ran
         if (!copyFrom->IsEquivalentTo(*copyTo)) continue;
         copyTo->mapValue = copyFrom->mapValue;
         copyTo->vOrderForm = copyFrom->vOrderForm;
+        if (copyFrom->m_p2mr_change_index && copyTo->m_p2mr_change_index != copyFrom->m_p2mr_change_index) {
+            copyTo->m_p2mr_change_index = copyFrom->m_p2mr_change_index;
+            copyTo->MarkDirty();
+        }
         // fTimeReceivedIsTxTime not copied on purpose
         // nTimeReceived not copied on purpose
         copyTo->nTimeSmart = copyFrom->nTimeSmart;
@@ -3472,7 +3476,7 @@ OutputType CWallet::TransactionChangeType(const std::optional<OutputType>& chang
     return m_default_address_type;
 }
 
-void CWallet::CommitTransaction(CTransactionRef tx, mapValue_t mapValue, std::vector<std::pair<std::string, std::string>> orderForm)
+void CWallet::CommitTransaction(CTransactionRef tx, mapValue_t mapValue, std::vector<std::pair<std::string, std::string>> orderForm, int change_pos)
 {
     LOCK(cs_wallet);
     WalletLogPrintf("CommitTransaction:\n%s", tx->ToString()); // NOLINT(syscoin-unterminated-logprintf)
@@ -3484,6 +3488,9 @@ void CWallet::CommitTransaction(CTransactionRef tx, mapValue_t mapValue, std::ve
         CHECK_NONFATAL(wtx.vOrderForm.empty());
         wtx.mapValue = std::move(mapValue);
         wtx.vOrderForm = std::move(orderForm);
+        if (change_pos >= 0 && static_cast<size_t>(change_pos) < tx->vout.size() && IsPaymentP2MRScript(tx->vout[change_pos].scriptPubKey)) {
+            wtx.m_p2mr_change_index = change_pos;
+        }
         wtx.fTimeReceivedIsTxTime = true;
         wtx.fFromMe = true;
         return true;

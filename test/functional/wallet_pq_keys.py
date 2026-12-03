@@ -336,11 +336,12 @@ class WalletPQKeysTest(SyscoinTestFramework):
         imported_payment = default_wallet.importpqkey(change_record)["address"]
         assert not default_wallet.getaddressinfo(imported_payment)["ischange"]
         destination = source.getnewaddress()
-        txid = default_wallet.send([{destination: 1}, {imported_payment: 1}], fee_rate=2,
+        explicit_change_address = default_wallet.getrawchangeaddress()
+        txid = default_wallet.send([{destination: 1}, {imported_payment: 1}, {explicit_change_address: Decimal("0.5")}], fee_rate=2,
                                    options={"replaceable": True})["txid"]
         tx = node.getrawtransaction(txid, True)
         change = next(out["scriptPubKey"]["address"] for out in tx["vout"]
-                      if out["scriptPubKey"]["address"] not in (destination, imported_payment))
+                      if out["scriptPubKey"]["address"] not in (destination, imported_payment, explicit_change_address))
         node.unloadwallet("pq-default")
         node.loadwallet("pq-default")
         assert default_wallet.getaddressinfo(change)["ischange"]
@@ -350,15 +351,56 @@ class WalletPQKeysTest(SyscoinTestFramework):
         bumped = default_wallet.bumpfee(txid, fee_rate=10)
         assert_equal(bumped["errors"], [])
         assert bumped["fee"] > bumped["origfee"]
-        for spend_id, fee in ((txid, bumped["origfee"]), (bumped["txid"], bumped["fee"])):
+        node.unloadwallet("pq-default")
+        node.loadwallet("pq-default")
+        bumped_again = default_wallet.bumpfee(bumped["txid"], fee_rate=20)
+        assert_equal(bumped_again["errors"], [])
+        assert bumped_again["fee"] > bumped["fee"]
+        for spend_id, fee in ((txid, bumped["origfee"]), (bumped["txid"], bumped["fee"]), (bumped_again["txid"], bumped_again["fee"])):
             info = default_wallet.gettransaction(spend_id)
             decoded = node.decoderawtransaction(info["hex"])
             assert_equal([(i["txid"], i["vout"]) for i in decoded["vin"]],
                          [(original_coin["txid"], original_coin["vout"])])
             assert_equal({o["scriptPubKey"]["address"]: o["value"] for o in decoded["vout"]},
-                         {destination: 1, imported_payment: 1, change: Decimal("2") - fee})
+                         {destination: 1, imported_payment: 1, explicit_change_address: Decimal("0.5"), change: Decimal("1.5") - fee})
             assert_equal(sorted((d["address"], d["category"]) for d in info["details"]),
-                         sorted([(destination, "send"), (imported_payment, "send"), (imported_payment, "receive")]))
+                         sorted([(destination, "send"), (imported_payment, "send"), (imported_payment, "receive"),
+                                 (explicit_change_address, "send"), (explicit_change_address, "receive")]))
+
+        self.log.info("An externally constructed transaction keeps payments to a previously used change address")
+        self.generatetoaddress(node, 1, ordinary_address)
+        raw_funding = source.sendtoaddress(funding, Decimal("1"))
+        self.generatetoaddress(node, 1, ordinary_address)
+        coin = next(utxo for utxo in default_wallet.listunspent() if utxo["txid"] == raw_funding)
+        raw = node.createrawtransaction([{"txid": raw_funding, "vout": coin["vout"], "sequence": 0xfffffffd}],
+                                        [{change: Decimal("0.40")}, {explicit_change_address: Decimal("0.5999")}])
+        raw_id = node.sendrawtransaction(default_wallet.signrawtransactionwithwallet(raw)["hex"])
+        node.syncwithvalidationinterfacequeue()
+        # The caller may explicitly designate an index for a transaction whose change intent the wallet never saw.
+        designated = default_wallet.psbtbumpfee(raw_id, fee_rate=20, original_change_index=1)
+        new_outputs = node.decodepsbt(designated["psbt"])["tx"]["vout"]
+        amounts = {out["scriptPubKey"]["address"]: out["value"] for out in new_outputs}
+        assert_equal(amounts[change], Decimal("0.40"))
+        assert amounts[explicit_change_address] < Decimal("0.5999")
+        # Automatic bump must fund the increase separately and preserve both explicit amounts.
+        automatic = default_wallet.bumpfee(raw_id, fee_rate=20)
+        replacement = node.decoderawtransaction(default_wallet.gettransaction(automatic["txid"])["hex"])
+        amounts = {out["scriptPubKey"]["address"]: out["value"] for out in replacement["vout"]}
+        assert_equal(amounts[change], Decimal("0.40"))
+        assert_equal(amounts[explicit_change_address], Decimal("0.5999"))
+
+        self.log.info("Payment and change can use the same P2MR script at two different output indexes")
+        self.generatetoaddress(node, 1, ordinary_address)
+        payment_funding = source.sendtoaddress(funding, Decimal("1"))
+        self.generatetoaddress(node, 1, ordinary_address)
+        coin = next(utxo for utxo in default_wallet.listunspent() if utxo["txid"] == payment_funding)
+        same_script = default_wallet.send([{explicit_change_address: Decimal("0.40")}], fee_rate=2,
+                                          options={"inputs": [{"txid": payment_funding, "vout": coin["vout"]}],
+                                                   "add_inputs": False, "replaceable": True, "change_address": explicit_change_address})["txid"]
+        replacement = default_wallet.bumpfee(same_script, fee_rate=10)
+        outputs = node.decoderawtransaction(default_wallet.gettransaction(replacement["txid"])["hex"])["vout"]
+        assert all(out["scriptPubKey"]["address"] == explicit_change_address for out in outputs)
+        assert_equal(sorted(out["value"] for out in outputs), [Decimal("0.40"), Decimal("0.60") - replacement["fee"]])
 
 
 if __name__ == "__main__":

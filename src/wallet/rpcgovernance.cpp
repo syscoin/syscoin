@@ -326,7 +326,7 @@ static RPCHelpMan gobject_prepare()
 
     // -- send the tx to the network
     mapValue_t mapValue;
-    pwallet->CommitTransaction(tx, std::move(mapValue), {} /* orderForm */);
+    pwallet->CommitTransaction(tx, std::move(mapValue), {} /* orderForm */, txr.change_pos);
 
     LogPrint(BCLog::GOBJECT, "gobject_prepare -- GetDataAsPlainString = %s, hash = %s, txid = %s\n",
                 govobj.GetDataAsPlainString(), govobj.GetHash().ToString(), tx->GetHash().ToString());

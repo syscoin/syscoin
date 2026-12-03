@@ -73,7 +73,7 @@ static void InterpretFeeEstimationInstructions(const UniValue& conf_target, cons
         throw JSONRPCError(RPC_INVALID_PARAMETER, "Specify estimate_mode");
     }
 }
-static UniValue FinishTransaction(const std::shared_ptr<CWallet> pwallet, const UniValue& options, const CMutableTransaction& rawTx)
+static UniValue FinishTransaction(const std::shared_ptr<CWallet> pwallet, const UniValue& options, const CMutableTransaction& rawTx, int change_pos)
 {
     // Make a blank psbt
     PartiallySignedTransaction psbtx(rawTx);
@@ -106,7 +106,7 @@ static UniValue FinishTransaction(const std::shared_ptr<CWallet> pwallet, const 
         CTransactionRef tx(MakeTransactionRef(std::move(mtx)));
         result.pushKV("txid", tx->GetHash().GetHex());
         if (add_to_wallet && !psbt_opt_in) {
-            pwallet->CommitTransaction(tx, {}, /*orderForm=*/{});
+            pwallet->CommitTransaction(tx, {}, /*orderForm=*/{}, change_pos);
         } else {
             result.pushKV("hex", hex);
         }
@@ -158,7 +158,7 @@ UniValue SendMoney(CWallet& wallet, const CCoinControl &coin_control, std::vecto
         throw JSONRPCError(RPC_WALLET_INSUFFICIENT_FUNDS, util::ErrorString(res).original);
     }
     const CTransactionRef& tx = res->tx;
-    wallet.CommitTransaction(tx, std::move(map_value), /*orderForm=*/{});
+    wallet.CommitTransaction(tx, std::move(map_value), /*orderForm=*/{}, res->change_pos);
     if (verbose) {
         UniValue entry(UniValue::VOBJ);
         entry.pushKV("txid", tx->GetHash().GetHex());
@@ -1142,10 +1142,11 @@ static RPCHelpMan bumpfee_helper(std::string method_name)
     std::vector<bilingual_str> errors;
     CAmount old_fee;
     CAmount new_fee;
+    int change_pos{-1};
     CMutableTransaction mtx;
     feebumper::Result res;
     // Targeting feerate bump.
-    res = feebumper::CreateRateBumpTransaction(*pwallet, hash, coin_control, errors, old_fee, new_fee, mtx, /*require_mine=*/ !want_psbt, outputs, original_change_index);
+    res = feebumper::CreateRateBumpTransaction(*pwallet, hash, coin_control, errors, old_fee, new_fee, mtx, change_pos, /*require_mine=*/ !want_psbt, outputs, original_change_index);
     if (res != feebumper::Result::OK) {
         switch(res) {
             case feebumper::Result::INVALID_ADDRESS_OR_KEY:
@@ -1179,7 +1180,7 @@ static RPCHelpMan bumpfee_helper(std::string method_name)
         }
 
         uint256 txid;
-        if (feebumper::CommitTransaction(*pwallet, hash, std::move(mtx), errors, txid) != feebumper::Result::OK) {
+        if (feebumper::CommitTransaction(*pwallet, hash, std::move(mtx), errors, txid, change_pos) != feebumper::Result::OK) {
             throw JSONRPCError(RPC_WALLET_ERROR, errors[0].original);
         }
 
@@ -1319,7 +1320,7 @@ RPCHelpMan send()
             coin_control.m_allow_other_inputs = rawTx.vin.size() == 0;
             SetOptionsInputWeights(options["inputs"], options);
             FundTransaction(*pwallet, rawTx, fee, change_position, options, coin_control, /*override_min_fee=*/false);
-            return FinishTransaction(pwallet, options, rawTx);
+            return FinishTransaction(pwallet, options, rawTx, change_position);
         }
     };
 }
@@ -1586,7 +1587,7 @@ RPCHelpMan sendall()
                 }
             }
 
-            return FinishTransaction(pwallet, options, rawTx);
+            return FinishTransaction(pwallet, options, rawTx, /*change_pos=*/-1);
         }
     };
 }
