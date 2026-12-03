@@ -1472,7 +1472,7 @@ BOOST_FIXTURE_TEST_CASE(pq_voting_keys_salvage_refuses_loss, TestingSetup)
             bilingual_str error;
             std::vector<bilingual_str> warnings;
             BOOST_CHECK(!RecoverDatabaseFile(m_args, path, error, warnings));
-            BOOST_CHECK(error.original.find("does not support wallets containing PQ voting keys") != std::string::npos);
+            BOOST_CHECK_MESSAGE(error.original.find("does not support wallets containing PQ keys") != std::string::npos, error.original);
             BOOST_CHECK(before == directory_entries());
             TestLoadWallet(name, DatabaseFormat::BERKELEY, [&](std::shared_ptr<CWallet> wallet) EXCLUSIVE_LOCKS_REQUIRED(wallet->cs_wallet) {
                 BOOST_CHECK(owner ? wallet->HasOwnerKey(public_key) : wallet->HasVotingKey(public_key));

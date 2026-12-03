@@ -1303,10 +1303,12 @@ BOOST_AUTO_TEST_CASE(partial_download_attempt_fallback_and_cancellation)
         BOOST_CHECK_NE(reissue->attempt_id, old_repair->attempt_id);
         BOOST_CHECK(displaced.GetRequest(peer)->full_only_repair);
         if (old_full_arrives_first) {
-            // Either whole body satisfies the live request. Its successor's
-            // exact miss is accounted for as the one remaining response.
-            displaced.ReceivedResponse(peer, id);
-            BOOST_CHECK(!displaced.IsRequested(peer, id));
+            // The retired whole reply carries its own witness and attempt.
+            // Consuming it leaves the reissued download outstanding for its exact miss.
+            BOOST_REQUIRE(displaced.TakeCancelled(peer, id, 250us, /*compact=*/false,
+                                                  &old_repair->witness_id, old_repair->attempt_id));
+            BOOST_REQUIRE(displaced.GetRequest(peer));
+            BOOST_CHECK_EQUAL(displaced.GetRequest(peer)->attempt_id, reissue->attempt_id);
             BOOST_CHECK(displaced.ReceivedUnavailable(peer, *reissue, 251us));
         } else {
             BOOST_CHECK(displaced.ReceivedUnavailable(peer, *old_repair, 251us));

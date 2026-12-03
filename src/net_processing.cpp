@@ -1279,8 +1279,7 @@ bool ChainLockRequestTracker::ConsumeCancelled(
     const auto match{std::find_if(
         cancelled.begin(), cancelled.end(),
         [&](const Cancelled& entry) {
-            // A whole reply has no attempt ID. Its wire encoding and logical ID
-            // identify one retained request on this connection for discard only.
+            // An identified late reply may drain its retained cancellation after expiry.
             const bool identified_reply{!entry.witness_id.IsNull() && (encoding || attempt_id)};
             return (entry.expiry > now || identified_reply) &&
                    (entry.witness_id.IsNull() || entry.attempt_id != 0) &&
