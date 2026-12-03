@@ -1,0 +1,74 @@
+name: Core MSan with memory telemetry
+
+on:
+  push:
+    branches: [codex/diagnostics/msan-ca8e18b]
+
+permissions:
+  contents: read
+
+jobs:
+  msan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    env:
+      FILE_ENV: ./ci/test/00_setup_env_native_msan.sh
+      CI_FAILFAST_TEST_LEAVE_DANGLING: '1'
+      MAKEJOBS: '-j4'
+      TEST_RUNNER_PORT_MIN: '14000'
+      CCACHE_MAXSIZE: 300M
+      CCACHE_DIR: /tmp/ccache_dir
+      CCACHE_NOHASHDIR: '1'
+      BOOST_TEST_RANDOM: '10111644'
+    steps:
+      - name: Check out the Core revision from the failed job
+        uses: actions/checkout@v7
+        with:
+          ref: ca8e18b2bae8c49be80d49dd658fdaf43ec036c0
+          persist-credentials: false
+
+      - name: Free disk space for the instrumented LLVM build
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          docker system prune --all --force
+          df -h /
+
+      - name: Run the original MSan suite with the recorded shuffle seed
+        shell: bash
+        run: |
+          report_memory() {
+            local container_pid group_path group_dir pid
+            printf '\nMSan memory snapshot %s\n' "$(date -u +%FT%TZ)"
+            awk '/^(MemAvailable|SwapFree):/' /proc/meminfo
+            awk '$1 == "oom_kill"' /proc/vmstat
+            container_pid=$(docker inspect --format '{{.State.Pid}}' ci_native_msan 2>/dev/null) || return 0
+            group_path=$(awk -F: '$1 == "0" {print $3}' "/proc/$container_pid/cgroup" 2>/dev/null) || return 0
+            if [[ -n "$group_path" ]]; then
+              group_dir="/sys/fs/cgroup$group_path"
+              for metric in memory.current memory.peak memory.max memory.swap.current memory.events; do
+                if [[ -r "$group_dir/$metric" ]]; then
+                  printf '%s ' "$metric"
+                  tr '\n' ' ' < "$group_dir/$metric" || true
+                  printf '\n'
+                fi
+              done
+            fi
+            for pid in $(pgrep -x test_syscoin || true); do
+              awk '/^(Pid|VmRSS|VmHWM|VmSwap):/' "/proc/$pid/status" 2>/dev/null || true
+            done
+          }
+          report_memory
+          (while sleep 15; do report_memory; done) &
+          sampler=$!
+          trap 'kill "$sampler" 2>/dev/null || true' EXIT
+          ./ci/test_run_all.sh
+
+      - name: Record final OOM counters and kernel evidence
+        if: ${{ always() }}
+        run: |
+          awk '$1 == "oom_kill"' /proc/vmstat
+          docker inspect --format 'container OOMKilled={{.State.OOMKilled}} status={{.State.Status}}' ci_native_msan || true
+          if docker inspect ci_native_msan > /dev/null 2>&1; then
+            docker exec ci_native_msan sh -c 'for f in memory.events memory.peak memory.max; do printf "%s " "$f"; cat "/sys/fs/cgroup/$f"; done' || true
+          fi
+          sudo journalctl -k -b --no-pager --grep='oom-kill|Out of memory|Killed process|oom_reaper' || true
