@@ -1964,8 +1964,7 @@ BOOST_FIXTURE_TEST_CASE(bridge_claim_height_selects_the_authenticated_payout_for
     const auto root{p2mr::AuthorityRoot(consensus.hashGenesisBlock, commitment, p2mr::Role::PAYMENT)};
     BOOST_CHECK_EQUAL(HexStr(root), "a358212096c54a6baf91bb980d8fb4407c030355a205fd552c42b831a7d16296");
     const WitnessUnknown destination{2, {root.begin(), root.end()}};
-    const NEVMMintReceiptLayout bundle{dev::bytes(20, 0x42), 0, {commitment}};
-    auto post{MakeValidNEVMMintFixture(consensus, payout_height, destination, NEVMCacheTestKey(12), commitment, bundle)};
+    auto post{MakeValidNEVMMintFixture(consensus, payout_height, destination, NEVMCacheTestKey(12), commitment)};
     const auto pre{MakeValidNEVMMintFixture(consensus, payout_height, WitnessV0KeyHash{uint160{}}, NEVMCacheTestKey(11))};
     // The legacy deposit was anchored before activation. Its claim must settle by A-1.
     anchor(pre, 2, 1);
@@ -1997,32 +1996,18 @@ BOOST_FIXTURE_TEST_CASE(bridge_claim_height_selects_the_authenticated_payout_for
             BOOST_CHECK_EQUAL(state.GetRejectReason(), "PQ bridge mint requires the active parent root view");
         }
     }
-    // Both payments reach the normal block and mempool entry points. Each one
-    // reserves its own replay key even though the vault emitted identical data.
-    const auto check_bundle = [&](bool just_check) {
+    for (const bool just_check : {false, true}) {
         NEVMMintTxSet reserved;
-        const auto submit = [&](const CMutableTransaction& candidate, bool expected) {
-            const CTransaction tx{candidate};
+        const CTransaction tx{post.tx};
+        for (const bool first : {true, false}) {
             TxValidationState state;
             CAssetsMap inputs, outputs{{1, 1}};
             BOOST_REQUIRE_MESSAGE(CheckSyscoinInputs(consensus, tx, tx.GetHash(), state, payout_height,
-                just_check, reserved, inputs, outputs) == expected, state.ToString());
-            if (!expected) BOOST_CHECK_EQUAL(state.GetRejectReason(), "mint-duplicate-transfer");
-        };
-        submit(post.tx, true);
-        auto second_tx{post.tx};
-        CMintSyscoin second{second_tx};
-        second.nTxHash = uint256{ParseHex("f01b9f6c224e431290c20b4eeb7969106e3ae4f944a9abb0d803d333d0ae78e1")};
-        std::vector<unsigned char> payload;
-        second.SerializeData(payload);
-        second_tx.vout[1].scriptPubKey = CScript{} << OP_RETURN << payload;
-        submit(second_tx, true);
-        submit(post.tx, false);
-        submit(second_tx, false);
-        BOOST_CHECK_EQUAL(reserved.size(), 2U);
-    };
-    check_bundle(false);
-    check_bundle(true);
+                just_check, reserved, inputs, outputs) == first, state.ToString());
+            if (!first) BOOST_CHECK_EQUAL(state.GetRejectReason(), "mint-duplicate-transfer");
+        }
+        BOOST_CHECK_EQUAL(reserved.size(), 1U);
+    }
     post.tx.vout[0].scriptPubKey = p2mr::AuthorityScript(consensus.hashGenesisBlock, commitment, p2mr::Role::OWNER);
     claim(post, payout_height, "mint-mismatch-destination");
 
@@ -2034,17 +2019,17 @@ BOOST_FIXTURE_TEST_CASE(bridge_claim_height_selects_the_authenticated_payout_for
     anchor(empty, 5, 4);
     claim(empty, payout_height, "mint-log-invalid-payment-commitment");
 
-    const NEVMMintReceiptLayout creation{dev::bytes{}, 0, {}};
+    const NEVMMintReceiptLayout creation{dev::bytes{}};
     const auto creation_payment{MakeValidNEVMMintFixture(consensus, payout_height, destination, NEVMCacheTestKey(15), commitment, creation)};
     anchor(creation_payment, 6, 5);
     claim(creation_payment, activation - 1, "mint-missing-freeze-log");
-    claim(creation_payment, activation, "");
+    claim(creation_payment, activation, "mint-invalid-address-length");
     const auto creation_legacy{MakeValidNEVMMintFixture(consensus, payout_height, destination, NEVMCacheTestKey(16), {}, creation)};
     anchor(creation_legacy, 7, 6);
     claim(creation_legacy, activation - 1, "mint-invalid-address-length");
     claim(creation_legacy, activation, "mint-invalid-address-length");
 
-    const NEVMMintReceiptLayout short_address{dev::bytes(19, 0x42), 0, {}};
+    const NEVMMintReceiptLayout short_address{dev::bytes(19, 0x42)};
     const auto invalid_payment{MakeValidNEVMMintFixture(consensus, payout_height, destination, NEVMCacheTestKey(17), commitment, short_address)};
     anchor(invalid_payment, 8, 7);
     claim(invalid_payment, activation, "mint-invalid-address-length");

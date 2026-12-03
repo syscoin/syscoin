@@ -130,19 +130,6 @@ static bool ReadABIUint64(
     return true;
 }
 
-// The existing replay key identifies the first vault deposit. Later payments
-// in the same receipt use their zero-based receipt-local log index.
-static uint256 IndexedPaymentMintId(const uint256& transaction_hash, uint32_t log_index)
-{
-    constexpr std::string_view domain{"SYS_P2MR_MINT_LOG_V1"};
-    constexpr size_t log_index_offset{domain.size() + uint256::size()};
-    std::array<unsigned char, log_index_offset + sizeof(log_index)> input;
-    std::copy(domain.begin(), domain.end(), input.begin());
-    std::copy(transaction_hash.begin(), transaction_hash.end(), input.begin() + domain.size());
-    WriteBE32(input.data() + log_index_offset, log_index);
-    return uint256{dev::sha3(dev::bytesConstRef(input.data(), input.size())).asBytes()};
-}
-
 bool CheckSyscoinMintInternal(
     const CMintSyscoin &mintSyscoin,
     TxValidationState &state,
@@ -195,8 +182,7 @@ bool CheckSyscoinMintInternal(
     const auto& consensus = Params().GetConsensus();
     const bool payment_active{p2mr::IsActive(consensus.nPQActivationHeight, nHeight)};
     const uint256 transaction_hash{dev::sha3(vchTxValueRef).asBytes()};
-    const bool first_deposit{transaction_hash == mintSyscoin.nTxHash};
-    if (!first_deposit && !payment_active) {
+    if (transaction_hash != mintSyscoin.nTxHash) {
         return FormatSyscoinErrorMessage(state, "mint-verify-tx-hash", fJustCheck);
     }
     // A positive replay lookup can reject before the expensive MPT proofs. A
@@ -237,7 +223,7 @@ bool CheckSyscoinMintInternal(
     }
     const dev::RLP rlpLogs(rlpReceiptValue[3]);
     const size_t itemCount = rlpLogs.itemCount();
-    if (!rlpLogs.isList() || itemCount < 1 || (!payment_active && itemCount > 10) || itemCount > UINT32_MAX) {
+    if (!rlpLogs.isList() || itemCount < 1 || (!payment_active && itemCount > 10)) {
         return FormatSyscoinErrorMessage(state, "mint-invalid-receipt-logs-count", fJustCheck);
     }
     // Inclusive cutover: below H prove legacy vault; at/above H prove V2 vault.
@@ -254,7 +240,6 @@ bool CheckSyscoinMintInternal(
     nAssetFromLog = 0;
     outputAmount = 0;
     witnessAddress.clear();
-    bool saw_deposit{false};
     for (size_t i = 0; i < itemCount; ++i) {
         const dev::RLP& rlpLog = rlpLogs[i];
         if (!rlpLog.isList() || rlpLog.itemCount() < 3) {
@@ -272,12 +257,6 @@ bool CheckSyscoinMintInternal(
         const auto topic{rlpLogTopics[0].toBytes(dev::RLP::VeryStrict)};
         const bool payment{payment_active && topic == payment_topic};
         if (!payment && topic != vchFreezeTopic) {
-            continue;
-        }
-        const bool is_first = !saw_deposit;
-        saw_deposit = true;
-        if (is_first != first_deposit ||
-            (!is_first && (!payment || IndexedPaymentMintId(transaction_hash, static_cast<uint32_t>(i)) != mintSyscoin.nTxHash))) {
             continue;
         }
         if (!payment && itemCount > 10) {
@@ -380,9 +359,6 @@ bool CheckSyscoinMintInternal(
         break;
     }
 
-    if (!first_deposit && !(payment_commitment && *payment_commitment)) {
-        return FormatSyscoinErrorMessage(state, "mint-verify-tx-hash", fJustCheck);
-    }
     if (nAssetFromLog == 0 || outputAmount == 0 || (witnessAddress.empty() && !(payment_commitment && *payment_commitment))) {
         return FormatSyscoinErrorMessage(state, "mint-missing-freeze-log", fJustCheck);
     }
@@ -437,13 +413,10 @@ bool CheckSyscoinMintInternal(
         return FormatSyscoinErrorMessage(state, "mint-invalid-chainid", fJustCheck);
     }
     const dev::bytes vchAddress = rlpTxValue[toFieldIndex].toBytes(dev::RLP::VeryStrict);
-    const bool payment{payment_commitment && payment_commitment->has_value()};
-    // A constructor or smart account can call the vault. The authenticated
-    // P2MR event fixes the payout even when the outer transaction creates a contract.
-    if (vchAddress.size() != 20 && !(payment && vchAddress.empty())) {
+    if (vchAddress.size() != 20) {
         return FormatSyscoinErrorMessage(state, "mint-invalid-address-length", fJustCheck);
     }
-    if (!payment && vchManagerAddress != vchAddress) {
+    if (vchManagerAddress != vchAddress) {
         return FormatSyscoinErrorMessage(state, "mint-invalid-contract-manager", fJustCheck);
     }
     

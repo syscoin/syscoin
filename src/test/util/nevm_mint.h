@@ -27,7 +27,6 @@ struct ValidNEVMMintFixture {
 struct NEVMMintReceiptLayout {
     std::optional<dev::bytes> outer_recipient;
     size_t unrelated_logs{0};
-    std::vector<uint256> subsequent_payments;
 };
 
 /** A complete canonical mint proof; callers supply transaction funding. */
@@ -67,23 +66,13 @@ inline ValidNEVMMintFixture MakeValidNEVMMintFixture(
     log.append(manager);
     log.appendRaw(topics.out());
     log.append(event_data);
-    dev::RLPStream logs(layout.unrelated_logs + 1 + layout.subsequent_payments.size());
+    dev::RLPStream logs(layout.unrelated_logs + 1);
     dev::RLPStream other_log(3);
     other_log.append(dev::bytes(20, 0x99));
     other_log.appendRaw(topics.out());
     other_log.append(event_data);
     for (size_t i = 0; i < layout.unrelated_logs; ++i) logs.appendRaw(other_log.out());
     logs.appendRaw(log.out());
-    for (const auto& commitment : layout.subsequent_payments) {
-        assert(payment_commitment);
-        auto data{event_data};
-        std::copy(commitment.begin(), commitment.end(), data.begin() + 32);
-        dev::RLPStream payment_log(3);
-        payment_log.append(manager);
-        payment_log.appendRaw(topics.out());
-        payment_log.append(data);
-        logs.appendRaw(payment_log.out());
-    }
     dev::RLPStream receipt(4);
     receipt.append(1U);
     receipt.append(0U);
