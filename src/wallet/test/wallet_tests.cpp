@@ -16,6 +16,8 @@
 #include <script/p2mr.h> // SYSCOIN
 #include <psbt.h> // SYSCOIN: role witnesses finalize without the signing wallet.
 #include <evo/pq_owner_key.h> // SYSCOIN: opening and reorg tests.
+#include <evo/providertx.h> // SYSCOIN: bound collateral registration.
+#include <evo/specialtx_payload.h> // SYSCOIN
 #include <interfaces/chain.h>
 #include <key_io.h>
 #include <llmq/pq_global_auth.h>
@@ -59,6 +61,63 @@ static_assert(DEFAULT_TRANSACTION_MINFEE >= DEFAULT_MIN_RELAY_TX_FEE, "wallet mi
 static_assert(WALLET_INCREMENTAL_RELAY_FEE >= DEFAULT_INCREMENTAL_RELAY_FEE, "wallet incremental fee is smaller than default incremental relay fee");
 
 BOOST_FIXTURE_TEST_SUITE(wallet_tests, WalletTestingSetup)
+
+BOOST_AUTO_TEST_CASE(p2mr_payment_fee_keeps_bound_registration_collateral_key_hidden)
+{
+    const auto& genesis{Params().GetConsensus().hashGenesisBlock};
+    slhdsa::PublicKey payment, independent;
+    std::string error;
+    BOOST_REQUIRE(m_wallet.GeneratePaymentKey(payment, error));
+    BOOST_REQUIRE(m_wallet.GenerateCollateralKey(independent, error));
+
+    CMutableTransaction funding;
+    funding.vin.emplace_back(uint256::ONEV, 8);
+    funding.vout.emplace_back(COIN, p2mr::AuthorityScript(genesis,
+        p2mr::KeyCommitment(genesis, payment, p2mr::Role::PAYMENT), p2mr::Role::PAYMENT));
+    const auto prior{MakeTransactionRef(funding)};
+    CMutableTransaction tx;
+    tx.vin.emplace_back(prior->GetHash(), 0);
+    tx.vout.emplace_back(COIN - 1000, CScript{} << OP_TRUE);
+    const std::map<COutPoint, Coin> coins{{tx.vin[0].prevout, Coin{funding.vout[0], 1, false}}};
+    const auto check = [&](const CMutableTransaction& draft, const char* rejection = nullptr) {
+        const bool allowed{!rejection};
+        auto raw{draft};
+        std::map<int, bilingual_str> errors;
+        BOOST_CHECK(m_wallet.SignTransaction(raw, coins, SIGHASH_DEFAULT, errors) == allowed);
+        BOOST_CHECK(raw.vin[0].scriptWitness.IsNull() == !allowed);
+        if (!allowed) {
+            BOOST_REQUIRE(errors.contains(0));
+            BOOST_CHECK_EQUAL(errors.at(0).original, rejection);
+        }
+        for (bool finalize : {false, true}) {
+            PartiallySignedTransaction psbt{draft};
+            psbt.inputs[0].non_witness_utxo = prior;
+            bool complete{false};
+            size_t signed_inputs{0};
+            const auto result{m_wallet.FillPSBT(psbt, complete, SIGHASH_DEFAULT, true, false, &signed_inputs, finalize)};
+            BOOST_CHECK(result == (allowed ? TransactionError::OK : TransactionError::INVALID_PSBT));
+            BOOST_CHECK(psbt.inputs[0].HasP2MRPartialWitness() == (allowed && !finalize));
+            BOOST_CHECK(psbt.inputs[0].final_script_witness.IsNull() == !(allowed && finalize));
+            if (!allowed) BOOST_CHECK_EQUAL(signed_inputs, 0U);
+        }
+    };
+    check(tx);
+    tx.nVersion = CProRegTx::SPECIALTX_TYPE;
+    check(tx, "Cannot decode the registration before signing the P2MR payment input");
+    CProRegTx registration;
+    registration.nVersion = CProRegTx::PQ_VERSION;
+    registration.nMode = CProRegTx::OWNER_BOUND_EXTERNAL_COLLATERAL;
+    registration.collateralOutpoint = COutPoint{uint256{4}, 0};
+    registration.collateralKeyCommitment = p2mr::KeyCommitment(genesis, payment);
+    SetTxPayload(tx, registration);
+    check(tx, "Signing this P2MR payment input would expose the bound collateral key");
+    registration.collateralKeyCommitment = p2mr::KeyCommitment(genesis, independent);
+    SetTxPayload(tx, registration);
+    check(tx);
+    registration.nMode = 0;
+    SetTxPayload(tx, registration);
+    check(tx);
+}
 
 BOOST_AUTO_TEST_CASE(p2mr_owner_and_voting_psbt)
 {

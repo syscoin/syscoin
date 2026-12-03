@@ -3202,6 +3202,20 @@ bool CWallet::SignP2MRInput(const CMutableTransaction& tx, uint32_t index, const
                             const PQScriptKey& key, CScriptWitness& witness, std::string& error) const
 {
     AssertLockHeld(cs_wallet);
+    const auto& genesis{Params().GetConsensus().hashGenesisBlock};
+    // SYSCOIN: a PAYMENT witness opens its public key. Keep the bound collateral's cold key hidden.
+    if (key.role == PQKeyRole::PAYMENT && tx.nVersion == CProRegTx::SPECIALTX_TYPE) {
+        CProRegTx registration;
+        if (!GetTxPayload(tx, registration)) {
+            error = "Cannot decode the registration before signing the P2MR payment input";
+            return false;
+        }
+        if (registration.IsOwnerBoundExternalCollateral() &&
+            p2mr::KeyCommitment(genesis, key.public_key) == registration.collateralKeyCommitment) {
+            error = "Signing this P2MR payment input would expose the bound collateral key";
+            return false;
+        }
+    }
     CKeyingMaterial bytes;
     if (!ReadPQKey(key.role, key.public_key, bytes, error)) return false;
     const auto& path{key.derivation};
@@ -3209,7 +3223,7 @@ bool CWallet::SignP2MRInput(const CMutableTransaction& tx, uint32_t index, const
         ? DeriveOwnerSigningKey(bytes, path.nonce.IsNull() ? nullptr : &path.pro_tx_hash, path.version, path.nonce)
         : slhdsa::ImportSecretKey(bytes)};
     CScriptWitness signed_witness;
-    if (!secret || !p2mr::SignSpend(Params().GetConsensus().hashGenesisBlock, *secret, tx, index, txdata,
+    if (!secret || !p2mr::SignSpend(genesis, *secret, tx, index, txdata,
                                     signed_witness, ScriptRole(key.role), key.bootstrap_owner)) {
         error = "Could not sign the P2MR input";
         return false;
