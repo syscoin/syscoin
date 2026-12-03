@@ -3480,6 +3480,9 @@ void CWallet::CommitTransaction(CTransactionRef tx, mapValue_t mapValue, std::ve
 {
     LOCK(cs_wallet);
     WalletLogPrintf("CommitTransaction:\n%s", tx->ToString()); // NOLINT(syscoin-unterminated-logprintf)
+    // SYSCOIN: classify PAYMENT change under the wallet lock before the metadata callback.
+    const bool has_p2mr_change = change_pos >= 0 && static_cast<size_t>(change_pos) < tx->vout.size() &&
+                                 IsPaymentP2MRScript(tx->vout[change_pos].scriptPubKey);
 
     // Add tx to wallet, because if it has change it's also ours,
     // otherwise just for transaction history.
@@ -3488,7 +3491,7 @@ void CWallet::CommitTransaction(CTransactionRef tx, mapValue_t mapValue, std::ve
         CHECK_NONFATAL(wtx.vOrderForm.empty());
         wtx.mapValue = std::move(mapValue);
         wtx.vOrderForm = std::move(orderForm);
-        if (change_pos >= 0 && static_cast<size_t>(change_pos) < tx->vout.size() && IsPaymentP2MRScript(tx->vout[change_pos].scriptPubKey)) {
+        if (has_p2mr_change) {
             wtx.m_p2mr_change_index = change_pos;
         }
         wtx.fTimeReceivedIsTxTime = true;
