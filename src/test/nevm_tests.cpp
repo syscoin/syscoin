@@ -2033,6 +2033,21 @@ BOOST_FIXTURE_TEST_CASE(bridge_claim_height_selects_the_authenticated_payout_for
     const auto empty{MakeValidNEVMMintFixture(consensus, payout_height, destination, NEVMCacheTestKey(14), uint256{})};
     anchor(empty, 5, 4);
     claim(empty, payout_height, "mint-log-invalid-payment-commitment");
+
+    const NEVMMintReceiptLayout creation{dev::bytes{}, 0, {}};
+    const auto creation_payment{MakeValidNEVMMintFixture(consensus, payout_height, destination, NEVMCacheTestKey(15), commitment, creation)};
+    anchor(creation_payment, 6, 5);
+    claim(creation_payment, activation - 1, "mint-missing-freeze-log");
+    claim(creation_payment, activation, "");
+    const auto creation_legacy{MakeValidNEVMMintFixture(consensus, payout_height, destination, NEVMCacheTestKey(16), {}, creation)};
+    anchor(creation_legacy, 7, 6);
+    claim(creation_legacy, activation - 1, "mint-invalid-address-length");
+    claim(creation_legacy, activation, "mint-invalid-address-length");
+
+    const NEVMMintReceiptLayout short_address{dev::bytes(19, 0x42), 0, {}};
+    const auto invalid_payment{MakeValidNEVMMintFixture(consensus, payout_height, destination, NEVMCacheTestKey(17), commitment, short_address)};
+    anchor(invalid_payment, 8, 7);
+    claim(invalid_payment, activation, "mint-invalid-address-length");
 }
 
 BOOST_AUTO_TEST_CASE(root_undo_is_write_ahead_and_failed_writes_remain_retryable)

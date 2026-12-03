@@ -436,14 +436,14 @@ bool CheckSyscoinMintInternal(
     if(nChainID != (dev::u256(Params().GetConsensus().nNEVMChainID))) {
         return FormatSyscoinErrorMessage(state, "mint-invalid-chainid", fJustCheck);
     }
-    dev::bytes vchAddress = rlpTxValue[toFieldIndex].toBytes(dev::RLP::VeryStrict);
-    if (vchAddress.size() != 20) {
+    const dev::bytes vchAddress = rlpTxValue[toFieldIndex].toBytes(dev::RLP::VeryStrict);
+    const bool payment{payment_commitment && payment_commitment->has_value()};
+    // A constructor or smart account can call the vault. The authenticated
+    // P2MR event fixes the payout even when the outer transaction creates a contract.
+    if (vchAddress.size() != 20 && !(payment && vchAddress.empty())) {
         return FormatSyscoinErrorMessage(state, "mint-invalid-address-length", fJustCheck);
     }
-    const dev::Address address160(vchAddress);
-    // Smart accounts can call the vault through an EntryPoint. The authenticated
-    // payment event identifies the emitting vault and fixes the entire payout.
-    if (!(payment_commitment && *payment_commitment) && vchManagerAddress != address160.asBytes()) {
+    if (!payment && vchManagerAddress != vchAddress) {
         return FormatSyscoinErrorMessage(state, "mint-invalid-contract-manager", fJustCheck);
     }
     

@@ -25,7 +25,7 @@ struct ValidNEVMMintFixture {
 };
 
 struct NEVMMintReceiptLayout {
-    dev::bytes outer_recipient;
+    std::optional<dev::bytes> outer_recipient;
     size_t unrelated_logs{0};
     std::vector<uint256> subsequent_payments;
 };
@@ -94,7 +94,7 @@ inline ValidNEVMMintFixture MakeValidNEVMMintFixture(
     eth_tx.append(0U);
     eth_tx.append(0U);
     eth_tx.append(0U);
-    eth_tx.append(layout.outer_recipient.empty() ? manager : layout.outer_recipient);
+    eth_tx.append(layout.outer_recipient.value_or(manager));
     eth_tx.append(0U);
     eth_tx.append(dev::bytes{});
     eth_tx.append(static_cast<uint64_t>(params.nNEVMChainID) * 2 + 35);
