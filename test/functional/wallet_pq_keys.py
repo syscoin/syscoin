@@ -46,6 +46,8 @@ class WalletPQKeysTest(SyscoinTestFramework):
             assert_equal(len(info["witness_program"]), 64)
             address_info = wallet.getaddressinfo(entry["address"])
             assert address_info["ismine"] and address_info["solvable"]
+            if entry["roles"] != ["payment"]:
+                assert not address_info["ischange"]
             assert_equal(entry["algorithm"], "SLH-DSA-SHAKE-128s")
             assert_equal(entry["has_private_key"], True)
             assert set(entry["roles"]).issubset({"owner", "voting", "collateral", "payment"})
@@ -206,6 +208,8 @@ class WalletPQKeysTest(SyscoinTestFramework):
         assert payment_address != raw_change
         assert selected.getaddressinfo(payment_address)["ismine"]
         assert selected.getaddressinfo(raw_change)["ismine"]
+        assert not selected.getaddressinfo(payment_address)["ischange"]
+        assert selected.getaddressinfo(raw_change)["ischange"]
         if self.options.descriptors:
             descriptor = node.getdescriptorinfo(f"addr({payment_address})")["descriptor"]
             assert watchonly.importdescriptors([{"desc": descriptor, "timestamp": "now"}])[0]["success"]
@@ -282,6 +286,8 @@ class WalletPQKeysTest(SyscoinTestFramework):
         node.restorewallet("payment-restore", str(payment_backup))
         payment_restored = node.get_wallet_rpc("payment-restore")
         assert_equal(payment_restored.dumppqkey(payment_address), payment_record)
+        assert payment_restored.getaddressinfo(raw_change)["ischange"]
+        change_record = payment_restored.dumppqkey(raw_change)
         selected.encryptwallet(passphrase)
         assert_raises_rpc_error(-13, "walletpassphrase", selected.dumppqkey, payment_address)
         assert_raises_rpc_error(-13, "walletpassphrase", selected.getnewaddress,
@@ -300,9 +306,50 @@ class WalletPQKeysTest(SyscoinTestFramework):
         self.restart_node(0, extra_args=self.extra_args[0] + ["-addresstype=p2mr"])
         node.createwallet("pq-default", descriptors=self.options.descriptors)
         default_wallet = node.get_wallet_rpc("pq-default")
-        for address in (default_wallet.getnewaddress(), default_wallet.getrawchangeaddress()):
+        funding = default_wallet.getnewaddress()
+        relabeled = default_wallet.getrawchangeaddress()
+        for address in (funding, relabeled):
             assert_equal(default_wallet.validateaddress(address)["witness_version"], 2)
             assert default_wallet.getaddressinfo(address)["ismine"]
+        assert default_wallet.getaddressinfo(relabeled)["ischange"]
+        default_wallet.setlabel(relabeled, "receive")
+        assert not default_wallet.getaddressinfo(relabeled)["ischange"]
+
+        self.log.info("P2MR change pays for a fee bump while imported payment outputs keep their amounts")
+        if "source" not in node.listwallets():
+            node.loadwallet("source")
+        source = node.get_wallet_rpc("source")
+        source.walletpassphrase(passphrase, 60 * 60)
+        source.sendtoaddress(funding, Decimal("4"))
+        self.generatetoaddress(node, 1, ordinary_address)
+        [original_coin] = default_wallet.listunspent()
+        # A selective record has no address-book metadata, even when the exporting wallet used it for change.
+        imported_payment = default_wallet.importpqkey(change_record)["address"]
+        assert not default_wallet.getaddressinfo(imported_payment)["ischange"]
+        destination = source.getnewaddress()
+        txid = default_wallet.send([{destination: 1}, {imported_payment: 1}], fee_rate=2,
+                                   options={"replaceable": True})["txid"]
+        tx = node.getrawtransaction(txid, True)
+        change = next(out["scriptPubKey"]["address"] for out in tx["vout"]
+                      if out["scriptPubKey"]["address"] not in (destination, imported_payment))
+        node.unloadwallet("pq-default")
+        node.loadwallet("pq-default")
+        assert default_wallet.getaddressinfo(change)["ischange"]
+        assert not default_wallet.getaddressinfo(funding)["ischange"]
+        assert not default_wallet.getaddressinfo(relabeled)["ischange"]
+        assert not default_wallet.getaddressinfo(imported_payment)["ischange"]
+        bumped = default_wallet.bumpfee(txid, fee_rate=10)
+        assert_equal(bumped["errors"], [])
+        assert bumped["fee"] > bumped["origfee"]
+        for spend_id, fee in ((txid, bumped["origfee"]), (bumped["txid"], bumped["fee"])):
+            info = default_wallet.gettransaction(spend_id)
+            decoded = node.decoderawtransaction(info["hex"])
+            assert_equal([(i["txid"], i["vout"]) for i in decoded["vin"]],
+                         [(original_coin["txid"], original_coin["vout"])])
+            assert_equal({o["scriptPubKey"]["address"]: o["value"] for o in decoded["vout"]},
+                         {destination: 1, imported_payment: 1, change: Decimal("2") - fee})
+            assert_equal(sorted((d["address"], d["category"]) for d in info["details"]),
+                         sorted([(destination, "send"), (imported_payment, "send"), (imported_payment, "receive")]))
 
 
 if __name__ == "__main__":

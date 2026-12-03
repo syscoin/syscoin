@@ -51,8 +51,14 @@ CAmount TxGetCredit(const CWallet& wallet, const CTransaction& tx, const isminef
 
 bool ScriptIsChange(const CWallet& wallet, const CScript& script)
 {
-    // SYSCOIN: automatic wallet change never uses a dedicated P2MR authority.
-    if (p2mr::IsOutput(script)) return false;
+    AssertLockHeld(wallet.cs_wallet);
+    if (p2mr::IsOutput(script)) {
+        CTxDestination address;
+        if (!wallet.IsPaymentP2MRScript(script) || !ExtractDestination(script, address)) return false;
+        // SYSCOIN: Selective backups carry the PAYMENT key without its wallet-local change purpose.
+        const auto* entry{wallet.FindAddressBookEntry(address, /*allow_change=*/true)};
+        return entry && entry->IsChange() && entry->purpose == AddressPurpose::CHANGE;
+    }
     // TODO: fix handling of 'change' outputs. The assumption is that any
     // payment to a script that is ours, but is not in the address book
     // is change. That assumption is likely to break when we implement multisignature
@@ -60,7 +66,6 @@ bool ScriptIsChange(const CWallet& wallet, const CScript& script)
     // a better way of identifying which outputs are 'the send' and which are
     // 'the change' will need to be implemented (maybe extend CWalletTx to remember
     // which output, if any, was change).
-    AssertLockHeld(wallet.cs_wallet);
     if (wallet.IsMine(script))
     {
         CTxDestination address;

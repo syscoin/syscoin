@@ -603,7 +603,7 @@ bool CWallet::GeneratePaymentKey(slhdsa::PublicKey& public_key, std::string& err
     return GeneratePQKey(PQKeyRole::PAYMENT, public_key, error);
 }
 
-util::Result<CTxDestination> CWallet::GeneratePaymentDestination()
+util::Result<CTxDestination> CWallet::GeneratePaymentDestination(bool internal)
 {
     LOCK(cs_wallet);
     if (!p2mr::IsActive(Params().GetConsensus().nPQPreparationHeight, GetLastBlockHeight() + 1)) {
@@ -614,7 +614,16 @@ util::Result<CTxDestination> CWallet::GeneratePaymentDestination()
     if (!GeneratePaymentKey(key, error)) return util::Error{Untranslated(error)};
     const auto& genesis{Params().GetConsensus().hashGenesisBlock};
     const uint256 root{p2mr::AuthorityRoot(genesis, p2mr::KeyCommitment(genesis, key, p2mr::Role::PAYMENT), p2mr::Role::PAYMENT)};
-    return CTxDestination{WitnessUnknown{2, {root.begin(), root.end()}}};
+    const CTxDestination dest{WitnessUnknown{2, {root.begin(), root.end()}}};
+    if (internal) {
+        // SYSCOIN: persist the internal reservation before exposing the change address.
+        WalletBatch batch{GetDatabase()};
+        if (!batch.WritePurpose(EncodeDestination(dest), PurposeToString(AddressPurpose::CHANGE))) {
+            return util::Error{_("Unable to persist P2MR change address")};
+        }
+        m_address_book[dest].purpose = AddressPurpose::CHANGE;
+    }
+    return dest;
 }
 
 
@@ -3556,7 +3565,7 @@ util::Result<CTxDestination> CWallet::GetNewDestination(const OutputType type, c
 {
     LOCK(cs_wallet);
     if (type == OutputType::P2MR) {
-        auto op_dest{GeneratePaymentDestination()};
+        auto op_dest{GeneratePaymentDestination(/*internal=*/false)};
         if (op_dest) SetAddressBook(*op_dest, label, AddressPurpose::RECEIVE);
         return op_dest;
     }
@@ -3656,7 +3665,7 @@ util::Result<CTxDestination> ReserveDestination::GetReservedDestination(bool int
     if (type == OutputType::P2MR) {
         if (IsValidDestination(address)) return address;
         LOCK(pwallet->cs_wallet);
-        auto op_dest{pwallet->GeneratePaymentDestination()};
+        auto op_dest{pwallet->GeneratePaymentDestination(internal)};
         if (!op_dest) return op_dest;
         address = *op_dest;
         fInternal = internal;

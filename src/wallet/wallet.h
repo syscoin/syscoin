@@ -289,6 +289,7 @@ inline std::string PurposeToString(AddressPurpose p)
     case AddressPurpose::RECEIVE: return "receive";
     case AddressPurpose::SEND: return "send";
     case AddressPurpose::REFUND: return "refund";
+    case AddressPurpose::CHANGE: return "change";
     } // no default case so the compiler will warn when a new enum as added
     assert(false);
 }
@@ -298,6 +299,7 @@ inline std::optional<AddressPurpose> PurposeFromString(std::string_view s)
     if (s == "receive") return AddressPurpose::RECEIVE;
     else if (s == "send") return AddressPurpose::SEND;
     else if (s == "refund") return AddressPurpose::REFUND;
+    else if (s == "change") return AddressPurpose::CHANGE;
     return {};
 }
 
@@ -986,7 +988,7 @@ public:
     /** Independent owner authority; never derived from a voting or spending key. */
     bool GenerateCollateralKey(slhdsa::PublicKey& public_key, std::string& error);
     bool GeneratePaymentKey(slhdsa::PublicKey& public_key, std::string& error);
-    util::Result<CTxDestination> GeneratePaymentDestination();
+    util::Result<CTxDestination> GeneratePaymentDestination(bool internal);
     bool GenerateOwnerKey(slhdsa::PublicKey& public_key, std::string& error);
     bool HasOwnerKey(const slhdsa::PublicKey& public_key) const;
     bool ExportOwnerKeys(std::map<slhdsa::PublicKey, CKeyingMaterial>& keys, std::string& error) const;

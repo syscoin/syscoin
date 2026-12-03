@@ -59,7 +59,8 @@ constexpr AddressTableEntry::Type translateTransactionType(wallet::AddressPurpos
     switch (purpose) {
     case wallet::AddressPurpose::SEND: return AddressTableEntry::Sending;
     case wallet::AddressPurpose::RECEIVE: return AddressTableEntry::Receiving;
-    case wallet::AddressPurpose::REFUND: return AddressTableEntry::Hidden;
+    case wallet::AddressPurpose::REFUND:
+    case wallet::AddressPurpose::CHANGE: return AddressTableEntry::Hidden; // SYSCOIN: internal P2MR payment reservation.
     } // no default case, so the compiler can warn about missing cases
     assert(false);
 }
