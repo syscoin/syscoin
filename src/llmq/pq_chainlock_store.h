@@ -652,6 +652,8 @@ public:
         EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
     [[nodiscard]] std::shared_ptr<const FinalChainLock> GetBest() const
         EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
+    /** Read the published winner under cs_main without waiting for certificate persistence. */
+    [[nodiscard]] std::shared_ptr<const FinalChainLock> GetBestForMining() const;
     [[nodiscard]] std::optional<AcceptedFinalChainLockView> GetBestRecord() const
         EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
     /**
@@ -838,6 +840,11 @@ private:
     uint64_t m_revision GUARDED_BY(m_mutex){0};
     uint64_t m_authorization_base_revision GUARDED_BY(m_mutex){0};
     std::optional<AcceptedRecord> m_best GUARDED_BY(m_mutex);
+    // Shares m_best's immutable certificate. Disk writes run under m_mutex alone.
+    struct {
+        mutable Mutex mutex;
+        std::shared_ptr<const FinalChainLock> certificate GUARDED_BY(mutex);
+    } m_mining_winner;
     std::optional<AcceptedRecord> m_unsealed_btcc GUARDED_BY(m_mutex);
     std::map<int32_t, AcceptedRecord> m_recent_by_height GUARDED_BY(m_mutex);
     std::map<uint256, std::shared_ptr<const FinalChainLock>> m_recent_by_witness

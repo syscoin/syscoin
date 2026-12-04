@@ -5595,8 +5595,6 @@ BOOST_FIXTURE_TEST_CASE(mining_caches_follow_the_installing_chainlock, PresealMi
     auto& handler{*llmq::chainLocksHandler};
     auto& chainman{*m_node.chainman};
     const auto& genesis{chainman.GetConsensus().hashGenesisBlock};
-    CheckMiningCachesAllowed();
-
     const auto config{CatchupStoreConfig()};
     const auto* target{WITH_LOCK(::cs_main, return chainman.ActiveChain()[config.activation_predecessor_height + 1])};
     BOOST_REQUIRE(target);
@@ -5612,10 +5610,6 @@ BOOST_FIXTURE_TEST_CASE(mining_caches_follow_the_installing_chainlock, PresealMi
                                                target->pprev->GetBlockHash(), 1'105'100)};
         certificate.statement.block_hash = winner->GetBlockHash();
         auto store{std::make_unique<ChainLockFinalityStore>(genesis, config, context)};
-        const auto prepared{store->PrepareCandidate(certificate)};
-        BOOST_REQUIRE(prepared);
-        const auto verified{ChainLockStoreTestContextFactory::Create(genesis, config.chainlock_schedule, certificate.statement)};
-        BOOST_REQUIRE(store->AcceptVerified(*prepared, certificate, true, nullptr, verified));
         struct RestoreWinner {
             llmq::CChainLocksHandler& handler;
             std::unique_ptr<ChainLockFinalityStore> store;
@@ -5624,11 +5618,23 @@ BOOST_FIXTURE_TEST_CASE(mining_caches_follow_the_installing_chainlock, PresealMi
                 Access::ExchangeFinalityStore(handler, std::move(store));
             }
         } restore{handler, Access::ExchangeFinalityStore(handler, std::move(store))};
-        // Cache keys and the active tip are unchanged. Only the published winner differs.
+        auto& installed_store{*Assert(Access::Store(handler))};
+        const auto prepared{installed_store.PrepareCandidate(certificate)};
+        BOOST_REQUIRE(prepared);
+        BOOST_REQUIRE(!installed_store.GetBest());
+        CheckMiningCachesAllowed();
+
+        const auto verified{ChainLockStoreTestContextFactory::Create(genesis, config.chainlock_schedule, certificate.statement)};
+        BOOST_REQUIRE(installed_store.AcceptVerified(*prepared, certificate, true, nullptr, verified));
+        const auto check_cached_work = [&] {
+            BOOST_REQUIRE(!WITH_LOCK(::cs_main, return handler.IsNEVMChainLockEnforcementPending()));
+            if (winner == target) CheckMiningCachesAllowed();
+            else CheckMiningCachesBlocked();
+        };
+        // Acceptance has published the winner. Neither RPC's cache keys have changed.
+        BOOST_TEST_CONTEXT("before setting the installation marker") { check_cached_work(); }
         Access::SetInstallingWinner(handler, certificate.GetWitnessId(genesis));
-        BOOST_REQUIRE(!WITH_LOCK(::cs_main, return handler.IsNEVMChainLockEnforcementPending()));
-        if (winner == target) CheckMiningCachesAllowed();
-        else CheckMiningCachesBlocked();
+        BOOST_TEST_CONTEXT("after setting the installation marker") { check_cached_work(); }
     }
 }
 

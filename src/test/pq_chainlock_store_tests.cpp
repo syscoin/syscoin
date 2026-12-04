@@ -1306,6 +1306,7 @@ BOOST_AUTO_TEST_CASE(durable_accept_failure_leaves_store_unchanged)
         expected_recovery_universe));
     BOOST_CHECK(error == ChainLockFinalityError::PERSISTENCE_FAILURE);
     BOOST_CHECK(!store.GetBest());
+    BOOST_CHECK(!store.GetBestForMining());
     BOOST_CHECK(!store.GetBestRecord());
     BOOST_CHECK_EQUAL(store.RecentSizeForTesting(), 0U);
     BOOST_CHECK_EQUAL(callback_count, 1U);
@@ -1412,11 +1413,16 @@ static void CheckDurableSnapshotPublication(bool catchup)
     // The writer owns the store lock while disk is newer than accepted state.
     const bool reader_blocked{
         snapshot.wait_for(std::chrono::seconds{0}) == std::future_status::timeout};
+    auto mining_read{std::async(std::launch::async, [&] { return store.GetBestForMining(); })};
+    const bool mining_read_ready{mining_read.wait_for(std::chrono::seconds{5}) == std::future_status::ready};
     release_publication.set_value();
     const bool accepted{acceptance.get()};
     const auto concurrent_snapshot{snapshot.get()};
 
     BOOST_REQUIRE(accepted);
+    BOOST_CHECK(mining_read_ready);
+    BOOST_CHECK(!mining_read.get());
+    BOOST_CHECK(store.GetBestForMining() == store.GetBest());
     // Separate reads deterministically straddle the paused disk publication.
     BOOST_CHECK(!split_read_accepted);
     BOOST_REQUIRE(split_read_durable);
@@ -2840,6 +2846,7 @@ BOOST_AUTO_TEST_CASE(receipt_archive_is_verified_without_rebasing_best)
         *latest_prepared, latest, true));
     const auto best_before_archive{store.GetBestRecord()};
     BOOST_REQUIRE(best_before_archive);
+    BOOST_CHECK(store.GetBestForMining() == best_before_archive->certificate);
     BOOST_CHECK_EQUAL(best_before_archive->state_revision, 1U);
     const auto observed_before_archive{store.ObserveState()};
     BOOST_REQUIRE(observed_before_archive.best);
@@ -2871,6 +2878,7 @@ BOOST_AUTO_TEST_CASE(receipt_archive_is_verified_without_rebasing_best)
     BOOST_CHECK(*store.GetBest() == latest);
     const auto best_after_archive{store.GetBestRecord()};
     BOOST_REQUIRE(best_after_archive);
+    BOOST_CHECK(store.GetBestForMining() == best_before_archive->certificate);
     BOOST_CHECK_EQUAL(best_after_archive->state_revision, 2U);
     BOOST_CHECK(best_after_archive->metadata ==
                 best_before_archive->metadata);

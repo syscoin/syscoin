@@ -1499,7 +1499,9 @@ bool ChainLockFinalityStore::AcceptVerifiedInternal(
         if (IsReceiptableChainLock(chainlock, m_config)) {
             m_unsealed_btcc = accepted;
         }
+        LOCK(m_mining_winner.mutex);
         m_best = accepted;
+        m_mining_winner.certificate = accepted.chainlock;
     }
     RememberAccepted(std::move(accepted));
     ++m_revision;
@@ -1746,6 +1748,12 @@ std::shared_ptr<const FinalChainLock> ChainLockFinalityStore::GetBest() const
 {
     LOCK(m_mutex);
     return m_best ? m_best->chainlock : nullptr;
+}
+
+std::shared_ptr<const FinalChainLock> ChainLockFinalityStore::GetBestForMining() const
+{
+    LOCK(m_mining_winner.mutex);
+    return m_mining_winner.certificate;
 }
 
 bool FinalChainLockRecordMetadata::IsInternallyConsistent(

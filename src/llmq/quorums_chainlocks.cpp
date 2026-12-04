@@ -4381,10 +4381,10 @@ bool CChainLocksHandler::IsMiningBlockedByChainLock() const
 {
     AssertLockHeld(cs_main);
     if (IsNEVMChainLockEnforcementPending()) return true;
-    if (m_installing_winner.IsNull()) return false;
-    // Acceptance publishes the winner before enforcement switches the active tip.
-    const auto winner{m_store->GetBest()};
-    if (!winner) return true;
+    if (!m_chainman.IsPQParticipationAllowed() || !m_store) return false;
+    // The store publishes the winner before the handler sets its installation marker.
+    const auto winner{m_store->GetBestForMining()};
+    if (!winner) return false;
     const CBlockIndex* active{m_chainman.ActiveChain()[winner->statement.height]};
     return !active || active->GetBlockHash() != winner->statement.block_hash;
 }
