@@ -917,7 +917,8 @@ public:
     // SYSCOIN: Enforce a PQ ChainLock against its authenticated predecessor.
     bool EnforceBlock(BlockValidationState& state, const CBlockIndex* pindex,
                       const CBlockIndex* finalized_predecessor,
-                      ChainLockEnforcementProvenance provenance)
+                      ChainLockEnforcementProvenance provenance,
+                      const std::function<void(bool)>& on_preflight_failure = {})
         EXCLUSIVE_LOCKS_REQUIRED(!m_chainstate_mutex)
         LOCKS_EXCLUDED(cs_main);
     // SYSCOIN BEGIN: Batched ChainLock-conflict marking interfaces.
@@ -940,7 +941,8 @@ public:
     bool EnforceBestChainLock(
         const CBlockIndex* bestChainLockBlockIndex,
         const CBlockIndex* finalized_predecessor,
-        ChainLockEnforcementProvenance provenance)
+        ChainLockEnforcementProvenance provenance,
+        const std::function<void(bool)>& on_preflight_failure = {})
         EXCLUSIVE_LOCKS_REQUIRED(!m_chainstate_mutex)
         LOCKS_EXCLUDED(cs_main);
     /**
@@ -1114,7 +1116,7 @@ private:
     // Call after transition authorization, before undoing an active block.
     bool PrepareNEVMDisconnectPrefix(
         BlockValidationState& state,
-        std::optional<NEVMDisconnectPrefix>& prefix)
+        std::optional<NEVMDisconnectPrefix>& prefix, bool* transport_unavailable = nullptr)
         EXCLUSIVE_LOCKS_REQUIRED(cs_main);
     bool ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew, const std::shared_ptr<const CBlock>& pblock, ConnectTrace& connectTrace, DisconnectedBlockTransactions& disconnectpool, std::optional<NEVMBlockReject>& rejection) EXCLUSIVE_LOCKS_REQUIRED(cs_main, m_mempool->cs);
     // SYSCOIN: Only ordinary activation supplies authority to change repair branches.

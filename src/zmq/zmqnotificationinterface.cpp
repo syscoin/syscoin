@@ -242,10 +242,10 @@ void TryForEach(const std::list<std::unique_ptr<CZMQAbstractNotifier>>& notifier
 }
 } // anonymous namespace
 // SYSCOIN
-void CZMQNotificationInterface::NotifyNEVMComms(const std::string& commMessage, bool &bResponse, std::optional<NEVMBlockReject>* rejection)
+void CZMQNotificationInterface::NotifyNEVMComms(const std::string& commMessage, bool &bResponse, std::optional<NEVMBlockReject>* rejection, bool* invalid_reply)
 {
-    TryForEach(notifiers, [&commMessage, &bResponse, rejection](CZMQAbstractNotifier* notifier) {
-        return notifier->NotifyNEVMComms(commMessage, bResponse, rejection);
+    TryForEach(notifiers, [&commMessage, &bResponse, rejection, invalid_reply](CZMQAbstractNotifier* notifier) {
+        return notifier->NotifyNEVMComms(commMessage, bResponse, rejection, invalid_reply);
     });
 }
 void CZMQNotificationInterface::NotifyNEVMBlockConnect(const CNEVMHeader &evmBlock, const CBlock& block, std::string &state, const uint256& nBlockHash, NEVMDataVec &NEVMDataVecOut, const uint32_t& nHeight, bool bSkipValidation, const uint256& btcPrevHashForNEVM, const CDeterministicMNListNEVMAddressDiff &diff, std::optional<NEVMBlockReject>* rejection)

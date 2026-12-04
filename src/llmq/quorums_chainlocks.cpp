@@ -3953,8 +3953,10 @@ bool CChainLocksHandler::HasPendingPQHistoryAuthentication(
         if (active_tip->nHeight < target->nHeight ||
             active_tip->GetAncestor(target->nHeight) != target) {
             if (winner_installation_in_progress) {
+                const auto& witness{accepted_best->metadata.witness_id};
                 *winner_installation_in_progress =
-                    m_installing_winner == accepted_best->metadata.witness_id;
+                    m_nevm_enforcement_blocker && m_nevm_enforcement_blocker->witness_id == witness
+                        ? m_nevm_enforcement_blocker->retryable : m_installing_winner == witness;
             }
             return true;
         }
@@ -4046,6 +4048,8 @@ void CChainLocksHandler::RefreshPQHistoryAuthState()
     // Winner ancestry and checkpoint authentication must observe the same publication.
     const bool published{m_chainman.ActiveChainstate().RunWithStableActiveChain([&] {
         LOCK(cs_main);
+        // Activation and the enforcing handler may finish on different threads.
+        CompleteActiveHistoricalWinner();
         // Scheduler and validation callbacks may observe revocation in either order.
         RevokeReorgedHistoricalSyncAuthorizationLocked();
         if (!RepairReorgedBTCCPresealTerminals()) {
@@ -20161,8 +20165,6 @@ bool CChainLocksHandler::ProcessNewChainLockInternal(
     bool index_persistence_failed{false};
     bool accepted{false};
     bool historical_acceptance_complete{false};
-    std::optional<pq::VerifiedHistoricalSyncSuccessor> accepted_historical_successor;
-    std::shared_ptr<const HistoricalSyncAuthorization> accepted_historical_authorization;
     bool historical_capability_reusable{false};
     std::optional<RuntimeVerificationContext> historical_preverification;
     std::optional<ScopedFinalitySnapshotVerificationRetention>
@@ -20186,9 +20188,12 @@ bool CChainLocksHandler::ProcessNewChainLockInternal(
         if (!saved) return false;
         LOCK(cs_main);
         installing_winner.emplace(m_installing_winner, witness_id);
+        // Keep any older outage's production gates closed until this winner's
+        // enforcement result. Readiness deferrals always compare the exact witness.
+        m_winner_historical_completion.reset();
         if (successor) {
-            accepted_historical_successor = successor;
-            accepted_historical_authorization = authorization;
+            // A backend outage may leave the scheduler to install this winner.
+            m_winner_historical_completion.emplace(WinnerHistoricalCompletion{witness_id, *successor, authorization});
             CompleteHistoricalSyncSuccessor(*successor, authorization);
         }
         return true;
@@ -20750,16 +20755,6 @@ bool CChainLocksHandler::ProcessNewChainLockInternal(
     CompletePeerResponse(from, logical_id);
     ForgetAllRequests(logical_id);
     EnforceBestChainLock();
-    if (accepted_historical_successor) {
-        // A permitted competing C is not active until enforcement. Rebind its
-        // same verified prefix before publishing post-enforcement readiness.
-        (void)m_chainman.ActiveChainstate().RunWithStableActiveChain([&] {
-            LOCK(cs_main);
-            CompleteHistoricalSyncSuccessor(*accepted_historical_successor,
-                                            accepted_historical_authorization);
-            return true;
-        });
-    }
     installing_winner.reset();
     MaintainPaymentAuditCheckpointGC();
     RefreshPQHistoryAuthState();
@@ -22373,6 +22368,19 @@ void CChainLocksHandler::MaybeCreateAndSignPaymentAudit()
     }
 }
 
+void CChainLocksHandler::CompleteActiveHistoricalWinner()
+{
+    AssertLockHeld(cs_main);
+    if (!m_winner_historical_completion) return;
+    const auto current{m_store->GetBestRecord()};
+    if (!current || current->metadata.witness_id != m_winner_historical_completion->witness_id) return;
+    const CBlockIndex* best{m_chainman.m_blockman.LookupBlockIndex(current->metadata.statement.block_hash)};
+    if (!best || !m_chainman.ActiveChain().Contains(best)) return;
+    CompleteHistoricalSyncSuccessor(m_winner_historical_completion->successor,
+                                    m_winner_historical_completion->authorization);
+    m_winner_historical_completion.reset();
+}
+
 void CChainLocksHandler::EnforceBestChainLock()
 {
     if (!m_enforced.load()) return;
@@ -22394,21 +22402,40 @@ void CChainLocksHandler::EnforceBestChainLock()
     const CBlockIndex* finalized_predecessor{nullptr};
     ChainLockEnforcementProvenance provenance{
         ChainLockEnforcementProvenance::EXACT_LOCAL};
-    {
-        LOCK(cs_main);
+    const uint256 witness{record->metadata.witness_id};
+    uint64_t revision;
+    bool preflight_failed{false};
+    const auto record_failure = [&](bool unavailable, bool paired_preflight) EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
+        AssertLockHeld(cs_main);
+        const auto current{m_store->GetBestRecord()};
+        if (!current || current->metadata.witness_id != witness) return;
+        ++m_nevm_enforcement_revision;
+        if (!paired_preflight && !m_nevm_enforcement_blocker) return;
+        // A hard verdict ends the readiness exception. It never reopens
+        // production on the old branch, even if the next request times out.
+        const bool was_failed{m_nevm_enforcement_blocker &&
+                              m_nevm_enforcement_blocker->witness_id == witness &&
+                              !m_nevm_enforcement_blocker->retryable};
+        m_nevm_enforcement_blocker = NEVMEnforcementBlocker{witness, unavailable && !was_failed};
+        while (!m_share_admission_gate.TryPublishEnabled(m_share_admission_gate.Observe(), false)) {}
+        (void)m_auxiliary_history_gc_auth_gate.SetHealthy(false, [this] {
+            return RevokeAuxiliaryHistoryGCAuthorization();
+        });
+    };
+    const auto prepare_target = [&]() EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
         const auto& statement{record->metadata.statement};
         best = m_chainman.m_blockman.LookupBlockIndex(statement.block_hash);
-        if (best == nullptr || best->nHeight != statement.height) return;
+        if (best == nullptr || best->nHeight != statement.height) return false;
         finalized_predecessor = best->GetAncestor(
             statement.previous_chainlock_height);
         if (finalized_predecessor == nullptr ||
             finalized_predecessor->GetBlockHash() !=
                 statement.previous_chainlock_hash) {
-            return;
+            return false;
         }
         if (m_chainman.IsSnapshotActive() &&
             !m_chainman.IsSnapshotValidated()) {
-            return;
+            return false;
         }
         if (!HasChainLockTargetValidationCached(
                 *best, statement.previous_chainlock_height,
@@ -22430,7 +22457,7 @@ void CChainLocksHandler::EnforceBestChainLock()
                 best->IsAssumedValid() ||
                 !best->IsValid(BLOCK_VALID_SCRIPTS) ||
                 !HasFullReceiptIndexProvenance(*best)) {
-                return;
+                return false;
             }
             const auto indexed_btcc{IndexedBTCCReceiptState(*best)};
             const auto indexed_audit{IndexedPaymentAuditReceiptState(*best)};
@@ -22454,7 +22481,7 @@ void CChainLocksHandler::EnforceBestChainLock()
                     statement.previous_btcc_cursor,
                     statement.accepted_btcc_cursor,
                     statement.btcc_advance, &btcc_error)) {
-                return;
+                return false;
             }
             const auto retained_predecessor{m_store->GetByHeight(
                 statement.previous_chainlock_height)};
@@ -22463,21 +22490,55 @@ void CChainLocksHandler::EnforceBestChainLock()
                      statement.previous_chainlock_hash ||
                  retained_predecessor->statement.accepted_btcc_cursor !=
                      statement.previous_btcc_cursor)) {
-                return;
+                return false;
             }
             provenance = ChainLockEnforcementProvenance::
                 VERIFIED_DURABLE_CERTIFICATE;
         }
+        return true;
+    };
+    {
+        LOCK(cs_main);
+        revision = m_nevm_enforcement_revision;
+        if (!prepare_target()) {
+            record_failure(false, false);
+            return;
+        }
     }
-    if (!m_chainman.ActiveChainstate().EnforceBestChainLock(
-            best, finalized_predecessor, provenance)) {
-        return;
+    const bool enforced{m_chainman.ActiveChainstate().EnforceBestChainLock(
+        best, finalized_predecessor, provenance, [&](bool unavailable) EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
+            preflight_failed = true;
+            record_failure(unavailable, true);
+        })};
+    if (preflight_failed) return; // The serialized preflight already published its verdict.
+    const auto finish = [&]() EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
+        const auto current{m_store->GetBestRecord()};
+        if (!current || current->metadata.witness_id != witness) return false;
+        const bool active{enforced && m_chainman.ActiveChain().Contains(best)};
+        // A later transport verdict for this same witness belongs to its own
+        // preflight. An older activation failure cannot revoke that retry.
+        if (active) {
+            m_nevm_enforcement_blocker.reset();
+        } else if (revision == m_nevm_enforcement_revision && m_nevm_enforcement_blocker) {
+            m_nevm_enforcement_blocker = NEVMEnforcementBlocker{witness, false};
+        }
+        return active;
+    };
+    bool enforced_on_active{false};
+    bool rebind;
+    {
+        LOCK(cs_main);
+        rebind = m_winner_historical_completion && m_winner_historical_completion->witness_id == witness;
+        if (!rebind) enforced_on_active = finish();
     }
-    const bool enforced_on_active{WITH_LOCK(cs_main, {
-        const CBlockIndex* tip{m_chainman.ActiveTip()};
-        return tip != nullptr && tip->nHeight >= best->nHeight &&
-               tip->GetAncestor(best->nHeight) == best;
-    })};
+    if (rebind) {
+        enforced_on_active = m_chainman.ActiveChainstate().RunWithStableActiveChain([&] {
+            LOCK(cs_main);
+            CompleteActiveHistoricalWinner();
+            return finish();
+        });
+    }
+    if (!enforced) return;
     if (enforced_on_active) {
         LOCK(m_persisted_mutex);
         m_persisted_best_auth_pending = false;
@@ -22558,8 +22619,9 @@ void CChainLocksHandler::CheckActiveState()
         const bool operational{AreChainLocksEnabled()};
         pending = IsPersistedChainLockPending();
         verification_available = IsChainLockVerificationAvailable();
+        LOCK(cs_main);
         if (m_share_admission_gate.TryPublishEnabled(
-                observation, verification_available && operational &&
+                observation, verification_available && operational && !IsNEVMChainLockEnforcementPending() &&
                     !m_historical_sync_reauthentication_pending.load() &&
                     !m_btcc_preseal_repair_pending.load())) {
             break;
@@ -22584,7 +22646,7 @@ void CChainLocksHandler::CheckActiveState()
         LOCK(cs_main);
         (void)m_auxiliary_history_gc_auth_gate.SetHealthy(
             deterministicMNManager && configured && verification_available &&
-                enforce && !m_historical_sync_reauthentication_pending.load() &&
+                enforce && !IsNEVMChainLockEnforcementPending() && !m_historical_sync_reauthentication_pending.load() &&
                 !m_btcc_preseal_repair_pending.load(),
             [this] { return RevokeAuxiliaryHistoryGCAuthorization(); });
     }

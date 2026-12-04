@@ -331,6 +331,7 @@ struct StartupNEVMSubscriber final : CValidationInterface {
     uint256 applied_hash;
     bool buffer_connects{false};
     bool flush_available{true};
+    bool invalid_flush_reply{false};
     std::optional<AppliedPair> buffered_pair;
     bool strict_connect_order{false};
     std::vector<AppliedPair> buffered_pairs;
@@ -497,7 +498,8 @@ struct StartupNEVMSubscriber final : CValidationInterface {
 
     void NotifyNEVMComms(
         const std::string& command, bool& response,
-        std::optional<NEVMBlockReject>* rejection = nullptr) override
+        std::optional<NEVMBlockReject>* rejection = nullptr,
+        bool* invalid_reply = nullptr) override
     {
         if (rejection) rejection->reset();
         if (command.starts_with("durable-pair-v1:")) {
@@ -523,6 +525,11 @@ struct StartupNEVMSubscriber final : CValidationInterface {
         if (command != "flush") return;
         command_trace.push_back(command);
         ++flush_requests;
+        if (invalid_flush_reply) {
+            if (invalid_reply) *invalid_reply = true;
+            response = false;
+            return;
+        }
         if (flush_verdict) {
             const auto verdict{flush_verdict()};
             if (verdict) {
@@ -13415,6 +13422,60 @@ BOOST_FIXTURE_TEST_CASE(nevm_mining_invalidation_gaps_block_cached_auxblock, Min
 BOOST_FIXTURE_TEST_CASE(nevm_mining_rollback_preflight_flush_failure, RollbackMiningNEVMPrefixSetup)
 {
     CheckFreshPreflight(Fault::FLUSH);
+}
+
+BOOST_FIXTURE_TEST_CASE(nevm_chainlock_preflight_retries_same_verified_branch, RollbackMiningNEVMPrefixSetup)
+{
+    auto& chainman{*m_node.chainman};
+    auto& chainstate{chainman.ActiveChainstate()};
+    PrepareCompetingBranch();
+    nevm->strict_disconnect_order = true;
+    nevm->buffer_connects = false;
+    for (std::size_t i{0}; i < prefix.size(); ++i) {
+        nevm->applied_pairs.push_back({i + 1, prefix[i]->GetHash()});
+    }
+    BlockValidationState selected;
+    BOOST_REQUIRE_MESSAGE(chainstate.PreciousBlock(selected, fork_tip), selected.ToString());
+    BOOST_REQUIRE(WITH_LOCK(::cs_main, return chainman.ActiveTip()) == fork_tip);
+    // The original target was fully connected before the work fork. Enter
+    // enforcement at the durable certificate's verified receipt-index seam.
+    {
+        LOCK(::cs_main);
+        BOOST_REQUIRE(original_tip->IsValid(BLOCK_VALID_SCRIPTS));
+        original_tip->nStatus |= BLOCK_PQ_RECEIPT_INDEX_VALIDATED;
+    }
+    const auto flushes{nevm->flush_requests};
+    const auto queries{nevm->block_info_queries};
+    const auto disconnects{nevm->disconnected_blocks};
+    nevm->block_info_error = "nevm-response-not-found";
+    constexpr auto verified{ChainLockEnforcementProvenance::VERIFIED_DURABLE_CERTIFICATE};
+    std::optional<bool> retryable;
+    const auto report = [&](bool transport_unavailable) { retryable = transport_unavailable; };
+    BOOST_REQUIRE(!chainstate.EnforceBestChainLock(original_tip, original_tip->pprev, verified, report));
+    BOOST_REQUIRE(retryable == true);
+    BOOST_CHECK_EQUAL(nevm->flush_requests, flushes + 1);
+    BOOST_CHECK_EQUAL(nevm->block_info_queries, queries + 1);
+    BOOST_CHECK(nevm->disconnected_blocks == disconnects);
+    BOOST_CHECK(WITH_LOCK(::cs_main, return chainman.ActiveTip()) == fork_tip);
+    BOOST_CHECK(!(fork_tip->nStatus & BLOCK_CONFLICT_CHAINLOCK));
+    CheckRefused(chainstate);
+
+    nevm->block_info_error.clear();
+    nevm->invalid_flush_reply = true;
+    retryable.reset();
+    BOOST_REQUIRE(!chainstate.EnforceBestChainLock(original_tip, original_tip->pprev, verified, report));
+    BOOST_REQUIRE(retryable == false);
+    BOOST_CHECK_EQUAL(nevm->block_info_queries, queries + 1);
+    BOOST_CHECK(nevm->disconnected_blocks == disconnects);
+    nevm->invalid_flush_reply = false;
+    retryable.reset();
+    BOOST_REQUIRE(chainstate.EnforceBestChainLock(original_tip, original_tip->pprev, verified, report));
+    BOOST_CHECK(!retryable);
+    BOOST_REQUIRE(WITH_LOCK(::cs_main, return chainman.ActiveChain().Contains(original_tip)));
+    BOOST_CHECK(fork_tip->nStatus & BLOCK_CONFLICT_CHAINLOCK);
+    RecoverPrefix();
+    BOOST_CHECK(nevm->applied_hash == WITH_LOCK(::cs_main, return chainman.ActiveTip()->GetBlockHash()));
+    BOOST_CHECK(WITH_LOCK(::cs_main, return chainman.PrepareNEVMBlockProduction()));
 }
 
 BOOST_FIXTURE_TEST_CASE(nevm_mining_preflight_only_resumes_stored_fork, PreflightActivationMiningSetup)

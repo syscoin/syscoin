@@ -184,7 +184,7 @@ public:
         ++state->transactions;
         return true;
     }
-    bool NotifyNEVMComms(const std::string&, bool& response, std::optional<NEVMBlockReject>*) override
+    bool NotifyNEVMComms(const std::string&, bool& response, std::optional<NEVMBlockReject>*, bool*) override
     {
         response = ++state->requests > 1;
         return response;
@@ -769,6 +769,45 @@ BOOST_AUTO_TEST_CASE(nevm_reset_discards_unsent_disconnect_and_refreshes_every_a
     BOOST_CHECK(rejection->syscoin_hash == syscoin_hash);
 }
 
+BOOST_AUTO_TEST_CASE(nevm_rollback_preflight_distinguishes_unavailable_and_invalid_replies)
+{
+    const std::string address{"inproc://nevm-rollback-preflight"};
+    auto interface = CZMQNotificationInterfaceTestAccess::Create(NEVMNotifiers(address));
+    RegisteredInterface registered{interface};
+    NEVMResponder responder{CZMQNotificationInterfaceTestAccess::NEVMContext(*interface), address};
+    const NEVMBlockReject rejected{TestHash(301), TestHash(302)};
+    const std::string token{"invalid:" + rejected.nevm_hash.GetHex() + ":" + rejected.syscoin_hash.GetHex()};
+    struct FlushCase {
+        std::vector<std::string> reply;
+        bool acknowledged;
+        std::optional<NEVMBlockReject> rejection;
+    };
+    for (const FlushCase& test : std::vector<FlushCase>{
+             {{"nevmcomms", "ack"}, false, std::nullopt},
+             {{"other", "flushed"}, false, std::nullopt},
+             {{"nevmcomms", "flushed", "extra"}, false, std::nullopt},
+             {{"nevmcomms", token}, false, rejected},
+             {{"nevmcomms", "flushed"}, true, std::nullopt},
+         }) {
+        bool response{false};
+        bool invalid_reply{false};
+        std::optional<NEVMBlockReject> rejection;
+        responder.Serve([&] {
+            GetMainSignals().NotifyNEVMComms("flush", response, &rejection, &invalid_reply);
+        }, {{"nevmcomms", Serialized(std::string{"flush"}), test.reply}});
+        BOOST_CHECK_EQUAL(response, test.acknowledged);
+        BOOST_CHECK_EQUAL(invalid_reply, !test.acknowledged);
+        BOOST_CHECK(rejection == test.rejection);
+    }
+    uint64_t height{0};
+    uint256 hash;
+    std::string error;
+    responder.Serve([&] {
+        GetMainSignals().NotifyGetNEVMBlockInfo(height, hash, error);
+    }, {{"nevmcomms", Serialized(std::string{"status"}), {"nevmcomms", "wrong"}}});
+    BOOST_CHECK_EQUAL(error, "nevm-status-invalid-reply");
+}
+
 BOOST_AUTO_TEST_CASE(nevm_template_errors_preserve_rejections_and_the_request_socket)
 {
     const std::string address{"inproc://nevm-template-errors"};
@@ -875,6 +914,10 @@ BOOST_AUTO_TEST_CASE(nevm_failed_reset_is_retryable_and_shutdown_removes_null_so
             bool response{true};
             GetMainSignals().NotifyNEVMComms("disconnect", response);
             BOOST_CHECK(!response);
+            bool invalid_reply{true};
+            GetMainSignals().NotifyNEVMComms("flush", response, nullptr, &invalid_reply);
+            BOOST_CHECK(!response);
+            BOOST_CHECK(!invalid_reply);
             uint64_t height{0};
             uint256 hash;
             std::string state;

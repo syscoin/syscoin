@@ -1058,6 +1058,18 @@ public:
         return handler.GetShareAdmissionGeneration() != 0;
     }
 
+    static bool OpenHistoryGCForTest(CChainLocksHandler& handler)
+    {
+        const auto revoke = [] { return true; };
+        return handler.m_auxiliary_history_gc_auth_gate.Start(revoke) &&
+               handler.m_auxiliary_history_gc_auth_gate.SetHealthy(true, revoke);
+    }
+
+    static bool HistoryGCReady(const CChainLocksHandler& handler)
+    {
+        return handler.m_auxiliary_history_gc_auth_gate.ObserveReady().has_value();
+    }
+
     static bool IsNEVMReadyForLocalSigning(const CChainLocksHandler& handler,
                                           int32_t target_height,
                                           const uint256& target_hash)
@@ -2908,7 +2920,7 @@ struct ReplayMiningNEVMSubscriber final : CValidationInterface {
     }
 
     void NotifyNEVMComms(const std::string& command, bool& response,
-                        std::optional<NEVMBlockReject>* rejection = nullptr) override
+                        std::optional<NEVMBlockReject>* rejection = nullptr, bool* = nullptr) override
     {
         if (!applied_pair) return;
         if (rejection) rejection->reset();
@@ -3299,7 +3311,7 @@ struct LatePaymentAuditPresealSetup : TestingSetup {
             if (on_connect_ack) on_connect_ack();
         }
         void NotifyNEVMComms(const std::string& command, bool& response,
-                             std::optional<NEVMBlockReject>* rejection = nullptr) override
+                             std::optional<NEVMBlockReject>* rejection = nullptr, bool* = nullptr) override
         {
             if (rejection) rejection->reset();
             if (command.rfind("durable-pair-v1:", 0) == 0) {
@@ -10665,12 +10677,26 @@ BOOST_FIXTURE_TEST_CASE(
     struct FinalitySubscriber final : CValidationInterface {
         std::vector<std::string> commands;
         bool acknowledge{false};
+        std::string preflight_error;
+        unsigned int preflight_queries{0};
+        uint256 reported_hash{NonNullHash(986'005)};
         void NotifyNEVMComms(const std::string& command, bool& response,
-                             std::optional<NEVMBlockReject>*) override
+                             std::optional<NEVMBlockReject>*, bool*) override
         {
+            if (command == "flush") {
+                response = true;
+                return;
+            }
             AssertLockNotHeld(::cs_main);
             commands.push_back(command);
             response = acknowledge;
+        }
+        void NotifyGetNEVMBlockInfo(uint64_t& count, uint256& hash, std::string& error) override
+        {
+            ++preflight_queries;
+            error = preflight_error;
+            count = 1;
+            hash = reported_hash;
         }
     };
     const auto subscriber{std::make_shared<FinalitySubscriber>()};
@@ -10758,8 +10784,78 @@ BOOST_FIXTURE_TEST_CASE(
     BOOST_REQUIRE(Access::PendingHistory(*handler, true, &installing));
     BOOST_CHECK(!installing);
     Access::SetInstallingWinner(*handler, {});
-    // If enforcement finished without connecting the winner, the same
-    // ancestry mismatch reaches the original fatal path immediately.
+    // Replay the status timeout on two scheduler ticks. Core still owns the
+    // same verified winner, and cannot publish finality from the old branch.
+    {
+        LOCK(::cs_main);
+        chain[TARGET_HEIGHT]->nStatus |= BLOCK_HAVE_DATA | BLOCK_PQ_BTCC_INDEX_VALIDATED;
+        sibling->nStatus &= ~BLOCK_CONFLICT_CHAINLOCK;
+    }
+    struct RestoreHandler {
+        llmq::CChainLocksHandler* previous;
+        ~RestoreHandler() { llmq::chainLocksHandler = previous; }
+    } restore_handler{std::exchange(llmq::chainLocksHandler, handler.get())};
+    Access::ClearHistoricalIndexTestCache(*handler);
+    const auto previous_generation{Access::OpenShareAdmissionForTest(*handler)};
+    BOOST_REQUIRE_NE(previous_generation, 0U);
+    BOOST_REQUIRE(Access::OpenHistoryGCForTest(*handler));
+    subscriber->preflight_error = "nevm-response-not-found";
+    for (unsigned int attempt{1}; attempt <= 2; ++attempt) {
+        Access::EnforceBestChainLock(*handler);
+        BOOST_REQUIRE_EQUAL(subscriber->preflight_queries, attempt);
+        Access::RefreshHistory(*handler);
+        BOOST_REQUIRE_EQUAL(m_node.exit_status.load(), EXIT_SUCCESS);
+        BOOST_CHECK(Access::PendingHistory(*handler));
+        BOOST_CHECK(!Access::HasShareAdmission(*handler));
+        BOOST_CHECK(!Access::IsShareAdmissionCurrent(*handler, previous_generation));
+        BOOST_CHECK(!Access::IsShareAdmissionTerminal(*handler));
+        BOOST_CHECK(!Access::HistoryGCReady(*handler));
+        BOOST_CHECK(WITH_LOCK(::cs_main, return handler->IsNEVMChainLockEnforcementPending()));
+        BOOST_REQUIRE(store->GetBestRecord()->metadata.witness_id == witness_id);
+        BOOST_CHECK(WITH_LOCK(::cs_main, return chainman.ActiveTip()) == sibling);
+        BOOST_CHECK(!WITH_LOCK(::cs_main, return sibling->nStatus & BLOCK_CONFLICT_CHAINLOCK));
+        check_suppressed();
+    }
+    // Another activation pass can install the same branch before the next
+    // scheduler tick. Successful enforcement releases only that winner's wait.
+    {
+        LOCK(::cs_main);
+        chainman.ActiveChainstate().m_chain.SetTip(*chain[TIP_HEIGHT]);
+    }
+    Access::EnforceBestChainLock(*handler);
+    Access::RefreshHistory(*handler);
+    BOOST_REQUIRE_EQUAL(m_node.exit_status.load(), EXIT_SUCCESS);
+    BOOST_CHECK(!WITH_LOCK(::cs_main, return handler->IsNEVMChainLockEnforcementPending()));
+    BOOST_CHECK(!Access::PendingHistory(*handler));
+    {
+        LOCK(::cs_main);
+        chainman.ActiveChainstate().m_chain.SetTip(*sibling);
+        sibling->nStatus &= ~BLOCK_CONFLICT_CHAINLOCK;
+    }
+    Access::EnforceBestChainLock(*handler);
+    BOOST_REQUIRE(WITH_LOCK(::cs_main, return handler->IsNEVMChainLockEnforcementPending()));
+    // A returned pair on the wrong branch is a hard failure even after a
+    // retryable outage for this exact certificate.
+    subscriber->preflight_error.clear();
+    Access::EnforceBestChainLock(*handler);
+    BOOST_REQUIRE_EQUAL(subscriber->preflight_queries, 4U);
+    BOOST_REQUIRE(Access::PendingHistory(*handler, true, &installing));
+    BOOST_REQUIRE(!installing);
+    subscriber->preflight_error = "nevm-response-not-found";
+    Access::EnforceBestChainLock(*handler);
+    BOOST_REQUIRE(Access::PendingHistory(*handler, true, &installing));
+    BOOST_CHECK(!installing); // A later timeout cannot convert the hard failure into a retry.
+    subscriber->preflight_error.clear();
+    subscriber->reported_hash = sibling->GetBlockHash();
+    const auto queries_before_recovery{subscriber->preflight_queries};
+    std::string recovery_error;
+    BOOST_REQUIRE_MESSAGE(chainman.MaybeRecoverNEVMBlockProduction(recovery_error), recovery_error);
+    BOOST_REQUIRE_GT(subscriber->preflight_queries, queries_before_recovery);
+    handler->CheckActiveState();
+    BOOST_CHECK(WITH_LOCK(::cs_main, return handler->IsNEVMChainLockEnforcementPending()));
+    BOOST_CHECK(!WITH_LOCK(::cs_main, return chainman.PrepareNEVMBlockProduction()));
+    BOOST_CHECK(!Access::HasShareAdmission(*handler));
+    BOOST_CHECK(!Access::HistoryGCReady(*handler));
     Access::RefreshHistory(*handler);
     BOOST_CHECK_EQUAL(m_node.exit_status.load(), EXIT_FAILURE);
 }

@@ -3559,7 +3559,8 @@ bool ChainstateManager::NEVMBlockProductionPrerequisitesMet()
 bool ChainstateManager::PrepareNEVMBlockProduction()
 {
     AssertLockHeld(cs_main);
-    if (!NEVMBlockProductionPrerequisitesMet()) return false;
+    if (!NEVMBlockProductionPrerequisitesMet() ||
+        (llmq::chainLocksHandler && llmq::chainLocksHandler->IsNEVMChainLockEnforcementPending())) return false;
     const CBlockIndex* tip{ActiveTip()};
     return !fNEVMConnection || tip == nullptr ||
         int64_t{tip->nHeight} + 1 < GetConsensus().nNEVMStartBlock ||
@@ -3730,7 +3731,7 @@ bool ChainstateManager::MaybeRecoverNEVMBlockProduction(std::string& error)
 // SYSCOIN BEGIN: Durable provenance for an unresolved external connection.
 static bool FlushAndGetNEVMBlockInfo(
     uint64_t& count, uint256& syscoin_hash, std::string& error,
-    std::optional<NEVMBlockReject>* rejection = nullptr);
+    std::optional<NEVMBlockReject>* rejection = nullptr, bool* transport_unavailable = nullptr);
 
 namespace {
 const auto NEVM_PENDING_CONNECT_KEY{std::make_pair(uint8_t{'F'}, std::string{"nevm_pending_connect_v1"})};
@@ -4751,19 +4752,29 @@ bool Chainstate::ConnectNEVMCommitment(BlockValidationState& state, NEVMTxRootMa
 // applied pair after flushing that buffer, including an interrupted pass.
 static bool FlushAndGetNEVMBlockInfo(
     uint64_t& count, uint256& syscoin_hash, std::string& error,
-    std::optional<NEVMBlockReject>* rejection)
+    std::optional<NEVMBlockReject>* rejection, bool* transport_unavailable)
 {
     error.clear();
     if (rejection) rejection->reset();
     bool flushed{false};
-    GetMainSignals().NotifyNEVMComms("flush", flushed, rejection);
+    bool invalid_reply{false};
+    if (transport_unavailable) *transport_unavailable = false;
+    GetMainSignals().NotifyNEVMComms("flush", flushed, rejection, &invalid_reply);
     if (!flushed) {
+        if (transport_unavailable) *transport_unavailable = !invalid_reply && !(rejection && *rejection);
         error = "nevm-flush-unavailable";
         return false;
     }
     count = 0;
     syscoin_hash.SetNull();
+    // SYSCOIN: a missing responder cannot authenticate an empty Geth chain.
+    error = "nevm-blockinfo-unavailable";
     GetMainSignals().NotifyGetNEVMBlockInfo(count, syscoin_hash, error);
+    if (transport_unavailable) {
+        *transport_unavailable = error == "nevm-blockinfo-unavailable" || error == "nevm-not-connected" ||
+                                 error == "ZMQ_RCVTIMEO" || error == "nevm-header-not-sent" ||
+                                 error == "nevm-response-not-found";
+    }
     return error.empty();
 }
 
@@ -7693,10 +7704,11 @@ static bool ReadNEVMRecoveryMints(
 
 bool Chainstate::PrepareNEVMDisconnectPrefix(
     BlockValidationState& state,
-    std::optional<NEVMDisconnectPrefix>& prefix)
+    std::optional<NEVMDisconnectPrefix>& prefix, bool* transport_unavailable)
 {
     AssertLockHeld(cs_main);
     prefix.reset();
+    if (transport_unavailable) *transport_unavailable = false;
     const CBlockIndex* tip{m_chain.Tip()};
     const int64_t start{m_chainman.GetConsensus().nNEVMStartBlock};
     if (this != &m_chainman.ActiveChainstate() || !fNEVMConnection ||
@@ -7713,7 +7725,8 @@ bool Chainstate::PrepareNEVMDisconnectPrefix(
     uint64_t count{0};
     uint256 applied_hash;
     std::string error;
-    if (!FlushAndGetNEVMBlockInfo(count, applied_hash, error)) {
+    std::optional<NEVMBlockReject> rejection;
+    if (!FlushAndGetNEVMBlockInfo(count, applied_hash, error, &rejection, transport_unavailable)) {
         return state.Error("nevm-reorg-status:" + error);
     }
     // Bound the count before conversion/addition, rejecting both overflow
@@ -9620,7 +9633,8 @@ bool Chainstate::PreciousBlock(BlockValidationState& state, CBlockIndex* pindex)
 bool Chainstate::EnforceBestChainLock(
     const CBlockIndex* bestChainLockBlockIndex,
     const CBlockIndex* finalized_predecessor,
-    ChainLockEnforcementProvenance provenance)
+    ChainLockEnforcementProvenance provenance,
+    const std::function<void(bool)>& on_preflight_failure)
 {
     AssertLockNotHeld(m_chainstate_mutex);
     AssertLockNotHeld(cs_main);
@@ -9632,7 +9646,7 @@ bool Chainstate::EnforceBestChainLock(
     // Go backwards through the chain referenced by clsig until we find a block that is part of the main chain and invalidate the fork block (next block in main chain).
     LogPrint(BCLog::CHAINLOCKS, "Chainstate::%s -- enforcing block %s via CLSIG\n", __func__, bestChainLockBlockIndex->GetBlockHash().ToString());
     if (!EnforceBlock(state, bestChainLockBlockIndex,
-                      finalized_predecessor, provenance)) {
+                      finalized_predecessor, provenance, on_preflight_failure)) {
         return false;
     }
     // no cs_main allowed
@@ -9660,7 +9674,8 @@ bool Chainstate::EnforceBestChainLock(
 bool Chainstate::EnforceBlock(
     BlockValidationState& state, const CBlockIndex* pindex,
     const CBlockIndex* finalized_predecessor,
-    ChainLockEnforcementProvenance provenance)
+    ChainLockEnforcementProvenance provenance,
+    const std::function<void(bool)>& on_preflight_failure)
 {
     AssertLockNotHeld(m_chainstate_mutex);
     AssertLockNotHeld(cs_main);
@@ -9740,9 +9755,12 @@ bool Chainstate::EnforceBlock(
     // Establish any unapplied suffix before conflict publication or undo.
     // Failure here is retryable; no partial finality unwind has begun.
     std::optional<NEVMDisconnectPrefix> nevm_prefix;
+    bool transport_unavailable{false};
     if (std::any_of(conflict_roots.begin(), conflict_roots.end(),
                     [this](const CBlockIndex* root) { return m_chain.Contains(root); }) &&
-        !PrepareNEVMDisconnectPrefix(state, nevm_prefix)) {
+        !PrepareNEVMDisconnectPrefix(state, nevm_prefix, &transport_unavailable)) {
+        // SYSCOIN: publish the outcome before another attempt can change this branch.
+        if (on_preflight_failure) on_preflight_failure(transport_unavailable);
         return false;
     }
     if (!conflict_roots.empty() &&

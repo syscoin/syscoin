@@ -37,7 +37,7 @@ public:
     bool SendZmqMessage(const char *command, const void* data, size_t size);
     // SYSCOIN
     bool SendZmqMessageNEVM(const char *command, const void* data, size_t size);
-    bool NotifyNEVMCommsCommon(const std::string& commMessage, bool &bResponse, std::optional<NEVMBlockReject>* rejection = nullptr);
+    bool NotifyNEVMCommsCommon(const std::string& commMessage, bool &bResponse, std::optional<NEVMBlockReject>* rejection = nullptr, bool* invalid_reply = nullptr);
     /* receive zmq message
        parts:
           * command
@@ -52,7 +52,7 @@ public:
 class CZMQPublishNEVMCommsNotifier : public CZMQAbstractPublishNotifier
 {
 public:
-    bool NotifyNEVMComms(const std::string& commMessage, bool &bResponse, std::optional<NEVMBlockReject>* rejection = nullptr) override;
+    bool NotifyNEVMComms(const std::string& commMessage, bool &bResponse, std::optional<NEVMBlockReject>* rejection = nullptr, bool* invalid_reply = nullptr) override;
 };
 class CZMQPublishNEVMBlockInfoNotifier : public CZMQAbstractPublishNotifier
 {

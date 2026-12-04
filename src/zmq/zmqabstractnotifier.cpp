@@ -22,7 +22,7 @@ bool CZMQAbstractNotifier::NotifyGovernanceVote(const uint256& /*vote*/)
 {
     return true;
 }
-bool CZMQAbstractNotifier::NotifyNEVMComms(const std::string& commMessage, bool &bResponse, std::optional<NEVMBlockReject>* rejection)
+bool CZMQAbstractNotifier::NotifyNEVMComms(const std::string& commMessage, bool &bResponse, std::optional<NEVMBlockReject>* rejection, bool* invalid_reply)
 {
     return true;
 }

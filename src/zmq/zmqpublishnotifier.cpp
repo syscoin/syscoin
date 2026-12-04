@@ -399,15 +399,16 @@ bool CZMQAbstractPublishNotifier::ReceiveZmqMessage(std::vector<std::string>& pa
         return false;
     return true;
 }
-bool CZMQPublishNEVMCommsNotifier::NotifyNEVMComms(const std::string &commMessage, bool &bResponse, std::optional<NEVMBlockReject>* rejection) {
-    return NotifyNEVMCommsCommon(commMessage, bResponse, rejection);
+bool CZMQPublishNEVMCommsNotifier::NotifyNEVMComms(const std::string &commMessage, bool &bResponse, std::optional<NEVMBlockReject>* rejection, bool* invalid_reply) {
+    return NotifyNEVMCommsCommon(commMessage, bResponse, rejection, invalid_reply);
 
 }
-bool CZMQAbstractPublishNotifier::NotifyNEVMCommsCommon(const std::string &commMessage, bool &bResponse, std::optional<NEVMBlockReject>* rejection)
+bool CZMQAbstractPublishNotifier::NotifyNEVMCommsCommon(const std::string &commMessage, bool &bResponse, std::optional<NEVMBlockReject>* rejection, bool* invalid_reply)
 {
     LOCK(cs_nevm);
     if (rejection) rejection->reset();
     bResponse = false;
+    if (invalid_reply) *invalid_reply = false;
     // SYSCOIN: Finality delivery is a retryable status-sized exchange.
     const bool finality_command{commMessage.rfind("finality-v1:", 0) == 0};
     const int timeout = (commMessage == "status" || commMessage == "connect-pair-v1" || commMessage == "payload-v1" || finality_command)
@@ -426,10 +427,12 @@ bool CZMQAbstractPublishNotifier::NotifyNEVMCommsCommon(const std::string &commM
     if(commMessage != "disconnect") {
         if(ReceiveZmqMessage(parts)) {
             if(parts.size() != 2) {
+                if (invalid_reply) *invalid_reply = true;
                 LogPrint(BCLog::SYS, "NotifyNEVMComms: nevm-response-invalid-parts\n");
                 return false;  
             }
             if(parts[0] != MSG_NEVMCOMMS) {
+                if (invalid_reply) *invalid_reply = true;
                 LogPrint(BCLog::SYS, "NotifyNEVMComms: nevm-response-wrong-command\n");
                 return false;
             }
@@ -443,6 +446,7 @@ bool CZMQAbstractPublishNotifier::NotifyNEVMCommsCommon(const std::string &commM
                 // expected pair; an older engine's generic ack is insufficient.
                 (commMessage.rfind("durable-pair-v1:", 0) == 0 || finality_command) ? commMessage : "ack"};
             if(parts[1] != expected_response) {
+                if (invalid_reply) *invalid_reply = true;
                 // Only an explicit flush can report buffered block rejection.
                 if (commMessage == "flush" && rejection) {
                     *rejection = ParseNEVMBlockReject(parts[1]);
@@ -452,6 +456,7 @@ bool CZMQAbstractPublishNotifier::NotifyNEVMCommsCommon(const std::string &commM
             }
             bResponse = true;
         } else {
+            if (invalid_reply) *invalid_reply = !parts.empty();
             LogPrint(BCLog::SYS, "NotifyNEVMComms: nevm-response-not-found: %s\n", commMessage);
             return false;
         }
@@ -668,9 +673,10 @@ bool CZMQPublishNEVMBlockInfoNotifier::NotifyGetNEVMBlockInfo(uint64_t &nHeight,
     if(bFirstTime) {
         bFirstTime = false;
         bool bResponse = false;
-        NotifyNEVMCommsCommon("status", bResponse);
+        bool invalid_reply{false};
+        NotifyNEVMCommsCommon("status", bResponse, nullptr, &invalid_reply);
         if(!bResponse) {
-            state = "nevm-not-connected";
+            state = invalid_reply ? "nevm-status-invalid-reply" : "nevm-not-connected";
             return false;
         }
     }
@@ -710,9 +716,10 @@ bool CZMQPublishNEVMBlockInfoNotifier::NotifyGetNEVMBlockInfo(uint64_t &nHeight,
         }
             
     } else {
-        state = "nevm-response-not-found";
+        state = parts.empty() ? "nevm-response-not-found" : "nevm-response-invalid-parts";
         return false;
     }
+    state.clear();
     return true;
 }
 
