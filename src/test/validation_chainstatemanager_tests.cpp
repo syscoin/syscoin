@@ -13457,7 +13457,7 @@ BOOST_FIXTURE_TEST_CASE(nevm_chainlock_preflight_retries_same_verified_branch, R
     BOOST_CHECK_EQUAL(nevm->block_info_queries, queries + 1);
     BOOST_CHECK(nevm->disconnected_blocks == disconnects);
     BOOST_CHECK(WITH_LOCK(::cs_main, return chainman.ActiveTip()) == fork_tip);
-    BOOST_CHECK(!(fork_tip->nStatus & BLOCK_CONFLICT_CHAINLOCK));
+    BOOST_CHECK(!WITH_LOCK(::cs_main, return fork_tip->nStatus & BLOCK_CONFLICT_CHAINLOCK));
     CheckRefused(chainstate);
 
     nevm->block_info_error.clear();
@@ -13493,7 +13493,7 @@ BOOST_FIXTURE_TEST_CASE(nevm_chainlock_preflight_retries_same_verified_branch, R
     BOOST_REQUIRE(chainstate.EnforceBestChainLock(original_tip, original_tip->pprev, verified, report));
     BOOST_CHECK(!failure);
     BOOST_REQUIRE(WITH_LOCK(::cs_main, return chainman.ActiveChain().Contains(original_tip)));
-    BOOST_CHECK(fork_tip->nStatus & BLOCK_CONFLICT_CHAINLOCK);
+    BOOST_CHECK(WITH_LOCK(::cs_main, return fork_tip->nStatus & BLOCK_CONFLICT_CHAINLOCK));
     RecoverPrefix();
     BOOST_CHECK(nevm->applied_hash == WITH_LOCK(::cs_main, return chainman.ActiveTip()->GetBlockHash()));
     BOOST_CHECK(WITH_LOCK(::cs_main, return chainman.PrepareNEVMBlockProduction()));
