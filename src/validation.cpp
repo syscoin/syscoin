@@ -12637,6 +12637,7 @@ void ChainstateManager::LoadExternalBlockFile(
                     bool activation_failure = false;
                     for (auto c : GetAll()) {
                         BlockValidationState state;
+                        // SYSCOIN: Retry temporary NEVM failures before reading the next -loadblock record.
                         if (!c->ActivateBestChainForImport(state, pblock)) {
                             LogPrint(BCLog::REINDEX, "failed to activate chain (%s)\n", state.ToString());
                             activation_failure = true;
