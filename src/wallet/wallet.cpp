@@ -3110,9 +3110,15 @@ void CWallet::BlockUntilSyncedToCurrentChain(bool recover_payments) {
     uint256 last_block_hash = WITH_LOCK(cs_wallet, return m_last_block_processed);
     chain().waitForNotificationsIfTipChanged(last_block_hash);
     // SYSCOIN: A live receipt may reveal an address which received an earlier payment.
-    if (recover_payments && PQPaymentRescanHeight() && !IsLocked()) {
-        std::string error;
-        if (RecoverPQPaymentHistory(error) != PQPaymentRecovery::COMPLETE) throw std::runtime_error(error);
+    if (recover_payments && PQPaymentRescanHeight()) {
+        // An authenticated unlock owns recovery until it returns. A balance
+        // request may observe the unlocked keys before that scan has started.
+        TRY_LOCK(m_unlock_mutex, recovery_lock);
+        if (!recovery_lock) throw std::runtime_error("Wallet unlock or P2MR payment recovery is in progress. Retry after it finishes.");
+        if (!IsLocked()) {
+            std::string error;
+            if (RecoverPQPaymentHistory(error) != PQPaymentRecovery::COMPLETE) throw std::runtime_error(error);
+        }
     }
 }
 

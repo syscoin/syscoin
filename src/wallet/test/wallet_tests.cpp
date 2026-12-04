@@ -57,6 +57,7 @@ RPCHelpMan dumpwallet();
 RPCHelpMan importwallet();
 RPCHelpMan encryptwallet();
 RPCHelpMan walletpassphrase(); // SYSCOIN
+RPCHelpMan getbalance(); // SYSCOIN
 RPCHelpMan dumppqkey(); // SYSCOIN
 
 // Ensure that fee levels defined in the wallet are at least as high
@@ -316,6 +317,64 @@ BOOST_FIXTURE_TEST_CASE(pq_payment_pruned_wallet_reopen, TestChain100Setup)
     BOOST_CHECK(load_error.original.find("Prune: last wallet synchronisation") != std::string::npos);
 }
 
+// SYSCOIN: Intercept timer registration between authentication and recovery in walletpassphrase.
+struct PaymentUnlockTestTimer final : RPCTimerInterface {
+    std::function<void()> during_registration;
+    PaymentUnlockTestTimer() { RPCSetTimerInterfaceIfUnset(this); }
+    ~PaymentUnlockTestTimer() override { RPCUnsetTimerInterface(this); }
+    const char* Name() override { return "wallet unlock test"; }
+    RPCTimerBase* NewTimer(std::function<void()>&, int64_t) override
+    {
+        if (during_registration) during_registration();
+        return new RPCTimerBase();
+    }
+};
+
+// SYSCOIN: A balance RPC racing payment recovery gives the authenticated unlocker priority.
+BOOST_FIXTURE_TEST_CASE(pq_payment_unlock_concurrent_balance, TestChain100Setup)
+{
+    auto wallet{std::make_shared<CWallet>(m_node.chain.get(), "concurrent-balance", CreateMockableWalletDatabase())};
+    const auto* tip{WITH_LOCK(cs_main, return m_node.chainman->ActiveChain().Tip())};
+    WITH_LOCK(wallet->cs_wallet, wallet->SetLastBlockProcessed(tip->nHeight, tip->GetBlockHash()));
+    std::string error;
+    slhdsa::PublicKey key;
+    BOOST_REQUIRE_MESSAGE(wallet->GeneratePaymentKey(key, error), error);
+    const SecureString passphrase{"concurrent-balance"};
+    BOOST_REQUIRE(wallet->EncryptWallet(passphrase));
+    BOOST_REQUIRE(wallet->Unlock(passphrase));
+    BOOST_REQUIRE_MESSAGE(wallet->TopUpPQPaymentKeys(error), error);
+    BOOST_REQUIRE(WalletBatch(wallet->GetDatabase()).WritePQPaymentRescanHeight(tip->nHeight));
+    BOOST_REQUIRE(WITH_LOCK(wallet->cs_wallet, return wallet->LoadPQPaymentRescanHeight(tip->nHeight)));
+    BOOST_REQUIRE(wallet->Lock());
+
+    WalletContext context;
+    context.args = &m_args;
+    BOOST_REQUIRE(AddWallet(context, wallet));
+    PaymentUnlockTestTimer timer;
+    node::JSONRPCRequest read;
+    read.context = &context;
+    read.params.setArray();
+    timer.during_registration = [&] {
+        auto balance{std::async(std::launch::async, [&]() -> std::string {
+            try {
+                getbalance().HandleRequest(read);
+                return {};
+            } catch (const std::runtime_error& err) {
+                return err.what();
+            }
+        })};
+        BOOST_CHECK_EQUAL(balance.get(), "Wallet unlock or P2MR payment recovery is in progress. Retry after it finishes.");
+    };
+    node::JSONRPCRequest unlock{read};
+    unlock.params.push_back("concurrent-balance");
+    unlock.params.push_back(120);
+    BOOST_REQUIRE(walletpassphrase().HandleRequest(unlock).isNull());
+    BOOST_CHECK(!wallet->IsLocked());
+    BOOST_CHECK(!wallet->PQPaymentRescanHeight());
+    BOOST_CHECK(getbalance().HandleRequest(read).isNum());
+    RemoveWallet(context, wallet, /*load_on_start=*/std::nullopt);
+}
+
 // SYSCOIN: Exercise both interactive unlock paths against a pending payment checkpoint.
 BOOST_FIXTURE_TEST_CASE(pq_payment_unlock_recovery_errors, TestChain100Setup)
 {
@@ -352,30 +411,20 @@ BOOST_FIXTURE_TEST_CASE(pq_payment_unlock_recovery_errors, TestChain100Setup)
     context.args = &m_args;
     BOOST_REQUIRE(AddWallet(context, wallet));
     auto gui{interfaces::MakeWallet(context, wallet)};
-    struct TimerInterface final : RPCTimerInterface {
-        bool fail_registration{false};
-        TimerInterface() { RPCSetTimerInterfaceIfUnset(this); }
-        ~TimerInterface() override { RPCUnsetTimerInterface(this); }
-        const char* Name() override { return "wallet unlock test"; }
-        RPCTimerBase* NewTimer(std::function<void()>&, int64_t) override
-        {
-            if (fail_registration) throw JSONRPCError(RPC_INTERNAL_ERROR, "Test timer registration failed");
-            return new RPCTimerBase();
-        }
-    } timer;
+    PaymentUnlockTestTimer timer;
     node::JSONRPCRequest request;
     request.context = &context;
     request.params.setArray();
     request.params.push_back("pq-payment-unlock-test");
     request.params.push_back(120);
 
-    timer.fail_registration = true;
+    timer.during_registration = [] { throw JSONRPCError(RPC_INTERNAL_ERROR, "Test timer registration failed"); };
     BOOST_CHECK_EXCEPTION(walletpassphrase().HandleRequest(request), UniValue, [](const UniValue& err) {
         return err["message"].get_str() == "Test timer registration failed";
     });
     BOOST_CHECK(wallet->IsLocked());
     BOOST_CHECK_EQUAL(WITH_LOCK(wallet->cs_wallet, return wallet->nRelockTime), 0);
-    timer.fail_registration = false;
+    timer.during_registration = {};
 
     // An unsuccessful checkpoint erase makes the scan throw after authentication.
     GetMockableDatabase(*wallet).m_pass = false;

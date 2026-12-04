@@ -660,7 +660,7 @@ public:
     //! Holds a timestamp at which point the wallet is scheduled (externally) to be relocked. Caller must arrange for actual relocking to occur via Lock().
     int64_t nRelockTime GUARDED_BY(cs_wallet){0};
 
-    // Serialize walletpassphrase and GUI unlock attempts.
+    // Serialize authenticated unlocks and P2MR recovery initiated by balance queries.
     Mutex m_unlock_mutex;
     // Used to prevent deleting the passphrase from memory when it is still in use.
     RecursiveMutex m_relock_mutex;
@@ -1084,7 +1084,7 @@ public:
      * Obviously holding cs_main/cs_wallet when going into this call may cause
      * deadlock
      */
-    void BlockUntilSyncedToCurrentChain(bool recover_payments = true) LOCKS_EXCLUDED(::cs_main) EXCLUSIVE_LOCKS_REQUIRED(!cs_wallet);
+    void BlockUntilSyncedToCurrentChain(bool recover_payments = true) LOCKS_EXCLUDED(::cs_main) EXCLUSIVE_LOCKS_REQUIRED(!cs_wallet, !m_unlock_mutex);
 
     /** set a single wallet flag */
     void SetWalletFlag(uint64_t flags);
