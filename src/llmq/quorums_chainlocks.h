@@ -2988,12 +2988,13 @@ private:
     [[nodiscard]] bool IsPersistedChainLockPending() const
         EXCLUSIVE_LOCKS_REQUIRED(!m_persisted_mutex);
     [[nodiscard]] bool HasPendingPQHistoryAuthentication(
-        bool allow_historical_prefix = true) const
+        bool allow_historical_prefix = true,
+        bool* winner_installation_in_progress = nullptr) const
         EXCLUSIVE_LOCKS_REQUIRED(cs_main,
                                  !m_persisted_mutex,
                                  !m_btcc_preseal_mutex);
     void RefreshPQHistoryAuthState()
-        EXCLUSIVE_LOCKS_REQUIRED(!m_persisted_mutex,
+        EXCLUSIVE_LOCKS_REQUIRED(!cs_main, !m_persisted_mutex,
                                  !m_lookup_mutex,
                                  !m_needed_btcc_certificate_mutex,
                                  !m_btcc_preseal_mutex);
@@ -3043,6 +3044,8 @@ private:
     // cs_main. Keep that serialization independent from the crypto-only mutex
     // so ConnectBlock can verify an archived audit while holding cs_main.
     mutable Mutex m_chainlock_admission_mutex;
+    // Set in the same stable-chain operation that publishes the verified winner.
+    uint256 m_installing_winner GUARDED_BY(cs_main);
     mutable Mutex m_verification_mutex;
     mutable Mutex m_persisted_mutex;
     std::optional<pq::DurableChainLockRecord> m_pending_persisted

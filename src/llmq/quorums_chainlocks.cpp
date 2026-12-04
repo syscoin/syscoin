@@ -3913,9 +3913,11 @@ bool CChainLocksHandler::IsPersistedChainLockPending() const
            m_persisted_invalid;
 }
 
-bool CChainLocksHandler::HasPendingPQHistoryAuthentication(bool allow_historical_prefix) const
+bool CChainLocksHandler::HasPendingPQHistoryAuthentication(
+    bool allow_historical_prefix, bool* winner_installation_in_progress) const
 {
     AssertLockHeld(cs_main);
+    if (winner_installation_in_progress) *winner_installation_in_progress = false;
     if (!m_config) return false;
     if (!m_persistence || !m_store || !m_payment_audit_store ||
         !m_payment_audit_staging_store || m_persistence_failed.load() ||
@@ -3946,10 +3948,14 @@ bool CChainLocksHandler::HasPendingPQHistoryAuthentication(bool allow_historical
     if (accepted_best) {
         const CBlockIndex* target{m_chainman.m_blockman.LookupBlockIndex(
             accepted_best->metadata.statement.block_hash)};
-        if (target == nullptr ||
-            target->nHeight != accepted_best->metadata.statement.height ||
-            active_tip == nullptr || active_tip->nHeight < target->nHeight ||
+        if (target == nullptr || target->nHeight != accepted_best->metadata.statement.height ||
+            active_tip == nullptr) return true;
+        if (active_tip->nHeight < target->nHeight ||
             active_tip->GetAncestor(target->nHeight) != target) {
+            if (winner_installation_in_progress) {
+                *winner_installation_in_progress =
+                    m_installing_winner == accepted_best->metadata.witness_id;
+            }
             return true;
         }
     }
@@ -4037,7 +4043,8 @@ void CChainLocksHandler::RefreshPQHistoryAuthState()
 {
     bool pending{true};
     bool resume_participation{false};
-    {
+    // Winner ancestry and checkpoint authentication must observe the same publication.
+    const bool published{m_chainman.ActiveChainstate().RunWithStableActiveChain([&] {
         LOCK(cs_main);
         // Scheduler and validation callbacks may observe revocation in either order.
         RevokeReorgedHistoricalSyncAuthorizationLocked();
@@ -4051,10 +4058,14 @@ void CChainLocksHandler::RefreshPQHistoryAuthState()
             (void)m_auxiliary_history_gc_auth_gate.SetHealthy(false, [this] {
                 return RevokeAuxiliaryHistoryGCAuthorization();
             });
-            return;
+            return false;
         }
+        bool installing{false};
+        pending = HasPendingPQHistoryAuthentication(/*allow_historical_prefix=*/true, &installing);
+        // A verified competing winner is durable before its branch is active.
+        // Its owner rechecks all history after enforcement and prefix rebinding.
+        if (pending && installing && m_chainman.HasCompletedInitialBlockDownload()) return false;
         resume_participation = m_btcc_preseal_repair_pending.exchange(false);
-        pending = HasPendingPQHistoryAuthentication();
         if (!m_chainman.PublishPQHistoryAuthState(
                 pending ? PQHistoryAuthState::PENDING
                         : PQHistoryAuthState::READY)) {
@@ -4063,14 +4074,16 @@ void CChainLocksHandler::RefreshPQHistoryAuthState()
             m_chainman.GetNotifications().fatalError(
                 "PQ history authentication appeared after public IBD "
                 "completed");
-            return;
+            return false;
         }
         if (!pending) {
             resume_participation =
                 m_historical_sync_reauthentication_pending.exchange(false) ||
                 resume_participation;
         }
-    }
+        return true;
+    })};
+    if (!published) return;
     if (resume_participation) CheckActiveState();
     if (!pending) {
         const bool completed_before{
@@ -20154,6 +20167,32 @@ bool CChainLocksHandler::ProcessNewChainLockInternal(
     std::optional<RuntimeVerificationContext> historical_preverification;
     std::optional<ScopedFinalitySnapshotVerificationRetention>
         snapshot_verification_retention;
+    struct WinnerInstallation {
+        uint256& installing;
+        const uint256 witness;
+        WinnerInstallation(uint256& current, const uint256& id)
+            EXCLUSIVE_LOCKS_REQUIRED(cs_main) : installing{current}, witness{id} { installing = id; }
+        ~WinnerInstallation()
+        {
+            LOCK(cs_main);
+            if (installing == witness) installing.SetNull();
+        }
+    };
+    std::optional<WinnerInstallation> installing_winner;
+    // Both admission routes call this inside RunWithStableActiveChain, after fsync.
+    const auto finish_publication = [&](bool saved,
+        const std::optional<pq::VerifiedHistoricalSyncSuccessor>& successor,
+        const std::shared_ptr<const HistoricalSyncAuthorization>& authorization) {
+        if (!saved) return false;
+        LOCK(cs_main);
+        installing_winner.emplace(m_installing_winner, witness_id);
+        if (successor) {
+            accepted_historical_successor = successor;
+            accepted_historical_authorization = authorization;
+            CompleteHistoricalSyncSuccessor(*successor, authorization);
+        }
+        return true;
+    };
     const auto retained_authorization{
         m_store->GetVerifiedRosterAuthorizationBaseByLogicalId(logical_id)};
     const bool exact_retained_authorization{
@@ -20394,13 +20433,7 @@ bool CChainLocksHandler::ProcessNewChainLockInternal(
                             verification_context->prepared_context,
                             recovery_universe,
                             historical_successor ? &*historical_successor : nullptr)};
-                        if (saved && historical_successor) {
-                            accepted_historical_successor = historical_successor;
-                            accepted_historical_authorization = historical_authorization;
-                            LOCK(cs_main);
-                            CompleteHistoricalSyncSuccessor(*historical_successor, historical_authorization);
-                        }
-                        return saved;
+                        return finish_publication(saved, historical_successor, historical_authorization);
                     }
                     return m_store->AcceptPresealReceiptVerified(
                         *prepared, chainlock, /*signatures_valid=*/true,
@@ -20601,13 +20634,7 @@ bool CChainLocksHandler::ProcessNewChainLockInternal(
                   verification_context->prepared_context,
                   recovery_universe,
                   historical_successor ? &*historical_successor : nullptr)};
-        if (saved && historical_successor) {
-            accepted_historical_successor = historical_successor;
-            accepted_historical_authorization = historical_authorization;
-            LOCK(cs_main);
-            CompleteHistoricalSyncSuccessor(*historical_successor, historical_authorization);
-        }
-        return saved;
+        return finish_publication(saved, historical_successor, historical_authorization);
     };
     if (!historical_acceptance_complete) {
         accepted = m_chainman.ActiveChainstate().RunWithStableActiveChain(
@@ -20733,6 +20760,7 @@ bool CChainLocksHandler::ProcessNewChainLockInternal(
             return true;
         });
     }
+    installing_winner.reset();
     MaintainPaymentAuditCheckpointGC();
     RefreshPQHistoryAuthState();
     if (pnevmdatadb) {

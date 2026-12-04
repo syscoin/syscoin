@@ -864,10 +864,17 @@ public:
             active_chain, old_terminal, marker, genesis_hash, schedule, read_block);
     }
 
-    static bool PendingHistory(const CChainLocksHandler& handler, bool allow_prefix = true)
+    static bool PendingHistory(const CChainLocksHandler& handler, bool allow_prefix = true,
+                               bool* winner_installation = nullptr)
     {
         LOCK(::cs_main);
-        return handler.HasPendingPQHistoryAuthentication(allow_prefix);
+        return handler.HasPendingPQHistoryAuthentication(allow_prefix, winner_installation);
+    }
+
+    static void SetInstallingWinner(CChainLocksHandler& handler, const uint256& witness)
+    {
+        LOCK(::cs_main);
+        handler.m_installing_winner = witness;
     }
 
     static void SetRestoredEnforcementWitness(
@@ -898,7 +905,9 @@ public:
     }
 
     static void RefreshHistory(CChainLocksHandler& handler)
+        EXCLUSIVE_LOCKS_REQUIRED(!::cs_main)
     {
+        AssertLockNotHeld(::cs_main);
         handler.RefreshPQHistoryAuthState();
     }
 
@@ -10721,6 +10730,38 @@ BOOST_FIXTURE_TEST_CASE(
     }
     Access::SetRestoredEnforcementWitness(*handler, witness_id);
     check_suppressed(); // A durable but still pending import is not public finality.
+
+    // Model the scheduler observing a verified winner before its owner has
+    // switched branches. The same witness must never excuse a pending import.
+    bool installing{false};
+    Access::SetInstallingWinner(*handler, witness_id);
+    BOOST_REQUIRE(Access::PendingHistory(*handler, true, &installing));
+    BOOST_CHECK(!installing);
+    {
+        LOCK(::cs_main);
+        chain[TARGET_HEIGHT]->nStatus |= BLOCK_PQ_RECEIPT_INDEX_VALIDATED;
+    }
+    Access::EnforceBestChainLock(*handler);
+    Access::RefreshHistory(*handler);
+    BOOST_REQUIRE(chainman.HasCompletedInitialBlockDownload());
+    {
+        LOCK(::cs_main);
+        chainman.ActiveChainstate().m_chain.SetTip(*sibling);
+    }
+    BOOST_REQUIRE(Access::PendingHistory(*handler));
+    BOOST_REQUIRE(Access::PendingHistory(*handler, true, &installing));
+    BOOST_REQUIRE(installing);
+    Access::RefreshHistory(*handler);
+    BOOST_CHECK_EQUAL(m_node.exit_status.load(), EXIT_SUCCESS);
+    BOOST_CHECK(WITH_LOCK(::cs_main, return chainman.GetPQHistoryAuthState()) == PQHistoryAuthState::READY);
+    Access::SetInstallingWinner(*handler, NonNullHash(986'004));
+    BOOST_REQUIRE(Access::PendingHistory(*handler, true, &installing));
+    BOOST_CHECK(!installing);
+    Access::SetInstallingWinner(*handler, {});
+    // If enforcement finished without connecting the winner, the same
+    // ancestry mismatch reaches the original fatal path immediately.
+    Access::RefreshHistory(*handler);
+    BOOST_CHECK_EQUAL(m_node.exit_status.load(), EXIT_FAILURE);
 }
 
 BOOST_FIXTURE_TEST_CASE(
