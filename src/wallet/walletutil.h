@@ -85,6 +85,10 @@ enum WalletFlags : uint64_t {
     //! SYSCOIN: Dedicated cold collateral secrets must survive encryption and backup.
     WALLET_FLAG_PQ_COLLATERAL_KEYS = (1ULL << 38),
     WALLET_FLAG_PQ_PAYMENT_KEYS = (1ULL << 39),
+    //! SYSCOIN: A dedicated payment seed and its receive/change derivation state must survive encryption and backup.
+    WALLET_FLAG_PQ_PAYMENT_HD = (1ULL << 40),
+    //! SYSCOIN: This encrypted wallet retains a pre-encryption payment seed for discovery.
+    WALLET_FLAG_PQ_PAYMENT_HD_RETIRED = (1ULL << 41),
 };
 
 //! Get the path of the wallet directory.

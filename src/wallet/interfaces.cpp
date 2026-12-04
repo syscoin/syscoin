@@ -143,7 +143,16 @@ public:
     }
     bool isCrypted() override { return m_wallet->IsCrypted(); }
     bool lock() override { return m_wallet->Lock(); }
-    bool unlock(const SecureString& wallet_passphrase) override { return m_wallet->Unlock(wallet_passphrase); }
+    bool unlock(const SecureString& wallet_passphrase) override
+    {
+        if (!m_wallet->Unlock(wallet_passphrase)) return false;
+        // SYSCOIN: Complete the same payment discovery as an RPC wallet unlock.
+        std::string error;
+        if (m_wallet->RecoverPQPaymentHistory(error)) return true;
+        m_wallet->WalletLogPrintf("P2MR payment recovery failed: %s\n", error);
+        m_wallet->Lock();
+        return false;
+    }
     bool isLocked() override { return m_wallet->IsLocked(); }
     bool changeWalletPassphrase(const SecureString& old_wallet_passphrase,
         const SecureString& new_wallet_passphrase) override

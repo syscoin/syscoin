@@ -106,6 +106,14 @@ RPCHelpMan walletpassphrase()
         }
     }, nSleepTime);
 
+    // SYSCOIN: A locked backup may have reached the end of its public payment keypool.
+    std::string recovery_error;
+    if (nSleepTime > 0 && !pwallet->RecoverPQPaymentHistory(recovery_error)) {
+        LOCK2(pwallet->m_relock_mutex, pwallet->cs_wallet);
+        pwallet->Lock();
+        pwallet->nRelockTime = 0;
+        throw JSONRPCError(RPC_WALLET_ERROR, recovery_error);
+    }
     return UniValue::VNULL;
 },
     };

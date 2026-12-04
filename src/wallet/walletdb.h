@@ -109,6 +109,12 @@ extern const std::string PQ_COLLATERAL_KEY;
 extern const std::string PQ_COLLATERAL_CRYPTED_KEY;
 extern const std::string PQ_PAYMENT_KEY;
 extern const std::string PQ_PAYMENT_CRYPTED_KEY;
+extern const std::string PQ_PAYMENT_SEED;
+extern const std::string PQ_PAYMENT_CRYPTED_SEED;
+extern const std::string PQ_PAYMENT_RETIRED_SEED;
+extern const std::string PQ_PAYMENT_CHILD;
+extern const std::string PQ_PAYMENT_CURSOR;
+extern const std::string PQ_PAYMENT_RESCAN_HEIGHT;
 
 // Keys in this set pertain only to the legacy wallet (LegacyScriptPubKeyMan) and are removed during migration from legacy to descriptors.
 extern const std::unordered_set<std::string> LEGACY_TYPES;
@@ -321,6 +327,15 @@ public:
     bool WritePQKey(PQKeyRole role, const slhdsa::PublicKey& public_key, const CKeyingMaterial& secret);
     bool WriteCryptedPQKey(PQKeyRole role, const slhdsa::PublicKey& public_key,
                            const std::vector<unsigned char>& secret, bool erase_plaintext = false);
+    // SYSCOIN: Wallet-scoped PQ payment seed and its external/internal paths.
+    bool WritePQPaymentSeed(const uint256& id, const CKeyingMaterial& seed);
+    bool WriteCryptedPQPaymentSeed(const uint256& id, const std::vector<unsigned char>& ciphertext, bool erase_plaintext = false);
+    bool WriteRetiredPQPaymentSeed(const uint256& id, const std::vector<unsigned char>& ciphertext);
+    bool WritePQPaymentChild(uint8_t branch, uint32_t index, const slhdsa::PublicKey& public_key);
+    bool ErasePQPaymentChild(uint8_t branch, uint32_t index);
+    bool WritePQPaymentCursor(uint8_t branch, uint32_t next);
+    //! Earliest block to revisit on unlock. -1 clears the marker after recovery.
+    bool WritePQPaymentRescanHeight(int height);
 private:
     std::unique_ptr<DatabaseBatch> m_batch;
     WalletDatabase& m_database;

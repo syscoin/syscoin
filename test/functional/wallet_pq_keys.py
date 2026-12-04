@@ -24,7 +24,7 @@ class WalletPQKeysTest(SyscoinTestFramework):
         self.setup_clean_chain = True
         self.wallet_names = []
         self.extra_args = [[
-            "-dip3params=1:1", "-mncollateral=100",
+            "-dip3params=1:1", "-mncollateral=100", "-blockfilterindex=1",
             f"-pqpreparationheight={PQ_PREPARATION_HEIGHT}", "-pqchainlockepochorigin=1440",
             "-pqregistrationcutoffblocks=288", "-pqrostersnapshotlag=288",
             "-pqfuturehorizonepochs=8", "-pqfinalitypreparation=1",
@@ -59,6 +59,140 @@ class WalletPQKeysTest(SyscoinTestFramework):
             assert set(entry["roles"]).issubset({"owner", "voting", "collateral", "payment"})
             assert entry["roles"]
         return dict(zip(public_keys, result))
+
+    def test_early_payment_backup(self, source, mining_address, loose_record):
+        self.log.info("An early encrypted backup recovers P2MR receives and transaction change")
+        node = self.nodes[0]
+        passphrase = "early-pq-backup-passphrase"
+        node.createwallet("early-payment", passphrase=passphrase, descriptors=self.options.descriptors)
+        wallet = node.get_wallet_rpc("early-payment")
+        backup = node.datadir_path / "early-payment.bak"
+        wallet.backupwallet(str(backup))
+        wallet.walletpassphrase(passphrase, 3600)
+        node.restorewallet("early-payment-live", str(backup))
+        live = node.get_wallet_rpc("early-payment-live")
+        live.walletpassphrase(passphrase, 3600)
+
+        owner = wallet.protx_generate_owner_key()
+        loose_address = wallet.importpqkey(loose_record)["address"]
+        assert_equal(wallet.dumppqkey(loose_address), loose_record)
+        # Index 21 is within 20 children of index 2. Index 43 requires a larger lookahead.
+        addresses = [wallet.getnewaddress(address_type="p2mr") for _ in range(44)]
+        first, receive = addresses[0], addresses[2]
+        near, far = addresses[21], addresses[43]
+        wallet.getrawchangeaddress("p2mr")  # Unused child before transaction change.
+        # Confirm the higher-index receipts first, so discovery must revisit an earlier block.
+        early_txid = source.sendmany("", {near: Decimal("1.5"), far: Decimal("0.5")})
+        [early_block] = self.generatetoaddress(node, 1, mining_address)
+        [near_coin] = wallet.listunspent(addresses=[near])
+        [far_coin] = wallet.listunspent(addresses=[far])
+        assert_equal(live.getbalance(), 0)
+        funding_txid = source.sendmany("", {first: Decimal("3"), receive: Decimal("2")})
+        self.generatetoaddress(node, 1, mining_address)
+        assert_equal(live.getwalletinfo()["pq_payment_rescan_height"], PQ_PREPARATION_HEIGHT)
+        assert_equal(live.getbalance(), Decimal("6.5"))
+        assert "pq_payment_rescan_height" not in live.getwalletinfo()
+        assert_equal(live.gettransaction(early_txid)["blockhash"], early_block)
+        node.unloadwallet("early-payment-live")
+        [funding_coin] = wallet.listunspent(addresses=[first])
+        [receive_coin] = wallet.listunspent(addresses=[receive])
+        spend_txid = wallet.send([{mining_address: Decimal("1")}], fee_rate=2, options={
+            "inputs": [{"txid": funding_txid, "vout": funding_coin["vout"]}],
+            "add_inputs": False, "change_type": "p2mr",
+        })["txid"]
+        self.generatetoaddress(node, 1, mining_address)
+        outputs = wallet.gettransaction(spend_txid, verbose=True)["decoded"]["vout"]
+        [change] = [out for out in outputs if out["scriptPubKey"]["address"] != mining_address]
+        change_address = change["scriptPubKey"]["address"]
+        assert_equal(node.validateaddress(change_address)["witness_version"], 2)
+        expected_coins = {
+            (funding_txid, receive_coin["vout"]): (receive, Decimal("2")),
+            (spend_txid, change["n"]): (change_address, change["value"]),
+        }
+        next_receive = wallet.getnewaddress(address_type="p2mr")
+        next_change = wallet.getrawchangeaddress("p2mr")
+        reserved = wallet.getnewaddress(address_type="p2mr")
+        reserved_record = wallet.dumppqkey(reserved)
+        after_import = wallet.getnewaddress(address_type="p2mr")
+        node.unloadwallet("early-payment")
+
+        scan_variant = "fast variant using block filters" if self.options.descriptors else "slow variant inspecting all blocks"
+        with node.assert_debug_log([scan_variant]):
+            node.restorewallet("early-payment-restore", str(backup))
+        recovered = node.get_wallet_rpc("early-payment-restore")
+        assert_equal(recovered.getwalletinfo()["unlocked_until"], 0)
+
+        def unspent():
+            return {(coin["txid"], coin["vout"]): (coin["address"], coin["amount"])
+                    for coin in recovered.listunspent()}
+
+        assert_equal(unspent(), expected_coins)
+        assert not recovered.getaddressinfo(owner)["ismine"]
+        assert not recovered.getaddressinfo(loose_address)["ismine"]
+        assert not recovered.getaddressinfo(receive)["ischange"]
+        assert recovered.getaddressinfo(change_address)["ischange"]
+        node.unloadwallet("early-payment-restore")
+        node.loadwallet("early-payment-restore")
+        recovered.walletpassphrase(passphrase, 3600)
+        expected_coins[(early_txid, near_coin["vout"])] = (near, Decimal("1.5"))
+        assert_equal(unspent(), expected_coins)
+        assert_equal(recovered.gettransaction(early_txid)["blockhash"], early_block)
+
+        recovered.keypoolrefill(0, 24)
+        recovered.rescanblockchain(node.getblockheader(early_block)["height"])
+        expected_coins[(early_txid, far_coin["vout"])] = (far, Decimal("0.5"))
+        assert_equal(unspent(), expected_coins)
+        assert_equal(recovered.getnewaddress(address_type="p2mr"), next_receive)
+        assert_equal(recovered.getrawchangeaddress("p2mr"), next_change)
+        assert_equal(recovered.importpqkey(reserved_record)["address"], reserved)
+        assert reserved in [entry["address"] for entry in recovered.listpqkeys()]
+        assert_equal(recovered.getnewaddress(address_type="p2mr"), after_import)
+
+        sweep = recovered.sendall([mining_address], options={
+            "inputs": [{"txid": txid, "vout": vout} for txid, vout in expected_coins],
+        })["txid"]
+        [block] = self.generatetoaddress(node, 1, mining_address)
+        assert_equal(recovered.gettransaction(sweep)["blockhash"], block)
+        assert_equal(recovered.listunspent(), [])
+
+    def test_payment_seed_rotation(self, source, mining_address):
+        self.log.info("Wallet encryption rotates the seed for future P2MR receives")
+        node = self.nodes[0]
+        node.createwallet("rotating-payment", descriptors=self.options.descriptors)
+        wallet = node.get_wallet_rpc("rotating-payment")
+        plaintext_backup = node.datadir_path / "before-encryption.bak"
+        wallet.backupwallet(str(plaintext_backup))
+        before = wallet.getnewaddress(address_type="p2mr")
+        before_txid = source.sendtoaddress(before, Decimal("1"))
+        [before_block] = self.generatetoaddress(node, 1, mining_address)
+
+        passphrase = "payment-seed-rotation-passphrase"
+        wallet.encryptwallet(passphrase)
+        encrypted_backup = node.datadir_path / "after-encryption.bak"
+        wallet.backupwallet(str(encrypted_backup))
+        wallet.walletpassphrase(passphrase, 3600)
+        after = wallet.getnewaddress(address_type="p2mr")
+        after_txid = source.sendtoaddress(after, Decimal("2"))
+        [after_block] = self.generatetoaddress(node, 1, mining_address)
+        node.unloadwallet("rotating-payment")
+
+        node.restorewallet("plaintext-restore", str(plaintext_backup))
+        plaintext = node.get_wallet_rpc("plaintext-restore")
+        assert_equal(plaintext.gettransaction(before_txid)["blockhash"], before_block)
+        assert_equal(plaintext.getbalance(), Decimal("1"))
+        assert not plaintext.getaddressinfo(after)["ismine"]
+        assert_raises_rpc_error(-5, "Invalid or non-wallet transaction id", plaintext.gettransaction, after_txid)
+
+        node.restorewallet("rotated-restore", str(encrypted_backup))
+        rotated = node.get_wallet_rpc("rotated-restore")
+        assert_equal(rotated.gettransaction(before_txid)["blockhash"], before_block)
+        assert_equal(rotated.gettransaction(after_txid)["blockhash"], after_block)
+        assert_equal(rotated.getbalance(), Decimal("3"))
+        rotated.walletpassphrase(passphrase, 3600)
+        sweep = rotated.sendall([mining_address])["txid"]
+        [block] = self.generatetoaddress(node, 1, mining_address)
+        assert_equal(rotated.gettransaction(sweep)["blockhash"], block)
+        assert_equal(rotated.getbalance(), 0)
 
     def run_test(self):
         node = self.nodes[0]
@@ -440,6 +574,9 @@ class WalletPQKeysTest(SyscoinTestFramework):
         outputs = node.decoderawtransaction(default_wallet.gettransaction(replacement["txid"])["hex"])["vout"]
         assert all(out["scriptPubKey"]["address"] == explicit_change_address for out in outputs)
         assert_equal(sorted(out["value"] for out in outputs), [Decimal("0.40"), Decimal("0.60") - replacement["fee"]])
+
+        self.test_early_payment_backup(source, ordinary_address, known_payment_record)
+        self.test_payment_seed_rotation(source, ordinary_address)
 
         if not self.options.descriptors:
             self.log.info("A dump with only a PAYMENT key and newer legacy keys rescans from PQ preparation")

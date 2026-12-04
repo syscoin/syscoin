@@ -18,6 +18,8 @@
 #include <consensus/amount.h>
 #include <consensus/consensus.h>
 #include <consensus/validation.h>
+#include <crypto/common.h> // SYSCOIN: stable P2MR child index encoding.
+#include <crypto/hmac_sha512.h>
 #include <external_signer.h>
 #include <hash.h>
 #include <interfaces/chain.h>
@@ -151,6 +153,40 @@ bool PQKeyMatchesPublic(PQKeyRole role, const CKeyingMaterial& secret, const slh
     slhdsa::PublicKey derived;
     return key && key->GetPublicKey(derived) && derived == public_key;
 }
+
+// SYSCOIN BEGIN: Versioned P2MR payment seed and derivation.
+uint256 PQPaymentSeedId(const CKeyingMaterial& seed)
+{
+    HashWriter writer;
+    writer << std::string{"SYS_WALLET_PQ_PAYMENT_SEED_ID_V1"};
+    writer.write(MakeByteSpan(seed));
+    auto id{writer.GetHash()};
+    memory_cleanse(&writer, sizeof(writer));
+    return id;
+}
+
+uint256 PQPaymentSeedIV(const uint256& id)
+{
+    return (HashWriter{} << std::string{"SYS_WALLET_PQ_PAYMENT_SEED_ENCRYPTION_V1"} << id).GetHash();
+}
+
+// HMAC-SHA512(seed, domain || genesis || branch_u8 || index_le32)[0:48].
+// Providing the SLH secret of one child cannot derive siblings or the other branch.
+CKeyingMaterial PQPaymentChildSeed(const CKeyingMaterial& seed, bool internal, uint32_t index)
+{
+    static constexpr unsigned char domain[]{"SYS_WALLET_PQ_PAYMENT_CHILD_V1"};
+    const auto& genesis{Params().GetConsensus().hashGenesisBlock};
+    unsigned char path[5]{static_cast<unsigned char>(internal)};
+    WriteLE32(path + 1, index);
+    CKeyingMaterial digest(CHMAC_SHA512::OUTPUT_SIZE);
+    CHMAC_SHA512 hmac{seed.data(), seed.size()};
+    hmac.Write(domain, sizeof(domain) - 1).Write(genesis.begin(), genesis.size()).Write(path, sizeof(path)).Finalize(digest.data());
+    memory_cleanse(&hmac, sizeof(hmac));
+    memory_cleanse(digest.data() + slhdsa::KEY_GENERATION_SEED_SIZE, digest.size() - slhdsa::KEY_GENERATION_SEED_SIZE);
+    digest.resize(slhdsa::KEY_GENERATION_SEED_SIZE);
+    return digest;
+}
+// SYSCOIN END: Versioned P2MR payment seed and derivation.
 
 } // namespace
 
@@ -590,11 +626,22 @@ bool CWallet::LoadCryptedPQKey(PQKeyRole role, const slhdsa::PublicKey& public_k
 bool CWallet::CheckPQDecryptionKey(const CKeyingMaterial& master_key) const
 {
     AssertLockHeld(cs_wallet);
+    // SYSCOIN: authenticate the encrypted root and its stored child paths on unlock.
+    std::array<CKeyingMaterial, 2> payment_seeds;
+    if (!m_crypted_payment_seed.empty() && !ReadPQPaymentSeed(master_key, false, payment_seeds[0])) return false;
+    if (!m_retired_payment_seed.empty() && !ReadPQPaymentSeed(master_key, true, payment_seeds[1])) return false;
     for (const auto role : PQ_KEY_ROLES) {
         for (const auto& [public_key, encrypted] : PQCryptedKeys(role)) {
             CKeyingMaterial secret;
             if (!DecryptSecret(master_key, encrypted, PQKeyEncryptionIV(role, public_key), secret) ||
                 !PQKeyMatchesPublic(role, secret, public_key)) return false;
+            if (role == PQKeyRole::PAYMENT) {
+                if (auto path{m_payment_paths.find(public_key)}; path != m_payment_paths.end()) {
+                    const auto [branch, index]{path->second};
+                    const auto child{PQPaymentChildSeed(payment_seeds[branch / 2], branch % 2, index)};
+                    if (!std::equal(child.begin(), child.end(), secret.begin())) return false;
+                }
+            }
         }
     }
     return true;
@@ -687,10 +734,382 @@ bool CWallet::LoadBoundCollateral(const slhdsa::PublicKey& cold_key, const uint2
     return true;
 }
 
+// SYSCOIN BEGIN: Seed-backed PQ payment key reservation and discovery.
+bool CWallet::LoadPQPaymentSeed(const uint256& id, const CKeyingMaterial& seed)
+{
+    AssertLockHeld(cs_wallet);
+    if (!m_payment_seed_id.IsNull() || id.IsNull() || IsCrypted() || seed.size() != 32 ||
+        id != PQPaymentSeedId(seed) || IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS | WALLET_FLAG_EXTERNAL_SIGNER)) return false;
+    m_payment_seed_id = id;
+    m_payment_seed = seed;
+    return true;
+}
+
+bool CWallet::LoadCryptedPQPaymentSeed(const uint256& id, const std::vector<unsigned char>& bytes)
+{
+    AssertLockHeld(cs_wallet);
+    if (!m_payment_seed_id.IsNull() || id.IsNull() || !IsCrypted() || bytes.size() != 32 + WALLET_CRYPTO_IV_SIZE ||
+        IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS | WALLET_FLAG_EXTERNAL_SIGNER)) return false;
+    m_payment_seed_id = id;
+    m_crypted_payment_seed = bytes;
+    return true;
+}
+
+bool CWallet::LoadRetiredPQPaymentSeed(const uint256& id, const std::vector<unsigned char>& bytes)
+{
+    AssertLockHeld(cs_wallet);
+    if (!m_retired_payment_seed_id.IsNull() || id.IsNull() || !IsCrypted() || bytes.size() != 32 + WALLET_CRYPTO_IV_SIZE) return false;
+    m_retired_payment_seed_id = id;
+    m_retired_payment_seed = bytes;
+    return true;
+}
+
+bool CWallet::LoadPQPaymentCursor(uint8_t branch, uint32_t next)
+{
+    AssertLockHeld(cs_wallet);
+    if (branch >= m_payment_next.size() || m_payment_next[branch]) return false;
+    m_payment_next[branch] = next;
+    return true;
+}
+
+bool CWallet::LoadPQPaymentRescanHeight(int height)
+{
+    AssertLockHeld(cs_wallet);
+    if (height < 0 || m_pq_payment_rescan_height) return false;
+    m_pq_payment_rescan_height = height;
+    return true;
+}
+
+bool CWallet::LoadPQPaymentChild(uint8_t branch, uint32_t index, const slhdsa::PublicKey& key)
+{
+    AssertLockHeld(cs_wallet);
+    if (branch >= m_payment_children.size() || index == UINT32_MAX || !HasPQKey(PQKeyRole::PAYMENT, key) ||
+        m_payment_paths.contains(key) || !m_payment_children[branch].emplace(index, key).second) return false;
+    m_payment_paths.emplace(key, std::make_pair(branch, index));
+    return true;
+}
+
+bool CWallet::ValidatePQPaymentChain() const
+{
+    AssertLockHeld(cs_wallet);
+    if (IsWalletFlagSet(WALLET_FLAG_PQ_PAYMENT_HD_RETIRED) != !m_retired_payment_seed_id.IsNull()) return false;
+    if (!IsWalletFlagSet(WALLET_FLAG_PQ_PAYMENT_HD)) {
+        return m_payment_seed_id.IsNull() && m_retired_payment_seed_id.IsNull() &&
+               std::none_of(m_payment_next.begin(), m_payment_next.end(), [](const auto& next) { return next.has_value(); }) &&
+               m_payment_paths.empty() && !m_pq_payment_rescan_height;
+    }
+    if (m_payment_seed_id.IsNull() || m_payment_seed_id == m_retired_payment_seed_id) return false;
+    for (size_t branch = 0; branch < m_payment_children.size(); ++branch) {
+        const auto& children{m_payment_children[branch]};
+        const bool required{branch < 2 || !m_retired_payment_seed_id.IsNull()};
+        if (required != m_payment_next[branch].has_value()) return false;
+        if (!required) {
+            if (!children.empty()) return false;
+            continue;
+        }
+        if (*m_payment_next[branch] > children.size() ||
+            (!children.empty() && children.rbegin()->first != children.size() - 1)) return false;
+        if (!m_payment_seed.empty()) {
+            for (const auto& [index, public_key] : children) {
+                const auto child_seed{PQPaymentChildSeed(m_payment_seed, branch, index)};
+                const auto& secret{m_payment_keys.at(public_key)};
+                if (!std::equal(child_seed.begin(), child_seed.end(), secret.begin())) return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool CWallet::ReadPQPaymentSeed(const CKeyingMaterial& master_key, bool retired, CKeyingMaterial& seed) const
+{
+    AssertLockHeld(cs_wallet);
+    const auto& id{retired ? m_retired_payment_seed_id : m_payment_seed_id};
+    if (id.IsNull()) return false;
+    if (!retired && !m_payment_seed.empty()) {
+        seed = m_payment_seed;
+        return true;
+    }
+    return DecryptSecret(master_key, retired ? m_retired_payment_seed : m_crypted_payment_seed, PQPaymentSeedIV(id), seed) &&
+           seed.size() == 32 && PQPaymentSeedId(seed) == id;
+}
+
+bool CWallet::EncryptPQPaymentSeed(WalletBatch& batch, const CKeyingMaterial& master_key, PQPaymentSeedRotation& rotation) const
+{
+    AssertLockHeld(cs_wallet);
+    if (m_payment_seed_id.IsNull()) return true;
+    CKeyingMaterial new_seed(32);
+    GetStrongRandBytes(new_seed);
+    rotation.new_id = PQPaymentSeedId(new_seed);
+    if (rotation.new_id.IsNull() || rotation.new_id == m_payment_seed_id ||
+        !EncryptSecret(master_key, m_payment_seed, PQPaymentSeedIV(m_payment_seed_id), rotation.retired_seed) ||
+        !EncryptSecret(master_key, new_seed, PQPaymentSeedIV(rotation.new_id), rotation.new_seed) ||
+        !batch.WriteWalletFlags(m_wallet_flags.load() | WALLET_FLAG_PQ_PAYMENT_HD_RETIRED) ||
+        !batch.WriteRetiredPQPaymentSeed(m_payment_seed_id, rotation.retired_seed) ||
+        !batch.WriteCryptedPQPaymentSeed(rotation.new_id, rotation.new_seed, /*erase_plaintext=*/true)) return false;
+    for (uint8_t branch = 0; branch < 2; ++branch) {
+        if (!batch.WritePQPaymentCursor(branch + 2, *m_payment_next[branch]) ||
+            !batch.WritePQPaymentCursor(branch, 0)) return false;
+        for (const auto& [index, key] : m_payment_children[branch]) {
+            if (!batch.WritePQPaymentChild(branch + 2, index, key) || !batch.ErasePQPaymentChild(branch, index)) return false;
+        }
+    }
+    return true;
+}
+
+void CWallet::SetEncryptedPQPaymentSeed(PQPaymentSeedRotation rotation)
+{
+    AssertLockHeld(cs_wallet);
+    if (rotation.new_id.IsNull()) return;
+    CKeyingMaterial{}.swap(m_payment_seed);
+    m_retired_payment_seed_id = m_payment_seed_id;
+    m_wallet_flags |= WALLET_FLAG_PQ_PAYMENT_HD_RETIRED;
+    m_retired_payment_seed = std::move(rotation.retired_seed);
+    m_payment_seed_id = rotation.new_id;
+    m_crypted_payment_seed = std::move(rotation.new_seed);
+    for (uint8_t branch = 0; branch < 2; ++branch) {
+        m_payment_children[branch + 2].swap(m_payment_children[branch]);
+        m_payment_next[branch + 2] = std::exchange(m_payment_next[branch], 0);
+    }
+    for (auto& [key, path] : m_payment_paths) path.first += 2;
+}
+
+bool CWallet::EnsurePQPaymentSeed(std::string& error)
+{
+    LOCK(cs_wallet);
+    if (!m_payment_seed_id.IsNull()) return true;
+    if (IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS | WALLET_FLAG_EXTERNAL_SIGNER)) {
+        error = "This wallet cannot store private PQ keys";
+        return false;
+    }
+    if (IsLocked()) {
+        error = "Wallet is locked";
+        return false;
+    }
+    CKeyingMaterial seed(32);
+    GetStrongRandBytes(seed);
+    const uint256 id{PQPaymentSeedId(seed)};
+    std::vector<unsigned char> encrypted;
+    if (IsCrypted() && !EncryptSecret(vMasterKey, seed, PQPaymentSeedIV(id), encrypted)) {
+        error = "Unable to encrypt PQ payment seed";
+        return false;
+    }
+    WalletBatch batch{GetDatabase()};
+    const auto flags{m_wallet_flags.load() | WALLET_FLAG_PQ_PAYMENT_HD};
+    if (!batch.TxnBegin()) {
+        error = "Unable to begin PQ payment seed persistence";
+        return false;
+    }
+    if (!batch.WriteWalletFlags(flags) ||
+        !(IsCrypted() ? batch.WriteCryptedPQPaymentSeed(id, encrypted, /*erase_plaintext=*/false) : batch.WritePQPaymentSeed(id, seed)) ||
+        !batch.WritePQPaymentCursor(false, 0) || !batch.WritePQPaymentCursor(true, 0) || !batch.TxnCommit()) {
+        batch.TxnAbort();
+        error = "Unable to persist PQ payment seed";
+        return false;
+    }
+    m_wallet_flags = flags;
+    m_payment_seed_id = id;
+    if (IsCrypted()) m_crypted_payment_seed = std::move(encrypted);
+    else m_payment_seed = std::move(seed);
+    m_payment_next = {0, 0};
+    return true;
+}
+
+bool CWallet::NeedsPQPaymentTopUp() const
+{
+    LOCK(cs_wallet);
+    if (m_payment_seed_id.IsNull()) return false;
+    for (size_t branch = 0; branch < m_payment_children.size(); ++branch) {
+        if (m_payment_next[branch] && m_payment_children[branch].size() - *m_payment_next[branch] < PQ_PAYMENT_LOOKAHEAD) return true;
+    }
+    return false;
+}
+
+bool CWallet::TopUpPQPaymentKeys(std::string& error, unsigned int lookahead)
+{
+    LOCK(cs_wallet);
+    if (!EnsurePQPaymentSeed(error)) return false;
+    std::array<CKeyingMaterial, 2> seeds;
+    for (size_t branch = 0; branch < m_payment_children.size(); ++branch) {
+        if (!m_payment_next[branch]) continue;
+        auto& children{m_payment_children[branch]};
+        while (children.size() - *m_payment_next[branch] < lookahead) {
+            const uint64_t target{uint64_t{*m_payment_next[branch]} + lookahead};
+            if (target > UINT32_MAX) {
+                error = "PQ payment child index exhausted";
+                return false;
+            }
+            auto& seed{seeds[branch / 2]};
+            if (seed.empty() && (IsLocked() || !ReadPQPaymentSeed(vMasterKey, branch >= 2, seed))) {
+                error = "Unable to refill PQ payment keys while the seed is unavailable";
+                return false;
+            }
+            // Keep recovery with large, explicit keypoolrefill ranges restartable.
+            std::map<uint32_t, slhdsa::PublicKey> paths;
+            PQPlainKeyMap plain;
+            PQCryptedKeyMap crypted;
+            uint32_t next{*m_payment_next[branch]};
+            const uint64_t end{std::min<uint64_t>(target, children.size() + 32)};
+            for (uint64_t index = children.size(); index < end; ++index) {
+                const auto child_seed{PQPaymentChildSeed(seed, branch % 2, index)};
+                const auto child{slhdsa::GenerateSecretKey({child_seed.data(), child_seed.size()})};
+                slhdsa::PublicKey public_key;
+                CKeyingMaterial secret(slhdsa::SECRET_KEY_SIZE);
+                if (!child || !child->GetPublicKey(public_key) || !child->Export(secret)) {
+                    error = "Unable to derive PQ payment key";
+                    return false;
+                }
+                for (const auto role : PQ_KEY_ROLES) {
+                    if (role != PQKeyRole::PAYMENT && HasPQKey(role, public_key)) {
+                        error = "PQ payment child already has a different role";
+                        return false;
+                    }
+                }
+                if (m_payment_paths.contains(public_key) || plain.contains(public_key) || crypted.contains(public_key)) {
+                    error = "Duplicate PQ payment child";
+                    return false;
+                }
+                paths.emplace(index, public_key);
+                if (HasPQKey(PQKeyRole::PAYMENT, public_key)) {
+                    // The matching key may already have been imported as a loose payment key.
+                    CKeyingMaterial existing;
+                    if (!ReadPQKey(PQKeyRole::PAYMENT, public_key, existing, error) || existing != secret) {
+                        error = "Conflicting private material for derived PQ payment key";
+                        return false;
+                    }
+                    next = index + 1;
+                } else if (IsCrypted()) {
+                    if (!EncryptSecret(vMasterKey, secret, PQKeyEncryptionIV(PQKeyRole::PAYMENT, public_key), crypted[public_key])) {
+                        error = "Unable to encrypt derived PQ payment key";
+                        return false;
+                    }
+                } else {
+                    plain.emplace(public_key, std::move(secret));
+                }
+            }
+            WalletBatch batch{GetDatabase()};
+            const uint64_t flags{m_wallet_flags.load() | WALLET_FLAG_PQ_PAYMENT_KEYS};
+            if (!batch.TxnBegin()) {
+                error = "Unable to begin PQ payment keypool persistence";
+                return false;
+            }
+            bool ok{batch.WriteWalletFlags(flags)};
+            for (const auto& [key, secret] : plain) ok = ok && batch.WritePQKey(PQKeyRole::PAYMENT, key, secret);
+            for (const auto& [key, secret] : crypted) ok = ok && batch.WriteCryptedPQKey(PQKeyRole::PAYMENT, key, secret);
+            for (const auto& [index, key] : paths) ok = ok && batch.WritePQPaymentChild(branch, index, key);
+            std::vector<CTxDestination> changes;
+            ok = ok && WritePQPaymentCursor(batch, branch, next, changes, &paths);
+            if (!ok || !batch.TxnCommit()) {
+                batch.TxnAbort();
+                error = "Unable to persist PQ payment keypool";
+                return false;
+            }
+            m_wallet_flags = flags;
+            m_payment_keys.merge(plain);
+            m_crypted_payment_keys.merge(crypted);
+            m_payment_next[branch] = next;
+            for (const auto& dest : changes) m_address_book[dest].purpose = AddressPurpose::CHANGE;
+            for (const auto& [index, key] : paths) {
+                m_payment_paths.emplace(key, std::make_pair(branch, index));
+                m_pq_scripts.emplace(PQScript(PQKeyRole::PAYMENT, key), PQScriptKey{PQKeyRole::PAYMENT, key});
+            }
+            children.merge(paths);
+        }
+    }
+    return true;
+}
+
+bool CWallet::IsPQPaymentReserve(const slhdsa::PublicKey& key) const
+{
+    AssertLockHeld(cs_wallet);
+    const auto path{m_payment_paths.find(key)};
+    return path != m_payment_paths.end() && path->second.second >= *m_payment_next[path->second.first];
+}
+
+bool CWallet::WritePQPaymentCursor(WalletBatch& batch, uint8_t branch, uint32_t next, std::vector<CTxDestination>& changes,
+                                  const std::map<uint32_t, slhdsa::PublicKey>* staged) const
+{
+    AssertLockHeld(cs_wallet);
+    const uint32_t previous{*m_payment_next[branch]};
+    if (next <= previous) return true;
+    if (!batch.WritePQPaymentCursor(branch, next)) return false;
+    for (uint32_t index = previous; (branch % 2) && index < next; ++index) {
+        CTxDestination dest;
+        const auto& key{staged && staged->contains(index) ? staged->at(index) : m_payment_children[branch].at(index)};
+        if (!ExtractDestination(PQScript(PQKeyRole::PAYMENT, key), dest) ||
+            !batch.WritePurpose(EncodeDestination(dest), PurposeToString(AddressPurpose::CHANGE))) return false;
+        changes.push_back(std::move(dest));
+    }
+    return true;
+}
+
+bool CWallet::AdvancePQPaymentCursor(uint8_t branch, uint32_t next, std::optional<int> rescan_height, std::string& error)
+{
+    AssertLockHeld(cs_wallet);
+    if (next <= *m_payment_next[branch]) return true;
+    if (rescan_height && m_pq_payment_rescan_height) rescan_height = std::min(*rescan_height, *m_pq_payment_rescan_height);
+    std::vector<CTxDestination> changes;
+    WalletBatch batch{GetDatabase()};
+    if (!batch.TxnBegin()) {
+        error = "Unable to begin PQ payment reservation";
+        return false;
+    }
+    if (!WritePQPaymentCursor(batch, branch, next, changes) ||
+        (rescan_height && !batch.WritePQPaymentRescanHeight(*rescan_height)) || !batch.TxnCommit()) {
+        batch.TxnAbort();
+        error = "Unable to persist PQ payment reservation";
+        return false;
+    }
+    m_payment_next[branch] = next;
+    if (rescan_height) m_pq_payment_rescan_height = rescan_height;
+    for (const auto& dest : changes) m_address_book[dest].purpose = AddressPurpose::CHANGE;
+    return true;
+}
+
+bool CWallet::IssuePQPaymentKey(bool internal, slhdsa::PublicKey& public_key, std::string& error)
+{
+    AssertLockHeld(cs_wallet);
+    if (IsLocked()) {
+        error = "Wallet is locked";
+        return false;
+    }
+    if (!TopUpPQPaymentKeys(error, PQ_PAYMENT_LOOKAHEAD + 1)) return false;
+    const uint32_t index{*m_payment_next[internal]};
+    if (!AdvancePQPaymentCursor(internal, index + 1, std::nullopt, error)) return false;
+    public_key = m_payment_children[internal].at(index);
+    return true;
+}
+
+bool CWallet::MarkPQPaymentKeysUsed(const CTransaction& tx, int recovery_start_height, std::string& error)
+{
+    AssertLockHeld(cs_wallet);
+    if (m_payment_paths.empty()) return true;
+    for (;;) {
+        auto next{m_payment_next};
+        for (const auto& output : tx.vout) {
+            if (!p2mr::IsOutput(output.scriptPubKey)) continue;
+            const auto key{m_pq_scripts.find(output.scriptPubKey)};
+            if (key == m_pq_scripts.end() || key->second.role != PQKeyRole::PAYMENT) continue;
+            if (auto path{m_payment_paths.find(key->second.public_key)}; path != m_payment_paths.end()) {
+                const auto [branch, index]{path->second};
+                next[branch] = std::max(*next[branch], index + 1);
+            }
+        }
+        if (next == m_payment_next) return true;
+        for (size_t branch = 0; branch < next.size(); ++branch) {
+            if (next[branch] && !AdvancePQPaymentCursor(branch, *next[branch], recovery_start_height, error)) return false;
+        }
+        if (IsLocked()) return true;
+        if (!TopUpPQPaymentKeys(error)) return false;
+        // A later-index output in this same transaction may now be recognizable.
+    }
+}
+
 bool CWallet::GeneratePaymentKey(slhdsa::PublicKey& public_key, std::string& error)
 {
-    return GeneratePQKey(PQKeyRole::PAYMENT, public_key, error);
+    LOCK(cs_wallet);
+    return IssuePQPaymentKey(/*internal=*/false, public_key, error);
 }
+// SYSCOIN END: Seed-backed PQ payment key reservation and discovery.
 
 util::Result<CTxDestination> CWallet::GeneratePaymentDestination(bool internal)
 {
@@ -700,18 +1119,10 @@ util::Result<CTxDestination> CWallet::GeneratePaymentDestination(bool internal)
     }
     slhdsa::PublicKey key;
     std::string error;
-    if (!GeneratePaymentKey(key, error)) return util::Error{Untranslated(error)};
+    if (!IssuePQPaymentKey(internal, key, error)) return util::Error{Untranslated(error)};
     const auto& genesis{Params().GetConsensus().hashGenesisBlock};
     const uint256 root{p2mr::AuthorityRoot(genesis, p2mr::KeyCommitment(genesis, key, p2mr::Role::PAYMENT), p2mr::Role::PAYMENT)};
     const CTxDestination dest{WitnessUnknown{2, {root.begin(), root.end()}}};
-    if (internal) {
-        // SYSCOIN: persist the internal reservation before exposing the change address.
-        WalletBatch batch{GetDatabase()};
-        if (!batch.WritePurpose(EncodeDestination(dest), PurposeToString(AddressPurpose::CHANGE))) {
-            return util::Error{_("Unable to persist P2MR change address")};
-        }
-        m_address_book[dest].purpose = AddressPurpose::CHANGE;
-    }
     return dest;
 }
 
@@ -726,7 +1137,9 @@ std::vector<PQKeyInfo> CWallet::ListPQKeys() const
     }
     std::vector<PQKeyInfo> result;
     result.reserve(roles.size());
-    for (const auto& [public_key, mask] : roles) result.push_back({public_key, mask});
+    for (const auto& [public_key, mask] : roles) {
+        if (!IsPQPaymentReserve(public_key)) result.push_back({public_key, mask});
+    }
     return result;
 }
 
@@ -790,6 +1203,7 @@ bool CWallet::ExportPQKeys(PQPlainKeyMap& voting_keys, PQPlainKeyMap& owner_keys
         if (role == PQKeyRole::PAYMENT && !payment_keys) continue;
         auto& output{role == PQKeyRole::PAYMENT ? payments : role == PQKeyRole::COLLATERAL ? collateral : role == PQKeyRole::OWNER ? owners : voters};
         const auto add = [&](const slhdsa::PublicKey& public_key) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet) {
+            if (IsPQPaymentReserve(public_key)) return true;
             CKeyingMaterial secret;
             if (!ReadPQKey(role, public_key, secret, error)) return false;
             if (!PQKeyMatchesPublic(role, secret, public_key)) {
@@ -956,7 +1370,17 @@ bool CWallet::ImportPQKeys(const PQPlainKeyMap& voting_keys, const PQPlainKeyMap
             return false;
         }
     }
+    // A selective import can identify a payment child already in this backup's lookahead.
+    // Consume its slot in the same transaction so it can never be handed out again.
+    std::array<std::optional<uint32_t>, 4> imported_cursors;
+    for (const auto& [key, secret] : payment_keys) {
+        if (auto path{m_payment_paths.find(key)}; path != m_payment_paths.end() && IsPQPaymentReserve(key)) {
+            const auto [branch, index]{path->second};
+            imported_cursors[branch] = std::max(imported_cursors[branch].value_or(0), index + 1);
+        }
+    }
     if (openings.empty() && bound_collateral.empty() &&
+        std::none_of(imported_cursors.begin(), imported_cursors.end(), [](const auto& cursor) { return cursor.has_value(); }) &&
         std::all_of(plain_keys.begin(), plain_keys.end(), [](const auto& keys) { return keys.empty(); }) &&
         std::all_of(encrypted_keys.begin(), encrypted_keys.end(), [](const auto& keys) { return keys.empty(); })) {
         error.clear();
@@ -993,7 +1417,15 @@ bool CWallet::ImportPQKeys(const PQPlainKeyMap& voting_keys, const PQPlainKeyMap
     for (const auto& [cold_key, bootstrap_owner] : bound_collateral) {
         if (!batch.WriteBoundCollateral(cold_key, bootstrap_owner)) return abort();
     }
+    std::vector<CTxDestination> imported_changes;
+    for (size_t branch = 0; branch < imported_cursors.size(); ++branch) {
+        if (imported_cursors[branch] && !WritePQPaymentCursor(batch, branch, *imported_cursors[branch], imported_changes)) return abort();
+    }
     if (!batch.TxnCommit()) return abort();
+    for (size_t branch = 0; branch < imported_cursors.size(); ++branch) {
+        if (imported_cursors[branch]) m_payment_next[branch] = imported_cursors[branch];
+    }
+    for (const auto& dest : imported_changes) m_address_book[dest].purpose = AddressPurpose::CHANGE;
     m_wallet_flags = flags;
     for (size_t i = 0; i < PQ_KEY_ROLES.size(); ++i) {
         PQPlainKeys(PQ_KEY_ROLES[i]).merge(plain_keys[i]);
@@ -1363,6 +1795,18 @@ std::shared_ptr<CWallet> LoadWallet(WalletContext& context, const std::string& n
     return wallet;
 }
 
+// SYSCOIN: Initialize the payment branches before a full backup can be taken.
+static bool PreparePQPaymentBackup(CWallet& wallet, std::string& error)
+{
+    LOCK(wallet.cs_wallet);
+    if (wallet.IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS | WALLET_FLAG_EXTERNAL_SIGNER) ||
+        (wallet.IsWalletFlagSet(WALLET_FLAG_BLANK_WALLET) && !wallet.IsWalletFlagSet(WALLET_FLAG_PQ_PAYMENT_HD)) ||
+        wallet.IsLocked()) return true;
+    if (!wallet.EnsurePQPaymentSeed(error)) return false;
+    return Params().GetConsensus().nPQPreparationHeight == std::numeric_limits<int>::max() ||
+           wallet.TopUpPQPaymentKeys(error);
+}
+
 std::shared_ptr<CWallet> CreateWallet(WalletContext& context, const std::string& name, std::optional<bool> load_on_start, DatabaseOptions& options, DatabaseStatus& status, bilingual_str& error, std::vector<bilingual_str>& warnings)
 {
     uint64_t wallet_creation_flags = options.create_flags;
@@ -1447,6 +1891,13 @@ std::shared_ptr<CWallet> CreateWallet(WalletContext& context, const std::string&
                 }
             }
 
+            // SYSCOIN: Store the encrypted payment backup seed and public discovery window.
+            std::string pq_error;
+            if (!PreparePQPaymentBackup(*wallet, pq_error)) {
+                error = Untranslated(pq_error);
+                status = DatabaseStatus::FAILED_CREATE;
+                return nullptr;
+            }
             // Relock the wallet
             wallet->Lock();
         }
@@ -1854,6 +2305,14 @@ bool CWallet::EncryptWallet(const SecureString& strWalletPassphrase)
             }
         }
 
+        // SYSCOIN: Convert the payment master in the same database transaction as its child keys.
+        PQPaymentSeedRotation encrypted_payment_seed;
+        if (!EncryptPQPaymentSeed(*encrypted_batch, _vMasterKey, encrypted_payment_seed)) {
+            encrypted_batch->TxnAbort();
+            delete encrypted_batch;
+            mapMasterKeys.erase(nMasterKeyMaxID--);
+            return false;
+        }
         for (const auto& spk_man_pair : m_spk_managers) {
             auto spk_man = spk_man_pair.second.get();
             if (!spk_man->Encrypt(_vMasterKey, encrypted_batch)) {
@@ -1880,6 +2339,9 @@ bool CWallet::EncryptWallet(const SecureString& strWalletPassphrase)
         delete encrypted_batch;
         encrypted_batch = nullptr;
 
+        // SYSCOIN: Publish the encrypted master only after the conversion commits.
+        SetEncryptedPQPaymentSeed(std::move(encrypted_payment_seed));
+
         // SYSCOIN: Publish both encrypted role stores only after the commit.
         for (size_t i = 0; i < PQ_KEY_ROLES.size(); ++i) {
             PQCryptedKeys(PQ_KEY_ROLES[i]) = std::move(encrypted_pq_keys[i]);
@@ -1900,6 +2362,9 @@ bool CWallet::EncryptWallet(const SecureString& strWalletPassphrase)
                 }
             }
         }
+        // SYSCOIN: The first backup after encryption includes the new seed's discovery window.
+        std::string pq_error;
+        const bool payment_keys_ready{PreparePQPaymentBackup(*this, pq_error)};
         Lock();
 
         // Need to completely rewrite the wallet file; if we don't, bdb might keep
@@ -1910,6 +2375,10 @@ bool CWallet::EncryptWallet(const SecureString& strWalletPassphrase)
         // slack space in .dat files; that is bad if the old data is
         // unencrypted private keys. So:
         GetDatabase().ReloadDbEnv();
+        if (!payment_keys_ready) {
+            WalletLogPrintf("Failed to prepare encrypted P2MR payment recovery: %s\n", pq_error);
+            return false;
+        }
 
     }
     NotifyStatusChanged(this);
@@ -2255,11 +2724,19 @@ bool CWallet::LoadToWallet(const uint256& hash, const UpdateWalletTxFn& fill_wtx
     return true;
 }
 
-bool CWallet::AddToWalletIfInvolvingMe(const CTransactionRef& ptx, const SyncTxState& state, bool fUpdate, bool rescanning_old_block)
+bool CWallet::AddToWalletIfInvolvingMe(const CTransactionRef& ptx, const SyncTxState& state, bool fUpdate, std::optional<int> scan_start_height)
 {
     const CTransaction& tx = *ptx;
     {
         AssertLockHeld(cs_wallet);
+
+        // SYSCOIN: Advance restored payment branches before testing transaction ownership.
+        if (!m_payment_paths.empty()) {
+            std::string error;
+            const int preparation_height{Params().GetConsensus().nPQPreparationHeight};
+            const int start{std::max(preparation_height, scan_start_height.value_or(preparation_height))};
+            if (!MarkPQPaymentKeysUsed(tx, start, error)) throw std::runtime_error(error);
+        }
 
         if (auto* conf = std::get_if<TxStateConfirmed>(&state)) {
             // SYSCOIN: observe owner handoffs even when another wallet paid the fees.
@@ -2312,7 +2789,7 @@ bool CWallet::AddToWalletIfInvolvingMe(const CTransactionRef& ptx, const SyncTxS
             // Block disconnection override an abandoned tx as unconfirmed
             // which means user may have to call abandontransaction again
             TxState tx_state = std::visit([](auto&& s) -> TxState { return s; }, state);
-            CWalletTx* wtx = AddToWallet(MakeTransactionRef(tx), tx_state, /*update_wtx=*/nullptr, /*fFlushOnClose=*/false, rescanning_old_block);
+            CWalletTx* wtx = AddToWallet(MakeTransactionRef(tx), tx_state, /*update_wtx=*/nullptr, /*fFlushOnClose=*/false, scan_start_height.has_value());
             if (!wtx) {
                 // Can only be nullptr if there was a db write error (missing db, read-only db or a db engine internal writing error).
                 // As we only store arriving transaction in this process, and we don't want an inconsistent state, let's throw an error.
@@ -2448,9 +2925,9 @@ void CWallet::RecursiveUpdateTxState(const uint256& tx_hash, const TryUpdatingSt
     }
 }
 
-void CWallet::SyncTransaction(const CTransactionRef& ptx, const SyncTxState& state, bool update_tx, bool rescanning_old_block)
+void CWallet::SyncTransaction(const CTransactionRef& ptx, const SyncTxState& state, bool update_tx, std::optional<int> scan_start_height)
 {
-    if (!AddToWalletIfInvolvingMe(ptx, state, update_tx, rescanning_old_block))
+    if (!AddToWalletIfInvolvingMe(ptx, state, update_tx, scan_start_height))
         return; // Not one of ours
 
     // If a transaction changes 'conflicted' state, that changes the balance
@@ -2577,7 +3054,7 @@ void CWallet::updatedBlockTip()
     m_best_block_time = GetTime();
 }
 
-void CWallet::BlockUntilSyncedToCurrentChain() const {
+void CWallet::BlockUntilSyncedToCurrentChain(bool recover_payments) {
     AssertLockNotHeld(cs_wallet);
     // Skip the queue-draining stuff if we know we're caught up with
     // chain().Tip(), otherwise put a callback in the validation interface queue and wait
@@ -2585,6 +3062,11 @@ void CWallet::BlockUntilSyncedToCurrentChain() const {
     // at least with the time we entered this function).
     uint256 last_block_hash = WITH_LOCK(cs_wallet, return m_last_block_processed);
     chain().waitForNotificationsIfTipChanged(last_block_hash);
+    // SYSCOIN: A live receipt may reveal an address which received an earlier payment.
+    if (recover_payments && PQPaymentRescanHeight() && !IsLocked() && !IsScanning()) {
+        std::string error;
+        if (!RecoverPQPaymentHistory(error)) throw std::runtime_error(error);
+    }
 }
 
 // Note that this function doesn't distinguish between a 0-valued input,
@@ -2891,6 +3373,33 @@ int64_t CWallet::RescanFromTime(int64_t startTime, const WalletRescanReserver& r
  */
 CWallet::ScanResult CWallet::ScanForWalletTransactions(const uint256& start_block, int start_height, std::optional<int> max_height, const WalletRescanReserver& reserver, bool fUpdate, const bool save_progress, bool discover_owner_history)
 {
+    // SYSCOIN: A later transaction can reveal a payment branch or owner address funded earlier.
+    const bool hd_payments{IsWalletFlagSet(WALLET_FLAG_PQ_PAYMENT_HD)};
+    if (hd_payments && !IsLocked() && p2mr::IsActive(Params().GetConsensus().nPQPreparationHeight, WITH_LOCK(cs_wallet, return GetLastBlockHeight()) + 1)) {
+        std::string error;
+        if (!TopUpPQPaymentKeys(error)) throw std::runtime_error(error);
+    }
+    bool scan_owner_records{discover_owner_history && IsWalletFlagSet(WALLET_FLAG_PQ_OWNER_KEYS) && !IsLocked()};
+    for (;;) {
+        const auto script_count{WITH_LOCK(cs_wallet, return m_pq_scripts.size())};
+        auto result{ScanWalletRange(start_block, start_height, max_height, reserver, fUpdate, save_progress, scan_owner_records)};
+        if (result.status != ScanResult::SUCCESS) return result;
+        LOCK(cs_wallet);
+        if ((!scan_owner_records && !hd_payments) || m_pq_scripts.size() == script_count) {
+            if (!max_height && m_pq_payment_rescan_height && start_height <= *m_pq_payment_rescan_height &&
+                !IsLocked() && !NeedsPQPaymentTopUp() && result.last_scanned_height && result.last_scanned_block == GetLastBlockHash()) {
+                if (!WalletBatch(GetDatabase()).WritePQPaymentRescanHeight(-1)) throw std::runtime_error("Failed to record completed P2MR payment recovery");
+                m_pq_payment_rescan_height.reset();
+            }
+            return result;
+        }
+        scan_owner_records = false;
+        if (hd_payments) fUpdate = true;
+    }
+}
+
+CWallet::ScanResult CWallet::ScanWalletRange(const uint256& start_block, int start_height, std::optional<int> max_height, const WalletRescanReserver& reserver, bool fUpdate, bool save_progress, bool scan_owner_records)
+{
     constexpr auto INTERVAL_TIME{60s};
     auto current_time{reserver.now()};
     auto start_time{reserver.now()};
@@ -2901,8 +3410,6 @@ CWallet::ScanResult CWallet::ScanForWalletTransactions(const uint256& start_bloc
     ScanResult result;
     // SYSCOIN: basic filters exclude registrar payloads. An unlocked owner
     // master can discover historical scripts even after the active owner changes.
-    const bool scan_owner_records{discover_owner_history && IsWalletFlagSet(WALLET_FLAG_PQ_OWNER_KEYS) && !IsLocked()};
-    const size_t start_script_count{WITH_LOCK(cs_wallet, return m_pq_scripts.size())};
 
     std::unique_ptr<FastWalletRescanFilter> fast_rescan_filter;
     if (!IsLegacy() && chain().hasBlockFilterIndex(BlockFilterType::BASIC_FILTER)) fast_rescan_filter = std::make_unique<FastWalletRescanFilter>(*this);
@@ -2919,7 +3426,12 @@ CWallet::ScanResult CWallet::ScanForWalletTransactions(const uint256& start_bloc
     double progress_end = chain().guessVerificationProgress(end_hash);
     double progress_current = progress_begin;
     int block_height = start_height;
+    const bool recovering_unlocked_payments{WITH_LOCK(cs_wallet, return m_pq_payment_rescan_height.has_value() && !IsLocked())};
     while (!fAbortRescan && !chain().shutdownRequested()) {
+        if (recovering_unlocked_payments && IsLocked()) {
+            result.status = ScanResult::USER_ABORT;
+            break;
+        }
         if (progress_end - progress_begin > 0.0) {
             m_scanning_progress = (progress_current - progress_begin) / (progress_end - progress_begin);
         } else { // avoid divide-by-zero for single block scan range (i.e. start and stop hashes are equal)
@@ -2980,7 +3492,7 @@ CWallet::ScanResult CWallet::ScanForWalletTransactions(const uint256& start_bloc
                     break;
                 }
                 for (size_t posInBlock = 0; posInBlock < block.vtx.size(); ++posInBlock) {
-                    SyncTransaction(block.vtx[posInBlock], TxStateConfirmed{block_hash, block_height, static_cast<int>(posInBlock)}, fUpdate, /*rescanning_old_block=*/true);
+                    SyncTransaction(block.vtx[posInBlock], TxStateConfirmed{block_hash, block_height, static_cast<int>(posInBlock)}, fUpdate, start_height);
                 }
                 // scan succeeded, record block as most recent successfully scanned
                 result.last_scanned_block = block_hash;
@@ -3038,12 +3550,6 @@ CWallet::ScanResult CWallet::ScanForWalletTransactions(const uint256& start_bloc
         result.status = ScanResult::USER_ABORT;
     } else {
         WalletLogPrintf("Rescan completed in %15dms\n", Ticks<std::chrono::milliseconds>(reserver.now() - start_time));
-    }
-    // A newly discovered script may already have received money before the
-    // handoff was confirmed. Revisit the selected range once with all openings.
-    if (scan_owner_records && result.status == ScanResult::SUCCESS &&
-        WITH_LOCK(cs_wallet, return m_pq_scripts.size() > start_script_count)) {
-        return ScanForWalletTransactions(start_block, start_height, max_height, reserver, fUpdate, save_progress, false);
     }
     return result;
 }
@@ -4225,6 +4731,12 @@ std::shared_ptr<CWallet> CWallet::Create(WalletContext& context, const std::stri
         }
 
         if (chain) {
+            // SYSCOIN: A backup taken before the first payment address includes its derivation seed.
+            std::string pq_error;
+            if (!PreparePQPaymentBackup(*walletInstance, pq_error)) {
+                error = Untranslated(pq_error);
+                return nullptr;
+            }
             walletInstance->chainStateFlushed(ChainstateRole::NORMAL, chain->getTipLocator());
         }
     } else if (wallet_creation_flags & WALLET_FLAG_DISABLE_PRIVATE_KEYS) {
@@ -4380,7 +4892,11 @@ std::shared_ptr<CWallet> CWallet::Create(WalletContext& context, const std::stri
         int64_t time = spk_man->GetTimeFirstKey();
         if (!time_first_key || time < *time_first_key) time_first_key = time;
     }
-    if (walletInstance->IsWalletFlagSet(WALLET_FLAG_PQ_COLLATERAL_KEYS | WALLET_FLAG_PQ_OWNER_KEYS | WALLET_FLAG_PQ_VOTING_KEYS | WALLET_FLAG_PQ_PAYMENT_KEYS)) time_first_key = 1; // SYSCOIN: PQ key records have no birthday.
+    // SYSCOIN: A seed-only backup can have later-issued PQ keys even before its first keypool was populated.
+    if (walletInstance->IsWalletFlagSet(WALLET_FLAG_PQ_COLLATERAL_KEYS | WALLET_FLAG_PQ_OWNER_KEYS | WALLET_FLAG_PQ_VOTING_KEYS | WALLET_FLAG_PQ_PAYMENT_KEYS) ||
+        (walletInstance->IsWalletFlagSet(WALLET_FLAG_PQ_PAYMENT_HD) && Params().GetConsensus().nPQPreparationHeight != std::numeric_limits<int>::max())) {
+        time_first_key = 1;
+    }
     if (time_first_key) walletInstance->m_birth_time = *time_first_key;
 
     if (chain && !AttachChain(walletInstance, *chain, rescan_required, error, warnings)) {
@@ -4444,6 +4960,10 @@ bool CWallet::AttachChain(const std::shared_ptr<CWallet>& walletInstance, interf
             }
         }
     }
+    // SYSCOIN: A locator written mid-scan can be newer than outstanding payment discovery.
+    if (walletInstance->m_pq_payment_rescan_height && !walletInstance->IsLocked()) {
+        rescan_height = std::min(rescan_height, *walletInstance->m_pq_payment_rescan_height);
+    }
 
     const std::optional<int> tip_height = chain.getHeight();
     if (tip_height) {
@@ -4454,7 +4974,30 @@ bool CWallet::AttachChain(const std::shared_ptr<CWallet>& walletInstance, interf
         walletInstance->m_last_block_processed_height = -1;
     }
 
-    if (tip_height && *tip_height != rescan_height)
+    // SYSCOIN: A backup made before the fork was scheduled can contain only the payment seed.
+    const int preparation_height{Params().GetConsensus().nPQPreparationHeight};
+    if (preparation_height != std::numeric_limits<int>::max() && walletInstance->IsWalletFlagSet(WALLET_FLAG_PQ_PAYMENT_HD) &&
+        walletInstance->NeedsPQPaymentTopUp()) {
+        if (walletInstance->IsLocked()) {
+            const int from{std::max(preparation_height, rescan_height)};
+            if (!walletInstance->m_pq_payment_rescan_height || from < *walletInstance->m_pq_payment_rescan_height) {
+                if (!WalletBatch(walletInstance->GetDatabase()).WritePQPaymentRescanHeight(from)) {
+                    error = _("Failed to save P2MR payment recovery height");
+                    return false;
+                }
+                walletInstance->m_pq_payment_rescan_height = from;
+            }
+        } else {
+            std::string pq_error;
+            if (!walletInstance->TopUpPQPaymentKeys(pq_error)) {
+                error = Untranslated(pq_error);
+                return false;
+            }
+        }
+    }
+
+    if (tip_height && (*tip_height != rescan_height ||
+        (walletInstance->m_pq_payment_rescan_height && !walletInstance->IsLocked())))
     {
         // No need to read and scan block if block was created before
         // our wallet birthday (as adjusted for block time variability)
@@ -4516,6 +5059,9 @@ bool CWallet::AttachChain(const std::shared_ptr<CWallet>& walletInstance, interf
         walletInstance->GetDatabase().IncrementUpdateCounter();
     }
     walletInstance->m_attaching_chain = false;
+    if (walletInstance->m_pq_payment_rescan_height && walletInstance->IsLocked()) {
+        warnings.push_back(_("Unlock this wallet to finish discovering P2MR payments made after its backup."));
+    }
 
     return true;
 }
@@ -4573,9 +5119,54 @@ void CWallet::postInitProcess()
     WITH_LOCK(cs_wallet, chain().requestMempoolTransactions(*this));
 }
 
-bool CWallet::BackupWallet(const std::string& strDest) const
+bool CWallet::BackupWallet(const std::string& strDest)
 {
+    // SYSCOIN: An existing unlocked wallet can make its first seed-bearing backup before issuing an address.
+    std::string error;
+    if (!PreparePQPaymentBackup(*this, error)) {
+        WalletLogPrintf("Failed to prepare P2MR payment keys for backup: %s\n", error);
+        return false;
+    }
     return GetDatabase().Backup(strDest);
+}
+
+// SYSCOIN: Resume a locked backup's discovery from its saved checkpoint on unlock.
+bool CWallet::RecoverPQPaymentHistory(std::string& error)
+{
+    if (IsLocked()) {
+        error = "Unlock the wallet to recover P2MR payment history";
+        return false;
+    }
+    if (!PreparePQPaymentBackup(*this, error)) return false;
+    if (!PQPaymentRescanHeight()) return true;
+    WalletRescanReserver reserver(*this);
+    if (!reserver.reserve()) {
+        error = "Wallet is already rescanning. Retry P2MR payment recovery after that scan.";
+        return false;
+    }
+    while (const auto from = PQPaymentRescanHeight()) {
+        int start_height;
+        uint256 start_block;
+        uint256 tip;
+        {
+            LOCK(cs_wallet);
+            tip = GetLastBlockHash();
+            start_height = std::min(*from, GetLastBlockHeight());
+            if (start_height < 0 || !chain().findAncestorByHeight(tip, start_height, FoundBlock().hash(start_block)) ||
+                (chain().havePruned() && !chain().hasBlocks(tip, start_height))) {
+                error = strprintf("P2MR payment recovery requires block data from height %d", start_height);
+                return false;
+            }
+        }
+        const auto result{ScanForWalletTransactions(start_block, start_height, /*max_height=*/{}, reserver, /*fUpdate=*/true, /*save_progress=*/false)};
+        LOCK(cs_wallet);
+        if (result.status != ScanResult::SUCCESS || IsLocked() ||
+            (m_pq_payment_rescan_height == from && GetLastBlockHash() == tip)) {
+            error = "P2MR payment history scan did not finish. Unlock the wallet and retry with the required blocks available.";
+            return false;
+        }
+    }
+    return true;
 }
 // SYSCOIN
 bool CWallet::LoadGovernanceObject(const Governance::Object& obj)

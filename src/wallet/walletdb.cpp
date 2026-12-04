@@ -27,6 +27,7 @@
 #include <atomic>
 #include <optional>
 #include <string>
+#include <tuple>
 // SYSCOIN
 #include <governance/governancecommon.h>
 
@@ -75,6 +76,12 @@ const std::string PQ_COLLATERAL_KEY{"pqcollateralkey"};
 const std::string PQ_COLLATERAL_CRYPTED_KEY{"pqcollateralckey"};
 const std::string PQ_PAYMENT_KEY{"pqpaymentkey"};
 const std::string PQ_PAYMENT_CRYPTED_KEY{"pqpaymentckey"};
+const std::string PQ_PAYMENT_SEED{"pqpaymentseed"};
+const std::string PQ_PAYMENT_CRYPTED_SEED{"pqpaymentcseed"};
+const std::string PQ_PAYMENT_RETIRED_SEED{"pqpaymentretiredseed"};
+const std::string PQ_PAYMENT_CHILD{"pqpaymentchild"};
+const std::string PQ_PAYMENT_CURSOR{"pqpaymentcursor"};
+const std::string PQ_PAYMENT_RESCAN_HEIGHT{"pqpaymentrescanheight"};
 const std::unordered_set<std::string> LEGACY_TYPES{CRYPTED_KEY, CSCRIPT, DEFAULTKEY, HDCHAIN, KEYMETA, KEY, OLD_KEY, POOL, WATCHMETA, WATCHS};
 } // namespace DBKeys
 
@@ -207,6 +214,47 @@ bool WalletBatch::WriteCryptedPQKey(PQKeyRole role, const slhdsa::PublicKey& pub
     return !erase_plaintext || EraseIC(std::make_pair(PQRecordType(role, false), public_key));
 }
 // SYSCOIN END: Persist independent plaintext and encrypted PQ voting keys.
+
+// SYSCOIN BEGIN: Persist the payment seed separately from individually exportable child secrets.
+bool WalletBatch::WritePQPaymentSeed(const uint256& id, const CKeyingMaterial& seed)
+{
+    return WriteIC(DBKeys::PQ_PAYMENT_SEED, std::tie(id, seed), false);
+}
+
+bool WalletBatch::WriteCryptedPQPaymentSeed(const uint256& id, const std::vector<unsigned char>& ciphertext, bool erase_plaintext)
+{
+    const uint256 checksum{Hash(id, ciphertext)};
+    if (!WriteIC(DBKeys::PQ_PAYMENT_CRYPTED_SEED, std::tie(id, ciphertext, checksum), false)) return false;
+    return !erase_plaintext || EraseIC(DBKeys::PQ_PAYMENT_SEED);
+}
+
+bool WalletBatch::WriteRetiredPQPaymentSeed(const uint256& id, const std::vector<unsigned char>& ciphertext)
+{
+    const uint256 checksum{Hash(id, ciphertext)};
+    return WriteIC(DBKeys::PQ_PAYMENT_RETIRED_SEED, std::tie(id, ciphertext, checksum), false);
+}
+
+bool WalletBatch::WritePQPaymentChild(uint8_t branch, uint32_t index, const slhdsa::PublicKey& public_key)
+{
+    return WriteIC(std::make_tuple(DBKeys::PQ_PAYMENT_CHILD, branch, index), public_key, false);
+}
+
+bool WalletBatch::ErasePQPaymentChild(uint8_t branch, uint32_t index)
+{
+    return EraseIC(std::make_tuple(DBKeys::PQ_PAYMENT_CHILD, branch, index));
+}
+
+bool WalletBatch::WritePQPaymentCursor(uint8_t branch, uint32_t next)
+{
+    return WriteIC(std::make_pair(DBKeys::PQ_PAYMENT_CURSOR, branch), next);
+}
+
+bool WalletBatch::WritePQPaymentRescanHeight(int height)
+{
+    if (height == -1) return EraseIC(DBKeys::PQ_PAYMENT_RESCAN_HEIGHT);
+    return height >= 0 && WriteIC(DBKeys::PQ_PAYMENT_RESCAN_HEIGHT, int32_t{height});
+}
+// SYSCOIN END: Persist the payment seed separately from individually exportable child secrets.
 
 bool WalletBatch::WriteCScript(const uint160& hash, const CScript& redeemScript)
 {
@@ -1253,6 +1301,100 @@ static DBErrors LoadPQKeys(CWallet* pwallet, DatabaseBatch& batch, PQKeyRole rol
 }
 // SYSCOIN END: Validate and load independent PQ voting-key records.
 
+// SYSCOIN BEGIN: Load payment derivations after their individually spendable keys.
+static DBErrors LoadPQPaymentChain(CWallet* pwallet, DatabaseBatch& batch) EXCLUSIVE_LOCKS_REQUIRED(pwallet->cs_wallet)
+{
+    const auto plain{LoadRecords(pwallet, batch, DBKeys::PQ_PAYMENT_SEED,
+        [](CWallet* wallet, DataStream& key, CDataStream& value, std::string& error) EXCLUSIVE_LOCKS_REQUIRED(wallet->cs_wallet) {
+            uint256 id;
+            value >> id;
+            constexpr size_t SEED_SIZE{32};
+            if (!key.empty() || wallet->IsCrypted() || ReadCompactSize(value) != SEED_SIZE || value.size() != SEED_SIZE) {
+                error = "Invalid PQ payment seed record";
+                return DBErrors::CORRUPT;
+            }
+            CKeyingMaterial seed(SEED_SIZE);
+            value.read(MakeWritableByteSpan(seed));
+            if (!wallet->LoadPQPaymentSeed(id, seed)) {
+                error = "Invalid PQ payment seed identity";
+                return DBErrors::CORRUPT;
+            }
+            return DBErrors::LOAD_OK;
+        })};
+    const auto load_encrypted_seed = [&](const std::string& record, bool retired) EXCLUSIVE_LOCKS_REQUIRED(pwallet->cs_wallet) {
+        return LoadRecords(pwallet, batch, record,
+        [retired](CWallet* wallet, DataStream& key, CDataStream& value, std::string& error) EXCLUSIVE_LOCKS_REQUIRED(wallet->cs_wallet) {
+            uint256 id, checksum;
+            value >> id;
+            constexpr size_t CIPHERTEXT_SIZE{32 + WALLET_CRYPTO_IV_SIZE};
+            if (!key.empty() || !wallet->IsCrypted() || ReadCompactSize(value) != CIPHERTEXT_SIZE ||
+                value.size() != CIPHERTEXT_SIZE + checksum.size()) {
+                error = "Invalid encrypted PQ payment seed record";
+                return DBErrors::CORRUPT;
+            }
+            std::vector<unsigned char> ciphertext(CIPHERTEXT_SIZE);
+            value.read(MakeWritableByteSpan(ciphertext));
+            value >> checksum;
+            if (Hash(id, ciphertext) != checksum ||
+                !(retired ? wallet->LoadRetiredPQPaymentSeed(id, ciphertext) : wallet->LoadCryptedPQPaymentSeed(id, ciphertext))) {
+                error = "Invalid encrypted PQ payment seed";
+                return DBErrors::CORRUPT;
+            }
+            return DBErrors::LOAD_OK;
+        });
+    };
+    const auto encrypted{load_encrypted_seed(DBKeys::PQ_PAYMENT_CRYPTED_SEED, false)};
+    const auto retired{load_encrypted_seed(DBKeys::PQ_PAYMENT_RETIRED_SEED, true)};
+    const auto children{LoadRecords(pwallet, batch, DBKeys::PQ_PAYMENT_CHILD,
+        [](CWallet* wallet, DataStream& key, CDataStream& value, std::string& error) EXCLUSIVE_LOCKS_REQUIRED(wallet->cs_wallet) {
+            uint8_t branch;
+            uint32_t index;
+            slhdsa::PublicKey pubkey;
+            key >> branch >> index;
+            value >> pubkey;
+            if (!key.empty() || !value.empty() || branch > 3 || !wallet->LoadPQPaymentChild(branch, index, pubkey)) {
+                error = "Invalid PQ payment child record";
+                return DBErrors::CORRUPT;
+            }
+            return DBErrors::LOAD_OK;
+        })};
+    const auto cursors{LoadRecords(pwallet, batch, DBKeys::PQ_PAYMENT_CURSOR,
+        [](CWallet* wallet, DataStream& key, CDataStream& value, std::string& error) EXCLUSIVE_LOCKS_REQUIRED(wallet->cs_wallet) {
+            uint8_t branch;
+            uint32_t next;
+            key >> branch;
+            value >> next;
+            if (!key.empty() || !value.empty() || branch > 3 || !wallet->LoadPQPaymentCursor(branch, next)) {
+                error = "Invalid PQ payment cursor record";
+                return DBErrors::CORRUPT;
+            }
+            return DBErrors::LOAD_OK;
+        })};
+    const auto pending_scan{LoadRecords(pwallet, batch, DBKeys::PQ_PAYMENT_RESCAN_HEIGHT,
+        [](CWallet* wallet, DataStream& key, CDataStream& value, std::string& error) EXCLUSIVE_LOCKS_REQUIRED(wallet->cs_wallet) {
+            int32_t height;
+            value >> height;
+            if (!key.empty() || !value.empty() || height < 0 || !wallet->LoadPQPaymentRescanHeight(height)) {
+                error = "Invalid PQ payment rescan height";
+                return DBErrors::CORRUPT;
+            }
+            return DBErrors::LOAD_OK;
+        })};
+    const DBErrors result{std::max({plain.m_result, encrypted.m_result, retired.m_result, children.m_result, cursors.m_result, pending_scan.m_result})};
+    if (result != DBErrors::LOAD_OK) return result;
+    const bool enabled{pwallet->IsWalletFlagSet(WALLET_FLAG_PQ_PAYMENT_HD)};
+    const bool has_retired_seed{pwallet->IsWalletFlagSet(WALLET_FLAG_PQ_PAYMENT_HD_RETIRED)};
+    const int expected_cursors{(enabled ? 2 : 0) + (has_retired_seed ? 2 : 0)};
+    if ((has_retired_seed && !enabled) || retired.m_records != (has_retired_seed ? 1 : 0) ||
+        plain.m_records + encrypted.m_records != (enabled ? 1 : 0) || cursors.m_records != expected_cursors ||
+        (!enabled && (children.m_records != 0 || pending_scan.m_records != 0)) || (enabled && !pwallet->ValidatePQPaymentChain())) {
+        pwallet->WalletLogPrintf("Incomplete or inconsistent PQ payment derivation records\n");
+        return DBErrors::CORRUPT;
+    }
+    return DBErrors::LOAD_OK;
+}
+// SYSCOIN END: Load payment derivations after their individually spendable keys.
+
 DBErrors WalletBatch::LoadWallet(CWallet* pwallet)
 {
     DBErrors result = DBErrors::LOAD_OK;
@@ -1305,6 +1447,7 @@ DBErrors WalletBatch::LoadWallet(CWallet* pwallet)
         for (const auto role : {PQKeyRole::VOTING, PQKeyRole::OWNER, PQKeyRole::COLLATERAL, PQKeyRole::PAYMENT}) {
             result = std::max(LoadPQKeys(pwallet, *m_batch, role), result);
         }
+        result = std::max(LoadPQPaymentChain(pwallet, *m_batch), result);
         const auto bindings{LoadRecords(pwallet, *m_batch, DBKeys::PQ_BOUND_COLLATERAL,
             [](CWallet* wallet, DataStream& key, CDataStream& value, std::string& error) EXCLUSIVE_LOCKS_REQUIRED(wallet->cs_wallet) {
                 slhdsa::PublicKey cold_key;

@@ -157,12 +157,16 @@ bool RecoverDatabaseFile(const ArgsManager& args, const fs::path& file_path, bil
             bool contains_pq{type == DBKeys::PQ_VOTING_KEY || type == DBKeys::PQ_VOTING_CRYPTED_KEY ||
                              type == DBKeys::PQ_OWNER_KEY || type == DBKeys::PQ_OWNER_CRYPTED_KEY ||
                              type == DBKeys::PQ_COLLATERAL_KEY || type == DBKeys::PQ_COLLATERAL_CRYPTED_KEY ||
-                             type == DBKeys::PQ_PAYMENT_KEY || type == DBKeys::PQ_PAYMENT_CRYPTED_KEY};
+                             type == DBKeys::PQ_PAYMENT_KEY || type == DBKeys::PQ_PAYMENT_CRYPTED_KEY ||
+                             type == DBKeys::PQ_PAYMENT_SEED || type == DBKeys::PQ_PAYMENT_CRYPTED_SEED || type == DBKeys::PQ_PAYMENT_RETIRED_SEED ||
+                             type == DBKeys::PQ_PAYMENT_CHILD || type == DBKeys::PQ_PAYMENT_CURSOR ||
+                             type == DBKeys::PQ_PAYMENT_RESCAN_HEIGHT};
             if (type == DBKeys::FLAGS) {
                 DataStream value{row.second};
                 uint64_t flags;
                 value >> flags;
-                contains_pq = (flags & (WALLET_FLAG_PQ_VOTING_KEYS | WALLET_FLAG_PQ_OWNER_KEYS | WALLET_FLAG_PQ_COLLATERAL_KEYS | WALLET_FLAG_PQ_PAYMENT_KEYS)) != 0;
+                contains_pq = (flags & (WALLET_FLAG_PQ_VOTING_KEYS | WALLET_FLAG_PQ_OWNER_KEYS | WALLET_FLAG_PQ_COLLATERAL_KEYS |
+                                        WALLET_FLAG_PQ_PAYMENT_KEYS | WALLET_FLAG_PQ_PAYMENT_HD | WALLET_FLAG_PQ_PAYMENT_HD_RETIRED)) != 0;
             }
             if (contains_pq) {
                 error = Untranslated("Salvage does not support wallets containing PQ keys. The original wallet was left unchanged; restore a full wallet backup instead.");

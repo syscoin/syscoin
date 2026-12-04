@@ -203,10 +203,36 @@ address reveals that role's public key. The wallet requires explicit input
 selection to spend such an output.
 
 After PQ preparation activates, use `getnewaddress "" "p2mr"` to receive an
-ordinary payment. Unlock an encrypted wallet before generating a P2MR receive
-or change address. Each address uses a fresh, independent payment key. Keep a
-current wallet backup, or export each key with `dumppqkey`, including change
-keys. Normal wallet sends automatically select ordinary P2MR payment inputs.
+ordinary payment. Unlock an encrypted wallet before generating a P2MR address.
+Core derives fresh receive and change keys on separate branches of a dedicated
+wallet payment seed. A full `backupwallet` made with that seed can recover
+payments to addresses issued later, including transaction change. After
+upgrading an existing encrypted wallet, unlock it once and make a new full
+backup. First-time wallet encryption starts a fresh payment seed for future
+addresses and retains the previous branch for recovery. Back up again after
+encryption. Older Core versions cannot open a wallet containing these seed
+records. An empty blank-wallet backup predating its first payment seed needs
+to be refreshed once that seed exists.
+
+For version 1, the wallet takes the first 48 bytes of HMAC-SHA512 keyed by the
+32-byte payment seed as the SLH key-generation input. The HMAC message is the
+ASCII string `SYS_WALLET_PQ_PAYMENT_CHILD_V1` without a terminator, followed
+by the serialized genesis hash, one branch byte (0 receive, 1 change), and a
+four-byte little-endian child index starting at zero.
+
+`restorewallet` searches 20 addresses ahead per branch and extends the search
+as it finds used addresses. Unlock a restored encrypted wallet to complete
+discovery beyond the addresses it already has on file. If you issued a larger
+run of unused addresses before the next payment, use `keypoolrefill 0 N` on
+the unlocked wallet with a larger lookahead, then `rescanblockchain` from the
+first relevant block. Address issuance that never appeared on chain cannot be
+reconstructed from an older backup.
+
+Previously generated independent payment keys and keys from `importpqkey`
+require a backup containing those keys. `dumppqkey` exports one private key
+and a legacy text dump includes the issued keys. Keep a full wallet backup
+to preserve the payment seed. Sentry owner, collateral, voting and operator
+credentials continue to use their own backup procedures.
 
 Both the sentry reward and operator reward accept P2MR payout addresses.
 Use fresh keys reserved for these payouts. Specify a separately funded fee

@@ -62,6 +62,140 @@ static_assert(WALLET_INCREMENTAL_RELAY_FEE >= DEFAULT_INCREMENTAL_RELAY_FEE, "wa
 
 BOOST_FIXTURE_TEST_SUITE(wallet_tests, WalletTestingSetup)
 
+// SYSCOIN: Pin recovery of existing seed backups across changes to the key derivation implementation.
+BOOST_AUTO_TEST_CASE(pq_payment_seed_derivation_vectors)
+{
+    auto database{CreateMockableWalletDatabase()};
+    CKeyingMaterial seed(32);
+    for (size_t i = 0; i < seed.size(); ++i) seed[i] = static_cast<unsigned char>(i);
+    const auto id{uint256S("6a3bd99d52b8f1093d3a1873c6a5a0e9b98f42d18dbcdeb93b485fa6b75ebb78")};
+    {
+        WalletBatch batch{*database};
+        BOOST_REQUIRE(batch.WriteWalletFlags(WALLET_FLAG_PQ_PAYMENT_HD));
+        BOOST_REQUIRE(batch.WritePQPaymentSeed(id, seed));
+        BOOST_REQUIRE(batch.WritePQPaymentCursor(0, 0));
+        BOOST_REQUIRE(batch.WritePQPaymentCursor(1, 0));
+    }
+    CWallet wallet{m_node.chain.get(), "", std::move(database)};
+    BOOST_REQUIRE_EQUAL(wallet.LoadWallet(), DBErrors::LOAD_OK);
+    std::string error;
+    BOOST_REQUIRE_MESSAGE(wallet.TopUpPQPaymentKeys(error, /*lookahead=*/2), error);
+
+    // Independent HMAC-SHA512 vectors on mainnet for the synthetic 00..1f seed.
+    const auto check_child = [&](uint8_t branch, uint32_t index, const char* expected) {
+        slhdsa::PublicKey pubkey;
+        BOOST_REQUIRE(wallet.GetDatabase().MakeBatch()->Read(std::make_tuple(DBKeys::PQ_PAYMENT_CHILD, branch, index), pubkey));
+        PQKeyExport key;
+        BOOST_REQUIRE_MESSAGE(wallet.ExportPQKey(pubkey, key, error), error);
+        BOOST_REQUIRE_EQUAL(key.secret.size(), slhdsa::SECRET_KEY_SIZE);
+        BOOST_CHECK_EQUAL(HexStr(Span{key.secret}.first(slhdsa::KEY_GENERATION_SEED_SIZE)), expected);
+    };
+    check_child(0, 0, "84dc099aaa658ace50c3df450659951c20f6624a48619f7decfeb8469b84c1c8a05bfeedc8aed72e88dd6a8c595f6492");
+    check_child(0, 1, "3e5eb3d6e17418a6957d655648e2871bf15a2827c4149c316578e7cb03f9f5f2c1db4f420790de5da6728763047f7a3b");
+    check_child(1, 0, "6e2e3a96c6c6d5c1c0e56285ab1165bba9cbc1afddeec06f1e37d075c8e9468789eff208819738ecf441a370cced3516");
+    check_child(1, 1, "b37e9bb9db092b54c83b845ae210630377a0c53b01ae994c44174edf1443067153f3d564447b7a6e1cb757a95ab646eb");
+}
+
+// SYSCOIN: Dropped or mismatched payment derivation records must never restart an address sequence.
+BOOST_AUTO_TEST_CASE(pq_payment_derivation_records_reject_corruption)
+{
+    slhdsa::PublicKey first;
+    std::string error;
+    BOOST_REQUIRE_MESSAGE(m_wallet.GeneratePaymentKey(first, error), error);
+    const auto receive_cursor{std::make_pair(DBKeys::PQ_PAYMENT_CURSOR, false)};
+    const auto change_cursor{std::make_pair(DBKeys::PQ_PAYMENT_CURSOR, true)};
+    const auto check_corruption = [&](const auto& mutate) {
+        auto db{DuplicateMockDatabase(m_wallet.GetDatabase())};
+        {
+            auto batch{db->MakeBatch()};
+            mutate(*batch);
+        }
+        CWallet restored{m_node.chain.get(), "", std::move(db)};
+        BOOST_CHECK_EQUAL(restored.LoadWallet(), DBErrors::CORRUPT);
+    };
+    check_corruption([](DatabaseBatch& batch) {
+        BOOST_REQUIRE(batch.Erase(DBKeys::PQ_PAYMENT_SEED));
+    });
+    check_corruption([](DatabaseBatch& batch) {
+        uint64_t flags;
+        BOOST_REQUIRE(batch.Read(DBKeys::FLAGS, flags));
+        BOOST_REQUIRE(batch.Write(DBKeys::FLAGS, flags & ~uint64_t{WALLET_FLAG_PQ_PAYMENT_HD}));
+    });
+    check_corruption([](DatabaseBatch& batch) {
+        std::pair<uint256, CKeyingMaterial> seed_record;
+        BOOST_REQUIRE(batch.Read(DBKeys::PQ_PAYMENT_SEED, seed_record));
+        BOOST_REQUIRE_EQUAL(seed_record.second.size(), 32U);
+        seed_record.second[0] ^= 1;
+        BOOST_REQUIRE(batch.Write(DBKeys::PQ_PAYMENT_SEED, seed_record));
+    });
+    check_corruption([&](DatabaseBatch& batch) {
+        BOOST_REQUIRE(batch.Erase(change_cursor));
+    });
+    check_corruption([&](DatabaseBatch& batch) {
+        BOOST_REQUIRE(batch.Write(receive_cursor, std::numeric_limits<uint32_t>::max()));
+    });
+    check_corruption([&](DatabaseBatch& batch) {
+        BOOST_REQUIRE(batch.Write(std::make_tuple(DBKeys::PQ_PAYMENT_CHILD, true, uint32_t{0}), first));
+    });
+    check_corruption([](DatabaseBatch& batch) {
+        BOOST_REQUIRE(batch.Write(std::make_pair(DBKeys::PQ_PAYMENT_CURSOR, uint8_t{4}), uint32_t{0}));
+    });
+    check_corruption([](DatabaseBatch& batch) {
+        BOOST_REQUIRE(batch.Write(DBKeys::PQ_PAYMENT_RESCAN_HEIGHT, int32_t{-2}));
+    });
+    const SecureString passphrase{"pq-payment-seed-test"};
+    std::pair<uint256, CKeyingMaterial> old_seed;
+    BOOST_REQUIRE(m_wallet.GetDatabase().MakeBatch()->Read(DBKeys::PQ_PAYMENT_SEED, old_seed));
+    BOOST_REQUIRE(m_wallet.EncryptWallet(passphrase));
+    BOOST_REQUIRE(m_wallet.IsWalletFlagSet(WALLET_FLAG_PQ_PAYMENT_HD_RETIRED));
+    {
+        auto batch{m_wallet.GetDatabase().MakeBatch()};
+        BOOST_REQUIRE(!batch->Exists(DBKeys::PQ_PAYMENT_SEED));
+        uint256 id, checksum;
+        std::vector<unsigned char> ciphertext;
+        auto record{std::tie(id, ciphertext, checksum)};
+        BOOST_REQUIRE(batch->Read(DBKeys::PQ_PAYMENT_RETIRED_SEED, record));
+        BOOST_CHECK(id == old_seed.first);
+        BOOST_REQUIRE(batch->Read(DBKeys::PQ_PAYMENT_CRYPTED_SEED, record));
+        BOOST_CHECK(id != old_seed.first);
+        slhdsa::PublicKey retired_receive;
+        BOOST_REQUIRE(batch->Read(std::make_tuple(DBKeys::PQ_PAYMENT_CHILD, uint8_t{2}, uint32_t{0}), retired_receive));
+        BOOST_CHECK(retired_receive == first);
+    }
+    check_corruption([](DatabaseBatch& batch) {
+        BOOST_REQUIRE(batch.Erase(DBKeys::PQ_PAYMENT_RETIRED_SEED));
+    });
+    check_corruption([](DatabaseBatch& batch) {
+        std::tuple<uint256, std::vector<unsigned char>, uint256> active_seed;
+        BOOST_REQUIRE(batch.Read(DBKeys::PQ_PAYMENT_CRYPTED_SEED, active_seed));
+        BOOST_REQUIRE(batch.Write(DBKeys::PQ_PAYMENT_RETIRED_SEED, active_seed));
+    });
+    check_corruption([](DatabaseBatch& batch) {
+        BOOST_REQUIRE(batch.Erase(std::make_pair(DBKeys::PQ_PAYMENT_CURSOR, uint8_t{2})));
+    });
+    check_corruption([](DatabaseBatch& batch) {
+        uint64_t flags;
+        BOOST_REQUIRE(batch.Read(DBKeys::FLAGS, flags));
+        BOOST_REQUIRE(batch.Write(DBKeys::FLAGS, flags & ~uint64_t{WALLET_FLAG_PQ_PAYMENT_HD_RETIRED}));
+    });
+    auto db{DuplicateMockDatabase(m_wallet.GetDatabase())};
+    {
+        auto batch{db->MakeBatch()};
+        uint256 id, checksum;
+        std::vector<unsigned char> ciphertext;
+        auto record{std::tie(id, ciphertext, checksum)};
+        BOOST_REQUIRE(batch->Read(DBKeys::PQ_PAYMENT_CRYPTED_SEED, record));
+        BOOST_REQUIRE_EQUAL(ciphertext.size(), 32 + WALLET_CRYPTO_IV_SIZE);
+        ciphertext[0] ^= 1;
+        checksum = Hash(id, ciphertext);
+        BOOST_REQUIRE(batch->Write(DBKeys::PQ_PAYMENT_CRYPTED_SEED, record));
+    }
+    CWallet restored{m_node.chain.get(), "", std::move(db)};
+    BOOST_REQUIRE_EQUAL(restored.LoadWallet(), DBErrors::LOAD_OK);
+    BOOST_CHECK(!restored.Unlock(passphrase));
+    BOOST_CHECK(restored.IsLocked());
+}
+
 BOOST_AUTO_TEST_CASE(p2mr_payment_fee_keeps_bound_registration_collateral_key_hidden)
 {
     const auto& genesis{Params().GetConsensus().hashGenesisBlock};

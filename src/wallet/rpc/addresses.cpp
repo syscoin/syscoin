@@ -183,7 +183,7 @@ RPCHelpMan listaddressgroupings()
                 },
         [&](const RPCHelpMan& self, const node::JSONRPCRequest& request) -> UniValue
 {
-    const std::shared_ptr<const CWallet> pwallet = GetWalletForJSONRPCRequest(request);
+    const std::shared_ptr<CWallet> pwallet = GetWalletForJSONRPCRequest(request);
     if (!pwallet) return UniValue::VNULL;
 
     // Make sure the results are valid at least up to the most recent block
@@ -323,6 +323,8 @@ RPCHelpMan keypoolrefill()
         HELP_REQUIRING_PASSPHRASE,
                 {
                     {"newsize", RPCArg::Type::NUM, RPCArg::DefaultHint{strprintf("%u, or as set by -keypool", DEFAULT_KEYPOOL_SIZE)}, "The new keypool size"},
+                    // SYSCOIN: Explicit discovery range for older payment-seed backups with large unused address gaps.
+                    {"pqsize", RPCArg::Type::NUM, RPCArg::Optional::OMITTED, "Number of P2MR receive and change addresses to derive ahead on each branch. Follow with rescanblockchain to search past payments."},
                 },
                 RPCResult{RPCResult::Type::NONE, "", ""},
                 RPCExamples{
@@ -349,6 +351,12 @@ RPCHelpMan keypoolrefill()
     }
 
     EnsureWalletIsUnlocked(*pwallet);
+    if (!request.params[1].isNull()) {
+        const int size{request.params[1].getInt<int>()};
+        if (size < 1) throw JSONRPCError(RPC_INVALID_PARAMETER, "pqsize must be positive");
+        std::string error;
+        if (!pwallet->TopUpPQPaymentKeys(error, size)) throw JSONRPCError(RPC_WALLET_ERROR, error);
+    }
     pwallet->TopUpKeyPool(kpSize);
 
     if (pwallet->GetKeyPoolSize() < kpSize) {

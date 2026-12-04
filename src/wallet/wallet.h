@@ -37,6 +37,7 @@
 #include <wallet/walletutil.h>
 
 #include <atomic>
+#include <array>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -166,7 +167,9 @@ static constexpr uint64_t KNOWN_WALLET_FLAGS =
     |   WALLET_FLAG_PQ_VOTING_KEYS
     |   WALLET_FLAG_PQ_OWNER_KEYS
     |   WALLET_FLAG_PQ_COLLATERAL_KEYS
-    |   WALLET_FLAG_PQ_PAYMENT_KEYS;
+    |   WALLET_FLAG_PQ_PAYMENT_KEYS
+    |   WALLET_FLAG_PQ_PAYMENT_HD
+    |   WALLET_FLAG_PQ_PAYMENT_HD_RETIRED; // SYSCOIN
 
 static constexpr uint64_t MUTABLE_WALLET_FLAGS =
         WALLET_FLAG_AVOID_REUSE;
@@ -182,7 +185,9 @@ static const std::map<std::string,WalletFlags> WALLET_FLAG_MAP{
     {"pq_voting_keys", WALLET_FLAG_PQ_VOTING_KEYS},
     {"pq_owner_keys", WALLET_FLAG_PQ_OWNER_KEYS},
     {"pq_collateral_keys", WALLET_FLAG_PQ_COLLATERAL_KEYS},
-    {"pq_payment_keys", WALLET_FLAG_PQ_PAYMENT_KEYS}
+    {"pq_payment_keys", WALLET_FLAG_PQ_PAYMENT_KEYS},
+    {"pq_payment_hd", WALLET_FLAG_PQ_PAYMENT_HD},
+    {"pq_payment_hd_retired", WALLET_FLAG_PQ_PAYMENT_HD_RETIRED}
 };
 
 /** A wrapper to reserve an address from a wallet
@@ -338,6 +343,32 @@ private:
     PQCryptedKeyMap m_crypted_collateral_keys GUARDED_BY(cs_wallet);
     PQPlainKeyMap m_payment_keys GUARDED_BY(cs_wallet);
     PQCryptedKeyMap m_crypted_payment_keys GUARDED_BY(cs_wallet);
+    // SYSCOIN BEGIN: Independent, deterministic P2MR payment branches.
+    uint256 m_payment_seed_id GUARDED_BY(cs_wallet);
+    CKeyingMaterial m_payment_seed GUARDED_BY(cs_wallet);
+    std::vector<unsigned char> m_crypted_payment_seed GUARDED_BY(cs_wallet);
+    // First encryption retires the plaintext root for discovery and uses a new root for issuance.
+    uint256 m_retired_payment_seed_id GUARDED_BY(cs_wallet);
+    std::vector<unsigned char> m_retired_payment_seed GUARDED_BY(cs_wallet);
+    // Active receive/change branches are 0/1. Retired receive/change branches are 2/3.
+    std::array<std::optional<uint32_t>, 4> m_payment_next GUARDED_BY(cs_wallet);
+    std::array<std::map<uint32_t, slhdsa::PublicKey>, 4> m_payment_children GUARDED_BY(cs_wallet);
+    std::map<slhdsa::PublicKey, std::pair<uint8_t, uint32_t>> m_payment_paths GUARDED_BY(cs_wallet);
+    std::optional<int> m_pq_payment_rescan_height GUARDED_BY(cs_wallet);
+    bool ReadPQPaymentSeed(const CKeyingMaterial& master_key, bool retired, CKeyingMaterial& seed) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    bool IsPQPaymentReserve(const slhdsa::PublicKey& key) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    bool WritePQPaymentCursor(WalletBatch& batch, uint8_t branch, uint32_t next, std::vector<CTxDestination>& changes,
+                              const std::map<uint32_t, slhdsa::PublicKey>* staged = nullptr) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    bool AdvancePQPaymentCursor(uint8_t branch, uint32_t next, std::optional<int> rescan_height, std::string& error) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    bool IssuePQPaymentKey(bool internal, slhdsa::PublicKey& key, std::string& error) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    struct PQPaymentSeedRotation {
+        uint256 new_id;
+        std::vector<unsigned char> new_seed;
+        std::vector<unsigned char> retired_seed;
+    };
+    bool EncryptPQPaymentSeed(WalletBatch& batch, const CKeyingMaterial& master_key, PQPaymentSeedRotation& rotation) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    void SetEncryptedPQPaymentSeed(PQPaymentSeedRotation rotation) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    // SYSCOIN END: Independent, deterministic P2MR payment branches.
     friend class FastWalletRescanFilter; // SYSCOIN: include all dedicated P2MR scripts.
     struct PQScriptKey {
         PQKeyRole role;
@@ -417,7 +448,7 @@ private:
      * Should be called with rescanning_old_block set to true, if the transaction is
      * not discovered in real time, but during a rescan of old blocks.
      */
-    bool AddToWalletIfInvolvingMe(const CTransactionRef& tx, const SyncTxState& state, bool fUpdate, bool rescanning_old_block) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    bool AddToWalletIfInvolvingMe(const CTransactionRef& tx, const SyncTxState& state, bool fUpdate, std::optional<int> scan_start_height) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
 
     /** Mark a transaction (and its in-wallet descendants) as conflicting with a particular block. */
     void MarkConflicted(const uint256& hashBlock, int conflicting_height, const uint256& hashTx);
@@ -434,7 +465,7 @@ private:
 
     void SyncMetaData(std::pair<TxSpends::iterator, TxSpends::iterator>) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
 
-    void SyncTransaction(const CTransactionRef& tx, const SyncTxState& state, bool update_tx = true, bool rescanning_old_block = false) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    void SyncTransaction(const CTransactionRef& tx, const SyncTxState& state, bool update_tx = true, std::optional<int> scan_start_height = std::nullopt) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
 
     /** WalletFlags set on this wallet. */
     std::atomic<uint64_t> m_wallet_flags{0};
@@ -686,6 +717,12 @@ public:
         uint256 last_failed_block;
     };
     ScanResult ScanForWalletTransactions(const uint256& start_block, int start_height, std::optional<int> max_height, const WalletRescanReserver& reserver, bool fUpdate, const bool save_progress, bool discover_owner_history = true);
+    // SYSCOIN: Resume discovery when a locked restore encounters previously unissued payment children.
+    bool RecoverPQPaymentHistory(std::string& error);
+    std::optional<int> PQPaymentRescanHeight() const { LOCK(cs_wallet); return m_pq_payment_rescan_height; }
+private:
+    ScanResult ScanWalletRange(const uint256& start_block, int start_height, std::optional<int> max_height, const WalletRescanReserver& reserver, bool fUpdate, bool save_progress, bool scan_owner_records);
+public:
     void transactionRemovedFromMempool(const CTransactionRef& tx, MemPoolRemovalReason reason) override;
     /** Set the next time this wallet should resend transactions to 12-36 hours from now, ~1 day on average. */
     void SetNextResend() { m_next_resend = GetDefaultNextResend(); }
@@ -938,7 +975,7 @@ public:
      */
     void postInitProcess();
 
-    bool BackupWallet(const std::string& strDest) const;
+    bool BackupWallet(const std::string& strDest);
 
     /* Returns true if HD is enabled */
     bool IsHDEnabled() const;
@@ -996,6 +1033,20 @@ public:
     bool PrepareBootstrapOwner(const slhdsa::PublicKey& bootstrap_root, const COutPoint& collateral, const uint256& nonce,
                                PreparedOwnerKey& key, std::string& error) const;
     bool GeneratePaymentKey(slhdsa::PublicKey& public_key, std::string& error);
+    // SYSCOIN BEGIN: Deterministic payment key recovery.
+    static constexpr unsigned int PQ_PAYMENT_LOOKAHEAD{20};
+    bool EnsurePQPaymentSeed(std::string& error);
+    bool TopUpPQPaymentKeys(std::string& error, unsigned int lookahead = PQ_PAYMENT_LOOKAHEAD);
+    bool NeedsPQPaymentTopUp() const;
+    bool MarkPQPaymentKeysUsed(const CTransaction& tx, int recovery_start_height, std::string& error) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    bool LoadPQPaymentSeed(const uint256& id, const CKeyingMaterial& seed) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    bool LoadCryptedPQPaymentSeed(const uint256& id, const std::vector<unsigned char>& bytes) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    bool LoadRetiredPQPaymentSeed(const uint256& id, const std::vector<unsigned char>& bytes) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    bool LoadPQPaymentChild(uint8_t branch, uint32_t index, const slhdsa::PublicKey& key) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    bool LoadPQPaymentCursor(uint8_t branch, uint32_t next) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    bool LoadPQPaymentRescanHeight(int height) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    bool ValidatePQPaymentChain() const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    // SYSCOIN END: Deterministic payment key recovery.
     util::Result<CTxDestination> GeneratePaymentDestination(bool internal);
     bool GenerateOwnerKey(slhdsa::PublicKey& public_key, std::string& error);
     bool HasOwnerKey(const slhdsa::PublicKey& public_key) const;
@@ -1029,7 +1080,7 @@ public:
      * Obviously holding cs_main/cs_wallet when going into this call may cause
      * deadlock
      */
-    void BlockUntilSyncedToCurrentChain() const LOCKS_EXCLUDED(::cs_main) EXCLUSIVE_LOCKS_REQUIRED(!cs_wallet);
+    void BlockUntilSyncedToCurrentChain(bool recover_payments = true) LOCKS_EXCLUDED(::cs_main) EXCLUSIVE_LOCKS_REQUIRED(!cs_wallet);
 
     /** set a single wallet flag */
     void SetWalletFlag(uint64_t flags);

@@ -834,7 +834,7 @@ RPCHelpMan importwallet()
     return RPCHelpMan{"importwallet",
                 "\nImports keys from a wallet dump file (see dumpwallet). Requires a new wallet backup to include imported keys.\n"
                 // SYSCOIN BEGIN: PQ voting-key dump/import support.
-                "Includes independent PQ voting, owner, collateral and payment keys and recorded owner derivations exported by dumpwallet.\n"
+                "Includes PQ voting, owner, collateral and issued payment keys and recorded owner derivations exported by dumpwallet.\n"
                 "PQ key history is scanned from PQ preparation height. An earlier legacy key or script birthday starts the scan earlier.\n"
                 // SYSCOIN END: PQ voting-key dump/import support.
                 "Note: Blockchain and Mempool will be rescanned after a successful import. Use \"getwalletinfo\" to query the scanning progress.\n"
@@ -1102,8 +1102,8 @@ RPCHelpMan dumpwallet()
     return RPCHelpMan{"dumpwallet",
                 "\nDumps all wallet keys in a human-readable format to a server-side file. This does not allow overwriting existing files.\n"
                 // SYSCOIN BEGIN: Explain PQ secrets in plaintext legacy dumps.
-                "Includes independent PQ voting and owner private keys. The dumpfile is unencrypted; keep it private.\n"
-                "Restoring PQ keys requires importwallet from a version that supports both PQ owner and voting records.\n"
+                "Includes PQ voting, owner, collateral and issued payment private keys. Keep the unencrypted dumpfile private.\n"
+                "Use backupwallet to preserve the P2MR payment seed and recover addresses generated after backup.\n"
                 // SYSCOIN END: Explain PQ secrets in plaintext legacy dumps.
                 "Imported scripts are included in the dumpfile, but corresponding BIP173 addresses, etc. may not be added automatically by importwallet.\n"
                 "Note that if your wallet contains keys which are not derived from your HD seed (e.g. imported keys), these are not covered by\n"
@@ -1124,10 +1124,10 @@ RPCHelpMan dumpwallet()
                 },
         [&](const RPCHelpMan& self, const node::JSONRPCRequest& request) -> UniValue
 {
-    const std::shared_ptr<const CWallet> pwallet = GetWalletForJSONRPCRequest(request);
+    const std::shared_ptr<CWallet> pwallet = GetWalletForJSONRPCRequest(request);
     if (!pwallet) return UniValue::VNULL;
 
-    const CWallet& wallet = *pwallet;
+    CWallet& wallet = *pwallet;
     const LegacyScriptPubKeyMan& spk_man = EnsureConstLegacyScriptPubKeyMan(wallet);
 
     // Make sure the results are valid at least up to the most recent block
@@ -2331,7 +2331,9 @@ RPCHelpMan listdescriptors()
 RPCHelpMan backupwallet()
 {
     return RPCHelpMan{"backupwallet",
-                "\nSafely copies the current wallet file to the specified destination, which can either be a directory or a path with a filename.\n",
+                "\nSafely copies the current wallet file to the specified destination, which can either be a directory or a path with a filename.\n"
+                // SYSCOIN: Upgrade an older encrypted wallet before its first payment-seed backup.
+                "For an existing encrypted wallet, unlock it once on this version before making the first backup for future P2MR payments.\n",
                 {
                     {"destination", RPCArg::Type::STR, RPCArg::Optional::NO, "The destination directory or file"},
                 },
@@ -2342,15 +2344,12 @@ RPCHelpMan backupwallet()
                 },
         [&](const RPCHelpMan& self, const node::JSONRPCRequest& request) -> UniValue
 {
-    const std::shared_ptr<const CWallet> pwallet = GetWalletForJSONRPCRequest(request);
+    const auto pwallet = GetWalletForJSONRPCRequest(request);
     if (!pwallet) return UniValue::VNULL;
 
-    // Make sure the results are valid at least up to the most recent block
-    // the user could have gotten from another RPC command prior to now
-    pwallet->BlockUntilSyncedToCurrentChain();
-
+    // Make sure the backup includes the blocks already reported by RPC.
+    pwallet->BlockUntilSyncedToCurrentChain(/*recover_payments=*/false);
     LOCK(pwallet->cs_wallet);
-
     std::string strDest = request.params[0].get_str();
     if (!pwallet->BackupWallet(strDest)) {
         throw JSONRPCError(RPC_WALLET_ERROR, "Error: Wallet backup failed!");
