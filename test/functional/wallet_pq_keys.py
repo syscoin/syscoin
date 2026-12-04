@@ -121,6 +121,8 @@ class WalletPQKeysTest(SyscoinTestFramework):
         }
         next_receive = wallet.getnewaddress(address_type="p2mr")
         next_change = wallet.getrawchangeaddress("p2mr")
+        imported_change = wallet.getrawchangeaddress("p2mr")
+        imported_change_record = wallet.dumppqkey(imported_change)
         reserved = wallet.getnewaddress(address_type="p2mr")
         reserved_record = wallet.dumppqkey(reserved)
         after_import = wallet.getnewaddress(address_type="p2mr")
@@ -164,6 +166,9 @@ class WalletPQKeysTest(SyscoinTestFramework):
         assert_equal(unspent(), expected_coins)
         assert_equal(recovered.getnewaddress(address_type="p2mr"), next_receive)
         assert_equal(recovered.getrawchangeaddress("p2mr"), next_change)
+        recovered.setlabel(imported_change, "local change label")
+        recovered.importpqkey(imported_change_record)
+        assert_equal(recovered.getaddressesbylabel("local change label")[imported_change]["purpose"], "receive")
         assert_equal(recovered.importpqkey(reserved_record)["address"], reserved)
         assert reserved in [entry["address"] for entry in recovered.listpqkeys()]
         assert_equal(recovered.getnewaddress(address_type="p2mr"), after_import)
@@ -411,7 +416,8 @@ class WalletPQKeysTest(SyscoinTestFramework):
         assert_equal(chain_info["p2mr"], {"genesisHash": node.getblockhash(0),
                      "nextBlockHeight": chain_info["blocks"] + 1, "preparationActive": True,
                      "bridgeRequiresP2MR": False, "bridgeActivationHeight": 0, "nevmStartHeight": 2050})
-        payment_address = selected.getnewaddress(address_type="p2mr")
+        payment_label = "invoice #7 % café\tpaid"
+        payment_address = selected.getnewaddress(label=payment_label, address_type="p2mr")
         raw_change = selected.getrawchangeaddress("p2mr")
         assert payment_address != raw_change
         assert selected.getaddressinfo(payment_address)["ismine"]
@@ -458,7 +464,7 @@ class WalletPQKeysTest(SyscoinTestFramework):
                                 "syspqkey1:" + reused.hex())
 
         self.log.info("Normal sends and PSBTs spend P2MR payment outputs")
-        source.sendtoaddress(payment_address, Decimal("3"))
+        payment_receipt = source.sendtoaddress(payment_address, Decimal("3"))
         source.sendtoaddress(raw_change, Decimal("3"))
         if not self.options.descriptors:
             boundary_address = mixed.getnewaddress(address_type="p2mr")
@@ -474,6 +480,15 @@ class WalletPQKeysTest(SyscoinTestFramework):
             pq_dump.write_text(payment_line + "\n", encoding="utf-8")
             node.createwallet("pending-restore", blank=True, descriptors=False)
             pending = node.get_wallet_rpc("pending-restore")
+            [payment_metadata] = [line for line in mixed_dump.read_text(encoding="utf-8").splitlines()
+                                  if line.startswith("pqpaymentaddress=")]
+            metadata_dump = node.datadir_path / "payment-metadata.dump"
+            metadata_dump.write_text(payment_metadata + "\n", encoding="utf-8")
+            assert_raises_rpc_error(-4, "no backed-up payment key", pending.importwallet, str(metadata_dump))
+            conflicting_metadata = payment_metadata.split(" ", 1)[0] + " change="
+            metadata_dump.write_text("\n".join([payment_metadata, payment_line, conflicting_metadata]), encoding="utf-8")
+            assert_raises_rpc_error(-8, "Conflicting PQ payment address records", pending.importwallet, str(metadata_dump))
+            assert_equal(pending.listpqkeys(), [])
             node.syncwithvalidationinterfacequeue()
             assert_raises_rpc_error(-5, "Invalid or non-wallet transaction id", pending.gettransaction, boundary_receipt)
             with node.assert_debug_log([], unexpected_msgs=["Rescan started from block"]):
@@ -503,6 +518,9 @@ class WalletPQKeysTest(SyscoinTestFramework):
             assert_equal(mixed_restore.gettransaction(legacy_receipt)["blockhash"], legacy_block)
             assert_equal(mixed_restore.gettransaction(boundary_receipt)["blockhash"], boundary_block)
             assert_equal(mixed_restore.getbalance(), Decimal("3"))
+            [unlabeled] = mixed_restore.listreceivedbyaddress(address_filter=boundary_address)
+            assert_equal(unlabeled["label"], "")
+            assert_equal(unlabeled["txids"], [boundary_receipt])
         coin = selected.listunspent(1, 9999999, [payment_address])[0]
         destination = source.getnewaddress()
         funded = selected.walletcreatefundedpsbt(
@@ -551,9 +569,22 @@ class WalletPQKeysTest(SyscoinTestFramework):
             node.createwallet("payment-dump-restore", descriptors=False)
             imported = node.get_wallet_rpc("payment-dump-restore")
             imported.importwallet(str(dump))
+            node.unloadwallet("payment-dump-restore")
+            node.loadwallet("payment-dump-restore")
             assert_equal(imported.dumppqkey(payment_address), payment_record)
             assert_equal(imported.dumppqkey(bound["address"]), bound_record)
             assert imported.getaddressinfo(bound["address"])["ismine"]
+            [received] = imported.listreceivedbyaddress(address_filter=payment_address)
+            assert_equal(received["label"], payment_label)
+            assert_equal(received["txids"], [payment_receipt])
+            assert_equal(received["amount"], Decimal("3"))
+            assert_equal(imported.getaddressesbylabel(payment_label)[payment_address]["purpose"], "receive")
+            assert imported.getaddressinfo(raw_change)["ischange"]
+            assert_equal(imported.listreceivedbyaddress(address_filter=raw_change), [])
+
+            imported.setlabel(payment_address, "updated after restore")
+            imported.importwallet(str(dump))
+            assert_equal(imported.getaddressinfo(payment_address)["labels"], ["updated after restore"])
 
         self.log.info("P2MR can be the wallet's default receive and change type")
         self.restart_node(0, extra_args=self.extra_args[0] + ["-addresstype=p2mr"])

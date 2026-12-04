@@ -1037,8 +1037,10 @@ bool CWallet::WritePQPaymentCursor(WalletBatch& batch, uint8_t branch, uint32_t 
     for (uint32_t index = previous; (branch % 2) && index < next; ++index) {
         CTxDestination dest;
         const auto& key{staged && staged->contains(index) ? staged->at(index) : m_payment_children[branch].at(index)};
-        if (!ExtractDestination(PQScript(PQKeyRole::PAYMENT, key), dest) ||
-            !batch.WritePurpose(EncodeDestination(dest), PurposeToString(AddressPurpose::CHANGE))) return false;
+        if (!ExtractDestination(PQScript(PQKeyRole::PAYMENT, key), dest)) return false;
+        // A restored wallet may already have an explicit label for this internal child.
+        if (FindAddressBookEntry(dest)) continue;
+        if (!batch.WritePurpose(EncodeDestination(dest), PurposeToString(AddressPurpose::CHANGE))) return false;
         changes.push_back(std::move(dest));
     }
     return true;
@@ -1316,10 +1318,11 @@ bool CWallet::ImportOwnerKeys(const PQPlainKeyMap& keys, std::string& error)
 bool CWallet::ImportPQKeys(const PQPlainKeyMap& voting_keys, const PQPlainKeyMap& owner_keys, std::string& error,
                            const PQPlainKeyMap& collateral_keys, const std::set<slhdsa::PublicKey>& opened_owners,
                            const std::vector<OwnerDumpPath>& owner_paths, const PQPlainKeyMap& payment_keys,
-                           const std::map<slhdsa::PublicKey, uint256>& bound_collateral)
+                           const std::map<slhdsa::PublicKey, uint256>& bound_collateral,
+                           const PQPaymentDumpAddresses& payment_addresses)
 {
     LOCK(cs_wallet);
-    if (voting_keys.empty() && owner_keys.empty() && collateral_keys.empty() && payment_keys.empty() && opened_owners.empty() && owner_paths.empty() && bound_collateral.empty()) {
+    if (voting_keys.empty() && owner_keys.empty() && collateral_keys.empty() && payment_keys.empty() && opened_owners.empty() && owner_paths.empty() && bound_collateral.empty() && payment_addresses.empty()) {
         error.clear();
         return true;
     }
@@ -1407,6 +1410,18 @@ bool CWallet::ImportPQKeys(const PQPlainKeyMap& voting_keys, const PQPlainKeyMap
             return false;
         }
     }
+    // SYSCOIN: Associate dump metadata only with validated payment keys. A repeated
+    // import must retain the receiving wallet's own labels and change markers.
+    std::map<CTxDestination, std::pair<AddressPurpose, std::string>> new_addresses;
+    for (const auto& [key, metadata] : payment_addresses) {
+        CTxDestination dest;
+        if (!payment_keys.contains(key) || !ExtractDestination(PQScript(PQKeyRole::PAYMENT, key), dest)) {
+            error = "Payment address record has no backed-up payment key";
+            return false;
+        }
+        const auto* entry{FindAddressBookEntry(dest, /*allow_change=*/true)};
+        if (!entry || (!entry->label && !entry->purpose)) new_addresses.emplace(std::move(dest), metadata);
+    }
     // A selective import can identify a payment child already in this backup's lookahead.
     // Consume its slot in the same transaction so it can never be handed out again.
     std::array<std::optional<uint32_t>, 4> imported_cursors;
@@ -1416,7 +1431,7 @@ bool CWallet::ImportPQKeys(const PQPlainKeyMap& voting_keys, const PQPlainKeyMap
             imported_cursors[branch] = std::max(imported_cursors[branch].value_or(0), index + 1);
         }
     }
-    if (openings.empty() && bound_collateral.empty() &&
+    if (openings.empty() && bound_collateral.empty() && new_addresses.empty() &&
         std::none_of(imported_cursors.begin(), imported_cursors.end(), [](const auto& cursor) { return cursor.has_value(); }) &&
         std::all_of(plain_keys.begin(), plain_keys.end(), [](const auto& keys) { return keys.empty(); }) &&
         std::all_of(encrypted_keys.begin(), encrypted_keys.end(), [](const auto& keys) { return keys.empty(); })) {
@@ -1458,6 +1473,12 @@ bool CWallet::ImportPQKeys(const PQPlainKeyMap& voting_keys, const PQPlainKeyMap
     for (size_t branch = 0; branch < imported_cursors.size(); ++branch) {
         if (imported_cursors[branch] && !WritePQPaymentCursor(batch, branch, *imported_cursors[branch], imported_changes)) return abort();
     }
+    for (const auto& [dest, metadata] : new_addresses) {
+        const auto& [purpose, label]{metadata};
+        const auto address{EncodeDestination(dest)};
+        if (!batch.WritePurpose(address, PurposeToString(purpose)) ||
+            (purpose != AddressPurpose::CHANGE && !batch.WriteName(address, label))) return abort();
+    }
     if (!batch.TxnCommit()) return abort();
     for (size_t branch = 0; branch < imported_cursors.size(); ++branch) {
         if (imported_cursors[branch]) m_payment_next[branch] = imported_cursors[branch];
@@ -1479,6 +1500,15 @@ bool CWallet::ImportPQKeys(const PQPlainKeyMap& voting_keys, const PQPlainKeyMap
     for (const auto& [root, key] : openings) {
         m_owner_successors.insert_or_assign(root, OwnerKeyAssociation{key.public_key, true});
         IndexOwnerScript(root, key.public_key, key.derivation);
+    }
+    for (const auto& [dest, metadata] : new_addresses) {
+        const auto& [purpose, label]{metadata};
+        auto& entry{m_address_book[dest]};
+        entry.purpose = purpose;
+        if (purpose != AddressPurpose::CHANGE) {
+            entry.SetLabel(label);
+            NotifyAddressBookChanged(dest, label, /*is_mine=*/true, purpose, CT_NEW);
+        }
     }
     error.clear();
     return true;

@@ -78,11 +78,38 @@ static std::string DecodeDumpString(const std::string &str) {
 static constexpr std::string_view PQ_VOTING_DUMP_PREFIX{"pqvotingkey="};
 static constexpr std::string_view PQ_COLLATERAL_DUMP_PREFIX{"pqcollateralkey="};
 static constexpr std::string_view PQ_PAYMENT_DUMP_PREFIX{"pqpaymentkey="};
+static constexpr std::string_view PQ_PAYMENT_ADDRESS_PREFIX{"pqpaymentaddress="};
 static constexpr std::string_view PQ_OWNER_DUMP_PREFIX{"pqownerkey="};
 static constexpr std::string_view PQ_OWNER_PATH_PREFIX{"pqownerpath="};
 static constexpr std::string_view PQ_OWNER_OPENED_PREFIX{"pqowneropened="};
 
 static constexpr std::string_view PQ_BOUND_COLLATERAL_PREFIX{"pqboundcollateral="};
+
+static bool ParsePaymentAddress(std::string_view line, CWallet::PQPaymentDumpAddresses& addresses)
+{
+    line = TrimStringView(line.substr(0, line.find('#')));
+    if (!line.starts_with("pqpaymentaddress")) return false;
+    const auto invalid = [] { return JSONRPCError(RPC_INVALID_PARAMETER, "Invalid PQ payment address record"); };
+    if (!line.starts_with(PQ_PAYMENT_ADDRESS_PREFIX)) throw invalid();
+    line.remove_prefix(PQ_PAYMENT_ADDRESS_PREFIX.size());
+    const auto separator{line.find_first_of(" \t")};
+    const auto key_hex{line.substr(0, separator)};
+    if (separator != 2 * slhdsa::PUBLIC_KEY_SIZE || !IsHex(key_hex)) throw invalid();
+    const auto field{TrimStringView(line.substr(separator))};
+    const auto equals{field.find('=')};
+    if (equals == std::string_view::npos) throw invalid();
+    const auto purpose{PurposeFromString(field.substr(0, equals))};
+    const auto label_hex{field.substr(equals + 1)};
+    if (!purpose || (!label_hex.empty() && (*purpose == AddressPurpose::CHANGE || !IsHex(label_hex)))) throw invalid();
+    slhdsa::PublicKey key;
+    const auto bytes{ParseHex(key_hex)};
+    std::copy(bytes.begin(), bytes.end(), key.begin());
+    const auto label{ParseHex(label_hex)};
+    const std::pair metadata{*purpose, std::string{label.begin(), label.end()}};
+    const auto [it, inserted]{addresses.emplace(key, metadata)};
+    if (!inserted && it->second != metadata) throw JSONRPCError(RPC_INVALID_PARAMETER, "Conflicting PQ payment address records");
+    return true;
+}
 
 static bool ParseBoundCollateral(std::string_view line, std::map<slhdsa::PublicKey, uint256>& bindings)
 {
@@ -178,6 +205,14 @@ static UniValue PQKeyRolesJSON(uint8_t roles)
     return result;
 }
 
+static CTxDestination PaymentDestination(const slhdsa::PublicKey& public_key)
+{
+    const auto& genesis{Params().GetConsensus().hashGenesisBlock};
+    const auto commitment{p2mr::KeyCommitment(genesis, public_key, p2mr::Role::PAYMENT)};
+    const auto root{p2mr::AuthorityRoot(genesis, commitment, p2mr::Role::PAYMENT)};
+    return WitnessUnknown{2, {root.begin(), root.end()}};
+}
+
 static void AddPQKeyIdentity(UniValue& result, const slhdsa::PublicKey& public_key, uint8_t roles, const std::optional<uint256>& bootstrap_owner = {})
 {
     const auto& genesis{Params().GetConsensus().hashGenesisBlock};
@@ -192,8 +227,7 @@ static void AddPQKeyIdentity(UniValue& result, const slhdsa::PublicKey& public_k
     } else if (roles == static_cast<uint8_t>(PQKeyRole::OWNER)) {
         result.pushKV("address", EncodeP2MRAddress(llmq::pq::OwnerAuthorityCommitment(genesis, public_key)));
     } else if (roles == static_cast<uint8_t>(PQKeyRole::PAYMENT)) {
-        const auto commitment{p2mr::KeyCommitment(genesis, public_key, p2mr::Role::PAYMENT)};
-        result.pushKV("address", EncodeP2MRAddress(p2mr::AuthorityRoot(genesis, commitment, p2mr::Role::PAYMENT)));
+        result.pushKV("address", EncodeDestination(PaymentDestination(public_key)));
     } else {
         result.pushKV("address", EncodeP2MRAddress(llmq::pq::VotingAuthorityCommitment(genesis, public_key)));
     }
@@ -893,6 +927,7 @@ RPCHelpMan importwallet()
         // SYSCOIN BEGIN: Parse and validate PQ records before importing any keys.
         std::map<slhdsa::PublicKey, CKeyingMaterial> voting_keys, owner_keys, collateral_keys, payment_keys;
         std::map<slhdsa::PublicKey, uint256> bindings;
+        CWallet::PQPaymentDumpAddresses payment_addresses;
         std::vector<OwnerDumpPath> owner_paths;
         std::set<slhdsa::PublicKey> opened_owners;
         // SYSCOIN END: Parse and validate PQ records before importing any keys.
@@ -905,6 +940,7 @@ RPCHelpMan importwallet()
             const std::string_view line_view{line.data(), line.size()};
             try {
                 if (ParseBoundCollateral(line_view, bindings) || ParseOpenedOwner(line_view, opened_owners) || ParseOwnerDumpPath(line_view, owner_paths) ||
+                    ParsePaymentAddress(line_view, payment_addresses) ||
                     ParsePQKeyDumpRecord(line_view, PQ_VOTING_DUMP_PREFIX, voting_keys) ||
                     ParsePQKeyDumpRecord(line_view, PQ_OWNER_DUMP_PREFIX, owner_keys) ||
                     ParsePQKeyDumpRecord(line_view, PQ_COLLATERAL_DUMP_PREFIX, collateral_keys) ||
@@ -984,7 +1020,7 @@ RPCHelpMan importwallet()
         }
         // SYSCOIN BEGIN: Validate all PQ keys and atomically persist their mandatory flag.
         std::string voting_error;
-        if (!pwallet->ImportPQKeys(voting_keys, owner_keys, voting_error, collateral_keys, opened_owners, owner_paths, payment_keys, bindings)) {
+        if (!pwallet->ImportPQKeys(voting_keys, owner_keys, voting_error, collateral_keys, opened_owners, owner_paths, payment_keys, bindings, payment_addresses)) {
             pwallet->chain().showProgress("", 100, false);
             throw JSONRPCError(RPC_WALLET_ERROR, voting_error);
         }
@@ -1270,6 +1306,18 @@ RPCHelpMan dumpwallet()
             file << ' ' << HexStr(public_key) << '\n';
         }
         file << '\n';
+    }
+    // A separate public record leaves the private-key format readable by older
+    // wallets. Hex preserves arbitrary label bytes, including dump delimiters.
+    for (const auto& [key, secret] : payment_keys) {
+        const auto* entry{wallet.FindAddressBookEntry(PaymentDestination(key), /*allow_change=*/true)};
+        if (!entry || (!entry->label && entry->purpose != AddressPurpose::CHANGE)) continue;
+        // Older cursor writes could leave a labeled payment address marked change.
+        const auto purpose{entry->label && entry->purpose == AddressPurpose::CHANGE ?
+            AddressPurpose::RECEIVE : entry->purpose.value_or(AddressPurpose::RECEIVE)};
+        file << PQ_PAYMENT_ADDRESS_PREFIX << HexStr(key) << ' '
+             << PurposeToString(purpose) << '='
+             << HexStr(entry->GetLabel()) << '\n';
     }
     for (const auto& [cold_key, secret] : collateral_keys) {
         if (const auto owner{wallet.CollateralBootstrapOwner(cold_key)}) {

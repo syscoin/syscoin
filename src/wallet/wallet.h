@@ -1056,14 +1056,17 @@ public:
     bool HasOwnerKey(const slhdsa::PublicKey& public_key) const;
     bool ExportOwnerKeys(std::map<slhdsa::PublicKey, CKeyingMaterial>& keys, std::string& error) const;
     bool ImportOwnerKeys(const std::map<slhdsa::PublicKey, CKeyingMaterial>& keys, std::string& error);
-    /** Persist the imported PQ keys and known owner openings in one transaction. */
+    // SYSCOIN: Only explicitly backed-up payment keys can carry address-book metadata.
+    using PQPaymentDumpAddresses = std::map<slhdsa::PublicKey, std::pair<AddressPurpose, std::string>>;
+    /** Persist the imported PQ keys, address metadata and known owner openings in one transaction. */
     bool ImportPQKeys(const std::map<slhdsa::PublicKey, CKeyingMaterial>& voting_keys,
                       const std::map<slhdsa::PublicKey, CKeyingMaterial>& owner_keys, std::string& error,
                       const std::map<slhdsa::PublicKey, CKeyingMaterial>& collateral_keys = {},
                       const std::set<slhdsa::PublicKey>& opened_owners = {},
                       const std::vector<OwnerDumpPath>& owner_paths = {},
                       const std::map<slhdsa::PublicKey, CKeyingMaterial>& payment_keys = {},
-                      const std::map<slhdsa::PublicKey, uint256>& bound_collateral = {});
+                      const std::map<slhdsa::PublicKey, uint256>& bound_collateral = {},
+                      const PQPaymentDumpAddresses& payment_addresses = {});
     /** All locally stored public keys, including unregistered keys; safe while locked. */
     std::vector<PQKeyInfo> ListPQKeys() const;
     /** Export one key and its roles, or clear the output on failure. Requires unlock. */
