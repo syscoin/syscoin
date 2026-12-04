@@ -4993,7 +4993,8 @@ bool CWallet::AttachChain(const std::shared_ptr<CWallet>& walletInstance, interf
     // This is temporary until rescan and notifications delivery are unified under same
     // interface.
     walletInstance->m_attaching_chain = true; //ignores chainStateFlushed notifications
-    walletInstance->m_chain_notifications_handler = walletInstance->chain().handleNotifications(walletInstance);
+    // SYSCOIN: Release the subscription on startup errors, including missing ordinary wallet history.
+    auto notifications{walletInstance->chain().handleNotifications(walletInstance)};
 
     // If rescan_required = true, rescan_height remains equal to 0
     int rescan_height = 0;
@@ -5007,11 +5008,6 @@ bool CWallet::AttachChain(const std::shared_ptr<CWallet>& walletInstance, interf
             }
         }
     }
-    // SYSCOIN: A locator written mid-scan can be newer than outstanding payment discovery.
-    if (walletInstance->m_pq_payment_rescan_height && !walletInstance->IsLocked()) {
-        rescan_height = std::min(rescan_height, *walletInstance->m_pq_payment_rescan_height);
-    }
-
     const std::optional<int> tip_height = chain.getHeight();
     if (tip_height) {
         walletInstance->m_last_block_processed = chain.getBlockHash(*tip_height);
@@ -5043,8 +5039,8 @@ bool CWallet::AttachChain(const std::shared_ptr<CWallet>& walletInstance, interf
         }
     }
 
-    if (tip_height && (*tip_height != rescan_height ||
-        (walletInstance->m_pq_payment_rescan_height && !walletInstance->IsLocked())))
+    const bool catch_up{tip_height && *tip_height != rescan_height};
+    if (catch_up)
     {
         // No need to read and scan block if block was created before
         // our wallet birthday (as adjusted for block time variability)
@@ -5094,32 +5090,33 @@ bool CWallet::AttachChain(const std::shared_ptr<CWallet>& walletInstance, interf
         chain.initMessage(_("Rescanning…").translated);
         walletInstance->WalletLogPrintf("Rescanning last %i blocks (from block %i)...\n", *tip_height - rescan_height, rescan_height);
 
-        {
-            WalletRescanReserver reserver(*walletInstance);
-            if (!reserver.reserve() || (ScanResult::SUCCESS != walletInstance->ScanForWalletTransactions(chain.getBlockHash(rescan_height), rescan_height, /*max_height=*/{}, reserver, /*fUpdate=*/true, /*save_progress=*/true).status)) {
-                error = _("Failed to rescan the wallet during initialization");
-                return false;
-            }
+        WalletRescanReserver reserver(*walletInstance);
+        if (!reserver.reserve() || (ScanResult::SUCCESS != walletInstance->ScanForWalletTransactions(chain.getBlockHash(rescan_height), rescan_height, /*max_height=*/{}, reserver, /*fUpdate=*/true, /*save_progress=*/true).status)) {
+            error = _("Failed to rescan the wallet during initialization");
+            return false;
         }
-        // SYSCOIN: Catch-up may have expanded the payment lookahead after an earlier receipt.
-        if (walletInstance->m_pq_payment_rescan_height && !walletInstance->IsLocked()) {
-            std::string pq_error;
-            const auto recovery{walletInstance->RecoverPQPaymentHistory(pq_error)};
-            if (recovery != PQPaymentRecovery::COMPLETE && recovery != PQPaymentRecovery::PRUNED) {
-                error = Untranslated(pq_error);
-                return false;
-            }
-            if (recovery == PQPaymentRecovery::PRUNED) warnings.push_back(Untranslated(pq_error));
+    }
+    // SYSCOIN: A synced wallet can still have a payment checkpoint older than
+    // its locator. Missing only that history permits known-key access on a pruned node.
+    if (tip_height && walletInstance->m_pq_payment_rescan_height && !walletInstance->IsLocked()) {
+        std::string pq_error;
+        const auto recovery{walletInstance->RecoverPQPaymentHistory(pq_error)};
+        if (recovery != PQPaymentRecovery::COMPLETE && recovery != PQPaymentRecovery::PRUNED) {
+            error = Untranslated(pq_error);
+            return false;
         }
-        walletInstance->m_attaching_chain = false;
+        if (recovery == PQPaymentRecovery::PRUNED) warnings.push_back(Untranslated(pq_error));
+    }
+    walletInstance->m_attaching_chain = false;
+    if (catch_up) {
         walletInstance->chainStateFlushed(ChainstateRole::NORMAL, chain.getTipLocator());
         walletInstance->GetDatabase().IncrementUpdateCounter();
     }
-    walletInstance->m_attaching_chain = false;
     if (walletInstance->m_pq_payment_rescan_height && walletInstance->IsLocked()) {
         warnings.push_back(_("Unlock this wallet to finish discovering P2MR payments made after its backup."));
     }
 
+    walletInstance->m_chain_notifications_handler = std::move(notifications);
     return true;
 }
 

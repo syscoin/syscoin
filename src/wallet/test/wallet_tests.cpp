@@ -256,6 +256,66 @@ BOOST_AUTO_TEST_CASE(pq_payment_derivation_records_reject_corruption)
     BOOST_CHECK(restored.IsLocked());
 }
 
+// SYSCOIN: A pruned payment checkpoint must not prevent ordinary wallet catch-up.
+BOOST_FIXTURE_TEST_CASE(pq_payment_pruned_wallet_reopen, TestChain100Setup)
+{
+    const auto* checkpoint{WITH_LOCK(cs_main, return m_node.chainman->ActiveChain().Tip())};
+    const int old_file{WITH_LOCK(cs_main, return checkpoint->GetBlockPos().nFile)};
+    WITH_LOCK(cs_main, m_node.chainman->m_blockman.GetBlockFileInfo(old_file)->nSize = MAX_BLOCKFILE_SIZE);
+    CreateAndProcessBlock({}, GetScriptForRawPubKey(coinbaseKey.GetPubKey()));
+    WalletContext context;
+    context.args = &m_args;
+    context.chain = m_node.chain.get();
+    bilingual_str load_error;
+    std::vector<bilingual_str> warnings;
+    auto original{CWallet::Create(context, "pruned-payment", CreateMockableWalletDatabase(), WALLET_FLAG_DESCRIPTORS, load_error, warnings)};
+    BOOST_REQUIRE_MESSAGE(original, load_error.original);
+    slhdsa::PublicKey key;
+    std::string error;
+    BOOST_REQUIRE_MESSAGE(original->GeneratePaymentKey(key, error), error);
+    const auto receive{original->GetNewDestination(OutputType::BECH32, "")};
+    BOOST_REQUIRE(receive);
+    BOOST_REQUIRE(WalletBatch(original->GetDatabase()).WritePQPaymentRescanHeight(checkpoint->nHeight));
+    auto recent{DuplicateMockDatabase(original->GetDatabase())};
+    auto obsolete{DuplicateMockDatabase(original->GetDatabase())};
+    BOOST_REQUIRE(WalletBatch(*obsolete).WriteBestBlock(WITH_LOCK(cs_main, return GetLocator(checkpoint))));
+    TestUnloadWallet(std::move(original));
+
+    const auto payment_block{CreateAndProcessBlock({}, GetScriptForDestination(*receive))};
+    {
+        LOCK(cs_main);
+        auto& blockman{m_node.chainman->m_blockman};
+        BOOST_REQUIRE(m_node.chainman->ActiveChain().Tip()->GetBlockPos().nFile != old_file);
+        blockman.PruneOneBlockFile(old_file);
+        blockman.m_have_pruned = true;
+    }
+
+    // Ordinary payments since the saved locator are still recoverable. The older
+    // P2MR checkpoint stays pending across both this catch-up and a tip-current reopen.
+    for (int reopen = 0; reopen < 2; ++reopen) {
+        warnings.clear();
+        auto restored{CWallet::Create(context, "pruned-payment", std::move(recent), 0, load_error, warnings)};
+        BOOST_REQUIRE_MESSAGE(restored, load_error.original);
+        BOOST_CHECK(std::any_of(warnings.begin(), warnings.end(), [&](const bilingual_str& warning) {
+            return warning.original == strprintf("P2MR payment recovery requires pruned block data from height %d", checkpoint->nHeight);
+        }));
+        BOOST_CHECK(restored->PQPaymentRescanHeight() == checkpoint->nHeight);
+        BOOST_CHECK(WITH_LOCK(restored->cs_wallet, return restored->GetWalletTx(payment_block.vtx[0]->GetHash()) != nullptr));
+        PQKeyExport exported;
+        BOOST_REQUIRE_MESSAGE(restored->ExportPQKey(key, exported, error), error);
+        slhdsa::PublicKey fresh;
+        BOOST_CHECK(!restored->GeneratePaymentKey(fresh, error));
+        BOOST_CHECK(error.find("P2MR payment recovery is pending") != std::string::npos);
+        if (reopen == 0) recent = DuplicateMockDatabase(restored->GetDatabase());
+        TestUnloadWallet(std::move(restored));
+    }
+
+    // The same missing block is mandatory for a wallet with an older ordinary locator.
+    warnings.clear();
+    BOOST_CHECK(!CWallet::Create(context, "obsolete-payment", std::move(obsolete), 0, load_error, warnings));
+    BOOST_CHECK(load_error.original.find("Prune: last wallet synchronisation") != std::string::npos);
+}
+
 // SYSCOIN: Exercise both interactive unlock paths against a pending payment checkpoint.
 BOOST_FIXTURE_TEST_CASE(pq_payment_unlock_recovery_errors, TestChain100Setup)
 {
