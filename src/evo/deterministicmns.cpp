@@ -3724,6 +3724,18 @@ const CDeterministicMNList CDeterministicMNManager::GetListForBlockInternal(cons
 const CDeterministicMNList CDeterministicMNManager::GetListForBlock(const CBlockIndex* pindex) {
     return GetListForBlockInternal(pindex);
 };
+
+// SYSCOIN: Only a missing active-branch snapshot outside the full-list retention
+// window can justify switching off optional execution during genesis replay.
+bool CDeterministicMNManager::IsHistoricalSnapshotAbsent(const CBlockIndex& index, const CBlockIndex& tip) const
+{
+    AssertLockHeld(::cs_main);
+    if (index.nHeight < Params().GetConsensus().DIP0003Height ||
+        index.nHeight > tip.nHeight - LIST_CACHE_SIZE ||
+        tip.GetAncestor(index.nHeight) != &index) return false;
+    return m_evoDb->IsAbsentFromCacheAndDisk(index.GetBlockHash());
+}
+
 const CDeterministicMNList CDeterministicMNManager::GetListAtChainTip()
 {
     const CBlockIndex* pindex;

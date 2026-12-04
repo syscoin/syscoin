@@ -1043,6 +1043,9 @@ public:
     static void DecreasePoSePenalties(CDeterministicMNList& mnList, const std::vector<CDeterministicMNCPtr> &toDecrease);
 
     const CDeterministicMNList GetListForBlock(const CBlockIndex* pindex) EXCLUSIVE_LOCKS_REQUIRED(!cs);
+    // SYSCOIN: Distinguish missing historical replay inputs from unreadable snapshot data.
+    [[nodiscard]] bool IsHistoricalSnapshotAbsent(const CBlockIndex& index, const CBlockIndex& tip) const
+        EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
     void GetListForBlock(const CBlockIndex* pindex, CDeterministicMNList& list);
     const CDeterministicMNList GetListAtChainTip() EXCLUSIVE_LOCKS_REQUIRED(!cs);
 

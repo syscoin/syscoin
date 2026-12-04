@@ -3914,6 +3914,53 @@ bool ChainstateManager::RecoverNEVMPendingConnect(
 }
 // SYSCOIN END: Startup never infers an attempted operation from an ahead hash.
 
+// SYSCOIN BEGIN: An optional engine at genesis can replay only retained execution inputs.
+std::optional<std::string> ChainstateManager::OptionalNEVMStartupHistoryGap(
+    uint64_t geth_count, const uint256& syscoin_hash)
+{
+    AssertLockHeld(cs_main);
+    if (!fNEVMConnection || fMasternodeMode || geth_count != 0 || !syscoin_hash.IsNull() ||
+        !m_nevm_prefix_recovery_needed || m_nevm_startup_pair || m_nevm_pending_connect_record ||
+        m_nevm_payload_repair || m_nevm_template_rejection || IsPQLegacyRebuild() ||
+        (llmq::chainLocksHandler && llmq::chainLocksHandler->HasNEVMReplayObligation())) {
+        return std::nullopt;
+    }
+    const auto& chain{ActiveChain()};
+    const auto* tip{chain.Tip()};
+    const int start{GetConsensus().nNEVMStartBlock};
+    if (start <= 0 || !tip || start > tip->nHeight || !deterministicMNManager) return std::nullopt;
+
+    // Replay reads each block body and both masternode lists used by its address diff.
+    // Only a positively pruned body or an absent snapshot outside normal retention
+    // proves a history gap. A read or decode failure must not switch validation off.
+    const int first_list{std::max(start - 1, GetConsensus().DIP0003Height)};
+    const int last_old_list{tip->nHeight - CDeterministicMNManager::LIST_CACHE_SIZE};
+    const int first{m_blockman.m_have_pruned ? std::min(start, first_list) : first_list};
+    const int last{m_blockman.m_have_pruned ? tip->nHeight : last_old_list};
+    std::optional<std::string> missing;
+    for (int64_t height{first}; height <= last && !m_interrupt; ++height) {
+        const auto* index{chain[static_cast<int>(height)]};
+        if (height >= start && m_blockman.IsBlockPruned(index)) {
+            missing = strprintf("pruned NEVM block at height=%d block=%s", index->nHeight, index->GetBlockHash().ToString());
+            break;
+        }
+        if (height >= first_list && height <= last_old_list &&
+            deterministicMNManager->IsHistoricalSnapshotAbsent(*index, *tip)) {
+            missing = strprintf("missing deterministic masternode snapshot at height=%d block=%s",
+                                index->nHeight, index->GetBlockHash().ToString());
+            break;
+        }
+    }
+    // A genesis status can coexist with buffered imports. The exact durability
+    // acknowledgement proves Geth has no queued work that could fill this gap.
+    if (missing && !MakeNEVMPairDurable(*this, geth_count, syscoin_hash)) {
+        LogPrintf("Geth could not confirm an empty durable execution tip, keeping NEVM enabled for recovery\n");
+        return std::nullopt;
+    }
+    return missing;
+}
+// SYSCOIN END: Confirm local history loss before an optional startup fallback.
+
 bool ChainstateManager::InitializeNEVMStartupPair(
     uint64_t geth_count, const uint256& syscoin_hash, std::string& error)
 {

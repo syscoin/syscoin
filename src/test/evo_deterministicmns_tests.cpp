@@ -2822,6 +2822,44 @@ BOOST_AUTO_TEST_CASE(non_forced_flush_does_not_persist_snapshots_during_ibd)
     BOOST_CHECK(!manager.HasPersistentWindow());
 }
 
+BOOST_AUTO_TEST_CASE(nevm_replay_confirms_only_absent_historical_snapshots)
+{
+    SelectParams(ChainType::MAIN);
+    const int start{Params().GetConsensus().DIP0003Height};
+    const auto chain{BuildSnapshotIndexChain(start - 1, CDeterministicMNManager::LIST_CACHE_SIZE + 2)};
+    const auto& tip{*chain.Tip()};
+    const auto& old{*chain.At(start)};
+    const auto& hash{old.GetBlockHash()};
+    const DBParams params{.path = "testdb_dmn_nevm_replay_history", .cache_bytes = 1 << 20,
+                          .memory_only = true, .wipe_data = true};
+    CDeterministicMNManager manager{params};
+    auto& db{*manager.m_evoDb};
+    LOCK(::cs_main);
+    BOOST_CHECK(manager.IsHistoricalSnapshotAbsent(old, tip));
+    BOOST_CHECK(!manager.IsHistoricalSnapshotAbsent(*chain.At(start - 1), tip)); // Pre-DIP3 list is implicit.
+    BOOST_CHECK(!manager.IsHistoricalSnapshotAbsent(*chain.At(start + 1), tip)); // Still in the retained window.
+    CBlockIndex fork;
+    fork.nHeight = old.nHeight;
+    BOOST_CHECK(!manager.IsHistoricalSnapshotAbsent(fork, tip));
+
+    db.WriteCache(hash, MakeSnapshot(start));
+    BOOST_CHECK(!manager.IsHistoricalSnapshotAbsent(old, tip));
+    db.SetReadCacheSize(1);
+    BOOST_REQUIRE(db.WriteThrough(hash, MakeSnapshot(start)));
+    BOOST_CHECK(!manager.IsHistoricalSnapshotAbsent(old, tip));
+    BOOST_REQUIRE(db.Erase(hash)); // The read cache still holds a usable snapshot.
+    BOOST_CHECK(!manager.IsHistoricalSnapshotAbsent(old, tip));
+    db.EraseCache(hash);
+    BOOST_CHECK(!manager.IsHistoricalSnapshotAbsent(old, tip));
+    BOOST_CHECK_EQUAL(db.GetEraseCacheSize(), 1U); // A probe must not commit this erase.
+    BOOST_REQUIRE(db.FlushCacheToDisk());
+    BOOST_CHECK(manager.IsHistoricalSnapshotAbsent(old, tip));
+
+    BOOST_REQUIRE(db.Write(hash, uint8_t{0xff})); // Present value that cannot decode as a full list.
+    BOOST_CHECK_THROW(manager.GetListForBlock(&old), std::runtime_error);
+    BOOST_CHECK(!manager.IsHistoricalSnapshotAbsent(old, tip));
+}
+
 BOOST_AUTO_TEST_CASE(pending_snapshot_sync_flush_orders_prior_write_through)
 {
     SelectParams(ChainType::MAIN);

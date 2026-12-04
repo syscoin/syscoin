@@ -172,6 +172,8 @@ BASE_SCRIPTS = [
     'feature_pq_owner_key.py --descriptors',
     'feature_pq_voting_key.py --descriptors',
     'feature_nevm_connect_after_consensus.py --descriptors',
+    # SYSCOIN: Restart with an empty execution engine across masternode snapshot pruning.
+    'feature_nevm_startup_history.py --descriptors',
     'rpc_signer.py',
     'wallet_signer.py --descriptors',
     'wallet_importmulti.py --legacy-wallet',

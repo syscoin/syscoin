@@ -18453,6 +18453,75 @@ BOOST_FIXTURE_TEST_CASE(nevm_managed_startup_at_genesis_replays_retained_core_ti
     BOOST_CHECK(WITH_LOCK(::cs_main, return chainman.PrepareNEVMBlockProduction()));
 }
 
+BOOST_FIXTURE_TEST_CASE(nevm_startup_history_fallback_requires_pruned_regular_node_genesis,
+                        StartupNEVMRecoverySetup)
+{
+    const auto first{MineNEVMBlock(/*forward_to_nevm=*/false)};
+    const auto second{MineNEVMBlock(/*forward_to_nevm=*/false)};
+    const auto third{MineNEVMBlock(/*forward_to_nevm=*/false)};
+    auto& chainman{*m_node.chainman};
+    auto& blockman{chainman.m_blockman};
+    const uint256 genesis_pair_hash{};
+    std::string error;
+    {
+        LOCK(::cs_main);
+        BOOST_REQUIRE(chainman.InitializeNEVMStartupPair(0, genesis_pair_hash, error));
+        BOOST_REQUIRE(!fMasternodeMode);
+        BOOST_CHECK(!chainman.OptionalNEVMStartupHistoryGap(0, genesis_pair_hash));
+        auto* index{blockman.LookupBlockIndex(second->GetHash())};
+        BOOST_REQUIRE(index && (index->nStatus & BLOCK_HAVE_DATA) && index->nTx > 0);
+        BOOST_REQUIRE(!blockman.m_have_pruned);
+        const auto prior_status{index->nStatus};
+        index->nStatus &= ~(BLOCK_HAVE_DATA | BLOCK_HAVE_UNDO);
+        // Missing data without pruning provenance can be a local read or index fault.
+        BOOST_CHECK(!chainman.OptionalNEVMStartupHistoryGap(0, genesis_pair_hash));
+        blockman.m_have_pruned = true;
+        BOOST_REQUIRE(blockman.IsBlockPruned(index));
+        nevm->durable_pair_response = [] { return false; };
+        BOOST_CHECK(!chainman.OptionalNEVMStartupHistoryGap(0, genesis_pair_hash));
+        nevm->durable_pair_response = {};
+        BOOST_CHECK(chainman.OptionalNEVMStartupHistoryGap(0, genesis_pair_hash).has_value());
+        BOOST_CHECK(!chainman.OptionalNEVMStartupHistoryGap(1, first->GetHash()));
+        BOOST_CHECK(!chainman.OptionalNEVMStartupHistoryGap(0, first->GetHash()));
+        {
+            struct RestoreSentryMode {
+                const bool previous{fMasternodeMode};
+                ~RestoreSentryMode() { fMasternodeMode = previous; }
+            } restore;
+            fMasternodeMode = true;
+            BOOST_CHECK(!chainman.OptionalNEVMStartupHistoryGap(0, genesis_pair_hash));
+            BOOST_CHECK(fNEVMConnection);
+            BOOST_CHECK(!chainman.PrepareNEVMBlockProduction());
+        }
+        index->nStatus = prior_status;
+        blockman.m_have_pruned = false;
+    }
+
+    // A bound rejection on an earlier block must still be repaired even when
+    // a later block body is pruned.
+    const auto verdict{PayloadVerdictFor(*first)};
+    nevm->payload_check_response = [&](const CNEVMHeader&, const CBlock&, const uint256& hash,
+                                       bool& valid, std::string& response, std::optional<NEVMBlockReject>* rejection) {
+        BOOST_CHECK(hash == first->GetHash());
+        valid = false;
+        response = "fixture-payload-rejected";
+        if (rejection) *rejection = verdict;
+    };
+    BOOST_REQUIRE_MESSAGE(chainman.DiscoverNEVMPayloadRepair(0, genesis_pair_hash, error), error);
+    LOCK(::cs_main);
+    BOOST_REQUIRE(chainman.HasPendingNEVMPayloadRepair());
+    auto* index{blockman.LookupBlockIndex(second->GetHash())};
+    BOOST_REQUIRE(index);
+    const auto prior_status{index->nStatus};
+    index->nStatus &= ~(BLOCK_HAVE_DATA | BLOCK_HAVE_UNDO);
+    blockman.m_have_pruned = true;
+    BOOST_CHECK(!chainman.OptionalNEVMStartupHistoryGap(0, genesis_pair_hash));
+    BOOST_CHECK(!chainman.PrepareNEVMBlockProduction());
+    BOOST_CHECK(chainman.ActiveTip()->GetBlockHash() == third->GetHash());
+    index->nStatus = prior_status;
+    blockman.m_have_pruned = false;
+}
+
 BOOST_FIXTURE_TEST_CASE(nevm_startup_unknown_ahead_pair_waits_for_headers,
                         StartupNEVMRecoverySetup)
 {

@@ -339,6 +339,13 @@ public:
         return (mapCache.find(key) != mapCache.end() || Exists(key));
     }
 
+    // SYSCOIN: Confirm a historical key is gone without flushing staged changes.
+    bool IsAbsentFromCacheAndDisk(const K& key) const {
+        LOCK(cs);
+        if (mapCache.contains(key) || mapReadCache.contains(key) || setEraseCache.contains(key)) return false;
+        return !Exists(key);
+    }
+
     void EraseCache(const K& key) {
         LOCK(cs);
         bFlushOnNextRead = true;

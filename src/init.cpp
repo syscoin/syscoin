@@ -25,6 +25,7 @@
 #include <consensus/amount.h>
 // SYSCOIN: Validate the release-pinned PQ deployment profile at startup.
 #include <consensus/pq_migration_config.h>
+#include <dbwrapper.h> // SYSCOIN: distinguish a replay history lookup error from an absent key.
 #include <deploymentstatus.h>
 #include <hash.h>
 #include <httprpc.h>
@@ -104,9 +105,11 @@
 #include <cstdio>
 #include <fstream>
 #include <functional>
+#include <optional>
 #include <set>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #ifndef WIN32
@@ -2293,7 +2296,8 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
         WITH_LOCK(cs_main, return chainman.IsPQLegacyRebuild();)};
     if (pq_legacy_rebuild && args.IsArgSet("-hrp")) fNEVMConnection = false;
     const bool pq_legacy_geth_requested{pq_legacy_rebuild && fNEVMConnection};
-    bool pq_legacy_geth_attached{false};
+    // SYSCOIN: Retain the verified pair for the startup history check.
+    std::optional<std::pair<uint64_t, uint256>> attached_geth_pair;
     if(fNEVMConnection && !fRegTest) {
         if(!node.chainman->ActiveChainstate().DoGethStartupProcedure()) {
             fNEVMConnection = false;
@@ -2330,7 +2334,8 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
         std::string stateStr;
         bool geth_ready{false};
         while (!ShutdownRequested()) {
-            stateStr.clear();
+            // SYSCOIN: Only a responding notifier can establish an empty execution tip.
+            stateStr = "nevm-blockinfo-unavailable";
             GetMainSignals().NotifyGetNEVMBlockInfo(
                 nHeightFromGeth, lastSYSBlockHashFromGeth, stateStr);
             if (stateStr.empty()) {
@@ -2408,7 +2413,7 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
                     "Preserve both databases and repair their branch alignment.",
                     geth_pair_error)));
             }
-            pq_legacy_geth_attached = true;
+            attached_geth_pair.emplace(nHeightFromGeth, lastSYSBlockHashFromGeth);
             if (!chainman.DiscoverNEVMPayloadRepair(
                     nHeightFromGeth, lastSYSBlockHashFromGeth, geth_pair_error)) {
                 return InitError(Untranslated("Cannot recover NEVM payload: " + geth_pair_error));
@@ -2529,6 +2534,7 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
         // An attached engine can survive any Core restart with a newer
         // durable prefix. Classify its current pair before block import.
         count = std::numeric_limits<uint64_t>::max();
+        error = "nevm-blockinfo-unavailable";
         GetMainSignals().NotifyGetNEVMBlockInfo(count, hash, error);
         if (!error.empty()) {
             return InitError(Untranslated("Cannot attach regtest NEVM engine: " + error));
@@ -2537,12 +2543,31 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
         if (!chainman.InitializeNEVMStartupPair(count, hash, error)) {
             return InitError(Untranslated("Cannot align regtest NEVM engine: " + error));
         }
-        pq_legacy_geth_attached = true;
+        attached_geth_pair.emplace(count, hash);
     }
+
+    // SYSCOIN BEGIN: Decide the optional genesis fallback before import and networking start.
+    if (attached_geth_pair && attached_geth_pair->first == 0) {
+        std::optional<std::string> missing;
+        try {
+            LOCK(cs_main);
+            missing = chainman.OptionalNEVMStartupHistoryGap(attached_geth_pair->first, attached_geth_pair->second);
+        } catch (const dbwrapper_error& e) {
+            LogPrintf("Cannot determine NEVM replay history availability (%s), keeping Geth validation enabled\n", e.what());
+        }
+        if (missing) {
+            if (!fRegTest && !chainman.ActiveChainstate().StopGethNode()) {
+                return InitError(Untranslated("Could not stop managed Geth after confirming missing NEVM replay history"));
+            }
+            fNEVMConnection = false;
+            LogPrintf("NEVM replay from Geth genesis is unavailable (%s), continuing in Core-only mode for this run\n", *missing);
+        }
+    }
+    // SYSCOIN END: Stop only the locally managed child when going offline.
 
     if (pq_legacy_rebuild) {
         if (pq_legacy_geth_requested &&
-            (!fNEVMConnection || !pq_legacy_geth_attached)) {
+            (!fNEVMConnection || !attached_geth_pair)) {
             return InitError(Untranslated(
                 "Geth must finish its paired reset and attach before PQ legacy replay can begin"));
         }
