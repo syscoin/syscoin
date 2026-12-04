@@ -431,21 +431,20 @@ static void RescanWallet(CWallet& wallet, const WalletRescanReserver& reserver, 
     }
 }
 
-static void EnsureBlockDataFromTime(const CWallet& wallet, int64_t timestamp)
+// SYSCOIN BEGIN: Choose the earliest block needed by either kind of dump record.
+static bool FindWalletDumpScanStart(interfaces::Chain& chain, std::optional<int64_t> legacy_time,
+                                    bool has_pq_keys, int& height, uint256& hash)
 {
-    auto& chain{wallet.chain()};
-    if (!chain.havePruned()) {
-        return;
+    const int preparation_height{Params().GetConsensus().nPQPreparationHeight};
+    FoundBlock block;
+    block.height(height).hash(hash);
+    if (legacy_time && chain.findFirstBlockWithTimeAndHeight(*legacy_time - TIMESTAMP_WINDOW, 0, block) &&
+        (!has_pq_keys || height <= preparation_height)) {
+        return true;
     }
-
-    int height{0};
-    const bool found{chain.findFirstBlockWithTimeAndHeight(timestamp - TIMESTAMP_WINDOW, 0, FoundBlock().height(height))};
-
-    uint256 tip_hash{WITH_LOCK(wallet.cs_wallet, return wallet.GetLastBlockHash())};
-    if (found && !chain.hasBlocks(tip_hash, height)) {
-        throw JSONRPCError(RPC_WALLET_ERROR, strprintf("Pruned blocks from height %d required to import keys. Use RPC call getblockchaininfo to determine your pruned height.", height));
-    }
+    return has_pq_keys && chain.findFirstBlockWithTimeAndHeight(0, preparation_height, block);
 }
+// SYSCOIN END: Choose the earliest block needed by either kind of dump record.
 
 RPCHelpMan importprivkey()
 {
@@ -835,7 +834,8 @@ RPCHelpMan importwallet()
     return RPCHelpMan{"importwallet",
                 "\nImports keys from a wallet dump file (see dumpwallet). Requires a new wallet backup to include imported keys.\n"
                 // SYSCOIN BEGIN: PQ voting-key dump/import support.
-                "Includes independent PQ voting, owner and collateral keys and recorded owner derivations exported by dumpwallet.\n"
+                "Includes independent PQ voting, owner, collateral and payment keys and recorded owner derivations exported by dumpwallet.\n"
+                "PQ key history is scanned from PQ preparation height. An earlier legacy key or script birthday starts the scan earlier.\n"
                 // SYSCOIN END: PQ voting-key dump/import support.
                 "Note: Blockchain and Mempool will be rescanned after a successful import. Use \"getwalletinfo\" to query the scanning progress.\n"
                 "Note: This command is only compatible with legacy wallets.\n",
@@ -864,6 +864,11 @@ RPCHelpMan importwallet()
     }
 
     int64_t nTimeBegin = 0;
+    // SYSCOIN: A PQ-only dump has no legacy birthday to scan from.
+    std::optional<int64_t> legacy_scan_time;
+    bool has_pq_keys{false};
+    int scan_height{0};
+    uint256 scan_hash;
     bool fGood = true;
     {
         LOCK(pwallet->cs_wallet);
@@ -963,9 +968,15 @@ RPCHelpMan importwallet()
                 throw JSONRPCError(RPC_INVALID_PARAMETER, "Owner derivation does not match its backed-up master and address");
             }
         }
-        // SYSCOIN: Independent PQ keys have no birthday in a wallet dump.
-        if (!collateral_keys.empty() || !owner_keys.empty() || !voting_keys.empty() || !payment_keys.empty()) nTimeBegin = 1;
-        EnsureBlockDataFromTime(*pwallet, nTimeBegin);
+        // SYSCOIN BEGIN: Check the same range we will scan before persisting the keys.
+        has_pq_keys = !collateral_keys.empty() || !owner_keys.empty() || !voting_keys.empty() || !payment_keys.empty();
+        if (!has_pq_keys || !keys.empty() || !scripts.empty()) legacy_scan_time = nTimeBegin;
+        if (pwallet->chain().havePruned() &&
+            FindWalletDumpScanStart(pwallet->chain(), legacy_scan_time, has_pq_keys, scan_height, scan_hash) &&
+            !pwallet->chain().hasBlocks(pwallet->GetLastBlockHash(), scan_height)) {
+            throw JSONRPCError(RPC_WALLET_ERROR, strprintf("Pruned blocks from height %d required to import keys. Use RPC call getblockchaininfo to determine your pruned height.", scan_height));
+        }
+        // SYSCOIN END: Check the same range we will scan before persisting the keys.
         // We now know whether we are importing private keys, so we can error if private keys are disabled
         if (keys.size() > 0 && pwallet->IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS)) {
             pwallet->chain().showProgress("", 100, false); // hide progress dialog in GUI
@@ -1019,7 +1030,16 @@ RPCHelpMan importwallet()
         pwallet->chain().showProgress("", 100, false); // hide progress dialog in GUI
     }
     pwallet->chain().showProgress("", 100, false); // hide progress dialog in GUI
-    RescanWallet(*pwallet, reserver, nTimeBegin, /*update=*/false);
+    // SYSCOIN BEGIN: Resolve the start on the active chain after the keys have been imported.
+    if (FindWalletDumpScanStart(pwallet->chain(), legacy_scan_time, has_pq_keys, scan_height, scan_hash)) {
+        const auto result{pwallet->ScanForWalletTransactions(scan_hash, scan_height, /*max_height=*/{}, reserver, /*fUpdate=*/false, /*save_progress=*/false)};
+        if (result.status == CWallet::ScanResult::USER_ABORT) throw JSONRPCError(RPC_MISC_ERROR, "Rescan aborted by user.");
+        if (result.status == CWallet::ScanResult::FAILURE) throw JSONRPCError(RPC_WALLET_ERROR, "Rescan was unable to fully rescan the blockchain. Some transactions may be missing.");
+    } else {
+        // A payment can be pending for the first eligible block.
+        WITH_LOCK(pwallet->cs_wallet, pwallet->chain().requestMempoolTransactions(*pwallet));
+    }
+    // SYSCOIN END: Resolve the start on the active chain after the keys have been imported.
     pwallet->MarkDirty();
 
     if (!fGood)

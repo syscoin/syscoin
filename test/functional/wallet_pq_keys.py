@@ -12,6 +12,9 @@ from test_framework.test_framework import SyscoinTestFramework
 from test_framework.util import assert_equal, assert_raises_rpc_error
 
 
+PQ_PREPARATION_HEIGHT = 103
+
+
 class WalletPQKeysTest(SyscoinTestFramework):
     def add_options(self, parser):
         self.add_wallet_options(parser)
@@ -22,7 +25,7 @@ class WalletPQKeysTest(SyscoinTestFramework):
         self.wallet_names = []
         self.extra_args = [[
             "-dip3params=1:1", "-mncollateral=100",
-            "-pqpreparationheight=1", "-pqchainlockepochorigin=1440",
+            f"-pqpreparationheight={PQ_PREPARATION_HEIGHT}", "-pqchainlockepochorigin=1440",
             "-pqregistrationcutoffblocks=288", "-pqrostersnapshotlag=288",
             "-pqfuturehorizonepochs=8", "-pqfinalitypreparation=1",
         ]]
@@ -201,6 +204,15 @@ class WalletPQKeysTest(SyscoinTestFramework):
         assert_equal(restored.dumppqkey(cold_id), cold_record)
         assert restored.getaddressinfo(cold["address"])["ismine"]
 
+        self.generatetoaddress(node, PQ_PREPARATION_HEIGHT - 2, ordinary_address)
+        # Keep the funding wallet unlocked for this spend section on instrumented builds.
+        source.walletpassphrase(passphrase, 60 * 60)
+        if not self.options.descriptors:
+            node.createwallet("mixed-receipts", descriptors=False)
+            mixed = node.get_wallet_rpc("mixed-receipts")
+            legacy_receipt = source.sendtoaddress(mixed.getnewaddress(address_type="legacy"), Decimal("2"))
+        [legacy_block] = self.generatetoaddress(node, 1, ordinary_address)
+
         self.log.info("Ordinary P2MR payment addresses use a distinct key and survive selective backup")
         chain_info = node.getblockchaininfo()
         assert_equal(chain_info["p2mr"], {"genesisHash": node.getblockhash(0),
@@ -253,12 +265,39 @@ class WalletPQKeysTest(SyscoinTestFramework):
                                 "syspqkey1:" + reused.hex())
 
         self.log.info("Normal sends and PSBTs spend P2MR payment outputs")
-        self.generatetoaddress(node, 101, ordinary_address)
-        # Keep the funding wallet unlocked for this spend section on instrumented builds.
-        source.walletpassphrase(passphrase, 60 * 60)
         source.sendtoaddress(payment_address, Decimal("3"))
         source.sendtoaddress(raw_change, Decimal("3"))
-        self.generatetoaddress(node, 1, ordinary_address)
+        if not self.options.descriptors:
+            boundary_address = mixed.getnewaddress(address_type="p2mr")
+            boundary_key = mixed.dumppqkey(boundary_address)
+            boundary_receipt = source.sendtoaddress(boundary_address, Decimal("1"))
+            mixed_dump = node.datadir_path / "mixed-receipts.dump"
+            mixed.dumpwallet(str(mixed_dump))
+
+            self.log.info("A PQ-only dump finds the pending payment before the preparation block exists")
+            [payment_line] = [line for line in mixed_dump.read_text(encoding="utf-8").splitlines()
+                              if line.startswith("pqpaymentkey=")]
+            pq_dump = node.datadir_path / "pq-only.dump"
+            pq_dump.write_text(payment_line + "\n", encoding="utf-8")
+            node.createwallet("pending-restore", blank=True, descriptors=False)
+            pending = node.get_wallet_rpc("pending-restore")
+            node.syncwithvalidationinterfacequeue()
+            assert_raises_rpc_error(-5, "Invalid or non-wallet transaction id", pending.gettransaction, boundary_receipt)
+            with node.assert_debug_log([], unexpected_msgs=["Rescan started from block"]):
+                pending.importwallet(str(pq_dump))
+            pending_tx = pending.gettransaction(boundary_receipt)
+            assert_equal(pending_tx["amount"], Decimal("1"))
+            assert_equal(pending_tx["confirmations"], 0)
+        [boundary_block] = self.generatetoaddress(node, 1, ordinary_address)
+        assert_equal(boundary_block, node.getblockhash(PQ_PREPARATION_HEIGHT))
+        if not self.options.descriptors:
+            self.log.info("A mixed dump recovers both a pre-preparation legacy receipt and the first supported PQ receipt")
+            node.createwallet("mixed-restore", blank=True, descriptors=False)
+            mixed_restore = node.get_wallet_rpc("mixed-restore")
+            mixed_restore.importwallet(str(mixed_dump))
+            assert_equal(mixed_restore.gettransaction(legacy_receipt)["blockhash"], legacy_block)
+            assert_equal(mixed_restore.gettransaction(boundary_receipt)["blockhash"], boundary_block)
+            assert_equal(mixed_restore.getbalance(), Decimal("3"))
         coin = selected.listunspent(1, 9999999, [payment_address])[0]
         destination = source.getnewaddress()
         funded = selected.walletcreatefundedpsbt(
@@ -403,31 +442,27 @@ class WalletPQKeysTest(SyscoinTestFramework):
         assert_equal(sorted(out["value"] for out in outputs), [Decimal("0.40"), Decimal("0.60") - replacement["fee"]])
 
         if not self.options.descriptors:
-            self.log.info("A PAYMENT-only dump restores receipts older than its legacy keys")
-            address = default_wallet.getnewaddress(address_type="p2mr")
-            receipt = source.sendtoaddress(address, Decimal("1"))
-            [block] = self.generatetoaddress(node, 1, ordinary_address)
-            assert_equal(default_wallet.gettransaction(receipt)["blockhash"], block)
-
+            self.log.info("A dump with only a PAYMENT key and newer legacy keys rescans from PQ preparation")
             # Place both the tip and every legacy key beyond the two-hour rescan window.
-            late_time = node.getblockheader(block)["time"] + 3 * 60 * 60
+            late_time = node.getblockheader(boundary_block)["time"] + 3 * 60 * 60
             node.setmocktime(late_time)
             self.generatetoaddress(node, 1, ordinary_address)
             node.createwallet("late-payment", descriptors=False)
             late = node.get_wallet_rpc("late-payment")
             legacy_address = late.getnewaddress(address_type="legacy")
             assert_equal(late.getaddressinfo(legacy_address)["timestamp"], late_time)
-            late.importpqkey(default_wallet.dumppqkey(address))
+            late.importpqkey(boundary_key)
             assert_equal([(entry["address"], entry["roles"]) for entry in late.listpqkeys()],
-                         [(address, ["payment"])])
+                         [(boundary_address, ["payment"])])
             dump = node.datadir_path / "late-payment.dump"
             late.dumpwallet(str(dump))
 
             node.createwallet("late-payment-restore", blank=True, descriptors=False)
             recovered = node.get_wallet_rpc("late-payment-restore")
-            recovered.importwallet(str(dump))
+            with node.assert_debug_log([f"Rescan started from block {boundary_block}"]):
+                recovered.importwallet(str(dump))
             assert_equal(recovered.getbalance(), Decimal("1"))
-            assert_equal(recovered.gettransaction(receipt)["blockhash"], block)
+            assert_equal(recovered.gettransaction(boundary_receipt)["blockhash"], boundary_block)
 
 
 if __name__ == "__main__":
