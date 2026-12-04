@@ -367,6 +367,39 @@ BOOST_FIXTURE_TEST_CASE(pq_payment_unlock_recovery_errors, TestChain100Setup)
     RemoveWallet(context, wallet, /*load_on_start=*/std::nullopt);
 }
 
+// SYSCOIN: Older wallet files can already contain the receipt without its address-book entry.
+BOOST_AUTO_TEST_CASE(pq_payment_receipt_backfilled_on_load)
+{
+    slhdsa::PublicKey key;
+    std::string error;
+    BOOST_REQUIRE_MESSAGE(m_wallet.GeneratePaymentKey(key, error), error);
+    const auto& genesis{Params().GetConsensus().hashGenesisBlock};
+    const auto script{p2mr::AuthorityScript(genesis, p2mr::KeyCommitment(genesis, key, p2mr::Role::PAYMENT), p2mr::Role::PAYMENT)};
+    CTxDestination dest;
+    BOOST_REQUIRE(ExtractDestination(script, dest));
+    CMutableTransaction payment;
+    payment.vin.emplace_back(uint256::ONEV, 0);
+    payment.vout.emplace_back(COIN, script);
+    {
+        LOCK(m_wallet.cs_wallet);
+        BOOST_REQUIRE(m_wallet.AddToWallet(MakeTransactionRef(payment), TxStateInactive{}));
+        BOOST_REQUIRE(!m_wallet.FindAddressBookEntry(dest));
+    }
+    CWallet restored{m_node.chain.get(), "", DuplicateMockDatabase(m_wallet.GetDatabase())};
+    BOOST_REQUIRE_EQUAL(restored.LoadWallet(), DBErrors::LOAD_OK);
+    {
+        LOCK(restored.cs_wallet);
+        const auto* entry{restored.FindAddressBookEntry(dest)};
+        BOOST_REQUIRE(entry);
+        BOOST_CHECK(entry->purpose == AddressPurpose::RECEIVE);
+        BOOST_CHECK(entry->GetLabel().empty());
+    }
+    auto batch{restored.GetDatabase().MakeBatch()};
+    std::string label;
+    BOOST_REQUIRE(batch->Read(std::make_pair(DBKeys::NAME, EncodeDestination(dest)), label));
+    BOOST_CHECK(label.empty());
+}
+
 BOOST_AUTO_TEST_CASE(p2mr_payment_fee_keeps_bound_registration_collateral_key_hidden)
 {
     const auto& genesis{Params().GetConsensus().hashGenesisBlock};

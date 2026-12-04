@@ -1117,6 +1117,35 @@ bool CWallet::GeneratePaymentKey(slhdsa::PublicKey& public_key, std::string& err
     LOCK(cs_wallet);
     return IssuePQPaymentKey(/*internal=*/false, public_key, error);
 }
+// A backup can recognize an external payment child without having the original label.
+bool CWallet::RecordPQPaymentReceipts(const CTransaction& tx)
+{
+    AssertLockHeld(cs_wallet);
+    for (const auto& out : tx.vout) {
+        if (!p2mr::IsOutput(out.scriptPubKey)) continue;
+        const auto key{m_pq_scripts.find(out.scriptPubKey)};
+        if (key == m_pq_scripts.end() || key->second.role != PQKeyRole::PAYMENT) continue;
+        const auto path{m_payment_paths.find(key->second.public_key)};
+        if (path == m_payment_paths.end() || path->second.first % 2) continue;
+
+        CTxDestination dest;
+        if (!ExtractDestination(out.scriptPubKey, dest)) return false;
+        if (FindAddressBookEntry(dest)) continue;
+        const auto address{EncodeDestination(dest)};
+        WalletBatch batch{GetDatabase()};
+        if (!batch.TxnBegin()) return false;
+        if (!batch.WritePurpose(address, PurposeToString(AddressPurpose::RECEIVE)) ||
+            !batch.WriteName(address, "") || !batch.TxnCommit()) {
+            batch.TxnAbort();
+            return false;
+        }
+        auto& entry{m_address_book[dest]};
+        entry.purpose = AddressPurpose::RECEIVE;
+        entry.SetLabel("");
+        NotifyAddressBookChanged(dest, "", true, AddressPurpose::RECEIVE, CT_NEW);
+    }
+    return true;
+}
 // SYSCOIN END: Seed-backed PQ payment key reservation and discovery.
 
 util::Result<CTxDestination> CWallet::GeneratePaymentDestination(bool internal)
@@ -2772,6 +2801,10 @@ bool CWallet::AddToWalletIfInvolvingMe(const CTransactionRef& ptx, const SyncTxS
         if (fExisted && !fUpdate) return false;
         if (fExisted || IsMine(tx) || IsFromMe(tx))
         {
+            // SYSCOIN: Include recovered external P2MR receipts in the address book.
+            if (!m_payment_paths.empty() && !RecordPQPaymentReceipts(tx)) {
+                throw std::runtime_error("Failed to record recovered P2MR receiving address");
+            }
             /* Check if any keys in the wallet keypool that were supposed to be unused
              * have appeared in a new transaction. If so, remove those keys from the keypool.
              * This can happen when restoring an old wallet backup that does not contain

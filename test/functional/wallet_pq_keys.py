@@ -141,12 +141,22 @@ class WalletPQKeysTest(SyscoinTestFramework):
         assert not recovered.getaddressinfo(loose_address)["ismine"]
         assert not recovered.getaddressinfo(receive)["ischange"]
         assert recovered.getaddressinfo(change_address)["ischange"]
+        [receipt] = recovered.listreceivedbyaddress(address_filter=receive)
+        assert_equal(receipt["amount"], Decimal("2"))
+        assert_equal(receipt["txids"], [funding_txid])
+        assert_equal(receipt["label"], "")
+        assert_equal(recovered.listreceivedbyaddress(address_filter=change_address), [])
+        recovered.setlabel(receive, "recovered receive")
         node.unloadwallet("early-payment-restore")
         node.loadwallet("early-payment-restore")
         recovered.walletpassphrase(passphrase, 3600)
         expected_coins[(early_txid, near_coin["vout"])] = (near, Decimal("1.5"))
         assert_equal(unspent(), expected_coins)
         assert_equal(recovered.gettransaction(early_txid)["blockhash"], early_block)
+        [receipt] = recovered.listreceivedbyaddress(address_filter=receive)
+        assert_equal(receipt["label"], "recovered receive")
+        [label] = [row for row in recovered.listreceivedbylabel() if row["label"] == "recovered receive"]
+        assert_equal(label["amount"], Decimal("2"))
 
         recovered.keypoolrefill(0, 24)
         recovered.rescanblockchain(node.getblockheader(early_block)["height"])

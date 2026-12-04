@@ -1042,6 +1042,7 @@ public:
     bool TopUpPQPaymentKeys(std::string& error, unsigned int lookahead = PQ_PAYMENT_LOOKAHEAD);
     bool NeedsPQPaymentTopUp() const;
     bool MarkPQPaymentKeysUsed(const CTransaction& tx, std::string& error) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    bool RecordPQPaymentReceipts(const CTransaction& tx) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     bool LoadPQPaymentSeed(const uint256& id, const CKeyingMaterial& seed) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     bool LoadCryptedPQPaymentSeed(const uint256& id, const std::vector<unsigned char>& bytes) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     bool LoadRetiredPQPaymentSeed(const uint256& id, const std::vector<unsigned char>& bytes) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);

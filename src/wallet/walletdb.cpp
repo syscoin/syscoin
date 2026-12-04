@@ -1486,6 +1486,13 @@ DBErrors WalletBatch::LoadWallet(CWallet* pwallet)
     if (result != DBErrors::LOAD_OK)
         return result;
 
+    // SYSCOIN: Repair receipts already discovered by an earlier version on this wallet.
+    if (pwallet->IsWalletFlagSet(WALLET_FLAG_PQ_PAYMENT_HD)) {
+        for (const auto& [hash, wtx] : pwallet->mapWallet) {
+            if (!pwallet->RecordPQPaymentReceipts(*wtx.tx)) return DBErrors::LOAD_FAIL;
+        }
+    }
+
     for (const uint256& hash : upgraded_txs)
         WriteTx(pwallet->mapWallet.at(hash));
 
