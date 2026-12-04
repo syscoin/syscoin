@@ -5,6 +5,7 @@
 """Restart a regular Core node with an empty NEVM engine before and after snapshot pruning."""
 
 from feature_nevm_connect_after_consensus import FeatureNEVMConnectAfterConsensus
+from test_framework.test_node import ErrorMatch
 from test_framework.util import assert_equal, force_finish_mnsync, p2p_port
 
 
@@ -64,16 +65,41 @@ class NEVMStartupHistoryTest(FeatureNEVMConnectAfterConsensus):
             ) in self._durable_pair_replies
             assert_equal(node.getbestblockhash(), tip)
 
-            self.log.info("A missing historical snapshot lets the regular node continue Core-only")
+            self.log.info("Repeated failure to confirm an empty engine stops startup with an actionable error")
             self.stop_node(0)
             self._stop_zmq_responder()
             self._start_zmq_responder(address)
+            genesis_command = b"durable-pair-v1:0:" + b"0" * 64
+            unavailable = b"error:mock-durable-sync"
+            self._durable_pair_response = unavailable
+            node.assert_start_raises_init_error(
+                args,
+                "Cannot confirm NEVM startup recovery: Geth did not confirm its durable genesis tip",
+                match=ErrorMatch.PARTIAL_REGEX,
+            )
+            assert_equal(self._durable_pair_replies, [(genesis_command, unavailable)] * 3)
+
+            self.log.info("A transient reply failure retries before a regular node continues Core-only")
+            self._durable_pair_replies.clear()
+            self._nevm_events.clear()
+
+            def fail_once(_command):
+                self._durable_pair_response = None
+                return unavailable
+
+            self._durable_pair_response = fail_once
             with node.assert_debug_log([
+                "Retrying NEVM startup confirmation",
                 "continuing in Core-only mode",
                 f"missing deterministic masternode snapshot at height=1 block={parent}",
             ], timeout=60):
                 self.start_node(0, args)
-            assert ("blockinfo", 0, 0) in self._nevm_events
+            assert_equal(self._durable_pair_replies, [(genesis_command, unavailable), (genesis_command, genesis_command)])
+            first_reply = self._nevm_events.index(("durable-pair", genesis_command, unavailable))
+            last_reply = self._nevm_events.index(("durable-pair", genesis_command, genesis_command))
+            between_replies = self._nevm_events[first_reply + 1:last_reply]
+            assert ("flush", 0) in between_replies
+            assert ("blockinfo", 0, 0) in between_replies
             assert_equal(node.getbestblockhash(), tip)
             assert_equal(node.getblock(first_block)["height"], 2)
             assert_equal(self._applied_syshashes, [])

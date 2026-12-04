@@ -18463,23 +18463,42 @@ BOOST_FIXTURE_TEST_CASE(nevm_startup_history_fallback_requires_pruned_regular_no
     auto& blockman{chainman.m_blockman};
     const uint256 genesis_pair_hash{};
     std::string error;
+    CBlockIndex* index;
+    uint32_t prior_status;
     {
         LOCK(::cs_main);
         BOOST_REQUIRE(chainman.InitializeNEVMStartupPair(0, genesis_pair_hash, error));
         BOOST_REQUIRE(!fMasternodeMode);
         BOOST_CHECK(!chainman.OptionalNEVMStartupHistoryGap(0, genesis_pair_hash));
-        auto* index{blockman.LookupBlockIndex(second->GetHash())};
+        index = blockman.LookupBlockIndex(second->GetHash());
         BOOST_REQUIRE(index && (index->nStatus & BLOCK_HAVE_DATA) && index->nTx > 0);
         BOOST_REQUIRE(!blockman.m_have_pruned);
-        const auto prior_status{index->nStatus};
+        prior_status = index->nStatus;
         index->nStatus &= ~(BLOCK_HAVE_DATA | BLOCK_HAVE_UNDO);
         // Missing data without pruning provenance can be a local read or index fault.
         BOOST_CHECK(!chainman.OptionalNEVMStartupHistoryGap(0, genesis_pair_hash));
         blockman.m_have_pruned = true;
         BOOST_REQUIRE(blockman.IsBlockPruned(index));
-        nevm->durable_pair_response = [] { return false; };
-        BOOST_CHECK(!chainman.OptionalNEVMStartupHistoryGap(0, genesis_pair_hash));
-        nevm->durable_pair_response = {};
+    }
+    unsigned attempts{0};
+    nevm->durable_pair_response = [&] { return ++attempts == 2; };
+    std::optional<std::string> missing;
+    BOOST_REQUIRE_MESSAGE(chainman.ConfirmOptionalNEVMStartupHistoryGap(0, genesis_pair_hash, missing, error), error);
+    BOOST_CHECK(missing.has_value());
+    BOOST_CHECK_EQUAL(attempts, 2U);
+    // A drain that advances the engine must use its fresh pair. The missing
+    // second block still gates mining while the first is already executed.
+    nevm->durable_pair_response = [] { return false; };
+    nevm->buffered_pair = StartupNEVMSubscriber::AppliedPair{1, first->GetHash()};
+    BOOST_REQUIRE_MESSAGE(chainman.ConfirmOptionalNEVMStartupHistoryGap(0, genesis_pair_hash, missing, error), error);
+    BOOST_CHECK(!missing);
+    BOOST_CHECK_EQUAL(nevm->applied_count, 1U);
+    BOOST_CHECK(nevm->applied_hash == first->GetHash());
+    BOOST_CHECK(!WITH_LOCK(::cs_main, return chainman.PrepareNEVMBlockProduction();));
+    nevm->durable_pair_response = {};
+
+    {
+        LOCK(::cs_main);
         BOOST_CHECK(chainman.OptionalNEVMStartupHistoryGap(0, genesis_pair_hash).has_value());
         BOOST_CHECK(!chainman.OptionalNEVMStartupHistoryGap(1, first->GetHash()));
         BOOST_CHECK(!chainman.OptionalNEVMStartupHistoryGap(0, first->GetHash()));
@@ -18510,9 +18529,9 @@ BOOST_FIXTURE_TEST_CASE(nevm_startup_history_fallback_requires_pruned_regular_no
     BOOST_REQUIRE_MESSAGE(chainman.DiscoverNEVMPayloadRepair(0, genesis_pair_hash, error), error);
     LOCK(::cs_main);
     BOOST_REQUIRE(chainman.HasPendingNEVMPayloadRepair());
-    auto* index{blockman.LookupBlockIndex(second->GetHash())};
+    index = blockman.LookupBlockIndex(second->GetHash());
     BOOST_REQUIRE(index);
-    const auto prior_status{index->nStatus};
+    prior_status = index->nStatus;
     index->nStatus &= ~(BLOCK_HAVE_DATA | BLOCK_HAVE_UNDO);
     blockman.m_have_pruned = true;
     BOOST_CHECK(!chainman.OptionalNEVMStartupHistoryGap(0, genesis_pair_hash));

@@ -178,13 +178,19 @@ existing payload-repair path.
 
 ## Startup status timeout
 
-Ordinary nodes can continue with NEVM offline when managed Geth fails to start
-or misses its initial attach timeout; masternodes require an NEVM connection.
+Ordinary nodes can continue with NEVM offline when managed Geth fails to
+start or attach. If Core recorded an unfinished block connection, startup
+requires Geth to reconcile it while the recorded parent is still active.
+Public Sentries require an NEVM connection.
 When an attached Geth reports genesis and Core is ahead, Core replays retained
 blocks and waits for the matching execution tip before mining. If Core confirms
 that a required block was pruned or an old masternode snapshot is absent,
 it asks Geth to confirm its durable genesis tip and empty import buffer. On
-confirmation a regular node logs the missing height and hash and starts in
+a missing acknowledgement, Core drains the import buffer and reads the
+executed tip again. If the tip advances, Core validates that pair. If it
+stays at genesis, Core makes up to three confirmation attempts in total.
+Persistent failure stops startup with a recovery error. On confirmation
+a regular node logs the missing height and hash and starts in
 Core-only mode for that run. Sentries keep Geth enabled and require execution
 on the target branch before signing. Outstanding payload repairs, paired
 recovery and authenticated replay obligations also keep Geth enabled.

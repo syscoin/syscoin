@@ -136,6 +136,8 @@ class FeatureNEVMConnectAfterConsensus(SyscoinTestFramework):
                             response = b"error:mock-durable-pair-mismatch"
                         elif self._durable_pair_response is not None:
                             response = self._durable_pair_response
+                            if callable(response):
+                                response = response(command)
                         else:
                             # Ordinary flush and disconnect change applied
                             # state only. This exact fence alone commits it.

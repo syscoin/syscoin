@@ -2549,9 +2549,14 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
     // SYSCOIN BEGIN: Decide the optional genesis fallback before import and networking start.
     if (attached_geth_pair && attached_geth_pair->first == 0) {
         std::optional<std::string> missing;
+        std::string error;
         try {
-            LOCK(cs_main);
-            missing = chainman.OptionalNEVMStartupHistoryGap(attached_geth_pair->first, attached_geth_pair->second);
+            if (!chainman.ConfirmOptionalNEVMStartupHistoryGap(
+                    attached_geth_pair->first, attached_geth_pair->second, missing, error)) {
+                if (ShutdownRequested()) return false;
+                return InitError(Untranslated("Cannot confirm NEVM startup recovery: " + error +
+                    ". Restore Geth availability and restart Core."));
+            }
         } catch (const dbwrapper_error& e) {
             LogPrintf("Cannot determine NEVM replay history availability (%s), keeping Geth validation enabled\n", e.what());
         }

@@ -3951,13 +3951,58 @@ std::optional<std::string> ChainstateManager::OptionalNEVMStartupHistoryGap(
             break;
         }
     }
-    // A genesis status can coexist with buffered imports. The exact durability
-    // acknowledgement proves Geth has no queued work that could fill this gap.
-    if (missing && !MakeNEVMPairDurable(*this, geth_count, syscoin_hash)) {
-        LogPrintf("Geth could not confirm an empty durable execution tip, keeping NEVM enabled for recovery\n");
-        return std::nullopt;
-    }
     return missing;
+}
+
+bool ChainstateManager::ConfirmOptionalNEVMStartupHistoryGap(
+    uint64_t geth_count, const uint256& syscoin_hash, std::optional<std::string>& missing, std::string& error)
+{
+    AssertLockNotHeld(cs_main);
+    missing.reset();
+    error.clear();
+    constexpr int max_attempts{3};
+    for (int attempt{1}; attempt <= max_attempts && !m_interrupt; ++attempt) {
+        {
+            LOCK(cs_main);
+            error.clear();
+            auto gap{OptionalNEVMStartupHistoryGap(geth_count, syscoin_hash)};
+            if (!gap) return true;
+            if (MakeNEVMPairDurable(*this, geth_count, syscoin_hash)) {
+                missing = std::move(gap);
+                return true;
+            }
+        }
+        if (m_interrupt) break;
+
+        // A failed genesis confirmation may mean Geth has buffered work. Drain
+        // it and classify its new tip before retrying the empty-pair check.
+        uint64_t count{0};
+        uint256 hash;
+        std::optional<NEVMBlockReject> rejection;
+        if (FlushAndGetNEVMBlockInfo(count, hash, error, &rejection)) {
+            if (count != 0 || !hash.IsNull()) {
+                {
+                    LOCK(cs_main);
+                    if (!InitializeNEVMStartupPair(count, hash, error)) return false;
+                }
+                return DiscoverNEVMPayloadRepair(count, hash, error);
+            }
+            error = "Geth did not confirm its durable genesis tip";
+        } else if (rejection) {
+            LOCK(cs_main);
+            RequestNEVMBlockProductionRecovery(rejection);
+            error.clear();
+            return true;
+        }
+        if (attempt < max_attempts && !m_interrupt) {
+            LogPrintf("Retrying NEVM startup confirmation after %s\n", error);
+            for (int i{0}; i < 10 && !m_interrupt; ++i) {
+                UninterruptibleSleep(std::chrono::milliseconds{200});
+            }
+        }
+    }
+    if (m_interrupt) error = "shutdown";
+    return false;
 }
 // SYSCOIN END: Confirm local history loss before an optional startup fallback.
 

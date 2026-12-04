@@ -1782,9 +1782,12 @@ public:
     [[nodiscard]] bool InitializeNEVMStartupPair(
         uint64_t geth_count, const uint256& syscoin_hash, std::string& error)
         EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
-    // SYSCOIN: Check retained inputs before an optional engine begins replay from genesis.
+    // SYSCOIN: Check local inputs, then confirm the engine is durably empty before going offline.
     [[nodiscard]] std::optional<std::string> OptionalNEVMStartupHistoryGap(
         uint64_t geth_count, const uint256& syscoin_hash) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+    [[nodiscard]] bool ConfirmOptionalNEVMStartupHistoryGap(
+        uint64_t geth_count, const uint256& syscoin_hash, std::optional<std::string>& missing,
+        std::string& error) LOCKS_EXCLUDED(::cs_main);
     bool HasPendingNEVMStartupPair() const noexcept
     {
         return m_nevm_startup_pair_pending.load(std::memory_order_acquire);
