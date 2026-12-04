@@ -63,7 +63,7 @@ public:
     virtual ~Wallet() {}
 
     //! Encrypt wallet.
-    virtual bool encryptWallet(const SecureString& wallet_passphrase) = 0;
+    virtual bool encryptWallet(const SecureString& wallet_passphrase, bilingual_str& warning) = 0;
 
     //! Return whether wallet is encrypted.
     virtual bool isCrypted() = 0;

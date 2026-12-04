@@ -660,14 +660,15 @@ public:
     //! Holds a timestamp at which point the wallet is scheduled (externally) to be relocked. Caller must arrange for actual relocking to occur via Lock().
     int64_t nRelockTime GUARDED_BY(cs_wallet){0};
 
-    // Used to prevent concurrent calls to walletpassphrase RPC.
+    // Serialize walletpassphrase and GUI unlock attempts.
     Mutex m_unlock_mutex;
     // Used to prevent deleting the passphrase from memory when it is still in use.
     RecursiveMutex m_relock_mutex;
 
     bool Unlock(const SecureString& strWalletPassphrase, bool accept_no_keys = false);
     bool ChangeWalletPassphrase(const SecureString& strOldWalletPassphrase, const SecureString& strNewWalletPassphrase);
-    bool EncryptWallet(const SecureString& strWalletPassphrase);
+    //! SYSCOIN: return true once encryption commits and report subsequent keypool problems separately.
+    bool EncryptWallet(const SecureString& strWalletPassphrase, bilingual_str* warning = nullptr);
 
     void GetKeyBirthTimes(std::map<CKeyID, int64_t> &mapKeyBirth) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     unsigned int ComputeTimeSmart(const CWalletTx& wtx, bool rescanning_old_block) const;
@@ -718,7 +719,9 @@ public:
     };
     ScanResult ScanForWalletTransactions(const uint256& start_block, int start_height, std::optional<int> max_height, const WalletRescanReserver& reserver, bool fUpdate, const bool save_progress, bool discover_owner_history = true);
     // SYSCOIN: Resume discovery when a locked restore encounters previously unissued payment children.
-    bool RecoverPQPaymentHistory(std::string& error);
+    enum class PQPaymentRecovery { COMPLETE, PRUNED, FAILED };
+    PQPaymentRecovery RecoverPQPaymentHistory(std::string& error);
+    bool RecoverPQPaymentsOnUnlock(std::string& error) EXCLUSIVE_LOCKS_REQUIRED(m_unlock_mutex);
     std::optional<int> PQPaymentRescanHeight() const { LOCK(cs_wallet); return m_pq_payment_rescan_height; }
 private:
     ScanResult ScanWalletRange(const uint256& start_block, int start_height, std::optional<int> max_height, const WalletRescanReserver& reserver, bool fUpdate, bool save_progress, bool scan_owner_records);
@@ -1234,6 +1237,18 @@ public:
  * their transactions. Actual rebroadcast schedule is managed by the wallets themselves.
  */
 void MaybeResendWalletTxs(WalletContext& context);
+
+/** SYSCOIN: Relock an authenticated wallet if any remaining unlock step fails. */
+class WalletUnlockGuard
+{
+    CWallet* m_wallet;
+public:
+    explicit WalletUnlockGuard(CWallet& wallet) : m_wallet(&wallet) { AssertLockHeld(wallet.m_unlock_mutex); }
+    WalletUnlockGuard(const WalletUnlockGuard&) = delete;
+    WalletUnlockGuard& operator=(const WalletUnlockGuard&) = delete;
+    void dismiss() { m_wallet = nullptr; }
+    ~WalletUnlockGuard();
+};
 
 /** RAII object to check and reserve a wallet rescan */
 class WalletRescanReserver

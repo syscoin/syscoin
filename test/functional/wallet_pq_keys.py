@@ -76,11 +76,13 @@ class WalletPQKeysTest(SyscoinTestFramework):
         owner = wallet.protx_generate_owner_key()
         loose_address = wallet.importpqkey(loose_record)["address"]
         assert_equal(wallet.dumppqkey(loose_address), loose_record)
-        # Index 21 is within 20 children of index 2. Index 43 requires a larger lookahead.
+        # Index 20 is just outside the saved window. After a receipt at index 19
+        # it would be the next address issued unless recovery finds its earlier payment.
+        # Index 43 still requires the larger lookahead requested below.
         addresses = [wallet.getnewaddress(address_type="p2mr") for _ in range(44)]
-        first, receive = addresses[0], addresses[2]
-        near, far = addresses[21], addresses[43]
-        wallet.getrawchangeaddress("p2mr")  # Unused child before transaction change.
+        first, receive = addresses[0], addresses[19]
+        near, far = addresses[20], addresses[43]
+        first_change = wallet.getrawchangeaddress("p2mr")  # Unused child before transaction change.
         # Confirm the higher-index receipts first, so discovery must revisit an earlier block.
         early_txid = source.sendmany("", {near: Decimal("1.5"), far: Decimal("0.5")})
         [early_block] = self.generatetoaddress(node, 1, mining_address)
@@ -88,11 +90,16 @@ class WalletPQKeysTest(SyscoinTestFramework):
         [far_coin] = wallet.listunspent(addresses=[far])
         assert_equal(live.getbalance(), 0)
         funding_txid = source.sendmany("", {first: Decimal("3"), receive: Decimal("2")})
-        self.generatetoaddress(node, 1, mining_address)
+        self.generatetoaddress(node, 1, mining_address, sync_fun=self.no_op)
+        pending = f"P2MR payment recovery is pending from height {PQ_PREPARATION_HEIGHT}"
+        assert_raises_rpc_error(-12, pending, live.getnewaddress, address_type="p2mr")
+        assert_raises_rpc_error(-12, pending, live.getrawchangeaddress, "p2mr")
         assert_equal(live.getwalletinfo()["pq_payment_rescan_height"], PQ_PREPARATION_HEIGHT)
         assert_equal(live.getbalance(), Decimal("6.5"))
         assert "pq_payment_rescan_height" not in live.getwalletinfo()
         assert_equal(live.gettransaction(early_txid)["blockhash"], early_block)
+        assert_equal(live.getnewaddress(address_type="p2mr"), addresses[21])
+        assert_equal(live.getrawchangeaddress("p2mr"), first_change)
         node.unloadwallet("early-payment-live")
         [funding_coin] = wallet.listunspent(addresses=[first])
         [receive_coin] = wallet.listunspent(addresses=[receive])
@@ -424,6 +431,18 @@ class WalletPQKeysTest(SyscoinTestFramework):
             assert_equal(pending_tx["confirmations"], 0)
         [boundary_block] = self.generatetoaddress(node, 1, ordinary_address)
         assert_equal(boundary_block, node.getblockhash(PQ_PREPARATION_HEIGHT))
+        if self.options.descriptors:
+            self.log.info("A blank descriptor wallet confirms its first P2MR receive while loaded")
+            node.createwallet("blank-payment", blank=True, descriptors=True)
+            blank = node.get_wallet_rpc("blank-payment")
+            address = blank.getnewaddress(address_type="p2mr")
+            first_payment = source.sendtoaddress(address, Decimal("1"))
+            [payment_block] = self.generatetoaddress(node, 1, ordinary_address)
+            node.syncwithvalidationinterfacequeue()
+            payment = blank.gettransaction(first_payment)
+            assert_equal(payment["confirmations"], 1)
+            assert_equal(payment["blockhash"], payment_block)
+            node.unloadwallet("blank-payment")
         if not self.options.descriptors:
             self.log.info("A mixed dump recovers both a pre-preparation legacy receipt and the first supported PQ receipt")
             node.createwallet("mixed-restore", blank=True, descriptors=False)

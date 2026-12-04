@@ -137,21 +137,28 @@ class WalletImpl : public Wallet
 public:
     explicit WalletImpl(WalletContext& context, const std::shared_ptr<CWallet>& wallet) : m_context(context), m_wallet(wallet) {}
 
-    bool encryptWallet(const SecureString& wallet_passphrase) override
+    bool encryptWallet(const SecureString& wallet_passphrase, bilingual_str& warning) override
     {
-        return m_wallet->EncryptWallet(wallet_passphrase);
+        return m_wallet->EncryptWallet(wallet_passphrase, &warning);
     }
     bool isCrypted() override { return m_wallet->IsCrypted(); }
     bool lock() override { return m_wallet->Lock(); }
     bool unlock(const SecureString& wallet_passphrase) override
     {
-        if (!m_wallet->Unlock(wallet_passphrase)) return false;
+        LOCK(m_wallet->m_unlock_mutex);
+        WalletUnlockGuard relock_on_failure{*m_wallet};
+        if (!m_wallet->Unlock(wallet_passphrase)) {
+            relock_on_failure.dismiss();
+            return false;
+        }
         // SYSCOIN: Complete the same payment discovery as an RPC wallet unlock.
         std::string error;
-        if (m_wallet->RecoverPQPaymentHistory(error)) return true;
-        m_wallet->WalletLogPrintf("P2MR payment recovery failed: %s\n", error);
-        m_wallet->Lock();
-        return false;
+        if (!m_wallet->RecoverPQPaymentsOnUnlock(error)) {
+            m_wallet->WalletLogPrintf("P2MR payment recovery failed: %s\n", error);
+            return false;
+        }
+        relock_on_failure.dismiss();
+        return true;
     }
     bool isLocked() override { return m_wallet->IsLocked(); }
     bool changeWalletPassphrase(const SecureString& old_wallet_passphrase,
@@ -164,6 +171,8 @@ public:
     std::string getWalletName() override { return m_wallet->GetName(); }
     util::Result<CTxDestination> getNewDestination(const OutputType type, const std::string& label) override
     {
+        // SYSCOIN: Include already-connected blocks when reserving a P2MR address.
+        if (type == OutputType::P2MR) m_wallet->BlockUntilSyncedToCurrentChain(/*recover_payments=*/false);
         LOCK(m_wallet->cs_wallet);
         return m_wallet->GetNewDestination(type, label);
     }
@@ -308,6 +317,7 @@ public:
         int& change_pos,
         CAmount& fee) override
     {
+        SyncForPQChange(coin_control);
         LOCK(m_wallet->cs_wallet);
         auto res = CreateTransaction(*m_wallet, recipients, change_pos,
                                      coin_control, sign);
@@ -343,6 +353,7 @@ public:
         CAmount& new_fee,
         CMutableTransaction& mtx, int& change_pos) override
     {
+        SyncForPQChange(coin_control);
         std::vector<CTxOut> outputs; // just an empty list of new recipients for now
         return feebumper::CreateRateBumpTransaction(*m_wallet.get(), txid, coin_control, errors, old_fee, new_fee, mtx, change_pos, /* require_mine= */ true, outputs) == feebumper::Result::OK;
     }
@@ -586,6 +597,13 @@ public:
         return MakeSignalHandler(m_wallet->NotifyCanGetAddressesChanged.connect(fn));
     }
     CWallet* wallet() override { return m_wallet.get(); }
+
+    // SYSCOIN: Fresh P2MR change also depends on notifications about payments to this wallet.
+    void SyncForPQChange(const CCoinControl& control)
+    {
+        const auto type{control.m_change_type.value_or(m_wallet->m_default_change_type.value_or(m_wallet->m_default_address_type))};
+        if (type == OutputType::P2MR) m_wallet->BlockUntilSyncedToCurrentChain(/*recover_payments=*/false);
+    }
 
     WalletContext& m_context;
     std::shared_ptr<CWallet> m_wallet;

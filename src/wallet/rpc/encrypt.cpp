@@ -39,6 +39,7 @@ RPCHelpMan walletpassphrase()
     int64_t relock_time;
     // Prevent concurrent calls to walletpassphrase with the same wallet.
     LOCK(pwallet->m_unlock_mutex);
+    std::optional<WalletUnlockGuard> relock_on_failure; // SYSCOIN
     {
         LOCK(pwallet->cs_wallet);
 
@@ -67,7 +68,10 @@ RPCHelpMan walletpassphrase()
             throw JSONRPCError(RPC_INVALID_PARAMETER, "passphrase cannot be empty");
         }
 
+        // Unlock can throw during metadata upgrades after installing the master key.
+        relock_on_failure.emplace(*pwallet);
         if (!pwallet->Unlock(strWalletPass)) {
+            relock_on_failure->dismiss(); // A wrong passphrase leaves a previous session alone.
             // Check if the passphrase has a null character (see #27067 for details)
             if (strWalletPass.find('\0') == std::string::npos) {
                 throw JSONRPCError(RPC_WALLET_PASSPHRASE_INCORRECT, "Error: The wallet passphrase entered was incorrect.");
@@ -108,12 +112,10 @@ RPCHelpMan walletpassphrase()
 
     // SYSCOIN: A locked backup may have reached the end of its public payment keypool.
     std::string recovery_error;
-    if (nSleepTime > 0 && !pwallet->RecoverPQPaymentHistory(recovery_error)) {
-        LOCK2(pwallet->m_relock_mutex, pwallet->cs_wallet);
-        pwallet->Lock();
-        pwallet->nRelockTime = 0;
+    if (nSleepTime > 0 && !pwallet->RecoverPQPaymentsOnUnlock(recovery_error)) {
         throw JSONRPCError(RPC_WALLET_ERROR, recovery_error);
     }
+    relock_on_failure->dismiss();
     return UniValue::VNULL;
 },
     };
@@ -272,10 +274,11 @@ RPCHelpMan encryptwallet()
         throw JSONRPCError(RPC_INVALID_PARAMETER, "passphrase cannot be empty");
     }
 
-    if (!pwallet->EncryptWallet(strWalletPass)) {
+    bilingual_str warning;
+    if (!pwallet->EncryptWallet(strWalletPass, &warning)) {
         throw JSONRPCError(RPC_WALLET_ENCRYPTION_FAILED, "Error: Failed to encrypt the wallet.");
     }
-
+    if (!warning.empty()) return "wallet encrypted. You need to make a new backup. " + warning.original;
     return "wallet encrypted; The keypool has been flushed and a new HD seed was generated (if you are using HD). You need to make a new backup.";
 },
     };

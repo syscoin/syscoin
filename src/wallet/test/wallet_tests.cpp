@@ -19,6 +19,7 @@
 #include <evo/providertx.h> // SYSCOIN: bound collateral registration.
 #include <evo/specialtx_payload.h> // SYSCOIN
 #include <interfaces/chain.h>
+#include <interfaces/wallet.h> // SYSCOIN: exercise the GUI wallet unlock interface.
 #include <key_io.h>
 #include <llmq/pq_global_auth.h>
 #include <node/blockstorage.h>
@@ -54,6 +55,9 @@ namespace wallet {
 RPCHelpMan importmulti();
 RPCHelpMan dumpwallet();
 RPCHelpMan importwallet();
+RPCHelpMan encryptwallet();
+RPCHelpMan walletpassphrase(); // SYSCOIN
+RPCHelpMan dumppqkey(); // SYSCOIN
 
 // Ensure that fee levels defined in the wallet are at least as high
 // as the default levels for node policy.
@@ -61,6 +65,62 @@ static_assert(DEFAULT_TRANSACTION_MINFEE >= DEFAULT_MIN_RELAY_TX_FEE, "wallet mi
 static_assert(WALLET_INCREMENTAL_RELAY_FEE >= DEFAULT_INCREMENTAL_RELAY_FEE, "wallet incremental fee is smaller than default incremental relay fee");
 
 BOOST_FIXTURE_TEST_SUITE(wallet_tests, WalletTestingSetup)
+
+#ifdef USE_SQLITE
+// SYSCOIN: Exercise the RPC result after encryption commits but the new P2MR pool cannot be saved.
+struct PQPaymentEncryptionSetup : TestingSetup {
+    PQPaymentEncryptionSetup() : TestingSetup{ChainType::REGTEST,
+        {"-pqpreparationheight=103", "-pqchainlockepochorigin=1440", "-pqregistrationcutoffblocks=288", "-pqfuturehorizonepochs=8"}} {}
+};
+
+BOOST_FIXTURE_TEST_CASE(pq_payment_encryption_reports_pending_refill, PQPaymentEncryptionSetup)
+{
+    DatabaseOptions options;
+    DatabaseStatus status;
+    bilingual_str db_error;
+    auto db{MakeSQLiteDatabase(m_path_root / "pq-payment-encryption", options, status, db_error)};
+    BOOST_REQUIRE_MESSAGE(db, db_error.original);
+    auto* conn{db->m_db};
+    auto wallet{std::make_shared<CWallet>(m_node.chain.get(), "", std::move(db))};
+    std::string error;
+    BOOST_REQUIRE_MESSAGE(wallet->TopUpPQPaymentKeys(error, 1), error);
+
+    const auto first_child = std::make_tuple(DBKeys::PQ_PAYMENT_CHILD, uint8_t{0}, uint32_t{0});
+    slhdsa::PublicKey old_child;
+    BOOST_REQUIRE(wallet->GetDatabase().MakeBatch()->Read(first_child, old_child));
+    CDataStream key{SER_DISK, CLIENT_VERSION};
+    key << first_child;
+    // Seed rotation moves the old rows to branches 2 and 3. Only the subsequent refill inserts this row.
+    const auto sql{"CREATE TEMP TRIGGER refuse_refill BEFORE INSERT ON main WHEN NEW.key=X'" +
+                   HexStr(MakeUCharSpan(key)) + "' BEGIN SELECT RAISE(ABORT, 'refused payment refill'); END"};
+    BOOST_REQUIRE_EQUAL(sqlite3_exec(conn, sql.c_str(), nullptr, nullptr, nullptr), SQLITE_OK);
+
+    WalletContext context;
+    context.args = &m_args;
+    BOOST_REQUIRE(AddWallet(context, wallet));
+    node::JSONRPCRequest request;
+    request.context = &context;
+    request.params.setArray();
+    request.params.push_back("payment-encryption-test");
+    const auto result{encryptwallet().HandleRequest(request).get_str()};
+    BOOST_CHECK(result.find("wallet encrypted") != std::string::npos);
+    BOOST_CHECK(result.find("make a new backup") != std::string::npos);
+    BOOST_CHECK(result.find("P2MR keypool refill is pending") != std::string::npos);
+    BOOST_CHECK(wallet->IsCrypted() && wallet->IsLocked());
+    BOOST_REQUIRE(wallet->IsWalletFlagSet(WALLET_FLAG_PQ_PAYMENT_HD_RETIRED));
+    BOOST_CHECK(!wallet->GetDatabase().MakeBatch()->Exists(first_child));
+
+    BOOST_REQUIRE_EQUAL(sqlite3_exec(conn, "DROP TRIGGER refuse_refill", nullptr, nullptr, nullptr), SQLITE_OK);
+    BOOST_REQUIRE(wallet->Unlock(SecureString{"payment-encryption-test"}));
+    BOOST_REQUIRE_MESSAGE(wallet->TopUpPQPaymentKeys(error, 1), error);
+    slhdsa::PublicKey new_child, retired_child;
+    BOOST_REQUIRE(wallet->GetDatabase().MakeBatch()->Read(first_child, new_child));
+    BOOST_REQUIRE(wallet->GetDatabase().MakeBatch()->Read(std::make_tuple(DBKeys::PQ_PAYMENT_CHILD, uint8_t{2}, uint32_t{0}), retired_child));
+    BOOST_CHECK(retired_child == old_child);
+    BOOST_CHECK(new_child != old_child);
+    RemoveWallet(context, wallet, /*load_on_start=*/std::nullopt);
+}
+#endif
 
 // SYSCOIN: Pin recovery of existing seed backups across changes to the key derivation implementation.
 BOOST_AUTO_TEST_CASE(pq_payment_seed_derivation_vectors)
@@ -194,6 +254,113 @@ BOOST_AUTO_TEST_CASE(pq_payment_derivation_records_reject_corruption)
     BOOST_REQUIRE_EQUAL(restored.LoadWallet(), DBErrors::LOAD_OK);
     BOOST_CHECK(!restored.Unlock(passphrase));
     BOOST_CHECK(restored.IsLocked());
+}
+
+// SYSCOIN: Exercise both interactive unlock paths against a pending payment checkpoint.
+BOOST_FIXTURE_TEST_CASE(pq_payment_unlock_recovery_errors, TestChain100Setup)
+{
+    auto wallet{std::make_shared<CWallet>(m_node.chain.get(), "payment-recovery", CreateMockableWalletDatabase())};
+    const auto* checkpoint{WITH_LOCK(cs_main, return m_node.chainman->ActiveChain().Tip())};
+    const int old_block_file{WITH_LOCK(cs_main, return checkpoint->GetBlockPos().nFile)};
+    WITH_LOCK(cs_main, m_node.chainman->m_blockman.GetBlockFileInfo(old_block_file)->nSize = MAX_BLOCKFILE_SIZE);
+    CreateAndProcessBlock({}, GetScriptForRawPubKey(coinbaseKey.GetPubKey()));
+    const auto* tip{WITH_LOCK(cs_main, return m_node.chainman->ActiveChain().Tip())};
+    BOOST_REQUIRE(WITH_LOCK(cs_main, return tip->GetBlockPos().nFile != old_block_file));
+    WITH_LOCK(wallet->cs_wallet, wallet->SetLastBlockProcessed(tip->nHeight, tip->GetBlockHash()));
+    std::string error;
+    slhdsa::PublicKey key;
+    BOOST_REQUIRE_MESSAGE(wallet->GeneratePaymentKey(key, error), error);
+    PQKeyExport expected;
+    BOOST_REQUIRE_MESSAGE(wallet->ExportPQKey(key, expected, error), error);
+    const SecureString passphrase{"pq-payment-unlock-test"};
+    BOOST_REQUIRE(wallet->EncryptWallet(passphrase));
+    BOOST_REQUIRE(wallet->Unlock(passphrase));
+    BOOST_REQUIRE_MESSAGE(wallet->TopUpPQPaymentKeys(error), error);
+    BOOST_REQUIRE(WalletBatch(wallet->GetDatabase()).WritePQPaymentRescanHeight(checkpoint->nHeight));
+    BOOST_REQUIRE(WITH_LOCK(wallet->cs_wallet, return wallet->LoadPQPaymentRescanHeight(checkpoint->nHeight)));
+    BOOST_REQUIRE(wallet->Lock());
+
+    WalletContext context;
+    context.args = &m_args;
+    BOOST_REQUIRE(AddWallet(context, wallet));
+    auto gui{interfaces::MakeWallet(context, wallet)};
+    struct TimerInterface final : RPCTimerInterface {
+        bool fail_registration{false};
+        TimerInterface() { RPCSetTimerInterfaceIfUnset(this); }
+        ~TimerInterface() override { RPCUnsetTimerInterface(this); }
+        const char* Name() override { return "wallet unlock test"; }
+        RPCTimerBase* NewTimer(std::function<void()>&, int64_t) override
+        {
+            if (fail_registration) throw JSONRPCError(RPC_INTERNAL_ERROR, "Test timer registration failed");
+            return new RPCTimerBase();
+        }
+    } timer;
+    node::JSONRPCRequest request;
+    request.context = &context;
+    request.params.setArray();
+    request.params.push_back("pq-payment-unlock-test");
+    request.params.push_back(120);
+
+    timer.fail_registration = true;
+    BOOST_CHECK_EXCEPTION(walletpassphrase().HandleRequest(request), UniValue, [](const UniValue& err) {
+        return err["message"].get_str() == "Test timer registration failed";
+    });
+    BOOST_CHECK(wallet->IsLocked());
+    BOOST_CHECK_EQUAL(WITH_LOCK(wallet->cs_wallet, return wallet->nRelockTime), 0);
+    timer.fail_registration = false;
+
+    // An unsuccessful checkpoint erase makes the scan throw after authentication.
+    GetMockableDatabase(*wallet).m_pass = false;
+    {
+        ASSERT_DEBUG_LOG("Failed to record completed P2MR payment recovery");
+        BOOST_CHECK(!gui->unlock(passphrase));
+    }
+    BOOST_CHECK(gui->isLocked());
+    BOOST_CHECK_EXCEPTION(walletpassphrase().HandleRequest(request), UniValue, [](const UniValue& err) {
+        return err["message"].get_str() == "Failed to record completed P2MR payment recovery";
+    });
+    BOOST_CHECK(wallet->IsLocked());
+    BOOST_CHECK_EQUAL(WITH_LOCK(wallet->cs_wallet, return wallet->nRelockTime), 0);
+    BOOST_REQUIRE(wallet->PQPaymentRescanHeight() == checkpoint->nHeight);
+    GetMockableDatabase(*wallet).m_pass = true;
+
+    // Prune after the GUI scan's availability check. A subsequent RPC unlock
+    // sees the same missing block before it starts scanning.
+    {
+        bool pruned{false};
+        boost::signals2::scoped_connection prune{wallet->ShowProgress.connect([&](const std::string&, int progress) {
+            if (pruned || progress != 0) return;
+            LOCK(cs_main);
+            auto& blockman{m_node.chainman->m_blockman};
+            blockman.PruneOneBlockFile(old_block_file);
+            blockman.m_have_pruned = true;
+            pruned = true;
+        })};
+        BOOST_REQUIRE(gui->unlock(passphrase));
+        BOOST_CHECK(pruned);
+    }
+    BOOST_CHECK(!gui->isLocked());
+    BOOST_REQUIRE(gui->lock());
+    BOOST_CHECK(walletpassphrase().HandleRequest(request).isNull());
+    BOOST_CHECK(!wallet->IsLocked());
+    const int64_t deadline{WITH_LOCK(wallet->cs_wallet, return wallet->nRelockTime)};
+    BOOST_CHECK_GT(deadline, 0);
+    request.params.setArray();
+    request.params.push_back("incorrect-passphrase");
+    request.params.push_back(120);
+    BOOST_CHECK_THROW(walletpassphrase().HandleRequest(request), UniValue);
+    BOOST_CHECK(!wallet->IsLocked());
+    BOOST_CHECK_EQUAL(WITH_LOCK(wallet->cs_wallet, return wallet->nRelockTime), deadline);
+    BOOST_CHECK(wallet->PQPaymentRescanHeight() == checkpoint->nHeight);
+    const auto& genesis{Params().GetConsensus().hashGenesisBlock};
+    const auto root{p2mr::AuthorityRoot(genesis, p2mr::KeyCommitment(genesis, key, p2mr::Role::PAYMENT), p2mr::Role::PAYMENT)};
+    request.params.setArray();
+    request.params.push_back(EncodeP2MRAddress(root));
+    const auto record{EncodePQKey(expected, error)};
+    BOOST_REQUIRE_MESSAGE(record, error);
+    BOOST_CHECK(dumppqkey().HandleRequest(request).get_str() == *record);
+    BOOST_CHECK_THROW(wallet->BlockUntilSyncedToCurrentChain(), std::runtime_error);
+    RemoveWallet(context, wallet, /*load_on_start=*/std::nullopt);
 }
 
 BOOST_AUTO_TEST_CASE(p2mr_payment_fee_keeps_bound_registration_collateral_key_hidden)

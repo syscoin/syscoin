@@ -335,9 +335,12 @@ WalletModel::EncryptionStatus WalletModel::getEncryptionStatus() const
     }
 }
 
-bool WalletModel::setWalletEncrypted(const SecureString& passphrase)
+bool WalletModel::setWalletEncrypted(const SecureString& passphrase, QString& warning)
 {
-    return m_wallet->encryptWallet(passphrase);
+    bilingual_str encryption_warning;
+    const bool encrypted{m_wallet->encryptWallet(passphrase, encryption_warning)};
+    warning = QString::fromStdString(encryption_warning.translated);
+    return encrypted;
 }
 
 bool WalletModel::setWalletLocked(bool locked, const SecureString &passPhrase)

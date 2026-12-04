@@ -105,7 +105,7 @@ public:
     void sendCoins(WalletModelTransaction& transaction);
 
     // Wallet encryption
-    bool setWalletEncrypted(const SecureString& passphrase);
+    bool setWalletEncrypted(const SecureString& passphrase, QString& warning);
     // Passphrase only needed when unlocking
     bool setWalletLocked(bool locked, const SecureString &passPhrase=SecureString());
     bool changePassphrase(const SecureString &oldPass, const SecureString &newPass);

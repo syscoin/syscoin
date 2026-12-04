@@ -1004,6 +1004,8 @@ bool CWallet::TopUpPQPaymentKeys(std::string& error, unsigned int lookahead)
                 return false;
             }
             m_wallet_flags = flags;
+            // Use the same conservative birthday as loading a wallet with P2MR keys.
+            m_birth_time = 1;
             m_payment_keys.merge(plain);
             m_crypted_payment_keys.merge(crypted);
             m_payment_next[branch] = next;
@@ -1070,6 +1072,10 @@ bool CWallet::IssuePQPaymentKey(bool internal, slhdsa::PublicKey& public_key, st
     AssertLockHeld(cs_wallet);
     if (IsLocked()) {
         error = "Wallet is locked";
+        return false;
+    }
+    if (m_pq_payment_rescan_height) {
+        error = strprintf("P2MR payment recovery is pending from height %d. Complete the rescan before requesting a new P2MR address.", *m_pq_payment_rescan_height);
         return false;
     }
     if (!TopUpPQPaymentKeys(error, PQ_PAYMENT_LOOKAHEAD + 1)) return false;
@@ -1862,11 +1868,13 @@ std::shared_ptr<CWallet> CreateWallet(WalletContext& context, const std::string&
 
     // Encrypt the wallet
     if (!passphrase.empty() && !(wallet_creation_flags & WALLET_FLAG_DISABLE_PRIVATE_KEYS)) {
-        if (!wallet->EncryptWallet(passphrase)) {
+        bilingual_str encryption_warning;
+        if (!wallet->EncryptWallet(passphrase, &encryption_warning)) {
             error = Untranslated("Error: Wallet created but failed to encrypt.");
             status = DatabaseStatus::FAILED_ENCRYPT;
             return nullptr;
         }
+        if (!encryption_warning.empty()) warnings.push_back(std::move(encryption_warning));
         if (!create_blank) {
             // Unlock the wallet
             if (!wallet->Unlock(passphrase)) {
@@ -2235,8 +2243,9 @@ void CWallet::AddToSpends(const CWalletTx& wtx, WalletBatch* batch)
         AddToSpends(txin.prevout, wtx.GetHash(), batch);
 }
 
-bool CWallet::EncryptWallet(const SecureString& strWalletPassphrase)
+bool CWallet::EncryptWallet(const SecureString& strWalletPassphrase, bilingual_str* warning)
 {
+    if (warning) *warning = {};
     if (IsCrypted())
         return false;
 
@@ -2349,22 +2358,27 @@ bool CWallet::EncryptWallet(const SecureString& strWalletPassphrase)
         }
 
         Lock();
-        Unlock(strWalletPassphrase);
-
-        // If we are using descriptors, make new descriptors with a new seed
-        if (IsWalletFlagSet(WALLET_FLAG_DESCRIPTORS) && !IsWalletFlagSet(WALLET_FLAG_BLANK_WALLET)) {
-            SetupDescriptorScriptPubKeyMans();
-        } else if (auto spk_man = GetLegacyScriptPubKeyMan()) {
-            // if we are using HD, replace the HD seed with a new one
-            if (spk_man->IsHDEnabled()) {
-                if (!spk_man->SetupGeneration(true)) {
-                    return false;
+        // SYSCOIN: encryption is already durable. Relock after key setup even if refill fails.
+        bilingual_str refill_warning;
+        try {
+            if (!Unlock(strWalletPassphrase)) {
+                refill_warning = _("Could not unlock the encrypted wallet to prepare its keypools.");
+            } else {
+                if (IsWalletFlagSet(WALLET_FLAG_DESCRIPTORS) && !IsWalletFlagSet(WALLET_FLAG_BLANK_WALLET)) {
+                    SetupDescriptorScriptPubKeyMans();
+                } else if (auto spk_man = GetLegacyScriptPubKeyMan(); spk_man && spk_man->IsHDEnabled() && !spk_man->SetupGeneration(true)) {
+                    refill_warning = _("Could not finish setting up the encrypted wallet's HD keypool.");
+                }
+                std::string pq_error;
+                if (!PreparePQPaymentBackup(*this, pq_error)) {
+                    if (!refill_warning.empty()) refill_warning += Untranslated(" ");
+                    refill_warning += _("P2MR keypool refill is pending. Unlock the wallet and retry with keypoolrefill 0 20. ") + Untranslated(pq_error);
                 }
             }
+        } catch (const std::exception& e) {
+            if (!refill_warning.empty()) refill_warning += Untranslated(" ");
+            refill_warning += _("Keypool setup for the encrypted wallet was interrupted. ") + Untranslated(e.what());
         }
-        // SYSCOIN: The first backup after encryption includes the new seed's discovery window.
-        std::string pq_error;
-        const bool payment_keys_ready{PreparePQPaymentBackup(*this, pq_error)};
         Lock();
 
         // Need to completely rewrite the wallet file; if we don't, bdb might keep
@@ -2375,9 +2389,9 @@ bool CWallet::EncryptWallet(const SecureString& strWalletPassphrase)
         // slack space in .dat files; that is bad if the old data is
         // unencrypted private keys. So:
         GetDatabase().ReloadDbEnv();
-        if (!payment_keys_ready) {
-            WalletLogPrintf("Failed to prepare encrypted P2MR payment recovery: %s\n", pq_error);
-            return false;
+        if (!refill_warning.empty()) {
+            WalletLogPrintf("%s\n", refill_warning.original);
+            if (warning) *warning = std::move(refill_warning);
         }
 
     }
@@ -3065,7 +3079,7 @@ void CWallet::BlockUntilSyncedToCurrentChain(bool recover_payments) {
     // SYSCOIN: A live receipt may reveal an address which received an earlier payment.
     if (recover_payments && PQPaymentRescanHeight() && !IsLocked() && !IsScanning()) {
         std::string error;
-        if (!RecoverPQPaymentHistory(error)) throw std::runtime_error(error);
+        if (RecoverPQPaymentHistory(error) != PQPaymentRecovery::COMPLETE) throw std::runtime_error(error);
     }
 }
 
@@ -5131,18 +5145,18 @@ bool CWallet::BackupWallet(const std::string& strDest)
 }
 
 // SYSCOIN: Resume a locked backup's discovery from its saved checkpoint on unlock.
-bool CWallet::RecoverPQPaymentHistory(std::string& error)
+CWallet::PQPaymentRecovery CWallet::RecoverPQPaymentHistory(std::string& error)
 {
     if (IsLocked()) {
         error = "Unlock the wallet to recover P2MR payment history";
-        return false;
+        return PQPaymentRecovery::FAILED;
     }
-    if (!PreparePQPaymentBackup(*this, error)) return false;
-    if (!PQPaymentRescanHeight()) return true;
+    if (!PreparePQPaymentBackup(*this, error)) return PQPaymentRecovery::FAILED;
+    if (!PQPaymentRescanHeight()) return PQPaymentRecovery::COMPLETE;
     WalletRescanReserver reserver(*this);
     if (!reserver.reserve()) {
         error = "Wallet is already rescanning. Retry P2MR payment recovery after that scan.";
-        return false;
+        return PQPaymentRecovery::FAILED;
     }
     while (const auto from = PQPaymentRescanHeight()) {
         int start_height;
@@ -5152,21 +5166,57 @@ bool CWallet::RecoverPQPaymentHistory(std::string& error)
             LOCK(cs_wallet);
             tip = GetLastBlockHash();
             start_height = std::min(*from, GetLastBlockHeight());
-            if (start_height < 0 || !chain().findAncestorByHeight(tip, start_height, FoundBlock().hash(start_block)) ||
-                (chain().havePruned() && !chain().hasBlocks(tip, start_height))) {
+            if (start_height < 0 || !chain().findAncestorByHeight(tip, start_height, FoundBlock().hash(start_block))) {
                 error = strprintf("P2MR payment recovery requires block data from height %d", start_height);
-                return false;
+                return PQPaymentRecovery::FAILED;
+            }
+            if (chain().havePruned() && !chain().hasBlocks(tip, start_height)) {
+                error = strprintf("P2MR payment recovery requires pruned block data from height %d", start_height);
+                return PQPaymentRecovery::PRUNED;
             }
         }
         const auto result{ScanForWalletTransactions(start_block, start_height, /*max_height=*/{}, reserver, /*fUpdate=*/true, /*save_progress=*/false)};
         LOCK(cs_wallet);
+        // A prune can also remove a required block while the scan is reading it.
+        int failed_height;
+        if (result.status == ScanResult::FAILURE && !IsLocked() && chain().havePruned() &&
+            chain().findBlock(result.last_failed_block, FoundBlock().height(failed_height)) &&
+            !chain().hasBlocks(result.last_failed_block, failed_height)) {
+            error = strprintf("P2MR payment recovery requires pruned block data at height %d", failed_height);
+            return PQPaymentRecovery::PRUNED;
+        }
         if (result.status != ScanResult::SUCCESS || IsLocked() ||
             (m_pq_payment_rescan_height == from && GetLastBlockHash() == tip)) {
             error = "P2MR payment history scan did not finish. Unlock the wallet and retry with the required blocks available.";
-            return false;
+            return PQPaymentRecovery::FAILED;
         }
     }
-    return true;
+    return PQPaymentRecovery::COMPLETE;
+}
+
+// SYSCOIN: A pruned history leaves its checkpoint pending, while known keys remain usable.
+bool CWallet::RecoverPQPaymentsOnUnlock(std::string& error)
+{
+    AssertLockHeld(m_unlock_mutex);
+    try {
+        const auto recovery{RecoverPQPaymentHistory(error)};
+        if (recovery == PQPaymentRecovery::COMPLETE) return true;
+        if (recovery == PQPaymentRecovery::PRUNED) {
+            WalletLogPrintf("%s. P2MR payment history remains incomplete.\n", error);
+            return true;
+        }
+    } catch (const std::exception& e) {
+        error = e.what();
+    }
+    return false;
+}
+
+WalletUnlockGuard::~WalletUnlockGuard()
+{
+    if (!m_wallet) return;
+    LOCK2(m_wallet->m_relock_mutex, m_wallet->cs_wallet);
+    m_wallet->nRelockTime = 0;
+    m_wallet->Lock();
 }
 // SYSCOIN
 bool CWallet::LoadGovernanceObject(const Governance::Object& obj)

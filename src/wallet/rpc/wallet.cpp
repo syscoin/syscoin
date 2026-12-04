@@ -66,7 +66,7 @@ static RPCHelpMan getwalletinfo()
                             {RPCResult::Type::NUM, "duration", "elapsed seconds since scan start"},
                             {RPCResult::Type::NUM, "progress", "scanning progress percentage [0.0, 1.0]"},
                         }, /*skip_type_check=*/true},
-                        {RPCResult::Type::NUM, "pq_payment_rescan_height", /*optional=*/true, "Earliest block still needed for P2MR payment recovery. Unlock an encrypted wallet to complete discovery."}, // SYSCOIN
+                        {RPCResult::Type::NUM, "pq_payment_rescan_height", /*optional=*/true, "P2MR payment history is incomplete from this height. Recovery requires the block data and an unlocked wallet. Known keys can still be exported after unlocking."}, // SYSCOIN
                         {RPCResult::Type::BOOL, "descriptors", "whether this wallet uses descriptors for scriptPubKey management"},
                         {RPCResult::Type::BOOL, "external_signer", "whether this wallet is configured to use an external signer such as a hardware wallet"},
                         {RPCResult::Type::BOOL, "blank", "Whether this wallet intentionally does not contain any keys, scripts, or descriptors"},
