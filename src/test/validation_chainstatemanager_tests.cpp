@@ -81,6 +81,7 @@
 #include <cstdlib> // SYSCOIN: unclean exit of an owned crash-test subprocess.
 #include <functional> // SYSCOIN: observe coins/mint persistence ordering.
 #include <future> // SYSCOIN: deterministic mining/invalidation interleavings.
+#include <initializer_list>
 #include <limits>
 #include <optional>
 #include <stdexcept>
@@ -1308,14 +1309,15 @@ struct LiveNEVMRecoverySetup : StartupNEVMRecoverySetup {
     }
 };
 
-// SYSCOIN: Import a real two-record file through the same cursor and
-// activation boundaries as -loadblock. Pruned nodes activate each record.
+// SYSCOIN: Exercise the disk cursor and activation boundaries used by -loadblock.
 struct NEVMFileImportSetup : StartupNEVMRecoverySetup {
     explicit NEVMFileImportSetup(bool prune = false)
         : StartupNEVMRecoverySetup{false, false, false,
             prune ? std::vector<const char*>{"-prune=550"} : std::vector<const char*>{}} {}
 
-    void CheckImportRetry(bool transient = true)
+    enum class Scenario { Retry, UnsupportedProtocol, GenesisInSecondFile };
+
+    void CheckImportRetry(Scenario scenario = Scenario::Retry)
     {
         auto& chainman{*m_node.chainman};
         const auto first{MakeNEVMBlock()};
@@ -1332,14 +1334,23 @@ struct NEVMFileImportSetup : StartupNEVMRecoverySetup {
         child.nNonce = 0;
         while (!CheckProofOfWork(child.GetHash(), child.nBits, chainman.GetConsensus())) ++child.nNonce;
         const auto last{std::make_shared<const CBlock>(std::move(child))};
-        const auto import_path{m_args.GetDataDirNet() / "nevm-import.dat"};
-        {
-            CAutoFile out{fsbridge::fopen(import_path, "wb"), CLIENT_VERSION};
+        const auto write_file = [&](const char* name, std::initializer_list<const CBlock*> blocks) {
+            const auto path{m_args.GetDataDirNet() / name};
+            CAutoFile out{fsbridge::fopen(path, "wb"), CLIENT_VERSION};
             BOOST_REQUIRE(!out.IsNull());
-            for (const auto& block : {first, last}) {
+            for (const CBlock* block : blocks) {
                 out << Params().MessageStart() << static_cast<uint32_t>(GetSerializeSize(*block, CLIENT_VERSION, SER_DISK)) << *block;
             }
+            return path;
+        };
+        std::vector<fs::path> files;
+        if (scenario == Scenario::GenesisInSecondFile) {
+            files.push_back(write_file("first.dat", {first.get()}));
+            files.push_back(write_file("second.dat", {&Params().GenesisBlock(), last.get()}));
+        } else {
+            files.push_back(write_file("nevm-import.dat", {first.get(), last.get()}));
         }
+        const bool transient{scenario != Scenario::UnsupportedProtocol};
         unsigned attempts{0};
         nevm->strict_connect_order = true;
         nevm->connect_response = [&](const uint256& hash, uint32_t) {
@@ -1353,25 +1364,25 @@ struct NEVMFileImportSetup : StartupNEVMRecoverySetup {
                 std::make_pair(uint8_t{'F'}, std::string{"nevm_pending_connect_v1"}), record));
             BOOST_CHECK(record == std::make_pair(first->hashPrevBlock, first->GetHash()));
             BOOST_CHECK_EQUAL(chainman.m_blockman.LookupBlockIndex(last->GetHash()) == nullptr,
-                              chainman.m_blockman.IsPruneMode());
+                              chainman.m_blockman.IsPruneMode() || scenario == Scenario::GenesisInSecondFile);
             return transient ? std::string{} : std::string{"nevm-connect-protocol-unsupported"};
         };
         // Cover a second outage after publication of the first block, while
         // its durable attempt still has to be fenced before the next send.
         unsigned fence_attempts{0};
-        if (transient && !chainman.m_blockman.IsPruneMode()) {
+        if (scenario == Scenario::Retry && !chainman.m_blockman.IsPruneMode()) {
             nevm->durable_pair_response = [&] {
                 BOOST_CHECK(nevm->applied_hash == first->GetHash());
                 return ++fence_attempts > 1;
             };
         }
         m_node.notifications->m_shutdown_on_fatal_error = false;
-        node::ImportBlocks(chainman, {import_path}, nullptr, deterministicMNManager,
+        node::ImportBlocks(chainman, files, nullptr, deterministicMNManager,
                            activeMasternodeManager, g_wallet_init_interface, m_node);
         nevm->connect_response = {};
         nevm->durable_pair_response = {};
         BOOST_CHECK_EQUAL(attempts, 3U);
-        if (transient && !chainman.m_blockman.IsPruneMode()) BOOST_CHECK_EQUAL(fence_attempts, 2U);
+        if (scenario == Scenario::Retry && !chainman.m_blockman.IsPruneMode()) BOOST_CHECK_EQUAL(fence_attempts, 2U);
         BOOST_CHECK(!chainman.m_blockman.LoadingBlocks());
         BOOST_CHECK_EQUAL(m_node.exit_status.load(), transient ? EXIT_SUCCESS : EXIT_FAILURE);
         BOOST_CHECK_EQUAL(nevm->applied_count, transient ? 2U : 0U);
@@ -13972,7 +13983,12 @@ BOOST_FIXTURE_TEST_CASE(nevm_pruned_file_import_retries_without_skipping_suffix,
 
 BOOST_FIXTURE_TEST_CASE(nevm_file_import_preserves_terminal_error_after_retry, NEVMFileImportSetup)
 {
-    CheckImportRetry(/*transient=*/false);
+    CheckImportRetry(Scenario::UnsupportedProtocol);
+}
+
+BOOST_FIXTURE_TEST_CASE(nevm_file_import_retries_without_skipping_records_after_genesis, NEVMFileImportSetup)
+{
+    CheckImportRetry(Scenario::GenesisInSecondFile);
 }
 
 BOOST_FIXTURE_TEST_CASE(nevm_connect_restart_network_failure_preserves_applied_pair,

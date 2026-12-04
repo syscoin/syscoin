@@ -12611,11 +12611,12 @@ void ChainstateManager::LoadExternalBlockFile(
                 }
 
                 // Activate the genesis block so normal node progress can continue
+                // SYSCOIN: This can also connect pending blocks from an earlier file.
                 if (hash == params.GetConsensus().hashGenesisBlock) {
                     bool genesis_activation_failure = false;
                     for (auto c : GetAll()) {
                         BlockValidationState state;
-                        if (!c->ActivateBestChain(state, nullptr)) {
+                        if (!c->ActivateBestChainForImport(state)) {
                             genesis_activation_failure = true;
                             break;
                         }
