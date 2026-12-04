@@ -2334,18 +2334,25 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
         std::string stateStr;
         bool geth_ready{false};
         while (!ShutdownRequested()) {
-            // SYSCOIN: Only a responding notifier can establish an empty execution tip.
-            stateStr = "nevm-blockinfo-unavailable";
-            GetMainSignals().NotifyGetNEVMBlockInfo(
-                nHeightFromGeth, lastSYSBlockHashFromGeth, stateStr);
-            if (stateStr.empty()) {
-                geth_ready = true;
+            const bool geth_running = node.chainman->ActiveChainstate().IsGethNodeRunning();
+            if (!geth_running) {
+                stateStr = "managed-geth-child-exited";
                 break;
+            }
+            // SYSCOIN: Verify the endpoint before reading the applied pair from it.
+            stateStr = "managed-geth-endpoint-owner-unverified";
+            if (node::RequestManagedGethControl(args.GetDataDirNet(), /*stop=*/false)) {
+                stateStr = "nevm-blockinfo-unavailable";
+                GetMainSignals().NotifyGetNEVMBlockInfo(
+                    nHeightFromGeth, lastSYSBlockHashFromGeth, stateStr);
+                if (stateStr.empty() && node.chainman->ActiveChainstate().IsGethNodeRunning()) {
+                    geth_ready = true;
+                    break;
+                }
             }
 
             const auto now = std::chrono::steady_clock::now();
             const std::string bootstrap_status = ReadGethStateBootstrapStatus(args.GetDataDirNet());
-            const bool geth_running = node.chainman->ActiveChainstate().IsGethNodeRunning();
             geth_wait.Observe(!bootstrap_status.empty(), geth_running, now);
             const bool bootstrap_active = geth_wait.BootstrapActive();
             if (now >= next_wait_log) {

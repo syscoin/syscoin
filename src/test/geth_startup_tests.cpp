@@ -16,8 +16,10 @@
 #include <string>
 
 #ifndef WIN32
+#include <signal.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
@@ -149,6 +151,38 @@ BOOST_AUTO_TEST_CASE(zero_timeout_remains_unbounded)
 }
 
 #ifndef WIN32
+BOOST_FIXTURE_TEST_CASE(managed_shutdown_stops_only_the_recorded_child, BasicTestingSetup)
+{
+    struct RestoreSignal {
+        decltype(SIG_DFL) previous{signal(SIGCHLD, SIG_DFL)};
+        ~RestoreSignal() { signal(SIGCHLD, previous); }
+    } restore;
+    struct Child {
+        pid_t pid{fork()};
+        Child() {
+            if (pid == 0) {
+                signal(SIGTERM, SIG_DFL);
+                for (;;) pause();
+            }
+        }
+        ~Child() {
+            if (pid > 0) {
+                kill(pid, SIGKILL);
+                int status;
+                while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+            }
+        }
+    } selected, other;
+    BOOST_REQUIRE_GT(selected.pid, 0);
+    BOOST_REQUIRE_GT(other.pid, 0);
+    BOOST_CHECK(node::StopOwnedGethProcess(selected.pid, /*force=*/false));
+    BOOST_CHECK_EQUAL(selected.pid, -1);
+    int status;
+    BOOST_CHECK_EQUAL(waitpid(other.pid, &status, WNOHANG), 0);
+    BOOST_CHECK(node::StopOwnedGethProcess(selected.pid, /*force=*/true));
+    BOOST_CHECK_EQUAL(waitpid(other.pid, &status, WNOHANG), 0);
+}
+
 BOOST_FIXTURE_TEST_CASE(reindex_preserves_keys_and_unknown_files_in_place, BasicTestingSetup)
 {
     const fs::path root{m_path_root / "geth-reset"};

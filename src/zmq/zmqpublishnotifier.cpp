@@ -413,7 +413,9 @@ bool CZMQAbstractPublishNotifier::NotifyNEVMCommsCommon(const std::string &commM
     const bool finality_command{commMessage.rfind("finality-v1:", 0) == 0};
     // SYSCOIN: The final IBD batch uses the normal drain timeout.
     const bool start_network_command{commMessage.rfind("startnetwork-v1:", 0) == 0};
-    const int timeout = (commMessage == "status" || commMessage == "connect-pair-v1" || commMessage == "payload-v1" || finality_command)
+    // SYSCOIN: Require the responding instance to echo the datadir challenge exactly.
+    const bool managed_command{commMessage.rfind("managed-status-v1:", 0) == 0 || commMessage.rfind("managed-stop-v1:", 0) == 0};
+    const int timeout = (managed_command || commMessage == "status" || commMessage == "connect-pair-v1" || commMessage == "payload-v1" || finality_command)
         ? NEVM_STATUS_TIMEOUT_MS : NEVM_COMMS_TIMEOUT_MS;
     if(!SetNEVMReceiveTimeout(psocketsub, timeout)) {
         return false;
@@ -446,7 +448,7 @@ bool CZMQAbstractPublishNotifier::NotifyNEVMCommsCommon(const std::string &commM
                 commMessage == "payload-v1" ? "payload-v1" :
                 // SYSCOIN: Recovery and finality must acknowledge the exact
                 // expected pair; an older engine's generic ack is insufficient.
-                (commMessage.rfind("durable-pair-v1:", 0) == 0 || finality_command || start_network_command) ? commMessage : "ack"};
+                (commMessage.rfind("durable-pair-v1:", 0) == 0 || finality_command || start_network_command || managed_command) ? commMessage : "ack"};
             if(parts[1] != expected_response) {
                 if (invalid_reply) *invalid_reply = true;
                 // SYSCOIN: Both drains may return a verdict for a buffered block.

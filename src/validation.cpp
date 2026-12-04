@@ -14077,7 +14077,7 @@ bool Chainstate::RestartGethNode() {
         return false;
     }
 #endif
-    StopGethNode();
+    if (!StopGethNode()) return false;
     m_chainman.ResetNEVMNetworkStart();
 #if ENABLE_ZMQ
     // Keep notification callbacks and PUB sockets alive across an engine
@@ -14812,6 +14812,30 @@ bool SpawnDetachedProcessWithStderrLog(const std::vector<std::string>& cmdline, 
 #endif
 } // namespace
 
+// SYSCOIN: A shared ZMQ address alone does not identify the managed database.
+bool node::RequestManagedGethControl(const fs::path& data_dir, bool stop)
+{
+#ifdef WIN32
+    return false;
+#else
+    const std::string nonce{GetRandHash().GetHex()};
+    const fs::path marker{data_dir / "geth" / "geth" / fs::u8path(".syscoin-nevm-owner-" + nonce)};
+    const int fd{::open(marker.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600)};
+    if (fd < 0) {
+        LogPrintf("Could not create managed Geth ownership challenge (errno=%d)\n", errno);
+        return false;
+    }
+    ::close(fd);
+    struct RemoveMarker {
+        const fs::path& path;
+        ~RemoveMarker() { std::error_code ec; fs::remove(path, ec); }
+    } cleanup{marker};
+    bool response{false};
+    GetMainSignals().NotifyNEVMComms((stop ? "managed-stop-v1:" : "managed-status-v1:") + nonce, response);
+    return response;
+#endif
+}
+
 bool Chainstate::StartGethNode()
 {
     LOCK(cs_geth);
@@ -14888,13 +14912,11 @@ bool Chainstate::StartGethNode()
         if (m_chainman.m_interrupt) return false;
         LogPrintf("%s: stopping the configured Geth instance before startup\n", __func__);
         stop_requested = true;
-        bool response{false};
-        GetMainSignals().NotifyNEVMComms("disconnect", response);
-        return response;
+        return node::RequestManagedGethControl(m_chainman.m_options.datadir, /*stop=*/true);
     });
 #if ENABLE_ZMQ
-    // Disconnect has no reply. Discard the old REQ socket, including any queued
-    // stop, before a replacement engine can receive requests on this endpoint.
+    // Retire the old REQ socket before launching its replacement, including
+    // when the old instance stopped before its acknowledgement arrived.
     if (stop_requested && (!g_zmq_notification_interface || !g_zmq_notification_interface->ResetNEVMConnection())) {
         LogPrintf("%s: failed to reset the NEVM connection after stopping Geth\n", __func__);
         return false;
@@ -14925,109 +14947,70 @@ bool Chainstate::StartGethNode()
 #endif
 }
 
+#ifndef WIN32
+namespace {
+// SYSCOIN: A direct child cannot have its PID reused until we reap it.
+// All production calls are serialized under cs_geth.
+bool GethChildRunning(pid_t& pid, int wait_options = WNOHANG)
+{
+    if (pid <= 0) return false;
+    int status{0};
+    pid_t result;
+    do {
+        result = waitpid(pid, &status, wait_options);
+    } while (result < 0 && errno == EINTR);
+    if (result == 0) return true;
+    if (result == pid) {
+        if (WIFEXITED(status)) LogPrintf("Sysgeth pid %d exited with code %d\n", pid, WEXITSTATUS(status));
+        if (WIFSIGNALED(status)) LogPrintf("Sysgeth pid %d exited on signal %d\n", pid, WTERMSIG(status));
+        pid = -1;
+    } else {
+        const int wait_error{errno};
+        LogPrintf("Could not verify sysgeth child pid %d (errno=%d)\n", pid, wait_error);
+        if (wait_error == ECHILD) pid = -1;
+    }
+    return false;
+}
+} // namespace
+
+bool node::StopOwnedGethProcess(pid_t& pid, bool force)
+{
+    if (!GethChildRunning(pid)) return pid <= 0;
+    if (!force) {
+        // The Sysgeth signal handler closes the node and flushes pending imports.
+        if (::kill(pid, SIGTERM) != 0 && errno != ESRCH) return false;
+        const auto deadline{std::chrono::steady_clock::now() + std::chrono::seconds{40}};
+        do {
+            if (!GethChildRunning(pid)) return pid <= 0;
+            UninterruptibleSleep(std::chrono::milliseconds{100});
+        } while (std::chrono::steady_clock::now() < deadline);
+    }
+    if (!GethChildRunning(pid)) return pid <= 0;
+    LogPrintf("Forcing owned sysgeth pid %d to stop\n", pid);
+    if (::kill(pid, SIGKILL) != 0 && errno != ESRCH) return false;
+    GethChildRunning(pid, /*wait_options=*/0);
+    return pid <= 0;
+}
+#endif
+
 bool Chainstate::IsGethNodeRunning()
 {
     LOCK(cs_geth);
-
 #ifdef WIN32
     return false;
 #else
-    if (gethpid <= 0) {
-        return false;
-    }
-
-    int status = 0;
-    const pid_t result = waitpid(gethpid, &status, WNOHANG);
-    if (result == gethpid) {
-        if (WIFEXITED(status)) {
-            LogPrintf("Geth process exited with code %d while waiting for startup.\n", WEXITSTATUS(status));
-        } else if (WIFSIGNALED(status)) {
-            LogPrintf("Geth process terminated by signal %d while waiting for startup.\n", WTERMSIG(status));
-        }
-        gethpid = -1;
-        return false;
-    }
-    if (result == 0) {
-        return true;
-    }
-    if (errno == ECHILD) {
-        if (kill(gethpid, 0) == 0 || errno == EPERM) {
-            return true;
-        }
-        if (errno == ESRCH) {
-            gethpid = -1;
-            return false;
-        }
-    }
-    LogPrintf("Failed checking sysgeth pid %d while waiting for startup (errno=%d)\n", gethpid, errno);
-    return true;
+    return GethChildRunning(gethpid);
 #endif
 }
 
 bool Chainstate::StopGethNode(bool bOnStart)
 {
     LOCK(cs_geth);
-
 #ifdef WIN32
     LogPrintf("%s: SysGeth management is not supported on WIN32 builds\n", __func__);
     return false;
 #else
-    if (fRegTest || (!fNEVMConnection && gethpid <= 0)) {
-        return false;
-    }
-    if(!bOnStart) {
-        bool bResponse = false;
-        GetMainSignals().NotifyNEVMComms("disconnect", bResponse);
-        
-        if (bResponse) {
-            LogPrintf("Waiting for sysgeth to shutdown gracefully...\n");
-            UninterruptibleSleep(std::chrono::milliseconds{2000});
-            if (gethpid > 0) {
-                for (int i = 0; i < 20; ++i) { // wait up to 40 seconds
-                    int status = 0;
-                    pid_t result = waitpid(gethpid, &status, WNOHANG);
-
-                    if (result == gethpid) {
-                        if (WIFEXITED(status)) {
-                            LogPrintf("Geth shutdown gracefully with exit code %d.\n", WEXITSTATUS(status));
-                        } else if (WIFSIGNALED(status)) {
-                            LogPrintf("Geth terminated by signal %d.\n", WTERMSIG(status));
-                        }
-                        gethpid = -1;
-                        return true;
-                    } else if (result == -1 && errno == ECHILD) {
-                        LogPrintf("Geth process no longer exists (ECHILD).\n");
-                        gethpid = -1;
-                        return true;
-                    }
-
-                    LogPrintf("Geth shutdown check (%d)\n", i);
-                    UninterruptibleSleep(std::chrono::milliseconds{2000});
-                }
-            }
-        } else {
-            LogPrintf("No response from sysgeth on disconnect.\n");
-        }
-    }
-
-    // Only now explicitly kill sysgeth as last resort
-    LogPrintf("Graceful shutdown failed; explicitly killing sysgeth...\n");
-    if (gethpid > 0) {
-        if (kill(gethpid, SIGKILL) != 0 && errno != ESRCH) {
-            LogPrintf("Failed to kill sysgeth pid %d (errno=%d)\n", gethpid, errno);
-        }
-        int status = 0;
-        const pid_t result = waitpid(gethpid, &status, 0);
-        if (result == -1 && errno != ECHILD) {
-            LogPrintf("Failed waiting for sysgeth pid %d after SIGKILL (errno=%d)\n", gethpid, errno);
-        }
-        gethpid = -1;
-        return true;
-    }
-
-    gethpid = -1;
-
-    return true;
+    return node::StopOwnedGethProcess(gethpid, /*force=*/bOnStart);
 #endif
 }
 
@@ -15036,7 +15019,7 @@ bool Chainstate::DoGethStartupProcedure() {
         return false;
     }
     LogPrintf("%s: Stopping Geth\n", __func__);
-    StopGethNode(true);
+    if (!StopGethNode(true)) return false;
     LogPrintf("%s: Starting Geth\n", __func__);
     if(!StartGethNode()) {
         LogPrintf("%s: Failed to start Geth\n", __func__);

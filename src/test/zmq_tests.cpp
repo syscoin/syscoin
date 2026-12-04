@@ -462,6 +462,24 @@ BOOST_AUTO_TEST_CASE(nevm_finality_requires_exact_pair_acknowledgement)
     }
 }
 
+BOOST_AUTO_TEST_CASE(nevm_managed_control_requires_exact_instance_acknowledgement)
+{
+    const std::string address{"inproc://nevm-managed-control"};
+    auto interface = CZMQNotificationInterfaceTestAccess::Create(NEVMNotifiers(address));
+    RegisteredInterface registered{interface};
+    NEVMResponder responder{CZMQNotificationInterfaceTestAccess::NEVMContext(*interface), address};
+    for (const std::string verb : {"managed-status-v1:", "managed-stop-v1:"}) {
+        const std::string command{verb + TestHash(1).GetHex()};
+        for (const auto& reply : {std::string{"ack"}, verb + TestHash(2).GetHex(), command}) {
+            bool response{false};
+            responder.Serve([&] { GetMainSignals().NotifyNEVMComms(command, response); }, {
+                {"nevmcomms", Serialized(command), {"nevmcomms", reply}},
+            });
+            BOOST_CHECK_EQUAL(response, reply == command);
+        }
+    }
+}
+
 BOOST_AUTO_TEST_CASE(nevm_network_start_requires_applied_pair_and_returns_drain_verdict)
 {
     const std::string address{"inproc://nevm-startnetwork-pair"};

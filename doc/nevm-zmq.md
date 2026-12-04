@@ -303,13 +303,23 @@ relocating key files. Custom ancient database locations are not cleared by
 this operation and may require an explicit engine rebuild.
 
 Before managed startup or reindex, Core acquires Geth's exclusive instance
-lock at `geth/geth/LOCK`. If it is held, Core sends the existing shutdown
-request to the configured NEVM endpoint and waits up to 40 seconds for
-the lock. Cleanup remains blocked until Core holds that lock throughout
-removal. A shutdown failure, timeout, or lock error leaves chain data
+lock at `geth/geth/LOCK`. If another process holds it, Core places a fresh
+challenge in that instance directory and requests an orderly stop over ZMQ.
+A matching Sysgeth acknowledges the challenge and shuts down. Core waits
+up to 40 seconds for the lock. If the owner cannot acknowledge the request,
+stop that specific process before restarting Core. Core must hold the lock
+throughout database removal. A shutdown failure, timeout, or lock error leaves chain data
 untouched. Core resets its NEVM request socket before launching the
 replacement, so a queued stop cannot reach the new engine. The lock file
 is preserved; its presence alone does not block startup.
+
+On a host running several pairs, give each Core its own data directory, P2P
+and RPC listeners, and `-zmqpubnevm` endpoint. Configure distinct Sysgeth
+peer and enabled RPC listeners using `-gethcommandline`. If both Cores manage
+a Bitcoin header node, configure distinct `-btcheaderport` and
+`-btcheaderrpcport` values too. During initial attach Core verifies the ZMQ
+endpoint against its own Sysgeth instance directory. During ordinary shutdown
+Core signals its own child process.
 
 If `keystoretmp` or `nodekeytmp` exists from an older copy/restore attempt,
 managed startup and reindex stop before resetting data or launching Geth.

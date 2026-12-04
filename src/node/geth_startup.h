@@ -30,6 +30,13 @@ namespace node {
 // SYSCOIN: Apply managed tip alignment only to a verified, nonempty execution tip.
 [[nodiscard]] bool ShouldAlignToManagedGethTip(const ChainstateManager& chainman, uint64_t geth_count);
 
+// SYSCOIN: Bind a lifecycle request to the engine using this Core network directory.
+[[nodiscard]] bool RequestManagedGethControl(const fs::path& data_dir, bool stop);
+#ifndef WIN32
+// The caller serializes operations on this direct child's PID.
+[[nodiscard]] bool StopOwnedGethProcess(pid_t& pid, bool force);
+#endif
+
 // Preserve keys in place. An old copy/restore attempt may have left its only
 // complete key set in a temporary path; neither path establishes authority.
 inline bool PrepareGethDataDirectory(const fs::path& data_dir, bool reindex, std::string& error,
