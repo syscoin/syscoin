@@ -154,6 +154,7 @@ public:
 
     // Retrieve the cached wallet balance
     interfaces::WalletBalances getCachedBalance() const;
+    QString getPaymentRecoveryStatus() const { return m_payment_recovery_status; }
 
     // If coin control has selected outputs, searches the total amount inside the wallet.
     // Otherwise, uses the wallet's cached available balance.
@@ -184,7 +185,7 @@ private:
 
     // Cache some values to be able to detect changes
     interfaces::WalletBalances m_cached_balances;
-    std::string m_payment_recovery_warning;
+    QString m_payment_recovery_status;
     EncryptionStatus cachedEncryptionStatus{Unencrypted};
     QTimer* timer;
 
@@ -198,6 +199,7 @@ private:
 Q_SIGNALS:
     // Signal that balance in wallet changed
     void balanceChanged(const interfaces::WalletBalances& balances);
+    void paymentRecoveryStatusChanged(const QString& status);
 
     // Encryption status of wallet changed
     void encryptionStatusChanged();

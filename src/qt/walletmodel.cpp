@@ -94,34 +94,32 @@ void WalletModel::pollBalanceChanged()
 {
     // Avoid recomputing wallet balances unless a TransactionChanged or
     // BlockTip notification was received.
-    if (!fForceCheckBalanceChanged && m_cached_last_update_tip == getLastBlockProcessed()) return;
+    const bool refresh_balances{fForceCheckBalanceChanged || m_cached_last_update_tip != getLastBlockProcessed()};
+    if (!refresh_balances && m_payment_recovery_status.isEmpty()) return;
 
     // Try to get balances and return early if locks can't be acquired. This
     // avoids the GUI from getting stuck on periodical polls if the core is
     // holding the locks for a longer time - for example, during a wallet
     // rescan.
-    interfaces::WalletBalances new_balances;
-    uint256 block_hash;
-    std::string recovery_warning;
-    if (!m_wallet->tryGetBalances(new_balances, block_hash, recovery_warning)) {
-        if (!recovery_warning.empty() && recovery_warning != m_payment_recovery_warning) {
-            m_payment_recovery_warning = recovery_warning;
-            Q_EMIT message(tr("Payment history incomplete"), QString::fromStdString(recovery_warning), CClientUIInterface::ICON_WARNING);
-        }
-        return;
+    auto new_balances{m_cached_balances};
+    uint256 block_hash{m_cached_last_update_tip};
+    std::optional<std::string> recovery;
+    if (!m_wallet->tryGetBalances(new_balances, block_hash, refresh_balances, recovery)) return;
+
+    QString status;
+    if (recovery) {
+        status = recovery->empty() ? tr("Recovering payment history…")
+                                   : tr("Payment history incomplete. %1").arg(QString::fromStdString(*recovery));
     }
-    m_payment_recovery_warning.clear();
-
-    if (fForceCheckBalanceChanged || block_hash != m_cached_last_update_tip) {
-        fForceCheckBalanceChanged = false;
-
-        // Balance and number of transactions might have changed
-        m_cached_last_update_tip = block_hash;
-
-        checkBalanceChanged(new_balances);
-        if(transactionTableModel)
-            transactionTableModel->updateConfirmations();
-    }
+    const bool status_changed{status != m_payment_recovery_status};
+    const bool update_confirmations{fForceCheckBalanceChanged || block_hash != m_cached_last_update_tip};
+    fForceCheckBalanceChanged = false;
+    m_cached_last_update_tip = block_hash;
+    m_payment_recovery_status = status;
+    // Recovery can finish at the same chain tip without a new transaction notification.
+    checkBalanceChanged(new_balances);
+    if (status_changed) Q_EMIT paymentRecoveryStatusChanged(status);
+    if (update_confirmations && transactionTableModel) transactionTableModel->updateConfirmations();
 }
 
 void WalletModel::checkBalanceChanged(const interfaces::WalletBalances& new_balances)

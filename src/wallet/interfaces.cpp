@@ -457,15 +457,14 @@ public:
         }
         return result;
     }
-    bool tryGetBalances(WalletBalances& balances, uint256& block_hash, std::string& recovery_warning) override
+    bool tryGetBalances(WalletBalances& balances, uint256& block_hash, bool refresh_balances, std::optional<std::string>& recovery) override
     {
         TRY_LOCK(m_wallet->cs_wallet, locked_wallet);
         if (!locked_wallet) {
             return false;
         }
         // SYSCOIN: Poll a live restore without running a history scan on the GUI thread.
-        if (m_payment_recovery.valid()) {
-            if (m_payment_recovery.wait_for(std::chrono::seconds{0}) != std::future_status::ready) return false;
+        if (m_payment_recovery.valid() && m_payment_recovery.wait_for(std::chrono::seconds{0}) == std::future_status::ready) {
             auto [result, error] = m_payment_recovery.get();
             m_payment_recovery_error = std::move(error);
             m_retry_payment_recovery = result == CWallet::PQPaymentRecovery::FAILED
@@ -473,12 +472,13 @@ public:
                 : std::chrono::steady_clock::time_point::max();
         }
         if (const auto height{m_wallet->PQPaymentRescanHeight()}) {
+            recovery.emplace();
             if (m_wallet->IsLocked()) {
-                recovery_warning = strprintf("Unlock the wallet to recover P2MR payment history from height %d.", *height);
+                recovery = strprintf("Unlock the wallet to recover P2MR payment history from height %d.", *height);
                 m_payment_recovery_error.clear();
             } else if (!m_payment_recovery_error.empty() && std::chrono::steady_clock::now() < m_retry_payment_recovery) {
-                recovery_warning = m_payment_recovery_error;
-            } else if (!m_wallet->IsScanning()) {
+                recovery = m_payment_recovery_error;
+            } else if (!m_payment_recovery.valid() && !m_wallet->IsScanning()) {
                 m_payment_recovery = std::async(std::launch::async, [wallet = m_wallet, &cancelled = m_cancel_payment_recovery] {
                     using Result = CWallet::PQPaymentRecovery;
                     // An unlock performs its own recovery before returning to the caller.
@@ -494,11 +494,13 @@ public:
                     }
                 });
             }
-            return false;
+        } else {
+            recovery.reset();
+            m_payment_recovery_error.clear();
         }
-        m_payment_recovery_error.clear();
-        block_hash = m_wallet->GetLastBlockHash();
-        balances = getBalances();
+        const auto tip{m_wallet->GetLastBlockHash()};
+        if (refresh_balances || tip != block_hash || !recovery) balances = getBalances();
+        block_hash = tip;
         return true;
     }
     CAmount getBalance() override { return GetBalance(*m_wallet).m_mine_trusted; }

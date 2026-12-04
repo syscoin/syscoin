@@ -145,6 +145,14 @@ void SendCoinsDialog::setClientModel(ClientModel *_clientModel)
 void SendCoinsDialog::setModel(WalletModel *_model)
 {
     this->model = _model;
+    // SYSCOIN: Show the recovery status beside the known wallet balance.
+    disconnect(m_payment_recovery_connection);
+    const auto show_recovery = [label = ui->labelPaymentRecovery](const QString& status) {
+        label->setText(status);
+        label->setVisible(!status.isEmpty());
+    };
+    if (model) m_payment_recovery_connection = connect(model, &WalletModel::paymentRecoveryStatusChanged, ui->labelPaymentRecovery, show_recovery);
+    show_recovery(model ? model->getPaymentRecoveryStatus() : QString{});
 
     if(_model && _model->getOptionsModel())
     {

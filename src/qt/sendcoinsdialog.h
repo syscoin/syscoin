@@ -67,6 +67,7 @@ private:
     Ui::SendCoinsDialog *ui;
     ClientModel* clientModel{nullptr};
     WalletModel* model{nullptr};
+    QMetaObject::Connection m_payment_recovery_connection;
     std::unique_ptr<wallet::CCoinControl> m_coin_control;
     std::unique_ptr<WalletModelTransaction> m_current_transaction;
     bool fNewRecipientAllowed{true};

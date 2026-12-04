@@ -544,10 +544,13 @@ void WalletTests::livePQPaymentBalance()
     QVERIFY2(options.Init(error), error.original.c_str());
     ClientModel client{m_node, &options};
     WalletModel model{interfaces::MakeWallet(context, restored), client, style.get()};
-    std::vector<CAmount> published;
-    connect(&model, &WalletModel::balanceChanged, &model, [&](const interfaces::WalletBalances& balance) {
-        published.push_back(balance.immature_balance);
-    });
+    OverviewPage overview{style.get()};
+    overview.setWalletModel(&model);
+    auto* const notice{overview.findChild<QLabel*>("labelPaymentRecovery")};
+    auto* const total{overview.findChild<QLabel*>("labelTotal")};
+    QVERIFY(notice);
+    QVERIFY(total);
+    QVERIFY(!notice->isVisibleTo(&overview));
     model.startPollBalance();
 
     const auto earlier{test.CreateAndProcessBlock({}, scripts[20])};
@@ -558,7 +561,34 @@ void WalletTests::livePQPaymentBalance()
     QVERIFY(restored->PQPaymentRescanHeight());
     const CAmount partial{later.vtx.front()->vout.front().nValue};
     const CAmount complete{partial + earlier.vtx.front()->vout.front().nValue};
+    SendCoinsDialog send{style.get()};
+    auto* const send_notice{send.findChild<QLabel*>("labelPaymentRecovery")};
+    QVERIFY(send_notice);
+    {
+        // Pause just the background recovery so the timer observes the known receipt first.
+        LOCK(restored->m_unlock_mutex);
+        QTRY_COMPARE_WITH_TIMEOUT(model.getCachedBalance().immature_balance, partial, 30000);
+        CompareBalance(model, partial, total);
+        QVERIFY(notice->isVisibleTo(&overview));
+        QCOMPARE(notice->text(), WalletModel::tr("Recovering payment history…"));
+        // Opening Send during recovery must show the existing notice immediately.
+        send.setModel(&model);
+        QVERIFY(send_notice->isVisibleTo(&send));
+        QCOMPARE(send_notice->text(), notice->text());
+        // The wallet can advance before the GUI sees a tip notification.
+        interfaces::WalletBalances snapshot;
+        auto snapshot_tip{earlier.GetHash()};
+        std::optional<std::string> recovery;
+        QVERIFY(model.wallet().tryGetBalances(snapshot, snapshot_tip, /*refresh_balances=*/false, recovery));
+        QVERIFY(snapshot_tip == later.GetHash());
+        QCOMPARE(snapshot.immature_balance, partial);
+        QVERIFY(recovery.has_value());
+        QVERIFY(!model.wallet().getNewDestination(OutputType::P2MR, ""));
+    }
+    // Polling must publish the completed history even though the tip hasn't moved.
     QTRY_COMPARE_WITH_TIMEOUT(model.getCachedBalance().immature_balance, complete, 30000);
-    QVERIFY(std::find(published.begin(), published.end(), partial) == published.end());
+    CompareBalance(model, complete, total);
+    QVERIFY(!notice->isVisibleTo(&overview));
+    QVERIFY(!send_notice->isVisibleTo(&send));
     QVERIFY(!restored->PQPaymentRescanHeight());
 }

@@ -52,6 +52,7 @@ private:
     Ui::OverviewPage *ui;
     ClientModel* clientModel{nullptr};
     WalletModel* walletModel{nullptr};
+    QMetaObject::Connection m_payment_recovery_connection;
     bool m_privacy{false};
 
     const PlatformStyle* m_platform_style;

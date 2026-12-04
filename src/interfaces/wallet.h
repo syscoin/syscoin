@@ -20,6 +20,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <tuple>
 #include <type_traits>
@@ -216,8 +217,9 @@ public:
     //! Get balances.
     virtual WalletBalances getBalances() = 0;
 
-    //! Get balances if possible without blocking.
-    virtual bool tryGetBalances(WalletBalances& balances, uint256& block_hash, std::string& recovery_warning) = 0;
+    //! SYSCOIN: Update the supplied balance and its tip without blocking on wallet locks.
+    //! A pending checkpoint returns an empty message while scanning, or a reason it cannot progress.
+    virtual bool tryGetBalances(WalletBalances& balances, uint256& block_hash, bool refresh_balances, std::optional<std::string>& recovery) = 0;
 
     //! Get balance.
     virtual CAmount getBalance() = 0;
