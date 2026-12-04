@@ -1551,9 +1551,11 @@ void ImportBlocks(ChainstateManager& chainman, std::vector<fs::path> vImportFile
         // the relevant pointers before the ABC call.
         for (Chainstate* chainstate : WITH_LOCK(::cs_main, return chainman.GetAll())) {
             BlockValidationState state;
+            // SYSCOIN BEGIN: Retry temporary NEVM import failures and honor shutdown after activation.
             const bool activated{chainstate->ActivateBestChainForImport(state)};
             // Interrupted activation can return success after only a prefix.
             if (chainman.m_interrupt) return;
+            // SYSCOIN END: Retry temporary NEVM import failures and honor shutdown after activation.
             if (!activated) {
                 // SYSCOIN BEGIN: Allow durable NEVM repair to defer best-chain activation after import.
                 if (state.IsError() &&
