@@ -1085,7 +1085,7 @@ bool CWallet::IssuePQPaymentKey(bool internal, slhdsa::PublicKey& public_key, st
     return true;
 }
 
-bool CWallet::MarkPQPaymentKeysUsed(const CTransaction& tx, int recovery_start_height, std::string& error)
+bool CWallet::MarkPQPaymentKeysUsed(const CTransaction& tx, std::string& error)
 {
     AssertLockHeld(cs_wallet);
     if (m_payment_paths.empty()) return true;
@@ -1101,6 +1101,8 @@ bool CWallet::MarkPQPaymentKeysUsed(const CTransaction& tx, int recovery_start_h
             }
         }
         if (next == m_payment_next) return true;
+        // The newly visible keys may have been funded before the saved wallet locator.
+        const int recovery_start_height{Params().GetConsensus().nPQPreparationHeight};
         for (size_t branch = 0; branch < next.size(); ++branch) {
             if (next[branch] && !AdvancePQPaymentCursor(branch, *next[branch], recovery_start_height, error)) return false;
         }
@@ -2738,7 +2740,7 @@ bool CWallet::LoadToWallet(const uint256& hash, const UpdateWalletTxFn& fill_wtx
     return true;
 }
 
-bool CWallet::AddToWalletIfInvolvingMe(const CTransactionRef& ptx, const SyncTxState& state, bool fUpdate, std::optional<int> scan_start_height)
+bool CWallet::AddToWalletIfInvolvingMe(const CTransactionRef& ptx, const SyncTxState& state, bool fUpdate, bool rescanning_old_block)
 {
     const CTransaction& tx = *ptx;
     {
@@ -2747,9 +2749,7 @@ bool CWallet::AddToWalletIfInvolvingMe(const CTransactionRef& ptx, const SyncTxS
         // SYSCOIN: Advance restored payment branches before testing transaction ownership.
         if (!m_payment_paths.empty()) {
             std::string error;
-            const int preparation_height{Params().GetConsensus().nPQPreparationHeight};
-            const int start{std::max(preparation_height, scan_start_height.value_or(preparation_height))};
-            if (!MarkPQPaymentKeysUsed(tx, start, error)) throw std::runtime_error(error);
+            if (!MarkPQPaymentKeysUsed(tx, error)) throw std::runtime_error(error);
         }
 
         if (auto* conf = std::get_if<TxStateConfirmed>(&state)) {
@@ -2803,7 +2803,7 @@ bool CWallet::AddToWalletIfInvolvingMe(const CTransactionRef& ptx, const SyncTxS
             // Block disconnection override an abandoned tx as unconfirmed
             // which means user may have to call abandontransaction again
             TxState tx_state = std::visit([](auto&& s) -> TxState { return s; }, state);
-            CWalletTx* wtx = AddToWallet(MakeTransactionRef(tx), tx_state, /*update_wtx=*/nullptr, /*fFlushOnClose=*/false, scan_start_height.has_value());
+            CWalletTx* wtx = AddToWallet(MakeTransactionRef(tx), tx_state, /*update_wtx=*/nullptr, /*fFlushOnClose=*/false, rescanning_old_block);
             if (!wtx) {
                 // Can only be nullptr if there was a db write error (missing db, read-only db or a db engine internal writing error).
                 // As we only store arriving transaction in this process, and we don't want an inconsistent state, let's throw an error.
@@ -2939,9 +2939,9 @@ void CWallet::RecursiveUpdateTxState(const uint256& tx_hash, const TryUpdatingSt
     }
 }
 
-void CWallet::SyncTransaction(const CTransactionRef& ptx, const SyncTxState& state, bool update_tx, std::optional<int> scan_start_height)
+void CWallet::SyncTransaction(const CTransactionRef& ptx, const SyncTxState& state, bool update_tx, bool rescanning_old_block)
 {
-    if (!AddToWalletIfInvolvingMe(ptx, state, update_tx, scan_start_height))
+    if (!AddToWalletIfInvolvingMe(ptx, state, update_tx, rescanning_old_block))
         return; // Not one of ours
 
     // If a transaction changes 'conflicted' state, that changes the balance
@@ -3506,7 +3506,7 @@ CWallet::ScanResult CWallet::ScanWalletRange(const uint256& start_block, int sta
                     break;
                 }
                 for (size_t posInBlock = 0; posInBlock < block.vtx.size(); ++posInBlock) {
-                    SyncTransaction(block.vtx[posInBlock], TxStateConfirmed{block_hash, block_height, static_cast<int>(posInBlock)}, fUpdate, start_height);
+                    SyncTransaction(block.vtx[posInBlock], TxStateConfirmed{block_hash, block_height, static_cast<int>(posInBlock)}, fUpdate, /*rescanning_old_block=*/true);
                 }
                 // scan succeeded, record block as most recent successfully scanned
                 result.last_scanned_block = block_hash;
@@ -5067,6 +5067,16 @@ bool CWallet::AttachChain(const std::shared_ptr<CWallet>& walletInstance, interf
                 error = _("Failed to rescan the wallet during initialization");
                 return false;
             }
+        }
+        // SYSCOIN: Catch-up may have expanded the payment lookahead after an earlier receipt.
+        if (walletInstance->m_pq_payment_rescan_height && !walletInstance->IsLocked()) {
+            std::string pq_error;
+            const auto recovery{walletInstance->RecoverPQPaymentHistory(pq_error)};
+            if (recovery != PQPaymentRecovery::COMPLETE && recovery != PQPaymentRecovery::PRUNED) {
+                error = Untranslated(pq_error);
+                return false;
+            }
+            if (recovery == PQPaymentRecovery::PRUNED) warnings.push_back(Untranslated(pq_error));
         }
         walletInstance->m_attaching_chain = false;
         walletInstance->chainStateFlushed(ChainstateRole::NORMAL, chain.getTipLocator());

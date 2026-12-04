@@ -448,7 +448,7 @@ private:
      * Should be called with rescanning_old_block set to true, if the transaction is
      * not discovered in real time, but during a rescan of old blocks.
      */
-    bool AddToWalletIfInvolvingMe(const CTransactionRef& tx, const SyncTxState& state, bool fUpdate, std::optional<int> scan_start_height) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    bool AddToWalletIfInvolvingMe(const CTransactionRef& tx, const SyncTxState& state, bool fUpdate, bool rescanning_old_block) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
 
     /** Mark a transaction (and its in-wallet descendants) as conflicting with a particular block. */
     void MarkConflicted(const uint256& hashBlock, int conflicting_height, const uint256& hashTx);
@@ -465,7 +465,7 @@ private:
 
     void SyncMetaData(std::pair<TxSpends::iterator, TxSpends::iterator>) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
 
-    void SyncTransaction(const CTransactionRef& tx, const SyncTxState& state, bool update_tx = true, std::optional<int> scan_start_height = std::nullopt) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    void SyncTransaction(const CTransactionRef& tx, const SyncTxState& state, bool update_tx = true, bool rescanning_old_block = false) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
 
     /** WalletFlags set on this wallet. */
     std::atomic<uint64_t> m_wallet_flags{0};
@@ -1041,7 +1041,7 @@ public:
     bool EnsurePQPaymentSeed(std::string& error);
     bool TopUpPQPaymentKeys(std::string& error, unsigned int lookahead = PQ_PAYMENT_LOOKAHEAD);
     bool NeedsPQPaymentTopUp() const;
-    bool MarkPQPaymentKeysUsed(const CTransaction& tx, int recovery_start_height, std::string& error) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    bool MarkPQPaymentKeysUsed(const CTransaction& tx, std::string& error) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     bool LoadPQPaymentSeed(const uint256& id, const CKeyingMaterial& seed) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     bool LoadCryptedPQPaymentSeed(const uint256& id, const std::vector<unsigned char>& bytes) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     bool LoadRetiredPQPaymentSeed(const uint256& id, const std::vector<unsigned char>& bytes) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);

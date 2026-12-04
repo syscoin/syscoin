@@ -95,6 +95,9 @@ class WalletPQKeysTest(SyscoinTestFramework):
         assert_raises_rpc_error(-12, pending, live.getnewaddress, address_type="p2mr")
         assert_raises_rpc_error(-12, pending, live.getrawchangeaddress, "p2mr")
         assert_equal(live.getwalletinfo()["pq_payment_rescan_height"], PQ_PREPARATION_HEIGHT)
+        tip_height = node.getblockcount()
+        live.rescanblockchain(tip_height, tip_height)
+        assert_raises_rpc_error(-12, pending, live.getnewaddress, address_type="p2mr")
         assert_equal(live.getbalance(), Decimal("6.5"))
         assert "pq_payment_rescan_height" not in live.getwalletinfo()
         assert_equal(live.gettransaction(early_txid)["blockhash"], early_block)
@@ -161,6 +164,45 @@ class WalletPQKeysTest(SyscoinTestFramework):
         [block] = self.generatetoaddress(node, 1, mining_address)
         assert_equal(recovered.gettransaction(sweep)["blockhash"], block)
         assert_equal(recovered.listunspent(), [])
+
+    def test_payment_catchup(self, source, mining_address, encrypted):
+        self.log.info(f"Recover payments preceding a restored wallet's saved locator (encrypted={encrypted})")
+        node = self.nodes[0]
+        name = "encrypted-catchup" if encrypted else "plain-catchup"
+        restored_name = name + "-restore"
+        passphrase = "catchup-passphrase" if encrypted else ""
+        node.createwallet(name, descriptors=self.options.descriptors, passphrase=passphrase)
+        wallet = node.get_wallet_rpc(name)
+        backup = node.datadir_path / (name + ".bak")
+        wallet.backupwallet(str(backup))
+        if encrypted:
+            wallet.walletpassphrase(passphrase, 3600)
+        addresses = [wallet.getnewaddress(address_type="p2mr") for _ in range(22)]
+
+        # Index 20 is outside the backup's lookahead. Save a locator strictly after its receipt.
+        early_txid = source.sendtoaddress(addresses[20], Decimal("1.5"))
+        [early_block] = self.generatetoaddress(node, 1, mining_address)
+        [locator] = self.generatetoaddress(node, 1, mining_address)
+        node.restorewallet(restored_name, str(backup))
+        recovered = node.get_wallet_rpc(restored_name)
+        assert_equal(recovered.getbalance(), 0)
+        assert_equal(recovered.getwalletinfo()["lastprocessedblock"]["hash"], locator)
+        node.unloadwallet(restored_name)
+
+        # Catch-up sees index 19, exposing index 20 in a block before the locator.
+        source.sendtoaddress(addresses[19], Decimal("2"))
+        self.generatetoaddress(node, 1, mining_address)
+        node.loadwallet(restored_name)
+        if encrypted:
+            assert_equal(recovered.getwalletinfo()["pq_payment_rescan_height"], PQ_PREPARATION_HEIGHT)
+            recovered.walletpassphrase(passphrase, 3600)
+        # Check issuance before a balance RPC can initiate payment recovery.
+        assert_equal(recovered.getnewaddress(address_type="p2mr"), addresses[21])
+        assert_equal(recovered.getbalance(), Decimal("3.5"))
+        assert_equal(recovered.gettransaction(early_txid)["blockhash"], early_block)
+        assert "pq_payment_rescan_height" not in recovered.getwalletinfo()
+        node.unloadwallet(restored_name)
+        node.unloadwallet(name)
 
     def test_payment_seed_rotation(self, source, mining_address):
         self.log.info("Wallet encryption rotates the seed for future P2MR receives")
@@ -595,6 +637,8 @@ class WalletPQKeysTest(SyscoinTestFramework):
         assert_equal(sorted(out["value"] for out in outputs), [Decimal("0.40"), Decimal("0.60") - replacement["fee"]])
 
         self.test_early_payment_backup(source, ordinary_address, known_payment_record)
+        for encrypted_catchup in (False, True):
+            self.test_payment_catchup(source, ordinary_address, encrypted_catchup)
         self.test_payment_seed_rotation(source, ordinary_address)
 
         if not self.options.descriptors:
