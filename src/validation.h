@@ -1771,6 +1771,12 @@ public:
         EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
     [[nodiscard]] bool RecoverNEVMPendingConnect(uint64_t& count, uint256& hash, std::string& error)
         LOCKS_EXCLUDED(::cs_main);
+    // SYSCOIN: Offline startup must preserve the parent of an unresolved external connect.
+    [[nodiscard]] bool HasPendingNEVMConnect() const EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
+    {
+        AssertLockHeld(::cs_main);
+        return m_nevm_pending_connect_record.has_value();
+    }
 
     /** Accept a paired startup snapshot, retaining an ahead pair for recovery. */
     [[nodiscard]] bool InitializeNEVMStartupPair(

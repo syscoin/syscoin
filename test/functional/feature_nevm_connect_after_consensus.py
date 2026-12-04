@@ -1096,6 +1096,15 @@ class FeatureNEVMConnectAfterConsensus(SyscoinTestFramework):
                     # live worker still cannot observe or cancel engine-only C.
                     self.stop_node(0)
                     assert_equal(self._applied_syshashes, applied + [block_c.sha256])
+                    # Offline import would select the stored better fork before
+                    # Core could undo Geth's already-applied, retired child.
+                    offline_args = [arg for arg in self.extra_args[0] if not arg.startswith("-zmqpubnevm=")]
+                    node.assert_start_raises_init_error(
+                        extra_args=offline_args + ["-zmqpubnevm="],
+                        expected_msg="Error: Cannot start Core-only with a pending NEVM block connection. "
+                                     "Restore the configured Geth connection and restart Core.",
+                    )
+                    assert_equal(self._applied_syshashes, applied + [block_c.sha256])
                 self._expected_connect_syshashes = prefix + selected_hashes
                 self._connect_response = b"connected"
                 if check_durable_fence:

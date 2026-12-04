@@ -2565,6 +2565,12 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
     }
     // SYSCOIN END: Stop only the locally managed child when going offline.
 
+    // SYSCOIN: Preserve the recorded parent until Geth's applied child can be reconciled.
+    if (!fNEVMConnection && WITH_LOCK(cs_main, return chainman.HasPendingNEVMConnect())) {
+        return InitError(Untranslated("Cannot start Core-only with a pending NEVM block connection. "
+                                      "Restore the configured Geth connection and restart Core."));
+    }
+
     if (pq_legacy_rebuild) {
         if (pq_legacy_geth_requested &&
             (!fNEVMConnection || !attached_geth_pair)) {
