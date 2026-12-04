@@ -1259,6 +1259,7 @@ public:
     {
         return m_nevm_enforcement_blocker.has_value();
     }
+    [[nodiscard]] bool IsMiningBlockedByChainLock() const EXCLUSIVE_LOCKS_REQUIRED(cs_main);
     [[nodiscard]] bool HasNEVMReplayObligation() const
         EXCLUSIVE_LOCKS_REQUIRED(!m_btcc_preseal_mutex);
     [[nodiscard]] bool ShouldDeferBTCCNEVM(

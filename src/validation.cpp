@@ -3560,7 +3560,7 @@ bool ChainstateManager::PrepareNEVMBlockProduction()
 {
     AssertLockHeld(cs_main);
     if (!NEVMBlockProductionPrerequisitesMet() ||
-        (llmq::chainLocksHandler && llmq::chainLocksHandler->IsNEVMChainLockEnforcementPending())) return false;
+        (llmq::chainLocksHandler && llmq::chainLocksHandler->IsMiningBlockedByChainLock())) return false;
     const CBlockIndex* tip{ActiveTip()};
     return !fNEVMConnection || tip == nullptr ||
         int64_t{tip->nHeight} + 1 < GetConsensus().nNEVMStartBlock ||

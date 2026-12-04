@@ -4377,6 +4377,18 @@ std::size_t CChainLocksHandler::GetPaymentAuditRuntimePinnedBytes() const
     return bytes;
 }
 
+bool CChainLocksHandler::IsMiningBlockedByChainLock() const
+{
+    AssertLockHeld(cs_main);
+    if (IsNEVMChainLockEnforcementPending()) return true;
+    if (m_installing_winner.IsNull()) return false;
+    // Acceptance publishes the winner before enforcement switches the active tip.
+    const auto winner{m_store->GetBest()};
+    if (!winner) return true;
+    const CBlockIndex* active{m_chainman.ActiveChain()[winner->statement.height]};
+    return !active || active->GetBlockHash() != winner->statement.block_hash;
+}
+
 const CBlockIndex* CChainLocksHandler::GetBestChainLockIndex() const
 {
     if (!m_chainman.IsPQParticipationAllowed()) return nullptr;

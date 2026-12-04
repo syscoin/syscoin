@@ -5589,6 +5589,49 @@ BOOST_FIXTURE_TEST_CASE(nevm_local_signing_requires_executed_target_on_current_b
         [](const std::string& command) { return command == "blockinfo"; }));
 }
 
+BOOST_FIXTURE_TEST_CASE(mining_caches_follow_the_installing_chainlock, PresealMiningSetup)
+{
+    using namespace llmq::pq;
+    auto& handler{*llmq::chainLocksHandler};
+    auto& chainman{*m_node.chainman};
+    const auto& genesis{chainman.GetConsensus().hashGenesisBlock};
+    CheckMiningCachesAllowed();
+
+    const auto config{CatchupStoreConfig()};
+    const auto* target{WITH_LOCK(::cs_main, return chainman.ActiveChain()[config.activation_predecessor_height + 1])};
+    BOOST_REQUIRE(target);
+    auto sibling_header{target->GetBlockHeader()};
+    sibling_header.hashMerkleRoot = NonNullHash(1'105'099);
+    const auto* sibling{WITH_LOCK(::cs_main, return chainman.m_blockman.AddToBlockIndex(sibling_header, chainman.m_best_header))};
+    BOOST_REQUIRE(sibling && sibling != target);
+
+    FullReceiptCatchupContext context;
+    context.full_receipt_history = true;
+    for (const CBlockIndex* winner : {target, sibling}) {
+        auto certificate{MakeCatchupChainLock(winner->nHeight, target->pprev->nHeight,
+                                               target->pprev->GetBlockHash(), 1'105'100)};
+        certificate.statement.block_hash = winner->GetBlockHash();
+        auto store{std::make_unique<ChainLockFinalityStore>(genesis, config, context)};
+        const auto prepared{store->PrepareCandidate(certificate)};
+        BOOST_REQUIRE(prepared);
+        const auto verified{ChainLockStoreTestContextFactory::Create(genesis, config.chainlock_schedule, certificate.statement)};
+        BOOST_REQUIRE(store->AcceptVerified(*prepared, certificate, true, nullptr, verified));
+        struct RestoreWinner {
+            llmq::CChainLocksHandler& handler;
+            std::unique_ptr<ChainLockFinalityStore> store;
+            ~RestoreWinner() {
+                Access::SetInstallingWinner(handler, {});
+                Access::ExchangeFinalityStore(handler, std::move(store));
+            }
+        } restore{handler, Access::ExchangeFinalityStore(handler, std::move(store))};
+        // Cache keys and the active tip are unchanged. Only the published winner differs.
+        Access::SetInstallingWinner(handler, certificate.GetWitnessId(genesis));
+        BOOST_REQUIRE(!WITH_LOCK(::cs_main, return handler.IsNEVMChainLockEnforcementPending()));
+        if (winner == target) CheckMiningCachesAllowed();
+        else CheckMiningCachesBlocked();
+    }
+}
+
 BOOST_FIXTURE_TEST_CASE(nevm_mining_active_btcc_preseal_blocks_before_template_request,
                         PresealMiningSetup)
 {
