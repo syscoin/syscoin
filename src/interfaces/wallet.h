@@ -71,7 +71,7 @@ public:
     //! Lock wallet.
     virtual bool lock() = 0;
 
-    //! Unlock wallet.
+    //! Unlock wallet. Returns false for rejected credentials. Recovery errors throw std::runtime_error.
     virtual bool unlock(const SecureString& wallet_passphrase) = 0;
 
     //! Return whether wallet is locked.

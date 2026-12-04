@@ -9,6 +9,7 @@
 #include <interfaces/chain.h>
 #include <interfaces/node.h>
 #include <key_io.h>
+#include <qt/askpassphrasedialog.h> // SYSCOIN: distinguish authentication and payment recovery errors.
 #include <qt/syscoinamountfield.h>
 #include <qt/syscoinunits.h>
 #include <qt/clientmodel.h>
@@ -29,6 +30,7 @@
 #include <validation.h>
 #include <wallet/test/util.h>
 #include <wallet/wallet.h>
+#include <wallet/walletdb.h> // SYSCOIN
 
 #include <chrono>
 #include <memory>
@@ -391,6 +393,36 @@ void TestGUI(interfaces::Node& node, const std::shared_ptr<CWallet>& wallet)
 
     // Check removal from wallet
     QCOMPARE(walletModel.wallet().getAddressReceiveRequests().size(), size_t{0});
+
+    // SYSCOIN: Surface the checkpoint write error after a correct passphrase.
+    const SecureString passphrase{"qt-payment-recovery"};
+    QVERIFY(wallet->EncryptWallet(passphrase));
+    QVERIFY(wallet->Unlock(passphrase));
+    std::string refill_error;
+    QVERIFY2(wallet->TopUpPQPaymentKeys(refill_error), refill_error.c_str());
+    {
+        LOCK(wallet->cs_wallet);
+        const int height{wallet->GetLastBlockHeight()};
+        QVERIFY(wallet::WalletBatch(wallet->GetDatabase()).WritePQPaymentRescanHeight(height));
+        QVERIFY(wallet->LoadPQPaymentRescanHeight(height));
+    }
+    QVERIFY(wallet->Lock());
+    auto unlock_message = [&](const QString& input) {
+        AskPassphraseDialog dialog(AskPassphraseDialog::Unlock, nullptr);
+        dialog.setModel(&walletModel);
+        dialog.findChild<QLineEdit*>("passEdit1")->setText(input);
+        QString text;
+        ConfirmMessage(&text, std::chrono::milliseconds{0});
+        dialog.accept();
+        QApplication::processEvents();
+        return text;
+    };
+    QCOMPARE(unlock_message("incorrect"), AskPassphraseDialog::tr("The passphrase entered for the wallet decryption was incorrect."));
+    wallet::GetMockableDatabase(*wallet).m_pass = false;
+    const QString checkpoint_error{unlock_message("qt-payment-recovery")};
+    wallet::GetMockableDatabase(*wallet).m_pass = true;
+    QCOMPARE(checkpoint_error, QString("Failed to record completed P2MR payment recovery"));
+    QVERIFY(wallet->IsLocked());
 }
 
 void TestGUIWatchOnly(interfaces::Node& node, TestChain100Setup& test)

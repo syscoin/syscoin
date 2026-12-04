@@ -313,8 +313,12 @@ BOOST_FIXTURE_TEST_CASE(pq_payment_unlock_recovery_errors, TestChain100Setup)
     GetMockableDatabase(*wallet).m_pass = false;
     {
         ASSERT_DEBUG_LOG("Failed to record completed P2MR payment recovery");
-        BOOST_CHECK(!gui->unlock(passphrase));
+        BOOST_CHECK_EXCEPTION(gui->unlock(passphrase), std::runtime_error, [](const std::runtime_error& err) {
+            return std::string_view{err.what()} == "Failed to record completed P2MR payment recovery";
+        });
     }
+    BOOST_CHECK(gui->isLocked());
+    BOOST_CHECK(!gui->unlock(SecureString{"incorrect-passphrase"}));
     BOOST_CHECK(gui->isLocked());
     BOOST_CHECK_EXCEPTION(walletpassphrase().HandleRequest(request), UniValue, [](const UniValue& err) {
         return err["message"].get_str() == "Failed to record completed P2MR payment recovery";

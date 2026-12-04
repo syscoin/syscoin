@@ -29,6 +29,7 @@
 #include <wallet/wallet.h>
 
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -155,7 +156,7 @@ public:
         std::string error;
         if (!m_wallet->RecoverPQPaymentsOnUnlock(error)) {
             m_wallet->WalletLogPrintf("P2MR payment recovery failed: %s\n", error);
-            return false;
+            throw std::runtime_error(error);
         }
         relock_on_failure.dismiss();
         return true;
