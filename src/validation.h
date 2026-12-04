@@ -1391,6 +1391,7 @@ private:
     // Fence a freshly authenticated engine endpoint before erasing its obligation.
     bool ClearNEVMPendingConnect(uint64_t count, const uint256& hash, std::string& error)
         EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+    bool NEVMPrefixRecoveryAllowed() EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
     bool NEVMBlockProductionPrerequisitesMet()
         EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 
@@ -1782,7 +1783,7 @@ public:
     /** Gate mining after a failed template request and retain any buffered verdict. */
     void RequestNEVMBlockProductionRecovery(const std::optional<NEVMBlockReject>& rejection)
         EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
-    /** Retry mining recovery with activation excluded, before acquiring cs_main. */
+    /** Retry a pending chain connection or mining recovery with activation excluded. */
     [[nodiscard]] bool MaybeRecoverNEVMBlockProduction(std::string& error)
         LOCKS_EXCLUDED(::cs_main);
     /** Only exact ancestors of the pending pair may reconnect without Geth. */

@@ -462,6 +462,28 @@ BOOST_AUTO_TEST_CASE(nevm_finality_requires_exact_pair_acknowledgement)
     }
 }
 
+BOOST_AUTO_TEST_CASE(nevm_network_start_requires_applied_pair_and_returns_drain_verdict)
+{
+    const std::string address{"inproc://nevm-startnetwork-pair"};
+    auto interface = CZMQNotificationInterfaceTestAccess::Create(NEVMNotifiers(address));
+    RegisteredInterface registered{interface};
+    NEVMResponder responder{CZMQNotificationInterfaceTestAccess::NEVMContext(*interface), address};
+    const std::string command{"startnetwork-v1:42:" + TestHash(501).GetHex()};
+    const NEVMBlockReject failed{TestHash(503), TestHash(504)};
+    const std::string verdict{"invalid:" + failed.nevm_hash.GetHex() + ":" + failed.syscoin_hash.GetHex()};
+    for (const auto& reply : {std::string{"ack"}, "startnetwork-v1:42:" + TestHash(502).GetHex(),
+                              std::string{"flush-failed: temporarily unavailable"}, verdict, command}) {
+        bool response{false};
+        std::optional<NEVMBlockReject> rejection;
+        responder.Serve([&] { GetMainSignals().NotifyNEVMComms(command, response, &rejection); }, {
+            {"nevmcomms", Serialized(command), {"nevmcomms", reply}},
+        });
+        BOOST_CHECK_EQUAL(response, reply == command);
+        if (reply == verdict) BOOST_CHECK(rejection == failed);
+        else BOOST_CHECK(!rejection);
+    }
+}
+
 BOOST_AUTO_TEST_CASE(governance_publication_is_queued_but_observers_and_nevm_remain_synchronous)
 {
     auto state = std::make_shared<NotificationState>();

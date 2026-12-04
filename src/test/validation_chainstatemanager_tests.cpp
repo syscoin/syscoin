@@ -510,11 +510,14 @@ struct StartupNEVMSubscriber final : CValidationInterface {
             if (response) PersistAppliedPair();
             return;
         }
-        if (command == "startnetwork") {
-            command_trace.push_back(command);
+        const bool start_network{command.starts_with("startnetwork-v1:")};
+        if (start_network) {
             ++network_start_requests;
-            if (network_start_response) response = network_start_response();
-            return;
+            if (network_start_response && !network_start_response()) {
+                command_trace.push_back(command);
+                response = false;
+                return;
+            }
         }
         if (command == "status") {
             command_trace.push_back(command);
@@ -522,9 +525,9 @@ struct StartupNEVMSubscriber final : CValidationInterface {
             response = status_available;
             return;
         }
-        if (command != "flush") return;
+        if (command != "flush" && !start_network) return;
         command_trace.push_back(command);
-        ++flush_requests;
+        if (!start_network) ++flush_requests;
         if (invalid_flush_reply) {
             if (invalid_reply) *invalid_reply = true;
             response = false;
@@ -542,6 +545,14 @@ struct StartupNEVMSubscriber final : CValidationInterface {
         }
         response = flush_available;
         if (!response) return;
+        DrainBufferedPairs();
+        if (start_network) {
+            response = command == "startnetwork-v1:" + std::to_string(applied_count) + ":" + applied_hash.GetHex();
+        }
+    }
+
+    void DrainBufferedPairs()
+    {
         if (strict_connect_order) {
             for (const auto& pair : buffered_pairs) {
                 BOOST_REQUIRE_EQUAL(pair.count, applied_count + 1);
@@ -1349,15 +1360,7 @@ struct RestartNEVMNetworkSetup : LiveNEVMRecoverySetup {
             BOOST_CHECK(nevm->applied_hash == original_tip->GetBlockHash());
             BOOST_CHECK(nevm->buffered_pairs.empty());
             nevm->buffer_connects = buffered;
-            // Native validation uses regtest consensus. Exercise the real
-            // non-regtest networking guards only after it has succeeded.
-            fRegTest = false;
             return std::string{};
-        };
-        nevm->network_start_response = [&] {
-            BOOST_CHECK(!fRegTest);
-            fRegTest = true;
-            return false;
         };
         BlockValidationState state;
         BOOST_REQUIRE_MESSAGE(chainstate.ActivateBestChain(state, candidate), state.ToString());
@@ -1365,27 +1368,40 @@ struct RestartNEVMNetworkSetup : LiveNEVMRecoverySetup {
         CheckLocalState(/*connected=*/true);
         BOOST_CHECK_EQUAL(restarts, 1U);
         BOOST_CHECK_EQUAL(candidate_attempts, 2U);
-        BOOST_CHECK_EQUAL(nevm->network_start_requests, 1U);
+        BOOST_CHECK_EQUAL(nevm->network_start_requests, 0U);
         BOOST_CHECK(!chainman.m_nevm_network_start_sent.load());
         BOOST_CHECK_EQUAL(nevm->applied_count, prefix.size() + (buffered ? 0U : 1U));
         BOOST_CHECK_EQUAL(nevm->buffered_pairs.size(), buffered ? 1U : 0U);
 
-        // The existing readiness scheduler calls this same helper. A failed
-        // request retries, and a successful acknowledgement latches once.
+        // Core has published the accepted block. Lose the final buffered
+        // block on a drain error, or lose the reply with the block applied.
         const auto connects{nevm->connected_blocks.size()};
-        const auto flushes{nevm->flush_requests};
-        nevm->network_start_response = [&] { fRegTest = true; return true; };
+        nevm->connect_response = {};
+        nevm->network_start_response = [&] {
+            nevm->buffered_pairs.clear();
+            nevm->buffered_pair.reset();
+            return false;
+        };
+        fRegTest = false;
+        BOOST_CHECK(!chainman.MaybeStartNEVMNetwork());
+        BOOST_CHECK(!chainman.m_nevm_network_start_sent.load());
+        BOOST_REQUIRE(chainman.MaybeStartNEVMNetwork());
+        BOOST_CHECK_EQUAL(nevm->network_start_requests, 1U);
+        fRegTest = true;
+        std::string error;
+        BOOST_REQUIRE_MESSAGE(chainman.MaybeRecoverNEVMBlockProduction(error), error);
+        BOOST_CHECK(nevm->applied_hash == candidate->GetHash());
+        BOOST_CHECK_EQUAL(nevm->connected_blocks.size(), connects + (buffered ? 1 : 0));
+        nevm->network_start_response = {};
         fRegTest = false;
         BOOST_REQUIRE(chainman.MaybeStartNEVMNetwork());
         BOOST_CHECK(chainman.m_nevm_network_start_sent.load());
-        fRegTest = false;
+        BOOST_CHECK_EQUAL(nevm->command_trace.back(), "startnetwork-v1:" +
+                          std::to_string(prefix.size() + 1) + ":" + candidate->GetHash().GetHex());
         BOOST_REQUIRE(chainman.MaybeStartNEVMNetwork());
         fRegTest = true;
         BOOST_CHECK_EQUAL(nevm->network_start_requests, 2U);
-        BOOST_CHECK_EQUAL(nevm->connected_blocks.size(), connects);
-        BOOST_CHECK_EQUAL(nevm->flush_requests, flushes);
 
-        nevm->connect_response = {};
         nevm->buffer_connects = false;
         for (const auto& block : {sibling, sibling_tip}) {
             LOCK(::cs_main);
@@ -4684,13 +4700,15 @@ struct ReopenedPendingNEVMConnectSetup : LostAckDescendantMiningSetup {
         nevm->applied_hash = nevm->applied_pairs.back().hash;
     }
 
-    void WithReopened(const std::function<void(ChainstateManager&)>& run, bool pending_record = true)
+    void WithReopened(const std::function<void(ChainstateManager&)>& run, bool pending_record = true,
+                      const ChainstateManager::Options* options = nullptr)
     {
         SyncWithValidationInterfaceQueue();
         auto& original{*m_node.chainman};
         auto& original_state{original.ActiveChainstate()};
-        ChainstateManager reopened{m_node.kernel->interrupt, original.m_options,
-            {.chainparams = original.GetParams(), .blocks_dir = m_args.GetBlocksDirPath(),
+        const auto& reopen_options{options ? *options : original.m_options};
+        ChainstateManager reopened{m_node.kernel->interrupt, reopen_options,
+            {.chainparams = reopen_options.chainparams, .blocks_dir = m_args.GetBlocksDirPath(),
              .notifications = *m_node.notifications}};
         const auto coins_path{WITH_LOCK(::cs_main, return original_state.CoinsDB().StoragePath())};
         const auto index_path{WITH_LOCK(::cs_main, return original.m_blockman.m_block_tree_db->StoragePath())};
@@ -4779,9 +4797,71 @@ struct ReopenedPendingNEVMConnectSetup : LostAckDescendantMiningSetup {
         CheckMarker(reopened, pending_record);
         if (pending_record) {
             BOOST_CHECK(!WITH_LOCK(::cs_main, return reopened.PrepareNEVMBlockProduction()));
-            CheckRefused(reopened.ActiveChainstate());
+            if (reopened.IsPQBlockProductionAllowed()) CheckRefused(reopened.ActiveChainstate());
         }
         run(reopened);
+    }
+
+    // SYSCOIN: Run the daemon's private scheduler with the public sync-only
+    // profile and a pending live connection. No new block arrives to wake it.
+    void CheckPublicIBDScheduler(bool child_applied)
+    {
+        const auto descendant{StoreDescendant(*candidate_index)};
+        PrepareReopen(Scenario::ELIGIBLE);
+        if (!child_applied) {
+            // Geth reopened at an older durable checkpoint. Core must replay the
+            // missing active suffix before ordinary selection can retry the child.
+            nevm->applied_pairs.resize(1);
+            nevm->applied_count = nevm->applied_pairs.size();
+            nevm->applied_hash = nevm->applied_pairs.back().hash;
+        }
+
+        struct SyncOnlyParams final : CChainParams {
+            explicit SyncOnlyParams(const CChainParams& source) : CChainParams{source}
+            {
+                m_chain_type = ChainType::MAIN;
+            }
+        } params{m_node.chainman->GetParams()};
+        BOOST_REQUIRE(!llmq::MakePQChainLockFinalityStoreConfig(params.GetConsensus()));
+        const ChainstateManager::Options& original{m_node.chainman->m_options};
+        const ChainstateManager::Options options{
+            .chainparams = params,
+            .datadir = original.datadir,
+            .adjusted_time_callback = original.adjusted_time_callback,
+            .check_block_index = false,
+            .minimum_chain_work = original.minimum_chain_work,
+            .assumed_valid_block = original.assumed_valid_block,
+            .notifications = original.notifications,
+        };
+        WithReopened([&](ChainstateManager& chainman) {
+            bilingual_str error;
+            BOOST_REQUIRE_MESSAGE(WITH_LOCK(::cs_main, return chainman.PreparePQActivationHandoff(
+                /*force_historical_replay=*/false, /*empty_chainstate=*/false, error)), error.original);
+            BOOST_REQUIRE(!chainman.IsPQBlockProductionAllowed());
+            BOOST_REQUIRE(chainman.IsInitialBlockDownload());
+
+            std::promise<void> checked;
+            auto result{checked.get_future()};
+            ActivationAttemptObserver observer{[&](const CBlock& block, const BlockValidationState& state) {
+                if (block.GetHash() == descendant->GetHash() && state.IsValid()) checked.set_value();
+            }};
+            llmq::StartLLMQSystem();
+            const auto status{result.wait_for(std::chrono::seconds{45})};
+            llmq::chainLocksHandler->Stop();
+            BOOST_REQUIRE(status == std::future_status::ready);
+            BOOST_CHECK(WITH_LOCK(::cs_main, return chainman.ActiveTip()->GetBlockHash()) == descendant->GetHash());
+            BOOST_CHECK(nevm->applied_hash == descendant->GetHash());
+            for (std::size_t i{1}; i < prefix.size(); ++i) {
+                BOOST_CHECK_EQUAL(std::count(nevm->connected_blocks.begin(), nevm->connected_blocks.end(),
+                                             prefix[i]->GetHash()), child_applied ? 0 : 1);
+            }
+            BOOST_CHECK(chainman.IsInitialBlockDownload());
+            BOOST_CHECK(!chainman.IsPQParticipationAllowed());
+            BOOST_CHECK_EXCEPTION((node::BlockAssembler{chainman.ActiveChainstate(), nullptr}.CreateNewBlock(CScript{} << OP_TRUE)),
+                std::runtime_error, [](const std::runtime_error& err) {
+                    return std::string{err.what()}.find("sync-only quarantine") != std::string::npos;
+                });
+        }, /*pending_record=*/true, &options);
     }
 
     void CheckDurableFence(FenceScenario scenario)
@@ -13249,6 +13329,16 @@ BOOST_FIXTURE_TEST_CASE(nevm_mining_worker_lost_ack_does_not_reapply_published_t
     CheckPendingHandoff(/*parent_changed=*/true);
 }
 
+BOOST_FIXTURE_TEST_CASE(nevm_peer_ibd_scheduler_resumes_without_pq_participation, ReopenedPendingNEVMConnectSetup)
+{
+    CheckPublicIBDScheduler(/*child_applied=*/true);
+}
+
+BOOST_FIXTURE_TEST_CASE(nevm_peer_ibd_scheduler_replays_prefix_and_unapplied_child, ReopenedPendingNEVMConnectSetup)
+{
+    CheckPublicIBDScheduler(/*child_applied=*/false);
+}
+
 BOOST_FIXTURE_TEST_CASE(nevm_mining_worker_unapplied_attempt_resumes_stored_descendant, UnappliedMiningSetup)
 {
     CheckUnappliedRecovery(Result::VALID);
@@ -14340,6 +14430,36 @@ BOOST_FIXTURE_TEST_CASE(nevm_template_rejection_recovers_empty_checkpoint,
     BOOST_CHECK(nevm->connected_blocks == std::vector<uint256>{prefix.front()->GetHash()});
     BOOST_REQUIRE_MESSAGE(m_node.chainman->MaybeRecoverNEVMBlockProduction(error), error);
     BOOST_CHECK(WITH_LOCK(::cs_main, return m_node.chainman->PrepareNEVMBlockProduction()));
+}
+
+BOOST_FIXTURE_TEST_CASE(nevm_network_start_reconciles_final_batch_verdict,
+                        RejectedNEVMPrefixSetup)
+{
+    PrepareRejection();
+    SyncWithValidationInterfaceQueue();
+    auto& chainman{*m_node.chainman};
+    chainman.m_cached_finished_ibd.store(true);
+    struct RestoreRegTest {
+        bool saved{fRegTest};
+        ~RestoreRegTest() { fRegTest = saved; }
+    } restore;
+    fRegTest = false;
+    nevm->flush_verdict = [&] {
+        ++verdict_deliveries;
+        return VerdictFor(*prefix[1]);
+    };
+    BOOST_REQUIRE(!chainman.MaybeStartNEVMNetwork());
+    BOOST_CHECK(!chainman.m_nevm_network_start_sent.load());
+    nevm->flush_verdict = {};
+    fRegTest = true;
+    std::string error;
+    BOOST_REQUIRE_MESSAGE(chainman.MaybeRecoverNEVMBlockProduction(error), error);
+    CheckReconciled();
+    BOOST_REQUIRE_MESSAGE(chainman.MaybeRecoverNEVMBlockProduction(error), error);
+    fRegTest = false;
+    BOOST_REQUIRE(chainman.MaybeStartNEVMNetwork());
+    BOOST_CHECK(chainman.m_nevm_network_start_sent.load());
+    BOOST_CHECK_EQUAL(nevm->command_trace.back(), "startnetwork-v1:1:" + prefix.front()->GetHash().GetHex());
 }
 
 BOOST_FIXTURE_TEST_CASE(nevm_template_rejection_recovers_nonempty_checkpoint,

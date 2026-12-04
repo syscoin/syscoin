@@ -3506,25 +3506,35 @@ void ChainstateManager::MaybeCompleteInitialBlockDownload()
 
 bool ChainstateManager::MaybeStartNEVMNetwork()
 {
-    if (HasPendingNEVMStartupPair() || HasPendingNEVMPayloadRepair() ||
-        !fNEVMConnection || fRegTest || m_interrupt ||
-        IsInitialBlockDownload()) {
+    if (!fNEVMConnection || fRegTest || m_interrupt ||
+        m_nevm_network_start_sent.load(std::memory_order_relaxed) ||
+        HasPendingNEVMPayloadRepair() || IsInitialBlockDownload()) {
         return true;
     }
-    if (llmq::chainLocksHandler != nullptr &&
-        llmq::chainLocksHandler->HasNEVMReplayObligation()) {
+    // SYSCOIN: Bind the final IBD drain to a published Core tip. Serialize
+    // the exchange with activation so a reorg cannot change the expected pair.
+    LOCK(cs_main);
+    if (m_nevm_network_start_sent.load(std::memory_order_relaxed) ||
+        HasPendingNEVMStartupPair() || HasPendingNEVMPayloadRepair() ||
+        m_nevm_prefix_recovery_needed || m_nevm_template_rejection ||
+        (llmq::chainLocksHandler && llmq::chainLocksHandler->HasNEVMReplayObligation())) {
         return true;
     }
-    bool expected{false};
-    if (!m_nevm_network_start_sent.compare_exchange_strong(
-            expected, true, std::memory_order_relaxed)) {
-        return true;
-    }
+    const CBlockIndex* tip{ActiveTip()};
+    if (!tip) return true;
+    const int start{GetConsensus().nNEVMStartBlock};
+    const uint64_t count{tip->nHeight < start ? 0 :
+        static_cast<uint64_t>(int64_t{tip->nHeight} - start + 1)};
+    const uint256 hash{count ? tip->GetBlockHash() : uint256{}};
     bool response{false};
-    GetMainSignals().NotifyNEVMComms("startnetwork", response);
-    if (!response) {
-        m_nevm_network_start_sent.store(false,
-                                        std::memory_order_relaxed);
+    std::optional<NEVMBlockReject> rejection;
+    GetMainSignals().NotifyNEVMComms(
+        "startnetwork-v1:" + std::to_string(count) + ":" + hash.GetHex(), response, &rejection);
+    if (response) {
+        m_nevm_network_start_sent.store(true, std::memory_order_relaxed);
+    } else {
+        RequestNEVMBlockProductionRecovery(rejection);
+        LogPrint(BCLog::SYS, "NEVM networking awaits recovery of the final IBD batch at %s\n", hash.GetHex());
     }
     return response;
 }
@@ -3575,14 +3585,22 @@ void ChainstateManager::RequestNEVMBlockProductionRecovery(
     if (rejection && !m_nevm_template_rejection) m_nevm_template_rejection = rejection;
 }
 
+// SYSCOIN: Peer sync and pruning can need execution recovery before PQ
+// participation is enabled. Template issuance has its own handoff gate.
+bool ChainstateManager::NEVMPrefixRecoveryAllowed()
+{
+    AssertLockHeld(cs_main);
+    return fNEVMConnection && !m_interrupt && !m_blockman.LoadingBlocks() &&
+        NEVMBlockProductionPrerequisitesMet();
+}
+
 bool ChainstateManager::MaybeRecoverNEVMBlockProduction(std::string& error)
 {
     AssertLockNotHeld(cs_main);
     error.clear();
     const auto recovery_pending = [&]() EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
-        return (m_nevm_prefix_recovery_needed || m_nevm_template_rejection) && fNEVMConnection &&
-            !m_interrupt && !m_blockman.LoadingBlocks() &&
-            IsPQBlockProductionAllowed() && NEVMBlockProductionPrerequisitesMet();
+        return (m_nevm_prefix_recovery_needed || m_nevm_template_rejection) &&
+            NEVMPrefixRecoveryAllowed();
     };
     Chainstate* chainstate;
     {
@@ -4728,12 +4746,8 @@ bool Chainstate::ConnectNEVMCommitment(BlockValidationState& state, NEVMTxRootMa
                 *live_nevm_acknowledged = true;
             }
         }
-        if (restarted && !m_chainman.MaybeStartNEVMNetwork()) {
-            // SYSCOIN: Geth already accepted this pair. Publish the successful
-            // connection even if networking startup needs a later retry; the
-            // helper leaves its latch unset for the readiness scheduler.
-            LogPrintf("%s: NEVM networking start unavailable after restart; will retry\n", __func__);
-        }
+        // SYSCOIN: The readiness scheduler starts a restarted engine's peer
+        // network after Core publishes the candidate as its active tip.
     }
     const bool res = state.IsValid();
     if(res && !fJustCheck) {
@@ -9282,10 +9296,7 @@ bool Chainstate::ActivateBestChainInternal(BlockValidationState& state,
     if (nevm_continuation) {
         LOCK(cs_main);
         if (this != &m_chainman.ActiveChainstate() || !m_nevm_activation_continuation ||
-            !m_chainman.m_nevm_prefix_recovery_needed || !fNEVMConnection ||
-            m_chainman.m_interrupt || m_blockman.LoadingBlocks() ||
-            !m_chainman.IsPQBlockProductionAllowed() ||
-            !m_chainman.NEVMBlockProductionPrerequisitesMet()) {
+            !m_chainman.m_nevm_prefix_recovery_needed || !m_chainman.NEVMPrefixRecoveryAllowed()) {
             return state.Error("nevm-live-recovery-continuation-changed");
         }
         // SYSCOIN: Another activation may have applied a new lost-ACK child
@@ -9398,10 +9409,7 @@ bool Chainstate::ActivateBestChainInternal(BlockValidationState& state,
 
                 // SYSCOIN BEGIN: Revalidate after the scheduler releases its locks.
                 if (nevm_pending) {
-                    if (m_chainman.m_interrupt || m_blockman.LoadingBlocks() ||
-                        !m_chainman.m_nevm_prefix_recovery_needed || !fNEVMConnection ||
-                        !m_chainman.IsPQBlockProductionAllowed() ||
-                        !m_chainman.NEVMBlockProductionPrerequisitesMet() ||
+                    if (!m_chainman.m_nevm_prefix_recovery_needed || !m_chainman.NEVMPrefixRecoveryAllowed() ||
                         NEVMPendingConnectCandidate() != nevm_pending) {
                         return state.Error("nevm-live-recovery-pending-changed");
                     }

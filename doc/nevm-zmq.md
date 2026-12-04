@@ -43,6 +43,14 @@ is `flushed`, the same `invalid` or `payload-invalid` token, or
 `flush-failed: <diagnostic>`. Only the complete canonical token carries a
 rejected pair; diagnostic text is never parsed as a validation verdict.
 
+At the end of IBD, Core sends `startnetwork-v1:<count>:<sys-hash>` for its
+published active tip. Before NEVM activation the pair is zero with a null hash.
+Geth drains the last batch, checks its executed pair, switches subsequent
+connects to immediate import and echoes the command. Peer discovery can start
+asynchronously. A failed drain uses the same error replies as `flush`. Core
+reconciles the selected chain and retries the handoff after a failed or lost
+reply. This handshake requires the companion Sysgeth update.
+
 A successful `nevmblock` template request retains its two-frame reply:
 `nevmblock` and the binary template. A failed request returns exactly three
 frames: `nevmblock`, `error`, and either a canonical `invalid` /
@@ -133,9 +141,11 @@ This recovery also runs after replacing an unavailable managed Geth process.
 Template checks, startup coins recovery and authenticated deferred BTCC replay
 retain their own behavior. An unsupported connect protocol requires a compatible
 engine, and a matching consensus-invalid result is not retried. Missing replay
-inputs or another engine failure leave the candidate retryable. This path
-handles connect failures; engine loss first encountered during a normal reorg
-disconnect still follows the separate disconnect error path.
+inputs or another engine failure leave the candidate retryable. During ordinary
+sync the five-second recovery worker can resume a pending block before PQ
+participation is enabled, even if no further peer block arrives. Engine loss
+first encountered during a normal reorg disconnect follows the disconnect
+error path.
 
 Before issuing fresh or cached mining work after unresolved ordinary prefix
 recovery, Core requires a flushed applied count/hash matching the active Core
