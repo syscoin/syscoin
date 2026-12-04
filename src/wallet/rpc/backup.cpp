@@ -963,7 +963,8 @@ RPCHelpMan importwallet()
                 throw JSONRPCError(RPC_INVALID_PARAMETER, "Owner derivation does not match its backed-up master and address");
             }
         }
-        if (!collateral_keys.empty() || !owner_keys.empty() || !voting_keys.empty()) nTimeBegin = 1; // SYSCOIN: independent keys have no birthday.
+        // SYSCOIN: Independent PQ keys have no birthday in a wallet dump.
+        if (!collateral_keys.empty() || !owner_keys.empty() || !voting_keys.empty() || !payment_keys.empty()) nTimeBegin = 1;
         EnsureBlockDataFromTime(*pwallet, nTimeBegin);
         // We now know whether we are importing private keys, so we can error if private keys are disabled
         if (keys.size() > 0 && pwallet->IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS)) {

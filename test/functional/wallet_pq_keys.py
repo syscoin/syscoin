@@ -402,6 +402,33 @@ class WalletPQKeysTest(SyscoinTestFramework):
         assert all(out["scriptPubKey"]["address"] == explicit_change_address for out in outputs)
         assert_equal(sorted(out["value"] for out in outputs), [Decimal("0.40"), Decimal("0.60") - replacement["fee"]])
 
+        if not self.options.descriptors:
+            self.log.info("A PAYMENT-only dump restores receipts older than its legacy keys")
+            address = default_wallet.getnewaddress(address_type="p2mr")
+            receipt = source.sendtoaddress(address, Decimal("1"))
+            [block] = self.generatetoaddress(node, 1, ordinary_address)
+            assert_equal(default_wallet.gettransaction(receipt)["blockhash"], block)
+
+            # Place both the tip and every legacy key beyond the two-hour rescan window.
+            late_time = node.getblockheader(block)["time"] + 3 * 60 * 60
+            node.setmocktime(late_time)
+            self.generatetoaddress(node, 1, ordinary_address)
+            node.createwallet("late-payment", descriptors=False)
+            late = node.get_wallet_rpc("late-payment")
+            legacy_address = late.getnewaddress(address_type="legacy")
+            assert_equal(late.getaddressinfo(legacy_address)["timestamp"], late_time)
+            late.importpqkey(default_wallet.dumppqkey(address))
+            assert_equal([(entry["address"], entry["roles"]) for entry in late.listpqkeys()],
+                         [(address, ["payment"])])
+            dump = node.datadir_path / "late-payment.dump"
+            late.dumpwallet(str(dump))
+
+            node.createwallet("late-payment-restore", blank=True, descriptors=False)
+            recovered = node.get_wallet_rpc("late-payment-restore")
+            recovered.importwallet(str(dump))
+            assert_equal(recovered.getbalance(), Decimal("1"))
+            assert_equal(recovered.gettransaction(receipt)["blockhash"], block)
+
 
 if __name__ == "__main__":
     WalletPQKeysTest().main()
