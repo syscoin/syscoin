@@ -1079,7 +1079,8 @@ private:
         BlockValidationState& state,
         std::span<CBlockIndex* const> roots,
         ChainLockConflictMarkingMode mode,
-        const NEVMDisconnectPrefix* nevm_prefix)
+        const NEVMDisconnectPrefix* nevm_prefix,
+        bool* interrupted_before_disconnect = nullptr)
         EXCLUSIVE_LOCKS_REQUIRED(cs_main);
     ChainLockConflictMarkingStatsForTesting
         m_chainlock_conflict_marking_stats GUARDED_BY(cs_main);

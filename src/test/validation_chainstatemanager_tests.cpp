@@ -13469,6 +13469,26 @@ BOOST_FIXTURE_TEST_CASE(nevm_chainlock_preflight_retries_same_verified_branch, R
     BOOST_CHECK(nevm->disconnected_blocks == disconnects);
     nevm->invalid_flush_reply = false;
     retryable.reset();
+
+    // Shutdown after a successful preflight leaves the conflicting branch
+    // untouched. The same verified winner can be enforced on restart.
+    const auto* best_header{WITH_LOCK(::cs_main, return chainman.m_best_header)};
+    nevm->flush_verdict = [&]() -> std::optional<NEVMBlockReject> {
+        m_node.kernel->interrupt();
+        return std::nullopt;
+    };
+    BOOST_REQUIRE(!chainstate.EnforceBestChainLock(original_tip, original_tip->pprev, verified, report));
+    BOOST_CHECK(!retryable.has_value());
+    BOOST_CHECK_EQUAL(nevm->block_info_queries, queries + 2);
+    BOOST_CHECK(nevm->disconnected_blocks == disconnects);
+    {
+        LOCK(::cs_main);
+        BOOST_CHECK(chainman.ActiveTip() == fork_tip);
+        BOOST_CHECK(chainman.m_best_header == best_header);
+        BOOST_CHECK(!(fork_tip->nStatus & BLOCK_CONFLICT_CHAINLOCK));
+    }
+    m_node.kernel->interrupt.reset();
+    nevm->flush_verdict = {};
     BOOST_REQUIRE(chainstate.EnforceBestChainLock(original_tip, original_tip->pprev, verified, report));
     BOOST_CHECK(!retryable);
     BOOST_REQUIRE(WITH_LOCK(::cs_main, return chainman.ActiveChain().Contains(original_tip)));

@@ -20731,8 +20731,6 @@ bool CChainLocksHandler::ProcessNewChainLockInternal(
                 warm_context = accepted_best->verification_context;
                 m_chainlock_relay_cache.SetRosters(accepted_best->verification_context->RosterSetPtr());
             }
-            m_threshold_attested_enforcement_witness =
-                historical_admission ? witness_id : uint256{};
         }
     }
 
@@ -21057,7 +21055,7 @@ CChainLocksHandler::TryImportPersistedChainLock()
     if (!m_store->AcceptPersistedVerified(
             *prepared, persisted, /*signatures_valid=*/true,
             &finality_error,
-            verification_context->prepared_context)) {
+            verification_context->prepared_context, persisted_requires_historical_enforcement)) {
         (void)CompleteChainLockAuxiliarySnapshotPublication(*publication);
         m_store->AbandonPrepared(*prepared);
         if (finality_error == pq::ChainLockFinalityError::CONTEXT_CHANGED) {
@@ -21092,10 +21090,6 @@ CChainLocksHandler::TryImportPersistedChainLock()
             if (accepted_best->verification_context) {
                 m_chainlock_relay_cache.SetRosters(accepted_best->verification_context->RosterSetPtr());
             }
-            m_threshold_attested_enforcement_witness =
-                persisted_requires_historical_enforcement
-                    ? persisted_witness
-                    : uint256{};
         }
         if (m_pending_persisted &&
             m_pending_persisted->RecordIdentity() ==
@@ -22392,12 +22386,6 @@ void CChainLocksHandler::EnforceBestChainLock()
         MaybeReleaseFinalitySnapshotPublicationRetention();
         return;
     }
-    uint256 threshold_attested_witness;
-    {
-        LOCK(m_persisted_mutex);
-        threshold_attested_witness =
-            m_threshold_attested_enforcement_witness;
-    }
     const CBlockIndex* best{nullptr};
     const CBlockIndex* finalized_predecessor{nullptr};
     ChainLockEnforcementProvenance provenance{
@@ -22440,12 +22428,10 @@ void CChainLocksHandler::EnforceBestChainLock()
         if (!HasChainLockTargetValidationCached(
                 *best, statement.previous_chainlock_height,
                 HistoricalIndexValidationMode::FULL_FINALITY)) {
-            const uint256 witness_id{record->metadata.witness_id};
             // An active ancestor needs no reconnect. Match EnforceBlock's
             // pruning exception without admitting a bodyless branch switch.
             const bool already_active{m_chainman.ActiveChain().Contains(best)};
-            if (witness_id.IsNull() ||
-                threshold_attested_witness != witness_id ||
+            if (witness.IsNull() || !record->historical_enforcement ||
                 !m_chainman.IsBaseBlockSyncComplete() ||
                 (m_chainman.IsSnapshotActive() &&
                  !m_chainman.IsSnapshotValidated()) ||
@@ -22510,7 +22496,8 @@ void CChainLocksHandler::EnforceBestChainLock()
             preflight_failed = true;
             record_failure(unavailable, true);
         })};
-    if (preflight_failed) return; // The serialized preflight already published its verdict.
+    // A clean shutdown before undo has no new enforcement verdict to publish.
+    if (preflight_failed || m_chainman.m_interrupt) return;
     const auto finish = [&]() EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
         const auto current{m_store->GetBestRecord()};
         if (!current || current->metadata.witness_id != witness) return false;

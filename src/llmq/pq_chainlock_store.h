@@ -445,6 +445,8 @@ struct AcceptedFinalChainLockView {
     FinalChainLockRecordMetadata metadata;
     std::shared_ptr<const FinalChainLock> certificate;
     PreparedChainLockContextPtr verification_context;
+    // Process-local enforcement provenance, published with this exact witness.
+    bool historical_enforcement{false};
 };
 
 /**
@@ -579,7 +581,8 @@ public:
         const FinalChainLock& chainlock,
         bool signatures_valid,
         ChainLockFinalityError* error = nullptr,
-        PreparedChainLockContextPtr verification_context = nullptr)
+        PreparedChainLockContextPtr verification_context = nullptr,
+        bool historical_enforcement = false)
         EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
 
     [[nodiscard]] bool AcceptReceiptArchiveVerified(
@@ -750,6 +753,7 @@ private:
         uint256 witness_id;
         std::shared_ptr<const FinalChainLock> chainlock;
         PreparedChainLockContextPtr verification_context;
+        bool historical_enforcement{false};
     };
 
     // Non-rebasing admission cannot expire dependencies against a height the
@@ -800,7 +804,8 @@ private:
         const RecoveryUniverseCapsulePtr& recovery_universe,
         ChainLockFinalityError* error,
         const VerifiedHistoricalSyncSuccessor*
-            historical_sync_successor = nullptr)
+            historical_sync_successor = nullptr,
+        bool restored_historical_enforcement = false)
         EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
     void RememberAccepted(AcceptedRecord record) EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
     void RememberAuthorizationBase(

@@ -877,11 +877,9 @@ public:
         handler.m_installing_winner = witness;
     }
 
-    static void SetRestoredEnforcementWitness(
-        CChainLocksHandler& handler, const uint256& witness_id)
+    static void SetRestoredEnforcementPending(CChainLocksHandler& handler)
     {
         LOCK(handler.m_persisted_mutex);
-        handler.m_threshold_attested_enforcement_witness = witness_id;
         handler.m_persisted_best_auth_pending = true;
         handler.m_enforced.store(true);
     }
@@ -10598,9 +10596,6 @@ BOOST_FIXTURE_TEST_CASE(
     BOOST_REQUIRE(config);
     FullReceiptCatchupContext store_context;
     store_context.full_receipt_history = true;
-    Access::ResetFinalityStoreWithContext(*handler, store_context);
-    auto* store{Access::Store(*handler)};
-    BOOST_REQUIRE(store);
     auto certificate{MakeCatchupChainLock(
         TARGET_HEIGHT, PREDECESSOR_HEIGHT,
         chain[PREDECESSOR_HEIGHT]->GetBlockHash(), 986'001)};
@@ -10609,12 +10604,18 @@ BOOST_FIXTURE_TEST_CASE(
     BOOST_REQUIRE(certificate.IsStructurallyValid());
     // Enter at the post-verification startup seam, then exercise the complete
     // production handler and lower-chainstate enforcement path.
-    const auto prepared{store->PreparePersistedCandidate(certificate)};
-    BOOST_REQUIRE(prepared);
     const auto verified{ChainLockStoreTestContextFactory::CreateTrustedPersistence(
         genesis, config->chainlock_schedule, certificate.statement)};
-    BOOST_REQUIRE(store->AcceptPersistedVerified(
-        *prepared, certificate, /*signatures_valid=*/true, nullptr, verified));
+    const auto restore_winner = [&](bool historical_enforcement) {
+        Access::ResetFinalityStoreWithContext(*handler, store_context);
+        auto* store{Access::Store(*handler)};
+        BOOST_REQUIRE(store);
+        const auto prepared{store->PreparePersistedCandidate(certificate)};
+        BOOST_REQUIRE(prepared);
+        BOOST_REQUIRE(store->AcceptPersistedVerified(
+            *prepared, certificate, /*signatures_valid=*/true, nullptr, verified, historical_enforcement));
+        Access::SetRestoredEnforcementPending(*handler);
+    };
     const uint256 witness_id{certificate.GetWitnessId(genesis)};
     const auto check_rejected = [&] {
         Access::ClearHistoricalIndexTestCache(*handler);
@@ -10626,11 +10627,10 @@ BOOST_FIXTURE_TEST_CASE(
         BOOST_CHECK(!(chain[TARGET_HEIGHT]->nStatus & BLOCK_CONFLICT_CHAINLOCK));
     };
 
-    Access::SetRestoredEnforcementWitness(*handler, {});
+    restore_winner(/*historical_enforcement=*/false);
     check_rejected();
-    Access::SetRestoredEnforcementWitness(*handler, NonNullHash(986'002));
-    check_rejected();
-    Access::SetRestoredEnforcementWitness(*handler, witness_id);
+    restore_winner(/*historical_enforcement=*/true);
+    auto* store{Access::Store(*handler)};
     for (const int32_t height : {PREDECESSOR_HEIGHT, TARGET_HEIGHT}) {
         {
             LOCK(::cs_main);
@@ -10754,7 +10754,7 @@ BOOST_FIXTURE_TEST_CASE(
         LOCK(::cs_main);
         chain[TARGET_HEIGHT]->nStatus = BLOCK_VALID_SCRIPTS;
     }
-    Access::SetRestoredEnforcementWitness(*handler, witness_id);
+    Access::SetRestoredEnforcementPending(*handler);
     check_suppressed(); // A durable but still pending import is not public finality.
 
     // Model the scheduler observing a verified winner before its owner has

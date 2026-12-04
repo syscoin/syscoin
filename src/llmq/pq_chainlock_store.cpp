@@ -938,13 +938,14 @@ bool ChainLockFinalityStore::AcceptPersistedVerified(
     const FinalChainLock& chainlock,
     bool signatures_valid,
     ChainLockFinalityError* error,
-    PreparedChainLockContextPtr verification_context)
+    PreparedChainLockContextPtr verification_context,
+    bool historical_enforcement)
 {
     return AcceptVerifiedInternal(
         prepared, chainlock, signatures_valid,
         ChainLockCandidateAdmission::TRUSTED_PERSISTENCE,
         /*persist=*/false, {}, {}, nullptr, nullptr,
-        verification_context, nullptr, error);
+        verification_context, nullptr, error, nullptr, historical_enforcement);
 }
 
 bool ChainLockFinalityStore::AcceptReceiptArchiveVerified(
@@ -1184,7 +1185,8 @@ bool ChainLockFinalityStore::AcceptVerifiedInternal(
     const PreparedChainLockContextPtr& verification_context,
     const RecoveryUniverseCapsulePtr& recovery_universe,
     ChainLockFinalityError* error,
-    const VerifiedHistoricalSyncSuccessor* historical_sync_successor)
+    const VerifiedHistoricalSyncSuccessor* historical_sync_successor,
+    bool restored_historical_enforcement)
 {
     SetError(error, ChainLockFinalityError::NONE);
     const uint256 logical_id{chainlock.GetLogicalId(m_genesis_hash)};
@@ -1475,7 +1477,8 @@ bool ChainLockFinalityStore::AcceptVerifiedInternal(
     AcceptedRecord accepted{
         logical_id, witness_id,
         std::make_shared<const FinalChainLock>(chainlock),
-        verification_context};
+        verification_context,
+        verification_context && (catchup_accept || restored_historical_enforcement)};
     // Preserve the exact verified context for archive validation and startup
     // reconstruction after the smaller relay cache expires. Retention alone
     // never authorizes a stale-base state advance; the integration must also
@@ -1794,7 +1797,8 @@ ChainLockFinalityStore::GetBestRecordLocked() const
             m_best->witness_id,
             m_best->chainlock->statement},
         m_best->chainlock,
-        m_best->verification_context};
+        m_best->verification_context,
+        m_best->historical_enforcement};
 }
 
 std::optional<AcceptedFinalChainLockView>
@@ -1815,7 +1819,8 @@ ChainLockFinalityStore::GetRecordByHeight(int32_t height) const
             record->logical_id, record->witness_id,
             record->chainlock->statement},
         record->chainlock,
-        record->verification_context};
+        record->verification_context,
+        record->historical_enforcement};
 }
 
 std::optional<VerifiedRosterAuthorizationBaseView>

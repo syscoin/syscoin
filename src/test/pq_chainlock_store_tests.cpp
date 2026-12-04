@@ -686,6 +686,8 @@ BOOST_AUTO_TEST_CASE(
         BOOST_REQUIRE(prepared);
         BOOST_REQUIRE(store.AcceptVerified(
             *prepared, local, /*signatures_valid=*/true));
+        const auto local_view{store.GetBestRecord()};
+        BOOST_REQUIRE(local_view);
 
         const auto catchup{MakeChainLock(
             885, 880, NonNullHash(880), 113'503)};
@@ -701,8 +703,22 @@ BOOST_AUTO_TEST_CASE(
             *prepared, catchup, /*signatures_valid=*/true,
             [] { return true; }, {}, nullptr, nullptr,
             MakeVerificationContext(genesis, config, catchup)));
-        BOOST_REQUIRE(store.GetBest());
-        BOOST_CHECK(*store.GetBest() == catchup);
+        const auto catchup_view{store.GetBestRecord()};
+        BOOST_REQUIRE(catchup_view);
+        BOOST_CHECK(*catchup_view->certificate == catchup);
+        // A scheduler holding either observation across publication must see
+        // the provenance of that witness. A later live successor cannot inherit it.
+        BOOST_CHECK(!local_view->historical_enforcement);
+        BOOST_CHECK(catchup_view->historical_enforcement);
+        const auto successor{MakeChainLock(890, 885, catchup.statement.block_hash, 113'504)};
+        prepared = store.PrepareCandidate(successor);
+        BOOST_REQUIRE(prepared);
+        BOOST_REQUIRE(store.AcceptVerified(*prepared, successor, /*signatures_valid=*/true));
+        const auto successor_view{store.GetBestRecord()};
+        BOOST_REQUIRE(successor_view);
+        BOOST_CHECK(!successor_view->historical_enforcement);
+        BOOST_CHECK(catchup_view->metadata.witness_id == catchup.GetWitnessId(genesis));
+        BOOST_CHECK(catchup_view->historical_enforcement);
     }
 }
 
@@ -1307,7 +1323,7 @@ BOOST_AUTO_TEST_CASE(durable_accept_failure_leaves_store_unchanged)
     BOOST_CHECK_EQUAL(callback_count, 2U);
 }
 
-BOOST_AUTO_TEST_CASE(durable_snapshot_is_coherent_with_accepted_publication)
+static void CheckDurableSnapshotPublication(bool catchup)
 {
     const uint256 genesis{NonNullHash(30)};
     const auto config{MakeConfig()};
@@ -1320,23 +1336,27 @@ BOOST_AUTO_TEST_CASE(durable_snapshot_is_coherent_with_accepted_publication)
     auto publication_release{release_publication.get_future()};
     std::atomic_bool publication_paused{false};
     bool callback_reached{false};
+    const auto persist = [&](const FinalChainLock& chainlock,
+                             const PreparedChainLockContextPtr&, const RecoveryUniverseCapsulePtr&) {
+        {
+            std::lock_guard lock{durable_mutex};
+            durable_state = FinalChainLockRecordMetadata{
+                chainlock.GetLogicalId(genesis),
+                chainlock.GetWitnessId(genesis), chainlock.statement};
+        }
+        callback_reached = true;
+        publication_paused.store(true);
+        durable_written.set_value(true);
+        publication_release.wait();
+        publication_paused.store(false);
+        return true;
+    };
     ChainLockFinalityStore store{
-        genesis, config, context,
-        [&](const FinalChainLock& chainlock,
-            const PreparedChainLockContextPtr&,
-            const RecoveryUniverseCapsulePtr&) {
-            {
-                std::lock_guard lock{durable_mutex};
-                durable_state = FinalChainLockRecordMetadata{
-                    chainlock.GetLogicalId(genesis),
-                    chainlock.GetWitnessId(genesis), chainlock.statement};
-            }
-            callback_reached = true;
-            publication_paused.store(true);
-            durable_written.set_value(true);
-            publication_release.wait();
-            publication_paused.store(false);
-            return true;
+        genesis, config, context, persist, {},
+        [&](const FinalChainLock& certificate, const std::optional<BTCCCursorReconciliationProof>&,
+            const ReceiptArchiveRosterAuthorization*, const PreparedChainLockContextPtr& verified,
+            const RecoveryUniverseCapsulePtr& universe) {
+            return persist(certificate, verified, universe);
         }};
 
     std::optional<FinalChainLockRecordMetadata> observed_durable;
@@ -1350,18 +1370,20 @@ BOOST_AUTO_TEST_CASE(durable_snapshot_is_coherent_with_accepted_publication)
     BOOST_CHECK(!observed_durable);
     BOOST_CHECK_EQUAL(snapshot_reads, 1U);
 
-    const auto chainlock{MakeChainLock(865, 864, NonNullHash(864), 30)};
+    const auto chainlock{catchup ? MakeChainLock(885, 880, NonNullHash(880), 30)
+                                 : MakeChainLock(865, 864, NonNullHash(864), 30)};
     const auto recovery_universe{RecoveryUniverseFor(
         genesis, chainlock.statement.roster_beacons, 30'000'000)};
     const auto verification_context{
         MakeVerificationContext(genesis, config, chainlock)};
-    const auto prepared{store.PrepareCandidate(chainlock)};
+    const auto prepared{catchup ? store.PrepareCatchupCandidate(chainlock) : store.PrepareCandidate(chainlock)};
     BOOST_REQUIRE(prepared);
     const auto split_read_accepted{store.GetBestRecord()};
     auto acceptance{std::async(std::launch::async, [&] {
-        const bool accepted{store.AcceptVerified(
-            *prepared, chainlock, true, nullptr, verification_context,
-            recovery_universe)};
+        const bool accepted{catchup
+            ? store.AcceptCatchupVerified(*prepared, chainlock, true, [] { return true; }, {},
+                  nullptr, nullptr, verification_context, recovery_universe)
+            : store.AcceptVerified(*prepared, chainlock, true, nullptr, verification_context, recovery_universe)};
         if (!callback_reached) durable_written.set_value(false);
         return accepted;
     })};
@@ -1405,6 +1427,7 @@ BOOST_AUTO_TEST_CASE(durable_snapshot_is_coherent_with_accepted_publication)
     BOOST_CHECK(concurrent_snapshot->metadata == *observed_durable);
     BOOST_CHECK(concurrent_snapshot->metadata.statement == chainlock.statement);
     BOOST_CHECK(concurrent_snapshot->verification_context == verification_context);
+    BOOST_CHECK_EQUAL(concurrent_snapshot->historical_enforcement, catchup);
     BOOST_CHECK_EQUAL(concurrent_snapshot->state_revision, 1U);
     BOOST_CHECK_EQUAL(snapshot_reads, 2U);
 
@@ -1416,6 +1439,16 @@ BOOST_AUTO_TEST_CASE(durable_snapshot_is_coherent_with_accepted_publication)
     BOOST_CHECK_EQUAL(snapshot_reads, 3U);
     BOOST_REQUIRE(store.GetBestRecord());
     BOOST_CHECK(store.GetBestRecord()->metadata == stable_snapshot->metadata);
+}
+
+BOOST_AUTO_TEST_CASE(durable_snapshot_is_coherent_with_accepted_publication)
+{
+    CheckDurableSnapshotPublication(/*catchup=*/false);
+}
+
+BOOST_AUTO_TEST_CASE(catchup_enforcement_provenance_is_coherent_with_publication)
+{
+    CheckDurableSnapshotPublication(/*catchup=*/true);
 }
 
 BOOST_AUTO_TEST_CASE(reset_capability_crosses_only_the_fully_verified_store_seam)

@@ -9763,11 +9763,13 @@ bool Chainstate::EnforceBlock(
         if (on_preflight_failure) on_preflight_failure(transport_unavailable);
         return false;
     }
+    bool interrupted_before_disconnect{false};
     if (!conflict_roots.empty() &&
         !MarkConflictingBlocks(
             state, conflict_roots,
             ChainLockConflictMarkingMode::DISCONNECT_ACTIVE,
-            nevm_prefix ? &*nevm_prefix : nullptr)) {
+            nevm_prefix ? &*nevm_prefix : nullptr, &interrupted_before_disconnect)) {
+        if (interrupted_before_disconnect) return false;
         LogPrintf("Chainstate::%s -- batched conflict marking failed: %s\n",
                   __func__, state.ToString());
         // A partially disconnected finality interval is unsafe to continue.
@@ -10130,9 +10132,11 @@ bool Chainstate::MarkConflictingBlocks(
     BlockValidationState& state,
     std::span<CBlockIndex* const> roots,
     ChainLockConflictMarkingMode mode,
-    const NEVMDisconnectPrefix* nevm_prefix)
+    const NEVMDisconnectPrefix* nevm_prefix,
+    bool* interrupted_before_disconnect)
 {
     AssertLockHeld(cs_main);
+    if (interrupted_before_disconnect) *interrupted_before_disconnect = false;
     // SYSCOIN: A failed intent write cannot be followed by durable retirement.
     if (m_chainman.m_nevm_pending_connect_record &&
         !m_chainman.m_nevm_pending_connect_durable) {
@@ -10177,6 +10181,7 @@ bool Chainstate::MarkConflictingBlocks(
     DisconnectedBlockTransactions disconnectpool{
         MAX_DISCONNECTED_TX_POOL_SIZE * 1000};
     if (disconnect_active) {
+        CBlockIndex* const previous_best_header{m_chainman.m_best_header};
         for (const CBlockIndex* root : unique_roots) {
             if (root == m_chainman.m_best_header) {
                 m_chainman.m_best_header = root->pprev;
@@ -10184,7 +10189,15 @@ bool Chainstate::MarkConflictingBlocks(
             }
         }
         while (active_root != nullptr && m_chain.Contains(active_root)) {
-            if (m_chainman.m_interrupt) break;
+            if (m_chainman.m_interrupt) {
+                if (!active_chain_changed) {
+                    // SYSCOIN: No undo has started. Leave the branch intact for restart.
+                    m_chainman.m_best_header = previous_best_header;
+                    if (interrupted_before_disconnect) *interrupted_before_disconnect = true;
+                    return state.Error("ChainLock shutdown before first disconnect");
+                }
+                break;
+            }
 
             // Preserve the existing disconnect/mempool transaction boundary;
             // batching removes repeated subtree scans, not reorg semantics.

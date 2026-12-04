@@ -3074,11 +3074,6 @@ private:
     std::vector<pq::DurableChainLockRecord>
         m_pending_persisted_authorization_bases
             GUARDED_BY(m_persisted_mutex);
-    // Exact witness which was fully reverified through the bounded
-    // historical-governance path in this process. It is never a height-only
-    // authorization and is reset when a different winner is accepted.
-    uint256 m_threshold_attested_enforcement_witness
-        GUARDED_BY(m_persisted_mutex);
     bool m_persisted_invalid GUARDED_BY(m_persisted_mutex){false};
     // A loaded best record remains an authentication obligation after its
     // in-memory import pointer is cleared, until active-chain enforcement has
