@@ -184,6 +184,7 @@ private:
 
     // Cache some values to be able to detect changes
     interfaces::WalletBalances m_cached_balances;
+    std::string m_payment_recovery_warning;
     EncryptionStatus cachedEncryptionStatus{Unencrypted};
     QTimer* timer;
 

@@ -719,8 +719,8 @@ public:
     };
     ScanResult ScanForWalletTransactions(const uint256& start_block, int start_height, std::optional<int> max_height, const WalletRescanReserver& reserver, bool fUpdate, const bool save_progress, bool discover_owner_history = true);
     // SYSCOIN: Resume discovery when a locked restore encounters previously unissued payment children.
-    enum class PQPaymentRecovery { COMPLETE, PRUNED, FAILED };
-    PQPaymentRecovery RecoverPQPaymentHistory(std::string& error);
+    enum class PQPaymentRecovery { COMPLETE, PRUNED, BUSY, ABORTED, FAILED };
+    PQPaymentRecovery RecoverPQPaymentHistory(std::string& error, const std::atomic<bool>* cancelled = nullptr);
     bool RecoverPQPaymentsOnUnlock(std::string& error) EXCLUSIVE_LOCKS_REQUIRED(m_unlock_mutex);
     std::optional<int> PQPaymentRescanHeight() const { LOCK(cs_wallet); return m_pq_payment_rescan_height; }
 private:
@@ -1260,8 +1260,13 @@ private:
     CWallet& m_wallet;
     bool m_could_reserve{false};
     NowFn m_now;
+    const std::atomic<bool>* const m_cancelled;
 public:
-    explicit WalletRescanReserver(CWallet& w) : m_wallet(w) {}
+    explicit WalletRescanReserver(CWallet& w, const std::atomic<bool>* cancelled = nullptr)
+        : m_wallet(w), m_cancelled(cancelled) {}
+
+    // SYSCOIN: Closing a GUI wallet cancels only the recovery it started.
+    bool isAborted() const { return m_wallet.IsAbortingRescan() || (m_cancelled && m_cancelled->load()); }
 
     bool reserve(bool with_passphrase = false)
     {

@@ -3110,7 +3110,7 @@ void CWallet::BlockUntilSyncedToCurrentChain(bool recover_payments) {
     uint256 last_block_hash = WITH_LOCK(cs_wallet, return m_last_block_processed);
     chain().waitForNotificationsIfTipChanged(last_block_hash);
     // SYSCOIN: A live receipt may reveal an address which received an earlier payment.
-    if (recover_payments && PQPaymentRescanHeight() && !IsLocked() && !IsScanning()) {
+    if (recover_payments && PQPaymentRescanHeight() && !IsLocked()) {
         std::string error;
         if (RecoverPQPaymentHistory(error) != PQPaymentRecovery::COMPLETE) throw std::runtime_error(error);
     }
@@ -3474,7 +3474,7 @@ CWallet::ScanResult CWallet::ScanWalletRange(const uint256& start_block, int sta
     double progress_current = progress_begin;
     int block_height = start_height;
     const bool recovering_unlocked_payments{WITH_LOCK(cs_wallet, return m_pq_payment_rescan_height.has_value() && !IsLocked())};
-    while (!fAbortRescan && !chain().shutdownRequested()) {
+    while (!reserver.isAborted() && !chain().shutdownRequested()) {
         if (recovering_unlocked_payments && IsLocked()) {
             result.status = ScanResult::USER_ABORT;
             break;
@@ -3589,7 +3589,7 @@ CWallet::ScanResult CWallet::ScanWalletRange(const uint256& start_block, int sta
         WITH_LOCK(cs_wallet, chain().requestMempoolTransactions(*this));
     }
     ShowProgress(strprintf("%s " + _("Rescanning…").translated, GetDisplayName()), 100); // hide progress dialog in GUI
-    if (block_height && fAbortRescan) {
+    if (block_height && reserver.isAborted()) {
         WalletLogPrintf("Rescan aborted at block %d. Progress=%f\n", block_height, progress_current);
         result.status = ScanResult::USER_ABORT;
     } else if (block_height && chain().shutdownRequested()) {
@@ -5188,7 +5188,7 @@ bool CWallet::BackupWallet(const std::string& strDest)
 }
 
 // SYSCOIN: Resume a locked backup's discovery from its saved checkpoint on unlock.
-CWallet::PQPaymentRecovery CWallet::RecoverPQPaymentHistory(std::string& error)
+CWallet::PQPaymentRecovery CWallet::RecoverPQPaymentHistory(std::string& error, const std::atomic<bool>* cancelled)
 {
     if (IsLocked()) {
         error = "Unlock the wallet to recover P2MR payment history";
@@ -5196,10 +5196,10 @@ CWallet::PQPaymentRecovery CWallet::RecoverPQPaymentHistory(std::string& error)
     }
     if (!PreparePQPaymentBackup(*this, error)) return PQPaymentRecovery::FAILED;
     if (!PQPaymentRescanHeight()) return PQPaymentRecovery::COMPLETE;
-    WalletRescanReserver reserver(*this);
+    WalletRescanReserver reserver(*this, cancelled);
     if (!reserver.reserve()) {
         error = "Wallet is already rescanning. Retry P2MR payment recovery after that scan.";
-        return PQPaymentRecovery::FAILED;
+        return PQPaymentRecovery::BUSY;
     }
     while (const auto from = PQPaymentRescanHeight()) {
         int start_height;
@@ -5220,6 +5220,10 @@ CWallet::PQPaymentRecovery CWallet::RecoverPQPaymentHistory(std::string& error)
         }
         const auto result{ScanForWalletTransactions(start_block, start_height, /*max_height=*/{}, reserver, /*fUpdate=*/true, /*save_progress=*/false)};
         LOCK(cs_wallet);
+        if (result.status == ScanResult::USER_ABORT) {
+            error = "P2MR payment recovery was interrupted. Complete the rescan to recover payment history.";
+            return PQPaymentRecovery::ABORTED;
+        }
         // A prune can also remove a required block while the scan is reading it.
         int failed_height;
         if (result.status == ScanResult::FAILURE && !IsLocked() && chain().havePruned() &&

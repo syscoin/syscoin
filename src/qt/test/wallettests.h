@@ -22,6 +22,7 @@ class WalletTests : public QObject
 
 private Q_SLOTS:
     void walletTests();
+    void livePQPaymentBalance(); // SYSCOIN
 };
 
 #endif // SYSCOIN_QT_TEST_WALLETTESTS_H

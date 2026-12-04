@@ -217,7 +217,7 @@ public:
     virtual WalletBalances getBalances() = 0;
 
     //! Get balances if possible without blocking.
-    virtual bool tryGetBalances(WalletBalances& balances, uint256& block_hash) = 0;
+    virtual bool tryGetBalances(WalletBalances& balances, uint256& block_hash, std::string& recovery_warning) = 0;
 
     //! Get balance.
     virtual CAmount getBalance() = 0;

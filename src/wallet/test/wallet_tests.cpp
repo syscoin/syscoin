@@ -278,6 +278,14 @@ BOOST_FIXTURE_TEST_CASE(pq_payment_unlock_recovery_errors, TestChain100Setup)
     BOOST_REQUIRE_MESSAGE(wallet->TopUpPQPaymentKeys(error), error);
     BOOST_REQUIRE(WalletBatch(wallet->GetDatabase()).WritePQPaymentRescanHeight(checkpoint->nHeight));
     BOOST_REQUIRE(WITH_LOCK(wallet->cs_wallet, return wallet->LoadPQPaymentRescanHeight(checkpoint->nHeight)));
+    {
+        WalletRescanReserver other_scan{*wallet};
+        BOOST_REQUIRE(other_scan.reserve());
+        BOOST_CHECK_THROW(wallet->BlockUntilSyncedToCurrentChain(), std::runtime_error);
+    }
+    const std::atomic<bool> gui_closed{true};
+    BOOST_CHECK(wallet->RecoverPQPaymentHistory(error, &gui_closed) == CWallet::PQPaymentRecovery::ABORTED);
+    BOOST_CHECK(wallet->PQPaymentRescanHeight() == checkpoint->nHeight);
     BOOST_REQUIRE(wallet->Lock());
 
     WalletContext context;

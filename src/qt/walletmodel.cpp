@@ -102,9 +102,15 @@ void WalletModel::pollBalanceChanged()
     // rescan.
     interfaces::WalletBalances new_balances;
     uint256 block_hash;
-    if (!m_wallet->tryGetBalances(new_balances, block_hash)) {
+    std::string recovery_warning;
+    if (!m_wallet->tryGetBalances(new_balances, block_hash, recovery_warning)) {
+        if (!recovery_warning.empty() && recovery_warning != m_payment_recovery_warning) {
+            m_payment_recovery_warning = recovery_warning;
+            Q_EMIT message(tr("Payment history incomplete"), QString::fromStdString(recovery_warning), CClientUIInterface::ICON_WARNING);
+        }
         return;
     }
+    m_payment_recovery_warning.clear();
 
     if (fForceCheckBalanceChanged || block_hash != m_cached_last_update_tip) {
         fForceCheckBalanceChanged = false;
@@ -291,7 +297,8 @@ void WalletModel::sendCoins(WalletModelTransaction& transaction)
         Q_EMIT coinsSent(this, rcp, transaction_array);
     }
 
-    checkBalanceChanged(m_wallet->getBalances()); // update balance immediately, otherwise there could be a short noticeable delay until pollBalanceChanged hits
+    fForceCheckBalanceChanged = true;
+    pollBalanceChanged();
 }
 
 OptionsModel* WalletModel::getOptionsModel() const

@@ -28,6 +28,7 @@
 #include <script/solver.h>
 #include <test/util/setup_common.h>
 #include <validation.h>
+#include <validationinterface.h> // SYSCOIN: wait for a restored wallet's live block notifications.
 #include <wallet/test/util.h>
 #include <wallet/wallet.h>
 #include <wallet/walletdb.h> // SYSCOIN
@@ -511,4 +512,53 @@ void WalletTests::walletTests()
     }
 #endif
     TestGUI(m_node);
+}
+
+// SYSCOIN: A GUI-only restore must recover receipts outside the original payment lookahead.
+void WalletTests::livePQPaymentBalance()
+{
+    TestChain100Setup test{ChainType::REGTEST,
+        {"-pqpreparationheight=103", "-pqchainlockepochorigin=1440", "-pqregistrationcutoffblocks=288", "-pqfuturehorizonepochs=8"}};
+    auto loader{interfaces::MakeWalletLoader(*test.m_node.chain, *test.m_node.args)};
+    test.m_node.wallet_loader = loader.get();
+    m_node.setContext(&test.m_node);
+    for (int i = 0; i < 2; ++i) test.CreateAndProcessBlock({}, GetScriptForRawPubKey(test.coinbaseKey.GetPubKey()));
+
+    WalletContext& context{*loader->context()};
+    bilingual_str error;
+    std::vector<bilingual_str> warnings;
+    auto original{CWallet::Create(context, "source", CreateMockableWalletDatabase(), WALLET_FLAG_DESCRIPTORS, error, warnings)};
+    QVERIFY2(original, error.original.c_str());
+    auto restored{CWallet::Create(context, "restored", wallet::DuplicateMockDatabase(original->GetDatabase()), 0, error, warnings)};
+    QVERIFY2(restored, error.original.c_str());
+
+    // The backup knows indices 0 through 19. Its live receipt at 19 exposes the earlier payment at 20.
+    std::vector<CScript> scripts;
+    for (int i = 0; i <= 20; ++i) {
+        auto address{original->GetNewDestination(OutputType::P2MR, "")};
+        QVERIFY(address);
+        scripts.push_back(GetScriptForDestination(*address));
+    }
+    std::unique_ptr<const PlatformStyle> style{PlatformStyle::instantiate("other")};
+    OptionsModel options{m_node};
+    QVERIFY2(options.Init(error), error.original.c_str());
+    ClientModel client{m_node, &options};
+    WalletModel model{interfaces::MakeWallet(context, restored), client, style.get()};
+    std::vector<CAmount> published;
+    connect(&model, &WalletModel::balanceChanged, &model, [&](const interfaces::WalletBalances& balance) {
+        published.push_back(balance.immature_balance);
+    });
+    model.startPollBalance();
+
+    const auto earlier{test.CreateAndProcessBlock({}, scripts[20])};
+    SyncWithValidationInterfaceQueue();
+    QCOMPARE(model.getCachedBalance().immature_balance, CAmount{0});
+    const auto later{test.CreateAndProcessBlock({}, scripts[19])};
+    SyncWithValidationInterfaceQueue();
+    QVERIFY(restored->PQPaymentRescanHeight());
+    const CAmount partial{later.vtx.front()->vout.front().nValue};
+    const CAmount complete{partial + earlier.vtx.front()->vout.front().nValue};
+    QTRY_COMPARE_WITH_TIMEOUT(model.getCachedBalance().immature_balance, complete, 30000);
+    QVERIFY(std::find(published.begin(), published.end(), partial) == published.end());
+    QVERIFY(!restored->PQPaymentRescanHeight());
 }

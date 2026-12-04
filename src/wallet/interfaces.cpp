@@ -28,6 +28,8 @@
 #include <wallet/spend.h>
 #include <wallet/wallet.h>
 
+#include <chrono>
+#include <future>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -137,6 +139,7 @@ class WalletImpl : public Wallet
 {
 public:
     explicit WalletImpl(WalletContext& context, const std::shared_ptr<CWallet>& wallet) : m_context(context), m_wallet(wallet) {}
+    ~WalletImpl() override { m_cancel_payment_recovery = true; }
 
     bool encryptWallet(const SecureString& wallet_passphrase, bilingual_str& warning) override
     {
@@ -454,12 +457,46 @@ public:
         }
         return result;
     }
-    bool tryGetBalances(WalletBalances& balances, uint256& block_hash) override
+    bool tryGetBalances(WalletBalances& balances, uint256& block_hash, std::string& recovery_warning) override
     {
         TRY_LOCK(m_wallet->cs_wallet, locked_wallet);
         if (!locked_wallet) {
             return false;
         }
+        // SYSCOIN: Poll a live restore without running a history scan on the GUI thread.
+        if (m_payment_recovery.valid()) {
+            if (m_payment_recovery.wait_for(std::chrono::seconds{0}) != std::future_status::ready) return false;
+            auto [result, error] = m_payment_recovery.get();
+            m_payment_recovery_error = std::move(error);
+            m_retry_payment_recovery = result == CWallet::PQPaymentRecovery::FAILED
+                ? std::chrono::steady_clock::now() + std::chrono::minutes{1}
+                : std::chrono::steady_clock::time_point::max();
+        }
+        if (const auto height{m_wallet->PQPaymentRescanHeight()}) {
+            if (m_wallet->IsLocked()) {
+                recovery_warning = strprintf("Unlock the wallet to recover P2MR payment history from height %d.", *height);
+                m_payment_recovery_error.clear();
+            } else if (!m_payment_recovery_error.empty() && std::chrono::steady_clock::now() < m_retry_payment_recovery) {
+                recovery_warning = m_payment_recovery_error;
+            } else if (!m_wallet->IsScanning()) {
+                m_payment_recovery = std::async(std::launch::async, [wallet = m_wallet, &cancelled = m_cancel_payment_recovery] {
+                    using Result = CWallet::PQPaymentRecovery;
+                    // An unlock performs its own recovery before returning to the caller.
+                    TRY_LOCK(wallet->m_unlock_mutex, unlock_lock);
+                    if (!unlock_lock || cancelled) return std::make_pair(Result::BUSY, std::string{});
+                    std::string error;
+                    try {
+                        const auto result{wallet->RecoverPQPaymentHistory(error, &cancelled)};
+                        if (result == Result::BUSY) error.clear();
+                        return std::make_pair(result, std::move(error));
+                    } catch (const std::exception& e) {
+                        return std::make_pair(Result::FAILED, std::string{e.what()});
+                    }
+                });
+            }
+            return false;
+        }
+        m_payment_recovery_error.clear();
         block_hash = m_wallet->GetLastBlockHash();
         balances = getBalances();
         return true;
@@ -608,6 +645,11 @@ public:
 
     WalletContext& m_context;
     std::shared_ptr<CWallet> m_wallet;
+    // SYSCOIN: Accessed only by the GUI balance poll. The worker owns its wallet until it finishes.
+    std::atomic<bool> m_cancel_payment_recovery{false}; // Outlives the future's join.
+    std::future<std::pair<CWallet::PQPaymentRecovery, std::string>> m_payment_recovery;
+    std::string m_payment_recovery_error;
+    std::chrono::steady_clock::time_point m_retry_payment_recovery{};
 };
 
 class WalletLoaderImpl : public WalletLoader
