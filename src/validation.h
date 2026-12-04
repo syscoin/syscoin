@@ -1718,8 +1718,8 @@ public:
 
     // SYSCOIN: Separate base sync from the one-way public-readiness latch used
     // by PQ-history authentication and NEVM startup.
-    /** Base-chain synchronization only; excludes PQ authentication and Geth. */
-    bool IsBaseBlockSyncComplete() const
+    /** Base-chain synchronization only. A verified winner retry may waive tip age. */
+    bool IsBaseBlockSyncComplete(bool require_recent_tip = true) const
         EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 
     /** A preseal can begin before readiness or continue while already pending. */

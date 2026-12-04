@@ -3382,13 +3382,13 @@ bool ChainstateManager::IsInitialBlockDownload() const
     return false;
 }
 
-bool ChainstateManager::IsBaseBlockSyncComplete() const
+bool ChainstateManager::IsBaseBlockSyncComplete(bool require_recent_tip) const
 {
     AssertLockHeld(cs_main);
     if (m_blockman.LoadingBlocks()) return false;
     const CBlockIndex* tip{ActiveTip()};
     return tip != nullptr && tip->nChainWork >= MinimumChainWork() &&
-           tip->Time() >= Now<NodeSeconds>() - m_options.max_tip_age;
+           (!require_recent_tip || tip->Time() >= Now<NodeSeconds>() - m_options.max_tip_age);
 }
 
 bool ChainstateManager::CanBeginPQHistoryAuthentication() const

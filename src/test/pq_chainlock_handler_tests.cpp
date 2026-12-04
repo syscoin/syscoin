@@ -10818,6 +10818,23 @@ BOOST_FIXTURE_TEST_CASE(
         BOOST_CHECK(!WITH_LOCK(::cs_main, return sibling->nStatus & BLOCK_CONFLICT_CHAINLOCK));
         check_suppressed();
     }
+    // After the losing tip ages out, a recovered backend must still receive
+    // the pair check. Stop just before undo on this synthetic block index.
+    const auto saved_time{GetMockTime()};
+    const auto stale_time{GetTime<std::chrono::seconds>() + chainman.m_options.max_tip_age + std::chrono::seconds{1}};
+    SetMockTime(stale_time);
+    BOOST_REQUIRE(!WITH_LOCK(::cs_main, return chainman.IsBaseBlockSyncComplete()));
+    subscriber->preflight_error.clear();
+    const auto mismatched_hash{std::exchange(subscriber->reported_hash, sibling->GetBlockHash())};
+    subscriber->stop_after_status = &m_node.kernel->interrupt;
+    Access::EnforceBestChainLock(*handler);
+    BOOST_REQUIRE_EQUAL(subscriber->preflight_queries, 3U);
+    BOOST_REQUIRE(m_node.kernel->interrupt);
+    Access::RefreshHistory(*handler);
+    BOOST_REQUIRE_EQUAL(m_node.exit_status.load(), EXIT_SUCCESS);
+    m_node.kernel->interrupt.reset();
+    subscriber->stop_after_status = nullptr;
+    subscriber->reported_hash = mismatched_hash;
     // Another activation pass can install the same branch before the next
     // scheduler tick. Successful enforcement releases only that winner's wait.
     {
@@ -10829,6 +10846,7 @@ BOOST_FIXTURE_TEST_CASE(
     BOOST_REQUIRE_EQUAL(m_node.exit_status.load(), EXIT_SUCCESS);
     BOOST_CHECK(!WITH_LOCK(::cs_main, return handler->IsNEVMChainLockEnforcementPending()));
     BOOST_CHECK(!Access::PendingHistory(*handler));
+    SetMockTime(saved_time);
     {
         LOCK(::cs_main);
         chainman.ActiveChainstate().m_chain.SetTip(*sibling);
@@ -10865,13 +10883,15 @@ BOOST_FIXTURE_TEST_CASE(
     subscriber->preflight_error = "nevm-response-not-found";
     Access::EnforceBestChainLock(*handler);
     BOOST_REQUIRE(WITH_LOCK(::cs_main, return handler->IsNEVMChainLockEnforcementPending()));
-    // A returned pair on the wrong branch is a hard failure even after a
-    // retryable outage for this exact certificate.
+    // Age alone may be ignored on this retry. A returned pair on the wrong
+    // branch must still be a hard failure for this exact certificate.
+    SetMockTime(stale_time);
     subscriber->preflight_error.clear();
     Access::EnforceBestChainLock(*handler);
-    BOOST_REQUIRE_EQUAL(subscriber->preflight_queries, 5U);
+    BOOST_REQUIRE_EQUAL(subscriber->preflight_queries, 6U);
     BOOST_REQUIRE(Access::PendingHistory(*handler, true, &installing));
     BOOST_REQUIRE(!installing);
+    SetMockTime(saved_time);
     subscriber->preflight_error = "nevm-response-not-found";
     Access::EnforceBestChainLock(*handler);
     BOOST_REQUIRE(Access::PendingHistory(*handler, true, &installing));

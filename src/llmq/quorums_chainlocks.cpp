@@ -22431,8 +22431,13 @@ void CChainLocksHandler::EnforceBestChainLock()
             // An active ancestor needs no reconnect. Match EnforceBlock's
             // pruning exception without admitting a bodyless branch switch.
             const bool already_active{m_chainman.ActiveChain().Contains(best)};
+            // The losing tip can age while Sysgeth is unavailable. Only a
+            // post-IBD retry of this verified winner may waive tip freshness.
+            const bool retrying_winner{m_chainman.HasCompletedInitialBlockDownload() &&
+                m_nevm_enforcement_blocker && m_nevm_enforcement_blocker->retryable &&
+                m_nevm_enforcement_blocker->witness_id == witness};
             if (witness.IsNull() || !record->historical_enforcement ||
-                !m_chainman.IsBaseBlockSyncComplete() ||
+                !m_chainman.IsBaseBlockSyncComplete(/*require_recent_tip=*/!retrying_winner) ||
                 (m_chainman.IsSnapshotActive() &&
                  !m_chainman.IsSnapshotValidated()) ||
                 statement.previous_chainlock_height <
