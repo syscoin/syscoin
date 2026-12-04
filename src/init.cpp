@@ -1436,6 +1436,21 @@ std::string GetDefaultPubNEVM() {
     std::string defaultPubNevm = (!fRegTest && !fSigNet)? "tcp://127.0.0.1:1111": "";
     return defaultPubNevm;
 }
+// SYSCOIN: A verified genesis pair has no applied Core block to roll back to.
+// InitializeNEVMStartupPair schedules forward replay when Core is already ahead.
+bool node::ShouldAlignToManagedGethTip(const ChainstateManager& chainman, uint64_t geth_count)
+{
+    if (chainman.HasPendingNEVMPayloadRepair()) {
+        LogPrintf("Preserving Core's chain while a rejected NEVM payload awaits repair\n");
+        return false;
+    }
+    if (llmq::chainLocksHandler && llmq::chainLocksHandler->HasNEVMReplayObligation()) {
+        LogPrintf("Geth is intentionally behind while the durable BTCC pre-seal awaits authenticated replay\n");
+        return false;
+    }
+    return geth_count != 0;
+}
+
 bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
 {
     const ArgsManager& args = *Assert(node.args);
@@ -2417,20 +2432,7 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
                     LogPrintf("Skipping external NEVM notify calls through bootstrap base height %u\n", bypass_height);
                 }
             }
-            // SYSCOIN: A durable BTCC pre-seal means Syscoin intentionally
-            // validated farther than Geth while historical receipt finality
-            // was unavailable. Preserve both databases in place; the PQ
-            // handler replays the exact authenticated prefix after catch-up.
-            const bool preseal_replay_active{
-                llmq::chainLocksHandler != nullptr &&
-                llmq::chainLocksHandler->HasNEVMReplayObligation()};
-            if (chainman.HasPendingNEVMPayloadRepair()) {
-                LogPrintf("Preserving Core's chain while a rejected NEVM payload awaits repair\n");
-            } else if (preseal_replay_active) {
-                LogPrintf("Geth is intentionally behind while the durable "
-                          "BTCC pre-seal awaits authenticated replay\n");
-            // local height is higher so we need to rollback to geth height
-            } else if(nHeightFromGeth > 0) {
+            if (node::ShouldAlignToManagedGethTip(chainman, nHeightFromGeth)) {
                 if((int64_t)nHeightFromGeth < nHeightLocalGeth) {
                     const int64_t geth_lag_blocks = nHeightLocalGeth - (int64_t)nHeightFromGeth;
                     LogPrintf("Geth nHeightFromGeth %d vs nHeightLocalGeth %d, rolling back %d blocks using the durable deterministic-MN inverse journal...\n",
@@ -2511,9 +2513,6 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
                 } else if((int64_t)nHeightFromGeth > nHeightLocalGeth) {
                     LogPrintf("Geth nHeightFromGeth %d vs nHeightLocalGeth %d, catching up...\n",nHeightFromGeth, nHeightLocalGeth);
                 }
-            } else if(nHeightLocalGeth > 1){
-                fNEVMConnection = false;
-                LogPrintf("nHeightFromGeth == 0 and nHeightLocalGeth > 0, setting fNEVMConnection to false...\n");
             }
         }
     }

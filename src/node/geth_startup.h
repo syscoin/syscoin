@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <cstdint>
 #include <functional>
 #include <string>
 #include <thread>
@@ -22,7 +23,12 @@
 #include <unistd.h>
 #endif
 
+class ChainstateManager;
+
 namespace node {
+
+// SYSCOIN: Apply managed tip alignment only to a verified, nonempty execution tip.
+[[nodiscard]] bool ShouldAlignToManagedGethTip(const ChainstateManager& chainman, uint64_t geth_count);
 
 // Preserve keys in place. An old copy/restore attempt may have left its only
 // complete key set in a temporary path; neither path establishes authority.

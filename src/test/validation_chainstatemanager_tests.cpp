@@ -35,6 +35,7 @@
 #include <netfulfilledman.h> // SYSCOIN: rebuild auxiliary fixture state.
 #include <node/blockstorage.h>
 #include <node/chainstate.h>
+#include <node/geth_startup.h> // SYSCOIN: managed execution startup alignment.
 #include <node/interface_ui.h> // SYSCOIN: startup's genesis notification.
 #include <node/kernel_notifications.h>
 #include <node/miner.h> // SYSCOIN: preserve NEVM template commitments.
@@ -18318,6 +18319,30 @@ BOOST_FIXTURE_TEST_CASE(nevm_startup_pair_preserves_matched_behind_and_zero_stat
     BOOST_CHECK(!chainman.HasPendingNEVMStartupPair());
     BOOST_CHECK_EQUAL(nevm->connected_blocks.size(), 3U);
     BOOST_CHECK_EQUAL(nevm->block_info_queries, 0U);
+}
+
+BOOST_FIXTURE_TEST_CASE(nevm_managed_startup_at_genesis_replays_retained_core_tip, LiveNEVMRecoverySetup)
+{
+    PrepareLostPrefix(/*retained=*/0);
+    BOOST_REQUIRE_GT(prefix.size(), 1U);
+    auto& chainman{*m_node.chainman};
+    std::string error;
+    BOOST_REQUIRE(WITH_LOCK(::cs_main, return chainman.InitializeNEVMStartupPair(
+        nevm->applied_count, nevm->applied_hash, error)));
+    BOOST_CHECK(!node::ShouldAlignToManagedGethTip(chainman, nevm->applied_count));
+    BOOST_REQUIRE(fNEVMConnection);
+    BOOST_CHECK(!WITH_LOCK(::cs_main, return chainman.PrepareNEVMBlockProduction()));
+
+    BOOST_REQUIRE_MESSAGE(chainman.MaybeRecoverNEVMBlockProduction(error), error);
+    std::vector<uint256> applied;
+    for (const auto& block : prefix) applied.push_back(block->GetHash());
+    BOOST_CHECK(nevm->connected_blocks == applied);
+    BOOST_CHECK_EQUAL(nevm->applied_count, prefix.size());
+    BOOST_CHECK(nevm->applied_hash == original_tip->GetBlockHash());
+    BOOST_CHECK(WITH_LOCK(::cs_main, return chainman.ActiveTip()) == original_tip);
+    BOOST_CHECK(nevm->disconnected_blocks.empty());
+    BOOST_CHECK(node::ShouldAlignToManagedGethTip(chainman, nevm->applied_count));
+    BOOST_CHECK(WITH_LOCK(::cs_main, return chainman.PrepareNEVMBlockProduction()));
 }
 
 BOOST_FIXTURE_TEST_CASE(nevm_startup_unknown_ahead_pair_waits_for_headers,
