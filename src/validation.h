@@ -125,6 +125,12 @@ enum class ChainLockEnforcementProvenance : uint8_t {
     EXACT_LOCAL = 0,
     VERIFIED_DURABLE_CERTIFICATE,
 };
+// Reported under cs_main before any active block is disconnected.
+enum class ChainLockPreDisconnectFailure : uint8_t {
+    NEVM_PREFLIGHT_ERROR,
+    NEVM_TRANSPORT_UNAVAILABLE,
+    SHUTDOWN_REQUESTED,
+};
 // SYSCOIN BEGIN: Observable work bounds for batched ChainLock conflicts.
 struct ChainLockConflictMarkingStatsForTesting {
     uint64_t batch_calls{0};
@@ -918,7 +924,7 @@ public:
     bool EnforceBlock(BlockValidationState& state, const CBlockIndex* pindex,
                       const CBlockIndex* finalized_predecessor,
                       ChainLockEnforcementProvenance provenance,
-                      const std::function<void(bool)>& on_preflight_failure = {})
+                      const std::function<void(ChainLockPreDisconnectFailure)>& on_pre_disconnect_failure = {})
         EXCLUSIVE_LOCKS_REQUIRED(!m_chainstate_mutex)
         LOCKS_EXCLUDED(cs_main);
     // SYSCOIN BEGIN: Batched ChainLock-conflict marking interfaces.
@@ -942,7 +948,7 @@ public:
         const CBlockIndex* bestChainLockBlockIndex,
         const CBlockIndex* finalized_predecessor,
         ChainLockEnforcementProvenance provenance,
-        const std::function<void(bool)>& on_preflight_failure = {})
+        const std::function<void(ChainLockPreDisconnectFailure)>& on_pre_disconnect_failure = {})
         EXCLUSIVE_LOCKS_REQUIRED(!m_chainstate_mutex)
         LOCKS_EXCLUDED(cs_main);
     /**

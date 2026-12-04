@@ -10680,6 +10680,7 @@ BOOST_FIXTURE_TEST_CASE(
         std::string preflight_error;
         unsigned int preflight_queries{0};
         uint256 reported_hash{NonNullHash(986'005)};
+        util::SignalInterrupt* stop_after_status{nullptr};
         void NotifyNEVMComms(const std::string& command, bool& response,
                              std::optional<NEVMBlockReject>*, bool*) override
         {
@@ -10697,6 +10698,7 @@ BOOST_FIXTURE_TEST_CASE(
             error = preflight_error;
             count = 1;
             hash = reported_hash;
+            if (stop_after_status) (*stop_after_status)();
         }
     };
     const auto subscriber{std::make_shared<FinalitySubscriber>()};
@@ -10832,13 +10834,42 @@ BOOST_FIXTURE_TEST_CASE(
         chainman.ActiveChainstate().m_chain.SetTip(*sibling);
         sibling->nStatus &= ~BLOCK_CONFLICT_CHAINLOCK;
     }
+    // Stop after the paired status check succeeds, before any undo. Admission
+    // releases its installation marker before refreshing post-IBD readiness.
+    Access::SetInstallingWinner(*handler, witness_id);
+    const auto generation_at_stop{Access::OpenShareAdmissionForTest(*handler)};
+    BOOST_REQUIRE_NE(generation_at_stop, 0U);
+    BOOST_REQUIRE(Access::OpenHistoryGCForTest(*handler));
+    subscriber->preflight_error.clear();
+    const auto wrong_pair{std::exchange(subscriber->reported_hash, sibling->GetBlockHash())};
+    subscriber->stop_after_status = &m_node.kernel->interrupt;
+    Access::EnforceBestChainLock(*handler);
+    Access::SetInstallingWinner(*handler, {});
+    Access::RefreshHistory(*handler);
+    BOOST_REQUIRE(m_node.kernel->interrupt);
+    BOOST_REQUIRE_EQUAL(m_node.exit_status.load(), EXIT_SUCCESS);
+    BOOST_REQUIRE(Access::PendingHistory(*handler, true, &installing));
+    BOOST_CHECK(installing);
+    BOOST_CHECK(WITH_LOCK(::cs_main, return handler->IsNEVMChainLockEnforcementPending()));
+    BOOST_CHECK(!WITH_LOCK(::cs_main, return chainman.PrepareNEVMBlockProduction()));
+    BOOST_CHECK(!Access::HasShareAdmission(*handler));
+    BOOST_CHECK(!Access::IsShareAdmissionCurrent(*handler, generation_at_stop));
+    BOOST_CHECK(!Access::HistoryGCReady(*handler));
+    BOOST_CHECK(WITH_LOCK(::cs_main, return chainman.ActiveTip()) == sibling);
+    BOOST_CHECK(!WITH_LOCK(::cs_main, return sibling->nStatus & BLOCK_CONFLICT_CHAINLOCK));
+    BOOST_CHECK(store->GetBestRecord()->metadata.witness_id == witness_id);
+    check_suppressed();
+    m_node.kernel->interrupt.reset();
+    subscriber->stop_after_status = nullptr;
+    subscriber->reported_hash = wrong_pair;
+    subscriber->preflight_error = "nevm-response-not-found";
     Access::EnforceBestChainLock(*handler);
     BOOST_REQUIRE(WITH_LOCK(::cs_main, return handler->IsNEVMChainLockEnforcementPending()));
     // A returned pair on the wrong branch is a hard failure even after a
     // retryable outage for this exact certificate.
     subscriber->preflight_error.clear();
     Access::EnforceBestChainLock(*handler);
-    BOOST_REQUIRE_EQUAL(subscriber->preflight_queries, 4U);
+    BOOST_REQUIRE_EQUAL(subscriber->preflight_queries, 5U);
     BOOST_REQUIRE(Access::PendingHistory(*handler, true, &installing));
     BOOST_REQUIRE(!installing);
     subscriber->preflight_error = "nevm-response-not-found";
@@ -10856,8 +10887,16 @@ BOOST_FIXTURE_TEST_CASE(
     BOOST_CHECK(!WITH_LOCK(::cs_main, return chainman.PrepareNEVMBlockProduction()));
     BOOST_CHECK(!Access::HasShareAdmission(*handler));
     BOOST_CHECK(!Access::HistoryGCReady(*handler));
+    // The same pre-undo stop cannot turn a confirmed mismatch into a retry.
+    subscriber->stop_after_status = &m_node.kernel->interrupt;
+    Access::EnforceBestChainLock(*handler);
+    BOOST_REQUIRE(m_node.kernel->interrupt);
+    BOOST_REQUIRE(Access::PendingHistory(*handler, true, &installing));
+    BOOST_CHECK(!installing);
     Access::RefreshHistory(*handler);
     BOOST_CHECK_EQUAL(m_node.exit_status.load(), EXIT_FAILURE);
+    subscriber->stop_after_status = nullptr;
+    m_node.kernel->interrupt.reset();
 }
 
 BOOST_FIXTURE_TEST_CASE(

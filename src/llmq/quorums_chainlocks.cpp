@@ -4066,8 +4066,8 @@ void CChainLocksHandler::RefreshPQHistoryAuthState()
         }
         bool installing{false};
         pending = HasPendingPQHistoryAuthentication(/*allow_historical_prefix=*/true, &installing);
-        // A verified competing winner is durable before its branch is active.
-        // Its owner rechecks all history after enforcement and prefix rebinding.
+        // Defer for the exact verified winner while its owner installs it or
+        // a retryable pre-disconnect result keeps the old branch active.
         if (pending && installing && m_chainman.HasCompletedInitialBlockDownload()) return false;
         resume_participation = m_btcc_preseal_repair_pending.exchange(false);
         if (!m_chainman.PublishPQHistoryAuthState(
@@ -22392,19 +22392,19 @@ void CChainLocksHandler::EnforceBestChainLock()
         ChainLockEnforcementProvenance::EXACT_LOCAL};
     const uint256 witness{record->metadata.witness_id};
     uint64_t revision;
-    bool preflight_failed{false};
-    const auto record_failure = [&](bool unavailable, bool paired_preflight) EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
+    bool pre_disconnect_failed{false};
+    const auto record_failure = [&](bool retryable, bool create_blocker) EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
         AssertLockHeld(cs_main);
         const auto current{m_store->GetBestRecord()};
         if (!current || current->metadata.witness_id != witness) return;
         ++m_nevm_enforcement_revision;
-        if (!paired_preflight && !m_nevm_enforcement_blocker) return;
+        if (!create_blocker && !m_nevm_enforcement_blocker) return;
         // A hard verdict ends the readiness exception. It never reopens
         // production on the old branch, even if the next request times out.
         const bool was_failed{m_nevm_enforcement_blocker &&
                               m_nevm_enforcement_blocker->witness_id == witness &&
                               !m_nevm_enforcement_blocker->retryable};
-        m_nevm_enforcement_blocker = NEVMEnforcementBlocker{witness, unavailable && !was_failed};
+        m_nevm_enforcement_blocker = NEVMEnforcementBlocker{witness, retryable && !was_failed};
         while (!m_share_admission_gate.TryPublishEnabled(m_share_admission_gate.Observe(), false)) {}
         (void)m_auxiliary_history_gc_auth_gate.SetHealthy(false, [this] {
             return RevokeAuxiliaryHistoryGCAuthorization();
@@ -22492,12 +22492,15 @@ void CChainLocksHandler::EnforceBestChainLock()
         }
     }
     const bool enforced{m_chainman.ActiveChainstate().EnforceBestChainLock(
-        best, finalized_predecessor, provenance, [&](bool unavailable) EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
-            preflight_failed = true;
-            record_failure(unavailable, true);
+        best, finalized_predecessor, provenance, [&](ChainLockPreDisconnectFailure failure) EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
+            pre_disconnect_failed = true;
+            // Keep the exact winner pending after its admission owner clears
+            // the installation marker. Both readiness callers observe this verdict.
+            const bool retryable{failure == ChainLockPreDisconnectFailure::NEVM_TRANSPORT_UNAVAILABLE ||
+                                 failure == ChainLockPreDisconnectFailure::SHUTDOWN_REQUESTED};
+            record_failure(retryable, /*create_blocker=*/true);
         })};
-    // A clean shutdown before undo has no new enforcement verdict to publish.
-    if (preflight_failed || m_chainman.m_interrupt) return;
+    if (pre_disconnect_failed) return;
     const auto finish = [&]() EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
         const auto current{m_store->GetBestRecord()};
         if (!current || current->metadata.witness_id != witness) return false;

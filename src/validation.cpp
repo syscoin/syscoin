@@ -9634,7 +9634,7 @@ bool Chainstate::EnforceBestChainLock(
     const CBlockIndex* bestChainLockBlockIndex,
     const CBlockIndex* finalized_predecessor,
     ChainLockEnforcementProvenance provenance,
-    const std::function<void(bool)>& on_preflight_failure)
+    const std::function<void(ChainLockPreDisconnectFailure)>& on_pre_disconnect_failure)
 {
     AssertLockNotHeld(m_chainstate_mutex);
     AssertLockNotHeld(cs_main);
@@ -9646,7 +9646,7 @@ bool Chainstate::EnforceBestChainLock(
     // Go backwards through the chain referenced by clsig until we find a block that is part of the main chain and invalidate the fork block (next block in main chain).
     LogPrint(BCLog::CHAINLOCKS, "Chainstate::%s -- enforcing block %s via CLSIG\n", __func__, bestChainLockBlockIndex->GetBlockHash().ToString());
     if (!EnforceBlock(state, bestChainLockBlockIndex,
-                      finalized_predecessor, provenance, on_preflight_failure)) {
+                      finalized_predecessor, provenance, on_pre_disconnect_failure)) {
         return false;
     }
     // no cs_main allowed
@@ -9675,7 +9675,7 @@ bool Chainstate::EnforceBlock(
     BlockValidationState& state, const CBlockIndex* pindex,
     const CBlockIndex* finalized_predecessor,
     ChainLockEnforcementProvenance provenance,
-    const std::function<void(bool)>& on_preflight_failure)
+    const std::function<void(ChainLockPreDisconnectFailure)>& on_pre_disconnect_failure)
 {
     AssertLockNotHeld(m_chainstate_mutex);
     AssertLockNotHeld(cs_main);
@@ -9760,7 +9760,11 @@ bool Chainstate::EnforceBlock(
                     [this](const CBlockIndex* root) { return m_chain.Contains(root); }) &&
         !PrepareNEVMDisconnectPrefix(state, nevm_prefix, &transport_unavailable)) {
         // SYSCOIN: publish the outcome before another attempt can change this branch.
-        if (on_preflight_failure) on_preflight_failure(transport_unavailable);
+        if (on_pre_disconnect_failure) {
+            on_pre_disconnect_failure(transport_unavailable
+                ? ChainLockPreDisconnectFailure::NEVM_TRANSPORT_UNAVAILABLE
+                : ChainLockPreDisconnectFailure::NEVM_PREFLIGHT_ERROR);
+        }
         return false;
     }
     bool interrupted_before_disconnect{false};
@@ -9769,7 +9773,10 @@ bool Chainstate::EnforceBlock(
             state, conflict_roots,
             ChainLockConflictMarkingMode::DISCONNECT_ACTIVE,
             nevm_prefix ? &*nevm_prefix : nullptr, &interrupted_before_disconnect)) {
-        if (interrupted_before_disconnect) return false;
+        if (interrupted_before_disconnect) {
+            if (on_pre_disconnect_failure) on_pre_disconnect_failure(ChainLockPreDisconnectFailure::SHUTDOWN_REQUESTED);
+            return false;
+        }
         LogPrintf("Chainstate::%s -- batched conflict marking failed: %s\n",
                   __func__, state.ToString());
         // A partially disconnected finality interval is unsafe to continue.

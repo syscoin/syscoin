@@ -13449,10 +13449,10 @@ BOOST_FIXTURE_TEST_CASE(nevm_chainlock_preflight_retries_same_verified_branch, R
     const auto disconnects{nevm->disconnected_blocks};
     nevm->block_info_error = "nevm-response-not-found";
     constexpr auto verified{ChainLockEnforcementProvenance::VERIFIED_DURABLE_CERTIFICATE};
-    std::optional<bool> retryable;
-    const auto report = [&](bool transport_unavailable) { retryable = transport_unavailable; };
+    std::optional<ChainLockPreDisconnectFailure> failure;
+    const auto report = [&](ChainLockPreDisconnectFailure reason) { failure = reason; };
     BOOST_REQUIRE(!chainstate.EnforceBestChainLock(original_tip, original_tip->pprev, verified, report));
-    BOOST_REQUIRE(retryable == true);
+    BOOST_REQUIRE(failure == ChainLockPreDisconnectFailure::NEVM_TRANSPORT_UNAVAILABLE);
     BOOST_CHECK_EQUAL(nevm->flush_requests, flushes + 1);
     BOOST_CHECK_EQUAL(nevm->block_info_queries, queries + 1);
     BOOST_CHECK(nevm->disconnected_blocks == disconnects);
@@ -13462,13 +13462,13 @@ BOOST_FIXTURE_TEST_CASE(nevm_chainlock_preflight_retries_same_verified_branch, R
 
     nevm->block_info_error.clear();
     nevm->invalid_flush_reply = true;
-    retryable.reset();
+    failure.reset();
     BOOST_REQUIRE(!chainstate.EnforceBestChainLock(original_tip, original_tip->pprev, verified, report));
-    BOOST_REQUIRE(retryable == false);
+    BOOST_REQUIRE(failure == ChainLockPreDisconnectFailure::NEVM_PREFLIGHT_ERROR);
     BOOST_CHECK_EQUAL(nevm->block_info_queries, queries + 1);
     BOOST_CHECK(nevm->disconnected_blocks == disconnects);
     nevm->invalid_flush_reply = false;
-    retryable.reset();
+    failure.reset();
 
     // Shutdown after a successful preflight leaves the conflicting branch
     // untouched. The same verified winner can be enforced on restart.
@@ -13478,7 +13478,7 @@ BOOST_FIXTURE_TEST_CASE(nevm_chainlock_preflight_retries_same_verified_branch, R
         return std::nullopt;
     };
     BOOST_REQUIRE(!chainstate.EnforceBestChainLock(original_tip, original_tip->pprev, verified, report));
-    BOOST_CHECK(!retryable.has_value());
+    BOOST_REQUIRE(failure == ChainLockPreDisconnectFailure::SHUTDOWN_REQUESTED);
     BOOST_CHECK_EQUAL(nevm->block_info_queries, queries + 2);
     BOOST_CHECK(nevm->disconnected_blocks == disconnects);
     {
@@ -13489,8 +13489,9 @@ BOOST_FIXTURE_TEST_CASE(nevm_chainlock_preflight_retries_same_verified_branch, R
     }
     m_node.kernel->interrupt.reset();
     nevm->flush_verdict = {};
+    failure.reset();
     BOOST_REQUIRE(chainstate.EnforceBestChainLock(original_tip, original_tip->pprev, verified, report));
-    BOOST_CHECK(!retryable);
+    BOOST_CHECK(!failure);
     BOOST_REQUIRE(WITH_LOCK(::cs_main, return chainman.ActiveChain().Contains(original_tip)));
     BOOST_CHECK(fork_tip->nStatus & BLOCK_CONFLICT_CHAINLOCK);
     RecoverPrefix();

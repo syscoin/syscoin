@@ -3050,7 +3050,7 @@ private:
     mutable Mutex m_chainlock_admission_mutex;
     // Set in the same stable-chain operation that publishes the verified winner.
     uint256 m_installing_winner GUARDED_BY(cs_main);
-    // SYSCOIN: only transport loss before conflict publication may defer this exact winner.
+    // SYSCOIN: transport loss or orderly shutdown before undo may defer this exact winner.
     struct NEVMEnforcementBlocker {
         uint256 witness_id;
         bool retryable;
