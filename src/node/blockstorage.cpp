@@ -1551,7 +1551,7 @@ void ImportBlocks(ChainstateManager& chainman, std::vector<fs::path> vImportFile
         // the relevant pointers before the ABC call.
         for (Chainstate* chainstate : WITH_LOCK(::cs_main, return chainman.GetAll())) {
             BlockValidationState state;
-            const bool activated{chainstate->ActivateBestChain(state, nullptr)};
+            const bool activated{chainstate->ActivateBestChainForImport(state)};
             // Interrupted activation can return success after only a prefix.
             if (chainman.m_interrupt) return;
             if (!activated) {

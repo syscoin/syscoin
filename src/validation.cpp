@@ -9260,9 +9260,44 @@ bool Chainstate::ActivateBestChain(BlockValidationState& state, std::shared_ptr<
     return ActivateBestChainInternal(state, std::move(pblock), nullptr);
 }
 
+// SYSCOIN: Only Core's locally classified engine and transport failures are
+// retryable here. A failed replay can wrap that same reason with its block height.
+static bool IsRetryableNEVMImportError(std::string_view reason)
+{
+    constexpr std::string_view replay_prefix{"nevm-live-recovery-connect:"};
+    if (reason.starts_with(replay_prefix)) {
+        reason.remove_prefix(replay_prefix.size());
+        const auto separator{reason.find_first_not_of("0123456789")};
+        if (separator == 0 || separator == std::string_view::npos || reason[separator] != ':') return false;
+        reason.remove_prefix(separator + 1);
+    }
+    return reason == "nevm-connect-response-invalid-data" || reason == "nevm-connect-not-sent" ||
+        reason == "nevm-response-not-found" || reason == "nevm-not-connected" ||
+        reason == "nevm-flush-unavailable" || reason == "nevm-blockinfo-unavailable" ||
+        reason == "nevm-header-not-sent" || reason == "ZMQ_RCVTIMEO" ||
+        reason == "nevm-pending-connect-durability-unavailable";
+}
+
+bool Chainstate::ActivateBestChainForImport(BlockValidationState& state, std::shared_ptr<const CBlock> pblock)
+{
+    for (;;) {
+        bool retry{false};
+        if (ActivateBestChainInternal(state, pblock, nullptr, false, &retry)) return true;
+        if (!retry || m_chainman.m_interrupt) return false;
+        LogPrint(BCLog::REINDEX, "Retrying disk import after NEVM connect failure: %s\n", state.ToString());
+        // The import thread owns this retry while the periodic worker is gated.
+        // Drop activation locks and observe shutdown throughout the backoff.
+        for (int i{0}; i < 25 && !m_chainman.m_interrupt; ++i) {
+            UninterruptibleSleep(std::chrono::milliseconds{200});
+        }
+        if (m_chainman.m_interrupt) return false;
+        state = BlockValidationState{};
+    }
+}
+
 bool Chainstate::ActivateBestChainInternal(BlockValidationState& state,
     std::shared_ptr<const CBlock> pblock, const CBlockIndex* nevm_pending,
-    bool nevm_continuation)
+    bool nevm_continuation, bool* retry_nevm_import)
 // SYSCOIN END: The internal entry acquires the ordinary activation locks.
 {
     AssertLockNotHeld(m_chainstate_mutex);
@@ -9435,6 +9470,18 @@ bool Chainstate::ActivateBestChainInternal(BlockValidationState& state,
                     // retry loop for unrelated noncacheable validation refusal.
                     if (nevm_continuation && m_nevm_pending_connect) {
                         m_nevm_activation_continuation = true;
+                    }
+                    // SYSCOIN: Capture ownership under activation's own locks.
+                    // A later import retry still goes through normal selection.
+                    if (retry_nevm_import && this == &m_chainman.ActiveChainstate() && state.IsError() && !rejection &&
+                        IsRetryableNEVMImportError(state.GetRejectReason()) &&
+                        m_chainman.m_nevm_pending_connect_durable && m_chainman.m_nevm_pending_connect_record) {
+                        const auto& [parent, child]{*m_chainman.m_nevm_pending_connect_record};
+                        const auto* recorded{m_blockman.LookupBlockIndex(child)};
+                        // The next connect can also be waiting for a durability
+                        // fence on the child Core has just published.
+                        *retry_nevm_import = recorded && recorded->pprev && recorded->pprev->GetBlockHash() == parent &&
+                            (m_chain.Contains(recorded) || recorded == NEVMPendingConnectCandidate());
                     }
                     // A system error occurred
                     return false;
@@ -12589,7 +12636,7 @@ void ChainstateManager::LoadExternalBlockFile(
                     bool activation_failure = false;
                     for (auto c : GetAll()) {
                         BlockValidationState state;
-                        if (!c->ActivateBestChain(state, pblock)) {
+                        if (!c->ActivateBestChainForImport(state, pblock)) {
                             LogPrint(BCLog::REINDEX, "failed to activate chain (%s)\n", state.ToString());
                             activation_failure = true;
                             break;

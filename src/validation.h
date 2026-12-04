@@ -881,6 +881,9 @@ public:
         std::shared_ptr<const CBlock> pblock = nullptr)
         EXCLUSIVE_LOCKS_REQUIRED(!m_chainstate_mutex)
         LOCKS_EXCLUDED(::cs_main);
+    // SYSCOIN: Import owns its file cursor until a durably pending engine connect succeeds.
+    bool ActivateBestChainForImport(BlockValidationState& state, std::shared_ptr<const CBlock> pblock = nullptr)
+        EXCLUSIVE_LOCKS_REQUIRED(!m_chainstate_mutex) LOCKS_EXCLUDED(::cs_main);
 
     // Block (dis)connection on a given view:
     // SYSCOIN
@@ -1105,7 +1108,7 @@ private:
     // SYSCOIN BEGIN: Bound scheduled completion to one previously attempted child.
     bool ActivateBestChainInternal(BlockValidationState& state,
         std::shared_ptr<const CBlock> pblock, const CBlockIndex* nevm_pending,
-        bool nevm_continuation = false)
+        bool nevm_continuation = false, bool* retry_nevm_import = nullptr)
         EXCLUSIVE_LOCKS_REQUIRED(!m_chainstate_mutex) LOCKS_EXCLUDED(cs_main);
     // SYSCOIN: Retirement revokes publication, not knowledge of an external effect.
     CBlockIndex* NEVMPendingConnectAttempt() EXCLUSIVE_LOCKS_REQUIRED(cs_main);
