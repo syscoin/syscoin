@@ -200,7 +200,27 @@ if [ "$RUN_UNIT_TESTS" = "true" ]; then
 fi
 
 if [ "$RUN_UNIT_TESTS_SEQUENTIAL" = "true" ]; then
-  bash -c "${TEST_RUNNER_ENV} DIR_UNIT_TEST_DATA=${DIR_UNIT_TEST_DATA} LD_LIBRARY_PATH=${DEPENDS_DIR}/${HOST}/lib ${BASE_OUTDIR}/bin/test_syscoin ${UNIT_TESTS_CONFIG} --catch_system_errors=no -l test_suite"
+  unit_command="${TEST_RUNNER_ENV} DIR_UNIT_TEST_DATA=${DIR_UNIT_TEST_DATA} LD_LIBRARY_PATH=${DEPENDS_DIR}/${HOST}/lib ${BASE_OUTDIR}/bin/test_syscoin"
+  unit_flags="--catch_system_errors=no -l test_suite"
+  if [ "${USE_MEMORY_SANITIZER}" = "true" ] && [ -z "${UNIT_TESTS_CONFIG}" ]; then
+    # SYSCOIN: Release the instrumented process and its origin data between
+    # Boost suites. The compiled registry also includes standalone root cases.
+    list="${BASE_SCRATCH_DIR}/msan-test-list"
+    bash -c "${unit_command} --list_content" 2>"${list}" || { cat "${list}" >&2; exit 1; }
+    sed -En 's/^([^[:space:]*][^*]*)\*(: .*)?$/\1/p' "${list}" > "${list}.roots"
+    test -s "${list}.roots"
+    # Log the selected root without tracing the full exclusion list each time.
+    set +x
+    while IFS= read -r unit <&3; do
+      echo "Running MSan Boost test: ${unit}"
+      # Excluding the other roots preserves default-disabled children of this suite.
+      other_roots=$(awk -v keep="${unit}" '$0 != keep {printf "%s%s", sep, $0; sep=","}' "${list}.roots")
+      bash -c "${unit_command} ${unit_flags} \"\$@\"" _ ${other_roots:+"--run_test=!${other_roots}"}
+    done 3< "${list}.roots"
+    set -x
+  else
+    bash -c "${unit_command} ${UNIT_TESTS_CONFIG} ${unit_flags}"
+  fi
 fi
 
 if [ "$RUN_FUNCTIONAL_TESTS" = "true" ]; then
