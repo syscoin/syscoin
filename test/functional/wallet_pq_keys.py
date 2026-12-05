@@ -431,6 +431,7 @@ class WalletPQKeysTest(SyscoinTestFramework):
             assert watched["ismine"] and not watched["solvable"]
         assert_equal(self.inventory(selected)[payment_address]["roles"], ["payment"])
         payment_record = selected.dumppqkey(payment_address)
+        restored.walletpassphrase(passphrase, 120)
         assert_equal(restored.importpqkey(payment_record), {
             "address": payment_address, "roles": ["payment"]})
         assert_equal(restored.dumppqkey(payment_address), payment_record)
