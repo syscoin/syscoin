@@ -25,6 +25,9 @@ export CI_IMAGE_NAME_TAG="mirror.gcr.io/ubuntu:24.04"
 export NO_DEPENDS=1
 export GOAL="install"
 export CCACHE_MAXSIZE=300M
+# SYSCOIN: The Qt wallet tests derive full P2MR keypools under ASan. Allow
+# 20 minutes per Qt test function on hosted runners (Qt expects milliseconds).
+export QTEST_FUNCTION_TIMEOUT=1200000
 # SYSCOIN: Docker's network can expose AF_INET6 to Python while libevent cannot resolve
 # or bind ::1. Keep the bind tests in normal CI and skip them in this lane.
 # SYSCOIN: Generic MN/governance fixtures use lightweight test commitments,
