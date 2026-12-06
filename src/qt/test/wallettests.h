@@ -22,7 +22,20 @@ class WalletTests : public QObject
 
 private Q_SLOTS:
     void walletTests();
-    void livePQPaymentBalance(); // SYSCOIN
+};
+
+// SYSCOIN: Run payment recovery with its own QtTest watchdog.
+class PQPaymentBalanceTests : public QObject
+{
+    Q_OBJECT
+public:
+    explicit PQPaymentBalanceTests(interfaces::Node& node) : m_node(node) {}
+
+private Q_SLOTS:
+    void livePQPaymentBalance();
+
+private:
+    interfaces::Node& m_node;
 };
 
 #endif // SYSCOIN_QT_TEST_WALLETTESTS_H

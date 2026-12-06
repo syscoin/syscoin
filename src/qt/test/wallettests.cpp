@@ -515,7 +515,7 @@ void WalletTests::walletTests()
 }
 
 // SYSCOIN: A GUI-only restore must recover receipts outside the original payment lookahead.
-void WalletTests::livePQPaymentBalance()
+void PQPaymentBalanceTests::livePQPaymentBalance()
 {
     TestChain100Setup test{ChainType::REGTEST,
         {"-pqpreparationheight=103", "-pqchainlockepochorigin=1440", "-pqregistrationcutoffblocks=288", "-pqfuturehorizonepochs=8"}};

@@ -105,6 +105,10 @@ int main(int argc, char* argv[])
     WalletTests test5(app.node());
     num_test_failures += QTest::qExec(&test5);
 
+    // SYSCOIN: A separate qExec gives the recovery test its full time budget.
+    PQPaymentBalanceTests payment_balance_tests(app.node());
+    num_test_failures += QTest::qExec(&payment_balance_tests);
+
     AddressBookTests test6(app.node());
     num_test_failures += QTest::qExec(&test6);
 #endif
