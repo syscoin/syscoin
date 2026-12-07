@@ -10,6 +10,7 @@
 #include <crypto/sha256.h>
 #include <pubkey.h>
 #include <script/script.h>
+#include <crypto/shrincs_dev.h>
 #include <script/p2mr.h> // SYSCOIN
 #include <uint256.h>
 
@@ -1729,6 +1730,9 @@ template <class T>
 bool GenericTransactionSignatureChecker<T>::VerifyP2MRSignature(uint8_t leaf_version, Span<const unsigned char> sig,
                                                                Span<const unsigned char> pubkey, const uint256& digest) const
 {
+    if (leaf_version == p2mr::REGTEST_SHRINCS_PAYMENT_LEAF) {
+        return shrincs_dev::VerifyPayment(pubkey, {digest.begin(), digest.size()}, sig);
+    }
     return p2mr::VerifySignature(leaf_version, {pubkey.data(), pubkey.size()}, digest,
                                  {p2mr::SPEND_CONTEXT, sizeof(p2mr::SPEND_CONTEXT) - 1}, {sig.data(), sig.size()});
 }
@@ -1985,9 +1989,15 @@ static bool VerifyWitnessProgram(const CScriptWitness& witness, int witversion, 
                         return set_error(serror, SCRIPT_ERR_DISCOURAGE_UPGRADABLE_TAPROOT_VERSION);
                     return set_success(serror);
                 }
-                if (p2mr::IsSupportedSignatureLeaf(leaf_version)) {
-                    if (execdata.m_annex_present || stack.size() != 2 || stack.front().size() != slhdsa::SIGNATURE_SIZE ||
-                        !p2mr::CheckSpendLeaf(script, control, stack.back())) return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
+                const bool dev_payment{leaf_version == p2mr::REGTEST_SHRINCS_PAYMENT_LEAF &&
+                                       (flags & SCRIPT_VERIFY_REGTEST_SHRINCS_PAYMENT)};
+                if (p2mr::IsSupportedSignatureLeaf(leaf_version) || dev_payment) {
+                    if (execdata.m_annex_present || stack.size() != 2) return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
+                    if (dev_payment) {
+                        if (!shrincs_dev::HasValidSignatureSize(stack.front()) || !p2mr::CheckRegtestShrincsPaymentLeaf(script, control, stack.back())) return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
+                    } else if (stack.front().size() != slhdsa::SIGNATURE_SIZE || !p2mr::CheckSpendLeaf(script, control, stack.back())) {
+                        return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
+                    }
                     execdata.m_codeseparator_pos = std::numeric_limits<uint32_t>::max();
                     execdata.m_codeseparator_pos_init = true;
                     if (!checker.CheckP2MRSignature(leaf_version, stack.front(), stack.back(), execdata)) return set_error(serror, SCRIPT_ERR_EVAL_FALSE);

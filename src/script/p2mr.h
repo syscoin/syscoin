@@ -20,6 +20,9 @@ struct PrecomputedTransactionData;
 namespace p2mr {
 
 // BIP 360 native witness v2, with a Syscoin-specific SLH-DSA leaf version.
+inline constexpr uint8_t REGTEST_SHRINCS_PAYMENT_LEAF{0xc4};
+bool CheckRegtestShrincsPaymentLeaf(Span<const unsigned char> script, Span<const unsigned char> control,
+                                  Span<const unsigned char> public_key);
 inline constexpr uint8_t SLH_LEAF_VERSION{0xc2};
 [[nodiscard]] constexpr bool IsSupportedSignatureLeaf(uint8_t leaf_version) noexcept
 {

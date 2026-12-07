@@ -161,6 +161,21 @@ std::optional<SpendOpening> AuthenticateSpendOpening(Span<const unsigned char> s
 }
 } // namespace
 
+bool CheckRegtestShrincsPaymentLeaf(Span<const unsigned char> script, Span<const unsigned char> control,
+                                  Span<const unsigned char> public_key)
+{
+    if (public_key.size() != 48 || script.size() != 68 || script[0] != OP_3 ||
+        control.size() != 33 || control.front() != (REGTEST_SHRINCS_PAYMENT_LEAF | 1) ||
+        !std::equal(Sibling().begin(), Sibling().end(), control.begin() + 1)) return false;
+    const uint256 genesis{script.subspan(2,32)};
+    static const HashWriter tag{TaggedHash("Syscoin/P2MR/SHRINCS/PaymentKey/dev")};
+    auto hasher{tag};
+    hasher << genesis;
+    hasher.write(AsBytes(public_key));
+    const auto expected{SpendLeaf(genesis, hasher.GetSHA256(), Role::PAYMENT)};
+    return std::equal(script.begin(), script.end(), expected.begin(), expected.end());
+}
+
 bool CheckSpendLeaf(Span<const unsigned char> script, Span<const unsigned char> control,
                     Span<const unsigned char> public_key)
 {

@@ -1356,6 +1356,8 @@ bool MemPoolAccept::PolicyScriptChecks(const ATMPArgs& args, Workspace& ws)
     if (!p2mr::IsActive(m_active_chainstate.m_chainman.GetConsensus().nPQPreparationHeight,
                          m_active_chainstate.m_chain.Height() + 1)) {
         scriptVerifyFlags &= ~SCRIPT_VERIFY_P2MR;
+    } else if (m_active_chainstate.m_chainman.GetConsensus().regtest_shrincs_payment) {
+        scriptVerifyFlags |= SCRIPT_VERIFY_REGTEST_SHRINCS_PAYMENT;
     }
 
     // SYSCOIN: Screen input scripts before any expensive special-transaction
@@ -1406,7 +1408,10 @@ bool MemPoolAccept::ConsensusScriptChecks(const ATMPArgs& args, Workspace& ws)
     unsigned int currentBlockScriptVerifyFlags{GetBlockScriptFlags(*m_active_chainstate.m_chain.Tip(), m_active_chainstate.m_chainman)};
     // SYSCOIN: Include the boundary at which the next block first enforces P2MR.
     if (p2mr::IsActive(m_active_chainstate.m_chainman.GetConsensus().nPQPreparationHeight,
-                        m_active_chainstate.m_chain.Height() + 1)) currentBlockScriptVerifyFlags |= SCRIPT_VERIFY_P2MR;
+                        m_active_chainstate.m_chain.Height() + 1)) {
+        currentBlockScriptVerifyFlags |= SCRIPT_VERIFY_P2MR;
+        if (m_active_chainstate.m_chainman.GetConsensus().regtest_shrincs_payment) currentBlockScriptVerifyFlags |= SCRIPT_VERIFY_REGTEST_SHRINCS_PAYMENT;
+    }
     if (!CheckInputsFromMempoolAndCache(tx, state, m_view, m_pool, currentBlockScriptVerifyFlags,
                                         ws.m_precomputed_txdata, m_active_chainstate.CoinsTip())) {
         LogPrintf("BUG! PLEASE REPORT THIS! CheckInputScripts failed against latest-block but not STANDARD flags %s, %s\n", hash.ToString(), state.ToString());
@@ -6436,7 +6441,10 @@ static unsigned int GetBlockScriptFlags(const CBlockIndex& block_index, const Ch
     }
 
     // SYSCOIN: Native P2MR rules must protect every migrated collateral output from its first block.
-    if (p2mr::IsActive(consensusparams.nPQPreparationHeight, block_index.nHeight)) flags |= SCRIPT_VERIFY_P2MR;
+    if (p2mr::IsActive(consensusparams.nPQPreparationHeight, block_index.nHeight)) {
+        flags |= SCRIPT_VERIFY_P2MR;
+        if (consensusparams.regtest_shrincs_payment) flags |= SCRIPT_VERIFY_REGTEST_SHRINCS_PAYMENT;
+    }
 
     // Enforce the DERSIG (BIP66) rule
     if (DeploymentActiveAt(block_index, chainman, Consensus::DEPLOYMENT_DERSIG)) {

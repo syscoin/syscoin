@@ -815,6 +815,8 @@ crypto_libsyscoin_crypto_base_la_SOURCES = \
   crypto/slhdsa/secure.h \
   crypto/slhdsa/selftest.cpp \
   crypto/slhdsa/selftest.h \
+  crypto/shrincs_dev.cpp \
+  crypto/shrincs_dev.h \
   crypto/slhdsa/slhdsa.cpp \
   crypto/slhdsa/slhdsa.h \
   crypto/slhdsa/vendor/cbmc.h \
@@ -1172,6 +1174,8 @@ libsyscoinconsensus_la_SOURCES = \
   crypto/sha1.cpp \
   crypto/sha256.cpp \
   crypto/sha512.cpp \
+  crypto/shrincs_dev.cpp \
+  crypto/shrincs_dev.h \
   crypto/slhdsa/slhdsa.cpp \
   crypto/slhdsa/secure.cpp \
   crypto/slhdsa/vendor/slh_dsa.c \

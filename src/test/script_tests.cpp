@@ -3,6 +3,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <test/data/script_tests.json.h>
+#include <test/data/shrincs_payment_vectors.h>
 #include <test/data/bip341_wallet_vectors.json.h>
 
 #include <common/system.h>
@@ -2017,6 +2018,43 @@ BOOST_AUTO_TEST_CASE(p2mr_owner_and_voting_spends)
         leaf.front() = marker;
         witness.stack[0].front() ^= 1;
         BOOST_CHECK(!verify());
+    }
+}
+
+BOOST_AUTO_TEST_CASE(p2mr_regtest_draft_shrincs_payment)
+{
+    namespace vectors = shrincs_payment_vectors;
+    CMutableTransaction spend;
+    spend.nVersion = 2;
+    spend.vin.emplace_back(uint256S("2a"), 0);
+    spend.vout.emplace_back(98000, CScript{} << OP_TRUE);
+    const auto script{ParseHex(vectors::spk)};
+    const CTxOut coin{100000, CScript{script.begin(), script.end()}};
+    auto& witness{spend.vin[0].scriptWitness};
+    const auto verify = [&](unsigned flags) {
+        const CTransaction tx{spend};
+        PrecomputedTransactionData data;
+        data.Init(tx, {coin}, true);
+        const TransactionSignatureChecker checker{&tx, 0, coin.nValue, data, MissingDataBehavior::FAIL};
+        return VerifyScript({}, coin.scriptPubKey, &witness, flags, checker);
+    };
+    const unsigned dev_flags{STANDARD_SCRIPT_VERIFY_FLAGS | SCRIPT_VERIFY_REGTEST_SHRINCS_PAYMENT};
+    for (const auto signature : {vectors::stateful, vectors::stateless}) {
+        witness.stack = {ParseHex(signature), ParseHex(vectors::key), ParseHex(vectors::leaf), ParseHex(vectors::control)};
+        BOOST_REQUIRE(verify(dev_flags));
+        BOOST_CHECK(!verify(STANDARD_SCRIPT_VERIFY_FLAGS));
+        spend.vout[0].nValue--;
+        BOOST_CHECK(!verify(dev_flags));
+        spend.vout[0].nValue++;
+        auto wrong_role{witness.stack[2]};
+        wrong_role[0] = OP_1;
+        BOOST_CHECK(!p2mr::CheckRegtestShrincsPaymentLeaf(wrong_role, witness.stack[3], witness.stack[1]));
+        witness.stack[0].back() ^= 1;
+        BOOST_CHECK(!verify(dev_flags));
+        witness.stack[0].pop_back();
+        BOOST_CHECK(!verify(dev_flags));
+        BOOST_CHECK(!p2mr::CheckSpendLeaf(witness.stack[2], witness.stack[3], witness.stack[1]));
+        BOOST_CHECK(!p2mr::IsSupportedSignatureLeaf(p2mr::REGTEST_SHRINCS_PAYMENT_LEAF));
     }
 }
 

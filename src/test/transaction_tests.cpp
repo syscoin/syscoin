@@ -1282,6 +1282,19 @@ struct NEVMBurnChainSetup : TestChain100Setup {
 };
 } // namespace
 
+BOOST_AUTO_TEST_CASE(regtest_shrincs_payment_opt_in)
+{
+    ArgsManager args;
+    for (const auto chain : {ChainType::MAIN, ChainType::TESTNET, ChainType::SIGNET, ChainType::REGTEST}) {
+        BOOST_CHECK(!CreateChainParams(args, chain)->GetConsensus().regtest_shrincs_payment);
+    }
+    args.ForceSetArg("-regtestshrincspayment", "1");
+    BOOST_CHECK(CreateChainParams(args, ChainType::REGTEST)->GetConsensus().regtest_shrincs_payment);
+    for (const auto chain : {ChainType::MAIN, ChainType::TESTNET, ChainType::SIGNET}) {
+        BOOST_CHECK(!CreateChainParams(args, chain)->GetConsensus().regtest_shrincs_payment);
+    }
+}
+
 BOOST_AUTO_TEST_CASE(nevm_burn_payment_opening)
 {
     auto params{Params().GetConsensus()};
@@ -1336,7 +1349,7 @@ BOOST_AUTO_TEST_CASE(nevm_burn_payment_opening)
         // into a valid bridge opening.
         auto future_spend{spend};
         auto& future_stack{future_spend.vin[0].scriptWitness.stack};
-        constexpr uint8_t future_leaf_version{0xc4};
+        constexpr uint8_t future_leaf_version{0xc6};
         future_stack[3][0] = future_leaf_version | 1;
         const uint256 sibling{Span{future_stack[3]}.subspan(1)};
         const uint256 future_root{ComputeTapbranchHash(ComputeTapleafHash(future_leaf_version, future_stack[2]), sibling)};

@@ -682,6 +682,7 @@ void SetupServerArgs(ArgsManager& argsman)
     argsman.AddArg("-nevmstartheight=<n>", "First regtest block with NEVM execution (1 to 2147483647)", ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
     argsman.AddArg("-clreceiptstartheight=<n>", "CL receipt start height used for testing only", ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
     // SYSCOIN BEGIN: Regtest PQ deployment arguments.
+    argsman.AddArg("-regtestshrincspayment", "Verify experimental SHRINCS payment leaves once P2MR is active (regtest only)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::OPTIONS);
     argsman.AddArg("-pqactivationheight=<n>", "First block enforcing PQ-only provider authorization, root-qualified payments, and PQ finality; regtest only", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::OPTIONS);
     argsman.AddArg("-pqfinalitypreparation", "Run the regtest PQ registry/quorum preparation phase without a finality store, signing, acceptance, or enforcement", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::OPTIONS);
     argsman.AddArg("-pqpreparationheight=<n>", "First PQ key-registry transaction height used for regtest only", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::OPTIONS);
@@ -1463,6 +1464,9 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
     // assigns the complete height-based profile. Regtest additionally has an
     // explicit registry preparation state with finality disabled.
     const auto& consensus{chainparams.GetConsensus()};
+    if (args.IsArgSet("-regtestshrincspayment") && chainparams.GetChainType() != ChainType::REGTEST) {
+        return InitError(Untranslated("-regtestshrincspayment requires regtest"));
+    }
     static constexpr std::array<const char*, 18> REGTEST_PQ_DEPLOYMENT_ARGS{
         "-pqrecoveryrefresh",
         "-pqactivationheight",
