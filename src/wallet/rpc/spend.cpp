@@ -88,7 +88,7 @@ static UniValue FinishTransaction(const std::shared_ptr<CWallet> pwallet, const 
     }
 
     CMutableTransaction mtx;
-    complete = FinalizeAndExtractPSBT(psbtx, mtx);
+    complete = FinalizeAndExtractPSBT(psbtx, mtx, pwallet->ExtraPaymentVerificationFlags());
 
     UniValue result(UniValue::VOBJ);
 
@@ -1664,7 +1664,7 @@ RPCHelpMan walletprocesspsbt()
     if (complete) {
         CMutableTransaction mtx;
         // Returns true if complete, which we already think it is.
-        CHECK_NONFATAL(FinalizeAndExtractPSBT(psbtx, mtx));
+        CHECK_NONFATAL(FinalizeAndExtractPSBT(psbtx, mtx, wallet.ExtraPaymentVerificationFlags()));
         CDataStream ssTx_final(SER_NETWORK, PROTOCOL_VERSION);
         ssTx_final << mtx;
         result.pushKV("hex", HexStr(ssTx_final));

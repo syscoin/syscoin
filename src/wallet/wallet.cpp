@@ -3833,6 +3833,12 @@ bool CWallet::SignP2MRInput(const CMutableTransaction& tx, uint32_t index, const
     return true;
 }
 
+unsigned CWallet::ExtraPaymentVerificationFlags() const
+{
+    LOCK(cs_wallet);
+    return p2mr::ExtraPaymentVerificationFlags(Params().GetConsensus(), m_last_block_processed_height);
+}
+
 bool CWallet::SignTransaction(CMutableTransaction& tx, const std::map<COutPoint, Coin>& coins, int sighash, std::map<int, bilingual_str>& input_errors) const
 {
     // SYSCOIN: fill typed P2MR SLH witnesses before ordinary wallet signing and validation.
@@ -3861,14 +3867,15 @@ bool CWallet::SignTransaction(CMutableTransaction& tx, const std::map<COutPoint,
     }
     // Try to sign with all ScriptPubKeyMans
     const auto managers{GetAllScriptPubKeyMans()};
+    const unsigned extra_flags{ExtraPaymentVerificationFlags()};
     if (managers.empty()) {
         // SYSCOIN: a blank descriptor wallet can own restored P2MR keys exclusively.
-        return ::SignTransaction(tx, &DUMMY_SIGNING_PROVIDER, coins, sighash, input_errors);
+        return ::SignTransaction(tx, &DUMMY_SIGNING_PROVIDER, coins, sighash, input_errors, extra_flags);
     }
     for (ScriptPubKeyMan* spk_man : managers) {
         // spk_man->SignTransaction will return true if the transaction is complete,
         // so we can exit early and return true if that happens
-        if (spk_man->SignTransaction(tx, coins, sighash, input_errors)) {
+        if (spk_man->SignTransaction(tx, coins, sighash, input_errors, extra_flags)) {
             return true;
         }
     }
@@ -3924,7 +3931,7 @@ TransactionError CWallet::FillPSBT(PartiallySignedTransaction& psbtx, bool& comp
         if (!owned && (input.witness_utxo.IsNull() || !m_pq_scripts.contains(input.witness_utxo.scriptPubKey))) continue;
         if (!found || (!input.witness_utxo.IsNull() && input.witness_utxo != utxo)) return TransactionError::INVALID_PSBT;
         if (PSBTInputSigned(input)) {
-            if (!PSBTInputSignedAndVerified(psbtx, i, &txdata)) return TransactionError::INVALID_PSBT;
+            if (!PSBTInputSignedAndVerified(psbtx, i, &txdata, ExtraPaymentVerificationFlags())) return TransactionError::INVALID_PSBT;
             continue;
         }
         if (!sign) {
@@ -3976,10 +3983,19 @@ TransactionError CWallet::FillPSBT(PartiallySignedTransaction& psbtx, bool& comp
 
     RemoveUnnecessaryTransactions(psbtx, sighash_type);
 
-    // Complete if every input is now signed
     complete = true;
-    for (const auto& input : psbtx.inputs) {
-        complete &= PSBTInputSigned(input);
+    const unsigned extra_flags{ExtraPaymentVerificationFlags()};
+    for (unsigned i = 0; i < psbtx.inputs.size(); ++i) {
+        if (!PSBTInputSigned(psbtx.inputs[i])) {
+            complete = false;
+            break;
+        }
+        CTxOut coin;
+        if (psbtx.GetInputUTXO(coin, i) && p2mr::IsOutput(coin.scriptPubKey) &&
+            !PSBTInputSignedAndVerified(psbtx, i, &txdata, extra_flags)) {
+            complete = false;
+            break;
+        }
     }
 
     return TransactionError::OK;

@@ -18,6 +18,7 @@
 #include <node/transaction.h>
 #include <policy/packages.h>
 #include <policy/policy.h>
+#include <script/p2mr.h>
 #include <policy/rbf.h>
 #include <primitives/transaction.h>
 #include <psbt.h>
@@ -80,6 +81,15 @@ void TxToJSON(const CTransaction& tx, const uint256 hashBlock, UniValue& entry,
                 entry.pushKV("confirmations", 0);
         }
     }
+}
+
+static unsigned ExtraPaymentVerificationFlags(const std::any& context)
+{
+    const auto& consensus{Params().GetConsensus()};
+    if (!consensus.regtest_shrincs_payment) return 0;
+    auto& chainman{EnsureAnyChainman(context)};
+    LOCK(cs_main);
+    return p2mr::ExtraPaymentVerificationFlags(consensus, chainman.ActiveHeight());
 }
 
 static std::vector<RPCResult> ScriptPubKeyDoc() {
@@ -931,7 +941,7 @@ static RPCHelpMan signrawtransactionwithkey()
     ParsePrevouts(request.params[2], &keystore, coins);
 
     UniValue result(UniValue::VOBJ);
-    SignTransaction(mtx, &keystore, coins, request.params[3], result);
+    SignTransaction(mtx, &keystore, coins, request.params[3], result, ExtraPaymentVerificationFlags(request.context));
     return result;
 },
     };
@@ -1655,7 +1665,7 @@ static RPCHelpMan finalizepsbt()
     bool extract = request.params[1].isNull() || (!request.params[1].isNull() && request.params[1].get_bool());
 
     CMutableTransaction mtx;
-    bool complete = FinalizeAndExtractPSBT(psbtx, mtx);
+    bool complete = FinalizeAndExtractPSBT(psbtx, mtx, ExtraPaymentVerificationFlags(request.context));
 
     UniValue result(UniValue::VOBJ);
     CDataStream ssTx(SER_NETWORK, PROTOCOL_VERSION);
@@ -1982,7 +1992,7 @@ static RPCHelpMan analyzepsbt()
         throw JSONRPCError(RPC_DESERIALIZATION_ERROR, strprintf("TX decode failed %s", error));
     }
 
-    PSBTAnalysis psbta = AnalyzePSBT(psbtx);
+    PSBTAnalysis psbta = AnalyzePSBT(psbtx, ExtraPaymentVerificationFlags(request.context));
 
     UniValue result(UniValue::VOBJ);
     UniValue inputs_result(UniValue::VARR);
@@ -2099,10 +2109,10 @@ RPCHelpMan descriptorprocesspsbt()
         finalize);
 
     // Check whether or not all of the inputs are now signed
-    bool complete = true;
-    for (const auto& input : psbtx.inputs) {
-        complete &= PSBTInputSigned(input);
-    }
+    CMutableTransaction mtx;
+    PartiallySignedTransaction final_psbt{psbtx};
+    const bool complete{std::all_of(psbtx.inputs.begin(), psbtx.inputs.end(), PSBTInputSigned) &&
+                        FinalizeAndExtractPSBT(final_psbt, mtx, ExtraPaymentVerificationFlags(request.context))};
 
     CDataStream ssTx(SER_NETWORK, PROTOCOL_VERSION);
     ssTx << psbtx;
@@ -2112,9 +2122,6 @@ RPCHelpMan descriptorprocesspsbt()
     result.pushKV("psbt", EncodeBase64(ssTx));
     result.pushKV("complete", complete);
     if (complete) {
-        CMutableTransaction mtx;
-        PartiallySignedTransaction psbtx_copy = psbtx;
-        CHECK_NONFATAL(FinalizeAndExtractPSBT(psbtx_copy, mtx));
         CDataStream ssTx_final(SER_NETWORK, PROTOCOL_VERSION);
         ssTx_final << mtx;
         result.pushKV("hex", HexStr(ssTx_final));

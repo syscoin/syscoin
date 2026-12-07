@@ -4,6 +4,7 @@
 
 #include <script/p2mr.h>
 
+#include <consensus/params.h>
 #include <hash.h>
 #include <primitives/transaction.h>
 #include <script/interpreter.h>
@@ -52,6 +53,13 @@ uint256 SpendRoot(uint8_t leaf_version, Span<const unsigned char> leaf)
 }
 
 } // namespace
+
+unsigned ExtraPaymentVerificationFlags(const Consensus::Params& params, int tip_height)
+{
+    if (params.regtest_shrincs_payment && tip_height >= 0 && tip_height < std::numeric_limits<int>::max() &&
+        IsActive(params.nPQPreparationHeight, tip_height + 1)) return SCRIPT_VERIFY_REGTEST_SHRINCS_PAYMENT;
+    return 0;
+}
 
 bool IsOutput(const CScript& script)
 {

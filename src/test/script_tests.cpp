@@ -2038,10 +2038,43 @@ BOOST_AUTO_TEST_CASE(p2mr_regtest_draft_shrincs_payment)
         const TransactionSignatureChecker checker{&tx, 0, coin.nValue, data, MissingDataBehavior::FAIL};
         return VerifyScript({}, coin.scriptPubKey, &witness, flags, checker);
     };
+#if defined(HAVE_CONSENSUS_LIB)
+    const auto lib_verify = [&](unsigned flags, syscoinconsensus_error& err) {
+        CDataStream stream(SER_NETWORK, PROTOCOL_VERSION);
+        stream << CTransaction{spend};
+        const UTXO prevout{coin.scriptPubKey.data(), static_cast<unsigned>(coin.scriptPubKey.size()), coin.nValue};
+        return syscoinconsensus_verify_script_with_spent_outputs(prevout.scriptPubKey, prevout.scriptPubKeySize,
+            coin.nValue, UCharCast(stream.data()), stream.size(), &prevout, 1, 0, flags, &err);
+    };
+    constexpr unsigned lib_flags{syscoinconsensus_SCRIPT_FLAGS_VERIFY_ALL | syscoinconsensus_SCRIPT_FLAGS_VERIFY_REGTEST_SHRINCS_PAYMENT};
+    static_assert(!(syscoinconsensus_SCRIPT_FLAGS_VERIFY_ALL & syscoinconsensus_SCRIPT_FLAGS_VERIFY_REGTEST_SHRINCS_PAYMENT));
+    syscoinconsensus_error err;
+#endif
+    const auto check_signing = [&](unsigned extra_flags, bool expected) {
+        auto copy{spend};
+        const std::map<COutPoint, Coin> coins{{copy.vin[0].prevout, Coin(coin, 1, false)}};
+        std::map<int, bilingual_str> errors;
+        BOOST_CHECK_EQUAL(SignTransaction(copy, &DUMMY_SIGNING_PROVIDER, coins, SIGHASH_DEFAULT, errors, extra_flags), expected);
+        CMutableTransaction unsigned_tx{spend};
+        unsigned_tx.vin[0].scriptWitness.SetNull();
+        PartiallySignedTransaction psbt{unsigned_tx};
+        psbt.inputs[0].witness_utxo = coin;
+        psbt.inputs[0].final_script_witness = witness;
+        BOOST_CHECK_EQUAL(FinalizeAndExtractPSBT(psbt, copy, extra_flags), expected);
+    };
     const unsigned dev_flags{STANDARD_SCRIPT_VERIFY_FLAGS | SCRIPT_VERIFY_REGTEST_SHRINCS_PAYMENT};
     for (const auto signature : {vectors::stateful, vectors::stateless}) {
         witness.stack = {ParseHex(signature), ParseHex(vectors::key), ParseHex(vectors::leaf), ParseHex(vectors::control)};
         BOOST_REQUIRE(verify(dev_flags));
+        check_signing(SCRIPT_VERIFY_REGTEST_SHRINCS_PAYMENT, true);
+        check_signing(0, false);
+#if defined(HAVE_CONSENSUS_LIB)
+        BOOST_CHECK_EQUAL(lib_verify(lib_flags, err), 1);
+        for (const auto required : {syscoinconsensus_SCRIPT_FLAGS_VERIFY_P2MR, syscoinconsensus_SCRIPT_FLAGS_VERIFY_WITNESS, syscoinconsensus_SCRIPT_FLAGS_VERIFY_P2SH}) {
+            BOOST_CHECK_EQUAL(lib_verify(lib_flags & ~required, err), 0);
+            BOOST_CHECK_EQUAL(err, syscoinconsensus_ERR_INVALID_FLAGS);
+        }
+#endif
         BOOST_CHECK(!verify(STANDARD_SCRIPT_VERIFY_FLAGS));
         spend.vout[0].nValue--;
         BOOST_CHECK(!verify(dev_flags));
@@ -2050,7 +2083,12 @@ BOOST_AUTO_TEST_CASE(p2mr_regtest_draft_shrincs_payment)
         wrong_role[0] = OP_1;
         BOOST_CHECK(!p2mr::CheckRegtestShrincsPaymentLeaf(wrong_role, witness.stack[3], witness.stack[1]));
         witness.stack[0].back() ^= 1;
+        check_signing(SCRIPT_VERIFY_REGTEST_SHRINCS_PAYMENT, false);
         BOOST_CHECK(!verify(dev_flags));
+#if defined(HAVE_CONSENSUS_LIB)
+        BOOST_CHECK_EQUAL(lib_verify(lib_flags, err), 0);
+        BOOST_CHECK_EQUAL(lib_verify(syscoinconsensus_SCRIPT_FLAGS_VERIFY_ALL, err), 1);
+#endif
         witness.stack[0].pop_back();
         BOOST_CHECK(!verify(dev_flags));
         BOOST_CHECK(!p2mr::CheckSpendLeaf(witness.stack[2], witness.stack[3], witness.stack[1]));

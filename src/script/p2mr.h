@@ -12,6 +12,7 @@
 #include <limits>
 #include <span>
 
+namespace Consensus { struct Params; }
 struct CMutableTransaction;
 class CTxIn;
 class CTxOut;
@@ -44,6 +45,7 @@ inline bool IsActive(int activation_height, int height)
     return activation_height != std::numeric_limits<int>::max() && height >= activation_height;
 }
 
+unsigned ExtraPaymentVerificationFlags(const Consensus::Params& params, int tip_height);
 bool IsOutput(const CScript& script);
 uint256 KeyCommitment(const uint256& genesis, const slhdsa::PublicKey& key, Role role = Role::COLLATERAL);
 uint256 AuthorityRoot(const uint256& genesis, const uint256& key_commitment, Role role, uint8_t leaf_version = SLH_LEAF_VERSION);

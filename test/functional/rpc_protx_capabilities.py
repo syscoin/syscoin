@@ -5,6 +5,7 @@
 """Public Sentry signing capabilities are coherent and wallet independent."""
 
 from test_framework.test_framework import SyscoinTestFramework
+from test_framework.test_node import ErrorMatch
 from test_framework.util import assert_equal
 
 
@@ -44,11 +45,12 @@ class ProTxCapabilitiesTest(SyscoinTestFramework):
             "-mncollateral=200", "-dip3params=1:1", "-pqpreparationheight=3",
             "-pqchainlockepochorigin=1440", "-pqregistrationcutoffblocks=288",
             "-pqrostersnapshotlag=288", "-pqfuturehorizonepochs=8",
-            "-pqfinalitypreparation=1", "-reindex",
+            "-pqfinalitypreparation=1", "-regtestshrincspayment", "-reindex",
         ]
         self.restart_node(0, extra_args=preparation_args)
         node = self.nodes[0]
         before_preparation = node.protx_capabilities()
+        assert_equal(node.getblockchaininfo()["p2mr"]["shrincsPaymentActive"], False)
         assert_equal(before_preparation["nextBlockHeight"], 2)
         assert_equal(before_preparation["preparationHeight"], 3)
         assert_equal(before_preparation["preparationActive"], False)
@@ -60,6 +62,17 @@ class ProTxCapabilitiesTest(SyscoinTestFramework):
         assert_equal(at_preparation["preparationActive"], True)
         assert_equal(at_preparation["activationHeight"], None)
         assert_equal(at_preparation["pqActive"], False)
+        assert_equal(node.getblockchaininfo()["p2mr"]["shrincsPaymentActive"], True)
+        self.generatetoaddress(node, 1, "mneYUmWYsuk7kySiURxCi3AGxrAqZxLgPZ")
+        disabled_args = [arg for arg in preparation_args if arg not in ("-regtestshrincspayment", "-reindex")]
+        self.stop_node(0)
+        node.assert_start_raises_init_error(disabled_args, "Regtest SHRINCS payment rules differ", match=ErrorMatch.PARTIAL_REGEX)
+        self.start_node(0, extra_args=[*disabled_args, "-reindex"])
+        self.wait_until(lambda: node.getblockcount() == 3)
+        assert_equal(node.getblockchaininfo()["p2mr"]["shrincsPaymentActive"], False)
+        self.stop_node(0)
+        node.assert_start_raises_init_error([*disabled_args, "-regtestshrincspayment"], "Regtest SHRINCS payment rules differ", match=ErrorMatch.PARTIAL_REGEX)
+        self.start_node(0, extra_args=disabled_args)
 
 
 if __name__ == "__main__":

@@ -191,6 +191,29 @@ static ChainstateLoadResult CompleteChainstateInitialization(
         if (options.check_interrupt && options.check_interrupt()) return {ChainstateLoadStatus::INTERRUPTED, {}};
         return {ChainstateLoadStatus::FAILURE, _("Error loading block database")};
     }
+    if (chainman.GetParams().GetChainType() == ChainType::REGTEST) {
+        const auto& params{chainman.GetConsensus()};
+        const int32_t height{params.regtest_shrincs_payment ? params.nPQPreparationHeight : std::numeric_limits<int32_t>::max()};
+        const std::string profile_key{"regtest-shrincs-payment-height"};
+        int32_t saved_height;
+        if (pblocktree->Exists(profile_key)) {
+            if (!pblocktree->Read(profile_key, saved_height) || saved_height != height) {
+                return {ChainstateLoadStatus::FAILURE_INCOMPATIBLE_DB,
+                        Untranslated("Regtest SHRINCS payment rules differ from the block index. Use -reindex or a fresh datadir.")};
+            }
+        } else if (height != std::numeric_limits<int32_t>::max()) {
+            // An unmarked index can contain scripts accepted under the old
+            // unknown-leaf rules. A full reindex discards those validity bits.
+            const auto& index{chainman.BlockIndex()};
+            if (std::any_of(index.begin(), index.end(), [height](const auto& entry) { return entry.second.nHeight >= height; })) {
+                return {ChainstateLoadStatus::FAILURE_INCOMPATIBLE_DB,
+                        Untranslated("Regtest SHRINCS payment rules differ from the block index. Use -reindex or a fresh datadir.")};
+            }
+            if (!pblocktree->Write(profile_key, height, /*fSync=*/true)) {
+                return {ChainstateLoadStatus::FAILURE_FATAL, Untranslated("Cannot persist regtest SHRINCS payment rules")};
+            }
+        }
+    }
     if (!chainman.ResetPQLegacyUpgradeSuffix()) {
         return {ChainstateLoadStatus::FAILURE_FATAL,
                 Untranslated("Failed to reset legacy activation block validity for replay")};
