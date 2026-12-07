@@ -13,7 +13,8 @@ class ProTxCapabilitiesTest(SyscoinTestFramework):
     def set_test_params(self):
         self.num_nodes = 1
         self.setup_clean_chain = True
-        self.extra_args = [["-mncollateral=100"]]
+        self.segwit = "-testactivationheight=segwit@5"
+        self.extra_args = [["-mncollateral=100", self.segwit]]
 
     def check_capabilities(self, collateral):
         node = self.nodes[0]
@@ -37,7 +38,7 @@ class ProTxCapabilitiesTest(SyscoinTestFramework):
         self.generatetoaddress(self.nodes[0], 1, "mneYUmWYsuk7kySiURxCi3AGxrAqZxLgPZ")
         after = self.check_capabilities(100)
         assert_equal(after["height"], before["height"] + 1)
-        self.restart_node(0, extra_args=["-mncollateral=200"])
+        self.restart_node(0, extra_args=["-mncollateral=200", self.segwit])
         self.check_capabilities(200)
         # A preparation-only profile deliberately has no activation height.
         # The disabled sentinel is not a scheduled activation date/height.
@@ -46,9 +47,11 @@ class ProTxCapabilitiesTest(SyscoinTestFramework):
             "-pqchainlockepochorigin=1440", "-pqregistrationcutoffblocks=288",
             "-pqrostersnapshotlag=288", "-pqfuturehorizonepochs=8",
             "-pqfinalitypreparation=1", "-regtestshrincspayment", "-reindex",
+            self.segwit,
         ]
         self.restart_node(0, extra_args=preparation_args)
         node = self.nodes[0]
+        self.wait_until(lambda: node.getblockcount() == 1)
         before_preparation = node.protx_capabilities()
         assert_equal(node.getblockchaininfo()["p2mr"]["shrincsPaymentActive"], False)
         assert_equal(before_preparation["nextBlockHeight"], 2)
@@ -62,13 +65,18 @@ class ProTxCapabilitiesTest(SyscoinTestFramework):
         assert_equal(at_preparation["preparationActive"], True)
         assert_equal(at_preparation["activationHeight"], None)
         assert_equal(at_preparation["pqActive"], False)
-        assert_equal(node.getblockchaininfo()["p2mr"]["shrincsPaymentActive"], True)
+        # Preparation can precede the first block allowed to contain a signed witness.
+        assert_equal(node.getblockchaininfo()["p2mr"]["shrincsPaymentActive"], False)
         self.generatetoaddress(node, 1, "mneYUmWYsuk7kySiURxCi3AGxrAqZxLgPZ")
+        assert_equal(node.getblockchaininfo()["p2mr"]["shrincsPaymentActive"], False)
+        self.generatetoaddress(node, 1, "mneYUmWYsuk7kySiURxCi3AGxrAqZxLgPZ")
+        assert_equal(node.getblockchaininfo()["p2mr"]["nextBlockHeight"], 5)
+        assert_equal(node.getblockchaininfo()["p2mr"]["shrincsPaymentActive"], True)
         disabled_args = [arg for arg in preparation_args if arg not in ("-regtestshrincspayment", "-reindex")]
         self.stop_node(0)
         node.assert_start_raises_init_error(disabled_args, "Regtest SHRINCS payment rules differ", match=ErrorMatch.PARTIAL_REGEX)
         self.start_node(0, extra_args=[*disabled_args, "-reindex"])
-        self.wait_until(lambda: node.getblockcount() == 3)
+        self.wait_until(lambda: node.getblockcount() == 4)
         assert_equal(node.getblockchaininfo()["p2mr"]["shrincsPaymentActive"], False)
         self.stop_node(0)
         node.assert_start_raises_init_error([*disabled_args, "-regtestshrincspayment"], "Regtest SHRINCS payment rules differ", match=ErrorMatch.PARTIAL_REGEX)

@@ -56,8 +56,11 @@ uint256 SpendRoot(uint8_t leaf_version, Span<const unsigned char> leaf)
 
 unsigned ExtraPaymentVerificationFlags(const Consensus::Params& params, int tip_height)
 {
-    if (params.regtest_shrincs_payment && tip_height >= 0 && tip_height < std::numeric_limits<int>::max() &&
-        IsActive(params.nPQPreparationHeight, tip_height + 1)) return SCRIPT_VERIFY_REGTEST_SHRINCS_PAYMENT;
+    if (!params.regtest_shrincs_payment || tip_height < 0 || tip_height == std::numeric_limits<int>::max()) return 0;
+    const int next_height{tip_height + 1};
+    if (IsActive(params.nPQPreparationHeight, next_height) && next_height >= params.SegwitHeight) {
+        return SCRIPT_VERIFY_REGTEST_SHRINCS_PAYMENT;
+    }
     return 0;
 }
 
