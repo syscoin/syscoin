@@ -16,8 +16,10 @@
 #include <spork.h>
 #include <txmempool.h>
 #include <validation.h>
+#include <validationinterface.h>
 #include <scheduler.h>
 #include <util/thread.h>
+#include <util/signalinterrupt.h>
 #include <services/nevmconsensus.h>
 #include <evo/deterministicmns.h>
 #include <governance/governanceclasses.h>
@@ -146,10 +148,38 @@ void CChainLocksHandler::Start()
         if(enforced) {
             bEnforce = chainman.ActiveChainstate().EnforceBestChainLock(pindex);
         }
-        if(bEnforce)
+        if (bEnforce) {
             TrySignChainTip();
+            PublishEnforcedNEVMFinality(pindex);
+        }
         tryLockChainTipScheduled = false;
     }, std::chrono::seconds{5});
+}
+
+void CChainLocksHandler::PublishEnforcedNEVMFinality(const CBlockIndex* enforced_index)
+{
+    if (!enforced_index || !fNEVMConnection || chainman.m_interrupt) return;
+
+    std::string command;
+    {
+        LOCK2(cs_main, cs);
+        const int64_t start{chainman.GetConsensus().nNEVMStartBlock};
+        if (!isEnforced || bestChainLockBlockIndex != enforced_index ||
+            bestChainLockWithKnownBlock.nHeight != enforced_index->nHeight ||
+            bestChainLockWithKnownBlock.blockHash != enforced_index->GetBlockHash() ||
+            !HasAggregatedChainLockStructure(bestChainLockWithKnownBlock) ||
+            !HasChainLockTargetDataAndValidity(enforced_index) || enforced_index->IsAssumedValid() ||
+            !chainman.ActiveChain().Contains(enforced_index) || enforced_index->nHeight < start) {
+            return;
+        }
+        command = "finality-v1:" + std::to_string(int64_t{enforced_index->nHeight} - start + 1)
+            + ":" + enforced_index->GetBlockHash().GetHex();
+    }
+
+    // Replay this accepted boundary after engine restart or a lost acknowledgment. The
+    // engine checks the exact executed pair before acknowledging; never wait with consensus locks held.
+    bool acknowledged{false};
+    GetMainSignals().NotifyNEVMComms(command, acknowledged);
 }
 
 void CChainLocksHandler::Stop()
