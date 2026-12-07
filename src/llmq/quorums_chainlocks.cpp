@@ -9888,7 +9888,10 @@ bool CChainLocksHandler::RefreshPoWHistoricalSyncBoundary()
     }
     if (local) {
         BlockValidationState state;
-        (void)ProcessNewChainLock(-1, *local, state);
+        if (ProcessNewChainLock(-1, *local, state)) {
+            LogPrint(BCLog::CHAINLOCKS, "%s completed local historical refresh %s through %d\n",
+                     __func__, boundary->receipt.chainlock_logical_id.ToString(), boundary->coverage_height);
+        }
         LOCK(cs_main);
         if (m_historical_sync_revalidation_input.load() &&
             GetPoWHistoricalSyncAuthorization()) {

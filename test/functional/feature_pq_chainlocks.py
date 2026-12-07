@@ -2076,9 +2076,10 @@ class PQChainLocksTest(SyscoinTestFramework):
                     # The new winner rebinds the durable historical authorization. Its
                     # import shares the single verifier lane with the delayed response.
                     _, receipt = self.read_btcc_receipt(stage_authorizer_carrier_hash)
+                    boundary = "%064x through %d" % (receipt["logical_hash"], authorizer_carrier_height)
                     historical_import = node.assert_debug_log([
-                        "imported PoW historical authority %064x through %d without advancing finality"
-                        % (receipt["logical_hash"], authorizer_carrier_height)
+                        f"imported PoW historical authority {boundary} without advancing finality",
+                        f"completed local historical refresh {boundary}",
                     ], timeout=1200)
                 with historical_import:
                     self.admit_chainlock_artifact(
