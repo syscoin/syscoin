@@ -17,6 +17,7 @@ import struct
 import subprocess
 import sys
 import time
+from contextlib import nullcontext
 from copy import deepcopy
 from io import BytesIO
 from pathlib import Path
@@ -2062,6 +2063,7 @@ class PQChainLocksTest(SyscoinTestFramework):
                 node.spork("SPORK_19_CHAINLOCKS_ENABLED", 0)
                 force_finish_mnsync(node)
                 pending = None
+                historical_import = nullcontext()
                 if target_height == PAYMENT_AUDIT_RESPONSE_HEIGHT:
                     # This epoch-four winner replaces the oldest of the four
                     # rosters. Keep the second lane free for that real winner.
@@ -2071,9 +2073,17 @@ class PQChainLocksTest(SyscoinTestFramework):
                     send_chainlock_descriptors(pending, chainlock_descriptors(delayed, old_rosters))
                     request = self.request_chainlock(pending, delayed["certificate"], encoding=msg_getcldata.COMPACT)
                     assert_equal(request.witness_id, delayed["witness_hash"])
-                self.admit_chainlock_artifact(
-                    artifact, target_height, target_hash,
-                    "pq-audit-%s-%s" % (label, stage))
+                    # The new winner rebinds the durable historical authorization. Its
+                    # import shares the single verifier lane with the delayed response.
+                    _, receipt = self.read_btcc_receipt(stage_authorizer_carrier_hash)
+                    historical_import = node.assert_debug_log([
+                        "imported PoW historical authority %064x through %d without advancing finality"
+                        % (receipt["logical_hash"], authorizer_carrier_height)
+                    ], timeout=1200)
+                with historical_import:
+                    self.admit_chainlock_artifact(
+                        artifact, target_height, target_hash,
+                        "pq-audit-%s-%s" % (label, stage))
                 if pending is not None:
                     pending.wait_until(lambda: pending.rosters != old_rosters, timeout=30)
                     assert_equal(pending.rosters[:-32], old_rosters[32:])
