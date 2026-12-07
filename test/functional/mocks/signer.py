@@ -5,6 +5,8 @@
 
 import os
 import sys
+import shlex
+import subprocess
 import argparse
 import json
 
@@ -59,6 +61,13 @@ def signtx(args):
     if args.fingerprint != "00000001":
         return sys.stdout.write(json.dumps({"error": "Unexpected fingerprint", "fingerprint": args.fingerprint}))
 
+    rpc_config = os.path.join(os.getcwd(), "mock_signer_rpc")
+    if os.path.exists(rpc_config):
+        with open(rpc_config, encoding="utf8") as f:
+            cli = json.load(f)
+        reply = subprocess.run(cli + ["-stdin", "walletprocesspsbt"], input=args.psbt, text=True, capture_output=True, check=True)
+        return sys.stdout.write(reply.stdout)
+
     with open(os.path.join(os.getcwd(), "mock_psbt"), "r", encoding="utf8") as f:
         mock_psbt = f.read()
 
@@ -97,7 +106,7 @@ parser_signtx.set_defaults(func=signtx)
 if not sys.stdin.isatty():
     buffer = sys.stdin.read()
     if buffer and buffer.rstrip() != "":
-        sys.argv.extend(buffer.rstrip().split(" "))
+        sys.argv.extend(shlex.split(buffer))
 
 args = parser.parse_args()
 

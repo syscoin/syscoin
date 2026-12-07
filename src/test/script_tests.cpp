@@ -2,6 +2,7 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#include <node/psbt.h>
 #include <test/data/script_tests.json.h>
 #include <test/data/shrincs_payment_vectors.h>
 #include <test/data/bip341_wallet_vectors.json.h>
@@ -2125,6 +2126,13 @@ BOOST_AUTO_TEST_CASE(p2mr_bound_collateral_spend)
         psbt.inputs[0].SetP2MRPartialWitness(pending);
         return FinalizePSBT(psbt);
     };
+    PartiallySignedTransaction pending{spend};
+    pending.inputs[0].witness_utxo = coin;
+    pending.inputs[0].SetP2MRPartialWitness(witness);
+    const auto analysis{node::AnalyzePSBT(pending)};
+    BOOST_CHECK(!analysis.inputs[0].is_final);
+    BOOST_CHECK(analysis.estimated_vsize.has_value());
+    BOOST_CHECK(analysis.estimated_feerate.has_value());
     BOOST_REQUIRE(finalize(witness));
     for (size_t index : {0U, 1U, 34U, 67U, 100U}) {
         auto changed{witness};

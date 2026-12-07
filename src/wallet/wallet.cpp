@@ -3981,8 +3981,19 @@ TransactionError CWallet::FillPSBT(PartiallySignedTransaction& psbtx, bool& comp
         }
     }
 
+    // An external signer can replace the PSBT. Authenticate both prevout
+    // representations before dropping the full transaction from its response.
+    for (unsigned i = 0; i < psbtx.inputs.size(); ++i) {
+        const auto& input{psbtx.inputs[i]};
+        if (input.non_witness_utxo && !input.witness_utxo.IsNull()) {
+            CTxOut previous;
+            if (!psbtx.GetInputUTXO(previous, i) || previous.nValue != input.witness_utxo.nValue ||
+                previous.scriptPubKey != input.witness_utxo.scriptPubKey) return TransactionError::INVALID_PSBT;
+        }
+    }
     RemoveUnnecessaryTransactions(psbtx, sighash_type);
 
+    std::optional<PrecomputedTransactionData> final_txdata;
     complete = true;
     const unsigned extra_flags{ExtraPaymentVerificationFlags()};
     for (unsigned i = 0; i < psbtx.inputs.size(); ++i) {
@@ -3991,10 +4002,12 @@ TransactionError CWallet::FillPSBT(PartiallySignedTransaction& psbtx, bool& comp
             break;
         }
         CTxOut coin;
-        if (psbtx.GetInputUTXO(coin, i) && p2mr::IsOutput(coin.scriptPubKey) &&
-            !PSBTInputSignedAndVerified(psbtx, i, &txdata, extra_flags)) {
-            complete = false;
-            break;
+        if (psbtx.GetInputUTXO(coin, i) && p2mr::IsOutput(coin.scriptPubKey)) {
+            if (!final_txdata) final_txdata.emplace(PrecomputePSBTData(psbtx));
+            if (!PSBTInputSignedAndVerified(psbtx, i, &*final_txdata, extra_flags)) {
+                complete = false;
+                break;
+            }
         }
     }
 

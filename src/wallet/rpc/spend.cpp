@@ -1660,11 +1660,10 @@ RPCHelpMan walletprocesspsbt()
     CDataStream ssTx(SER_NETWORK, PROTOCOL_VERSION);
     ssTx << psbtx;
     result.pushKV("psbt", EncodeBase64(ssTx.str()));
+    CMutableTransaction mtx;
+    complete = complete && FinalizeAndExtractPSBT(psbtx, mtx, wallet.ExtraPaymentVerificationFlags());
     result.pushKV("complete", complete);
     if (complete) {
-        CMutableTransaction mtx;
-        // Returns true if complete, which we already think it is.
-        CHECK_NONFATAL(FinalizeAndExtractPSBT(psbtx, mtx, wallet.ExtraPaymentVerificationFlags()));
         CDataStream ssTx_final(SER_NETWORK, PROTOCOL_VERSION);
         ssTx_final << mtx;
         result.pushKV("hex", HexStr(ssTx_final));

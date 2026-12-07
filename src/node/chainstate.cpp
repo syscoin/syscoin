@@ -101,12 +101,19 @@ static ChainstateLoadResult CompleteChainstateInitialization(
         .wipe_data = options.reindex,
         .options = chainman.m_options.block_tree_db});
 
-    if (options.reindex) {
-        pblocktree->WriteReindexing(true);
-        //If we're reindexing in prune mode, wipe away unusable block files and all undo data files
-        if (options.prune) {
-            chainman.m_blockman.CleanupBlockRevFiles();
+    if (options.reindex) pblocktree->WriteReindexing(true);
+    if (chainman.GetParams().GetChainType() == ChainType::REGTEST) {
+        const auto& params{chainman.GetConsensus()};
+        const int32_t height{params.regtest_shrincs_payment ? params.nPQPreparationHeight : std::numeric_limits<int32_t>::max()};
+        if (!pblocktree->BindRegtestPaymentProfile(height, options.check_interrupt)) {
+            if (options.check_interrupt && options.check_interrupt()) return {ChainstateLoadStatus::INTERRUPTED, {}};
+            return {ChainstateLoadStatus::FAILURE_INCOMPATIBLE_DB,
+                    Untranslated("Regtest SHRINCS payment rules differ from the block index or cannot be pinned. Use -reindex or a fresh datadir.")};
         }
+    }
+
+    if (options.reindex && options.prune) {
+        chainman.m_blockman.CleanupBlockRevFiles();
     }
 
     bool disk_reindexing{false};
@@ -190,29 +197,6 @@ static ChainstateLoadResult CompleteChainstateInitialization(
     if (!chainman.LoadBlockIndex()) {
         if (options.check_interrupt && options.check_interrupt()) return {ChainstateLoadStatus::INTERRUPTED, {}};
         return {ChainstateLoadStatus::FAILURE, _("Error loading block database")};
-    }
-    if (chainman.GetParams().GetChainType() == ChainType::REGTEST) {
-        const auto& params{chainman.GetConsensus()};
-        const int32_t height{params.regtest_shrincs_payment ? params.nPQPreparationHeight : std::numeric_limits<int32_t>::max()};
-        const std::string profile_key{"regtest-shrincs-payment-height"};
-        int32_t saved_height;
-        if (pblocktree->Exists(profile_key)) {
-            if (!pblocktree->Read(profile_key, saved_height) || saved_height != height) {
-                return {ChainstateLoadStatus::FAILURE_INCOMPATIBLE_DB,
-                        Untranslated("Regtest SHRINCS payment rules differ from the block index. Use -reindex or a fresh datadir.")};
-            }
-        } else if (height != std::numeric_limits<int32_t>::max()) {
-            // An unmarked index can contain scripts accepted under the old
-            // unknown-leaf rules. A full reindex discards those validity bits.
-            const auto& index{chainman.BlockIndex()};
-            if (std::any_of(index.begin(), index.end(), [height](const auto& entry) { return entry.second.nHeight >= height; })) {
-                return {ChainstateLoadStatus::FAILURE_INCOMPATIBLE_DB,
-                        Untranslated("Regtest SHRINCS payment rules differ from the block index. Use -reindex or a fresh datadir.")};
-            }
-            if (!pblocktree->Write(profile_key, height, /*fSync=*/true)) {
-                return {ChainstateLoadStatus::FAILURE_FATAL, Untranslated("Cannot persist regtest SHRINCS payment rules")};
-            }
-        }
     }
     if (!chainman.ResetPQLegacyUpgradeSuffix()) {
         return {ChainstateLoadStatus::FAILURE_FATAL,

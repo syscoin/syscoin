@@ -126,6 +126,29 @@ bool BlockTreeDB::ReadPQActivationHandoff(
 }
 // SYSCOIN END: Persist the local BLS-to-PQ activation handoff atomically.
 
+bool BlockTreeDB::BindRegtestPaymentProfile(int32_t height, const std::function<bool()>& interrupted)
+{
+    const std::string profile_key{"regtest-shrincs-payment-height"};
+    int32_t saved_height;
+    if (Exists(profile_key)) return Read(profile_key, saved_height) && saved_height == height;
+
+    // An unmarked index may have used either rule. Under a stricter profile
+    // cached successes matter, and under a weaker one cached failures matter.
+    const std::unique_ptr<CDBIterator> cursor{NewIterator()};
+    cursor->Seek(std::make_pair(DB_BLOCK_INDEX, uint256{}));
+    while (cursor->Valid()) {
+        if (interrupted && interrupted()) return false;
+        uint8_t type;
+        if (!cursor->GetKey(type)) return false;
+        if (type != DB_BLOCK_INDEX) break;
+        CDiskBlockIndex index;
+        if (!cursor->GetValue(index) || index.nHeight >= height || (index.nStatus & BLOCK_FAILED_MASK)) return false;
+        cursor->Next();
+    }
+    cursor->CheckStatus();
+    return Write(profile_key, height, /*fSync=*/true);
+}
+
 bool BlockTreeDB::LoadBlockIndexGuts(const Consensus::Params& consensusParams, std::function<CBlockIndex*(const uint256&)> insertBlockIndex, const util::SignalInterrupt& interrupt)
 {
     AssertLockHeld(::cs_main);

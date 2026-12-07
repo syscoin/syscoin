@@ -45,6 +45,7 @@ private:
     };
 
     size_t couldSignInputs(const PartiallySignedTransaction &psbtx);
+    unsigned extraPaymentVerificationFlags() const;
     void updateTransactionDisplay();
     std::string renderTransaction(const PartiallySignedTransaction &psbtx);
     void showStatus(const QString &msg, StatusLevel level);

@@ -319,6 +319,24 @@ struct LegacyMigrationSetup : ChainTestingSetup {
 
 BOOST_FIXTURE_TEST_SUITE(pq_legacy_migration_tests, LegacyMigrationSetup)
 
+BOOST_AUTO_TEST_CASE(regtest_shrincs_profile_migrates_unmarked_index)
+{
+    constexpr int disabled{std::numeric_limits<int>::max()};
+    const auto migrated = [&](int status, int requested) {
+        node::BlockTreeDB db{DBParams{.path = {}, .cache_bytes = 1 << 16, .memory_only = true}};
+        CDiskBlockIndex block;
+        block.nHeight = 7;
+        block.nStatus = status;
+        BOOST_REQUIRE(db.Write(std::make_pair(uint8_t{'b'}, uint256{}), block));
+        BOOST_REQUIRE(db.WriteFlag("other-index-flag", true));
+        return db.BindRegtestPaymentProfile(requested);
+    };
+    BOOST_CHECK(migrated(BLOCK_VALID_SCRIPTS, disabled));
+    BOOST_CHECK(migrated(BLOCK_VALID_SCRIPTS, 8));
+    BOOST_CHECK(!migrated(BLOCK_VALID_SCRIPTS, 7));
+    BOOST_CHECK(!migrated(BLOCK_FAILED_VALID, disabled));
+}
+
 BOOST_AUTO_TEST_CASE(header_only_retained_tip_fails_before_capture)
 {
     MakeLegacy();

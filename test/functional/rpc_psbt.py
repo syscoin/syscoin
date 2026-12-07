@@ -109,6 +109,16 @@ class PSBTTest(SyscoinTestFramework):
         signed_psbt = offline_node.walletprocesspsbt(psbt_new.to_base64())
         assert not "non_witness_utxo" in mining_node.decodepsbt(signed_psbt["psbt"])["inputs"][0]
 
+        # A final witness does not authenticate conflicting prevout metadata.
+        conflicting = PSBT.from_base64(signed_psbt["psbt"])
+        conflicting.i[0].map[PSBT_IN_NON_WITNESS_UTXO] = bytes.fromhex(prev_tx)
+        original_utxo = conflicting.i[0].map[PSBT_IN_WITNESS_UTXO]
+        for offset in (0, -1):  # Amount and scriptPubKey, respectively.
+            witness_utxo = bytearray(original_utxo)
+            witness_utxo[offset] ^= 1
+            conflicting.i[0].map[PSBT_IN_WITNESS_UTXO] = bytes(witness_utxo)
+            assert_raises_rpc_error(-8, "PSBT is not well-formed", offline_node.walletprocesspsbt, conflicting.to_base64(), False)
+
         # Make sure we can mine the resulting transaction
         txid = mining_node.sendrawtransaction(signed_psbt["hex"])
         self.generate(mining_node, nblocks=1, sync_fun=lambda: self.sync_all([online_node, mining_node]))

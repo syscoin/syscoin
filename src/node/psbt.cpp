@@ -124,7 +124,7 @@ PSBTAnalysis AnalyzePSBT(PartiallySignedTransaction psbtx, unsigned extra_flags)
             PSBTInput& input = psbtx.inputs[i];
             Coin newcoin;
 
-            if ((!result.inputs[i].is_final && !SignPSBTInput(DUMMY_SIGNING_PROVIDER, psbtx, i, nullptr, 1, nullptr, true, extra_flags)) ||
+            if ((!result.inputs[i].is_final && result.inputs[i].next != PSBTRole::FINALIZER && !SignPSBTInput(DUMMY_SIGNING_PROVIDER, psbtx, i, nullptr, 1, nullptr, true, extra_flags)) ||
                 !psbtx.GetInputUTXO(newcoin.out, i)) {
                 success = false;
                 break;

@@ -2110,9 +2110,11 @@ RPCHelpMan descriptorprocesspsbt()
 
     // Check whether or not all of the inputs are now signed
     CMutableTransaction mtx;
-    PartiallySignedTransaction final_psbt{psbtx};
-    const bool complete{std::all_of(psbtx.inputs.begin(), psbtx.inputs.end(), PSBTInputSigned) &&
-                        FinalizeAndExtractPSBT(final_psbt, mtx, ExtraPaymentVerificationFlags(request.context))};
+    bool complete{std::all_of(psbtx.inputs.begin(), psbtx.inputs.end(), PSBTInputSigned)};
+    if (complete) {
+        PartiallySignedTransaction final_psbt{psbtx};
+        complete = FinalizeAndExtractPSBT(final_psbt, mtx, ExtraPaymentVerificationFlags(request.context));
+    }
 
     CDataStream ssTx(SER_NETWORK, PROTOCOL_VERSION);
     ssTx << psbtx;

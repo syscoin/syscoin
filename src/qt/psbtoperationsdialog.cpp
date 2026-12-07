@@ -2,6 +2,8 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#include <chainparams.h>
+#include <script/p2mr.h>
 #include <qt/psbtoperationsdialog.h>
 
 #include <core_io.h>
@@ -48,11 +50,18 @@ PSBTOperationsDialog::~PSBTOperationsDialog()
     delete m_ui;
 }
 
+unsigned PSBTOperationsDialog::extraPaymentVerificationFlags() const
+{
+    const auto& params{Params().GetConsensus()};
+    return m_client_model && params.regtest_shrincs_payment ?
+        p2mr::ExtraPaymentVerificationFlags(params, m_client_model->node().getNumBlocks()) : 0;
+}
+
 void PSBTOperationsDialog::openWithPSBT(PartiallySignedTransaction psbtx)
 {
     m_transaction_data = psbtx;
 
-    bool complete = FinalizePSBT(psbtx); // Make sure all existing signatures are fully combined before checking for completeness.
+    bool complete = FinalizePSBT(psbtx, extraPaymentVerificationFlags()); // Make sure all existing signatures are fully combined before checking for completeness.
     if (m_wallet_model) {
         size_t n_could_sign;
         TransactionError err = m_wallet_model->wallet().fillPSBT(SIGHASH_ALL, /*sign=*/false, /*bip32derivs=*/true, &n_could_sign, m_transaction_data, complete);
@@ -106,7 +115,7 @@ void PSBTOperationsDialog::signTransaction()
 void PSBTOperationsDialog::broadcastTransaction()
 {
     CMutableTransaction mtx;
-    if (!FinalizeAndExtractPSBT(m_transaction_data, mtx)) {
+    if (!FinalizeAndExtractPSBT(m_transaction_data, mtx, extraPaymentVerificationFlags())) {
         // This is never expected to fail unless we were given a malformed PSBT
         // (e.g. with an invalid signature.)
         showStatus(tr("Unknown error processing transaction."), StatusLevel::ERR);
@@ -187,7 +196,7 @@ std::string PSBTOperationsDialog::renderTransaction(const PartiallySignedTransac
         tx_description.append("<br>");
     }
 
-    PSBTAnalysis analysis = AnalyzePSBT(psbtx);
+    PSBTAnalysis analysis = AnalyzePSBT(psbtx, extraPaymentVerificationFlags());
     tx_description.append(" * ");
     if (!*analysis.fee) {
         // This happens if the transaction is missing input UTXO information.
@@ -255,7 +264,7 @@ size_t PSBTOperationsDialog::couldSignInputs(const PartiallySignedTransaction &p
 }
 
 void PSBTOperationsDialog::showTransactionStatus(const PartiallySignedTransaction &psbtx) {
-    PSBTAnalysis analysis = AnalyzePSBT(psbtx);
+    PSBTAnalysis analysis = AnalyzePSBT(psbtx, extraPaymentVerificationFlags());
     size_t n_could_sign = couldSignInputs(psbtx);
 
     switch (analysis.next) {
