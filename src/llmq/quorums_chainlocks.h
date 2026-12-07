@@ -135,7 +135,7 @@ public:
     bool VerifyAggregatedChainLock(const CChainLockSig& clsig, const CBlockIndex* pindexScan, const uint256& hash, bool* retSigVerifyAttempted = nullptr) LOCKS_EXCLUDED(cs_main) EXCLUSIVE_LOCKS_REQUIRED(!cs);
     bool GetRecentChainLockByHeight(int32_t nHeight, CChainLockSig& ret) EXCLUSIVE_LOCKS_REQUIRED(!cs);
 private:
-    void PublishEnforcedNEVMFinality(const CBlockIndex* enforced_index) EXCLUSIVE_LOCKS_REQUIRED(!cs, !cs_main);
+    void PublishEnforcedNEVMFinality(const CBlockIndex* enforced_index) LOCKS_EXCLUDED(cs_main) EXCLUSIVE_LOCKS_REQUIRED(!cs);
     struct CQuorumContext
     {
         std::vector<CQuorumCPtr> quorums;
