@@ -953,7 +953,8 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws, NEVMMintTxSet& mint
                                            m_active_chainstate.m_chain.Height() + 1)};
     // Rather not work on nonstandard transactions (unless -testnet/-regtest)
     std::string reason;
-    if (m_pool.m_require_standard && !IsStandardTx(tx, m_pool.m_max_datacarrier_bytes, m_pool.m_permit_bare_multisig, m_pool.m_dust_relay_feerate, reason, p2mr_active)) {
+    if (m_pool.m_require_standard && !IsStandardTx(tx, m_pool.m_max_datacarrier_bytes, m_pool.m_permit_bare_multisig, m_pool.m_dust_relay_feerate, reason, p2mr_active,
+            (p2mr::ExtraPaymentVerificationFlags(m_active_chainstate.m_chainman.GetConsensus(), m_active_chainstate.m_chain.Height()) & SCRIPT_VERIFY_REGTEST_SHRINCS_OWNER) != 0)) {
         return state.Invalid(TxValidationResult::TX_NOT_STANDARD, reason);
     }
 
@@ -1357,7 +1358,7 @@ bool MemPoolAccept::PolicyScriptChecks(const ATMPArgs& args, Workspace& ws)
                          m_active_chainstate.m_chain.Height() + 1)) {
         scriptVerifyFlags &= ~SCRIPT_VERIFY_P2MR;
     } else if (m_active_chainstate.m_chainman.GetConsensus().regtest_shrincs_payment) {
-        scriptVerifyFlags |= SCRIPT_VERIFY_REGTEST_SHRINCS_PAYMENT;
+        scriptVerifyFlags |= p2mr::ExtraPaymentVerificationFlags(m_active_chainstate.m_chainman.GetConsensus(), m_active_chainstate.m_chain.Height());
     }
 
     // SYSCOIN: Screen input scripts before any expensive special-transaction
@@ -1410,7 +1411,7 @@ bool MemPoolAccept::ConsensusScriptChecks(const ATMPArgs& args, Workspace& ws)
     if (p2mr::IsActive(m_active_chainstate.m_chainman.GetConsensus().nPQPreparationHeight,
                         m_active_chainstate.m_chain.Height() + 1)) {
         currentBlockScriptVerifyFlags |= SCRIPT_VERIFY_P2MR;
-        if (m_active_chainstate.m_chainman.GetConsensus().regtest_shrincs_payment) currentBlockScriptVerifyFlags |= SCRIPT_VERIFY_REGTEST_SHRINCS_PAYMENT;
+        currentBlockScriptVerifyFlags |= p2mr::ExtraPaymentVerificationFlags(m_active_chainstate.m_chainman.GetConsensus(), m_active_chainstate.m_chain.Height());
     }
     if (!CheckInputsFromMempoolAndCache(tx, state, m_view, m_pool, currentBlockScriptVerifyFlags,
                                         ws.m_precomputed_txdata, m_active_chainstate.CoinsTip())) {
@@ -6444,6 +6445,8 @@ static unsigned int GetBlockScriptFlags(const CBlockIndex& block_index, const Ch
     if (p2mr::IsActive(consensusparams.nPQPreparationHeight, block_index.nHeight)) {
         flags |= SCRIPT_VERIFY_P2MR;
         if (consensusparams.regtest_shrincs_payment) flags |= SCRIPT_VERIFY_REGTEST_SHRINCS_PAYMENT;
+        if (consensusparams.regtest_shrincs_payment && consensusparams.regtest_shrincs_owner &&
+            block_index.nHeight >= consensusparams.SegwitHeight) flags |= SCRIPT_VERIFY_REGTEST_SHRINCS_OWNER;
     }
 
     // Enforce the DERSIG (BIP66) rule

@@ -102,7 +102,7 @@ bool IsStandard(const CScript& scriptPubKey, const std::optional<unsigned>& max_
 // for the PQ registrar or the P2MR-owner global key header; consensus still validates its full
 // encoding and signatures. Ordinary scripts and other special transactions
 // retain their existing limits.
-static bool IsPQOwnerDataOutput(const CTransaction& tx, const CTxOut& output)
+static bool IsPQOwnerDataOutput(const CTransaction& tx, const CTxOut& output, bool shrincs_owner_active)
 {
     const bool registrar{tx.nVersion == SYSCOIN_TX_VERSION_MN_UPDATE_REGISTRAR};
     constexpr size_t MAX_PQ_OWNER_DATA_SIZE{2 * slhdsa::SIGNATURE_SIZE + 1024};
@@ -116,7 +116,7 @@ static bool IsPQOwnerDataOutput(const CTransaction& tx, const CTxOut& output)
         cursor != output.scriptPubKey.end() || payload.size() < 2) return false;
     if (registrar) {
         if (ReadLE16(payload.data()) != CProUpRegTx::PQ_VERSION) return false;
-    } else if (payload[0] != llmq::pq::PQ_GLOBAL_KEY_PAYLOAD_VERSION ||
+    } else if ((payload[0] != llmq::pq::PQ_GLOBAL_KEY_PAYLOAD_VERSION && !(shrincs_owner_active && payload[0] == 2)) ||
                payload[1] != static_cast<uint8_t>(llmq::pq::GlobalKeyOwner::P2MR)) {
         return false;
     }
@@ -125,7 +125,7 @@ static bool IsPQOwnerDataOutput(const CTransaction& tx, const CTxOut& output)
     return canonical == output.scriptPubKey;
 }
 
-bool IsStandardTx(const CTransaction& tx, const std::optional<unsigned>& max_datacarrier_bytes, bool permit_bare_multisig, const CFeeRate& dust_relay_fee, std::string& reason, bool p2mr_active)
+bool IsStandardTx(const CTransaction& tx, const std::optional<unsigned>& max_datacarrier_bytes, bool permit_bare_multisig, const CFeeRate& dust_relay_fee, std::string& reason, bool p2mr_active, bool shrincs_owner_active)
 {
     // SYSCOIN
     const bool isSysTx = tx.HasAssets();
@@ -183,7 +183,7 @@ bool IsStandardTx(const CTransaction& tx, const std::optional<unsigned>& max_dat
         }
         // Original Syscoin call: IsStandard(txout.scriptPubKey,
         //     max_datacarrier_bytes, whichType, isSysTx || IsMnTx).
-        const bool pq_owner_data{max_datacarrier_bytes && IsPQOwnerDataOutput(tx, txout)};
+        const bool pq_owner_data{max_datacarrier_bytes && IsPQOwnerDataOutput(tx, txout, shrincs_owner_active)};
         const std::optional<unsigned> data_limit{pq_owner_data
             ? std::optional<unsigned>{2 * slhdsa::SIGNATURE_SIZE + 1024}
             : max_datacarrier_bytes};

@@ -1459,6 +1459,7 @@ RPCHelpMan getblockchaininfo()
                     {RPCResult::Type::STR_HEX, "genesisHash", "Network genesis hash"},
                     {RPCResult::Type::NUM, "nextBlockHeight", "Height for payment spending rules"},
                     {RPCResult::Type::BOOL, "preparationActive", "Whether P2MR payment spends are active for the next block"},
+                    {RPCResult::Type::BOOL, "shrincsOwnerActive", "Whether the next block enforces experimental SHRINCS Sentry owners and owner spends"},
                     {RPCResult::Type::BOOL, "shrincsPaymentActive", "Whether the next block enforces experimental SHRINCS payment spends (regtest only)"},
                     {RPCResult::Type::NUM, "bridgeActivationHeight", "Syscoin bridge fork height, or zero when disabled"},
                     {RPCResult::Type::NUM, "nevmStartHeight", "Syscoin height corresponding to NEVM execution block one"},
@@ -1502,6 +1503,7 @@ RPCHelpMan getblockchaininfo()
     const bool preparation_active{next_height <= std::numeric_limits<int>::max() &&
         p2mr::IsActive(consensus.nPQPreparationHeight, static_cast<int>(next_height))};
     payment.pushKV("preparationActive", preparation_active);
+    payment.pushKV("shrincsOwnerActive", (p2mr::ExtraPaymentVerificationFlags(consensus, height) & SCRIPT_VERIFY_REGTEST_SHRINCS_OWNER) != 0);
     payment.pushKV("shrincsPaymentActive", p2mr::ExtraPaymentVerificationFlags(consensus, height) != 0);
     payment.pushKV("bridgeActivationHeight", consensus.nPQActivationHeight == std::numeric_limits<int>::max() ? 0 : consensus.nPQActivationHeight);
     payment.pushKV("nevmStartHeight", consensus.nNEVMStartBlock);

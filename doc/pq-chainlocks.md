@@ -288,6 +288,30 @@ protx_generate_voting_key
 protx_update_owner "proTxHash" "ownerAddress" "feeSourceAddress" "votingAddress"
 ```
 
+Private regtest can select experimental SHA-256 SHRINCS Sentry owners. Build the
+native signer with `contrib/devtools/shrincs-owner-wallet/build.sh /tmp/shrincs-owner-build`
+and pass `--with-shrincs-owner-wallet=/tmp/shrincs-owner-build/wrapper/target/release/libsyscoin_shrincs_owner_wallet.a`
+to configure. Start the private regtest nodes with `-regtestshrincspayment -regtestshrincsowner`.
+After witness and PQ preparation activation, `protx_capabilities.shrincsOwnerActive`
+reports consensus support. Changes to the historical regtest verification profile
+require reindexing. Mainnet and testnet retain their existing rules.
+
+`protx_generate_owner_key "shrincs-sha256"` returns a P2MR address. Give the bare
+address to the cold custodian or to `dumppqkey`. Prefix the address with
+`shrincs-sha256:` when supplying it as the ProReg owner or as an explicit
+registrar or operator successor. An empty successor keeps the incumbent suite.
+`protx_info` reports the active suite in `state.pqOwnerSuite`. The provider
+payload uses suite byte `0xc6`. Spending the corresponding owner output opens
+a witness-v2 tree with an `OP_1` owner leaf at version `0xc4`.
+
+A new Core owner has one short-signature reservation, shared by provider
+authorization and spending. The generating process consumes it before signing.
+Exporting that master with `dumppqkey` discards the reservation. Restarts,
+restores, retries after consumption and derived successors sign statelessly.
+A `syspqkey2:` record contains the private owner master and its chain binding.
+Use `importpqkey` on the same network to recover the active successor from the
+chain. Keep the backup private and use an independently funded fee address.
+
 Every action by an enrolled owner supplies the leaf version and the current
 public key. Nodes reconstruct the owner P2MR root for that leaf, compare it
 with the parent record, and use the shared P2MR signature verifier to check

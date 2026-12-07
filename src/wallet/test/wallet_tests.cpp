@@ -67,6 +67,31 @@ static_assert(WALLET_INCREMENTAL_RELAY_FEE >= DEFAULT_INCREMENTAL_RELAY_FEE, "wa
 
 BOOST_FIXTURE_TEST_SUITE(wallet_tests, WalletTestingSetup)
 
+#ifdef ENABLE_SHRINCS_OWNER_WALLET
+BOOST_AUTO_TEST_CASE(shrincs_owner_conformance)
+{
+    // Reference signatures use the SHA-256 Python implementation and its public test master.
+    const auto bytes{ParseHex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f941152008c340ab4c7f1f124ea67ece42acbcb8590e7ad05ac6ff451d2c2a228")};
+    const CKeyingMaterial master{bytes.begin(), bytes.end()};
+    const auto digest_bytes{ParseHex("f3fea69ec795ada2e45216dac027934a5eef9439a8bbf079091788c3ee8b3aea")};
+    const uint256 digest{Span{digest_bytes}};
+    const std::pair<ShrincsOwnerOperation, const char*> cases[]{
+        {ShrincsOwnerOperation::DETACHED_SHORT, "403002c2681a0ce0007659cbf49a7a955976e462250b038809be5a69dac6a8b2"},
+        {ShrincsOwnerOperation::DETACHED, "f76d052bd0a7bc517707a486d9ca6ca1751dbc4be68ccea3601ea7b1ed6ce9af"},
+        {ShrincsOwnerOperation::SPEND, "51329e7d8770210c1c622be0cd9586a557766a4830e85da999e5f2858b30f6ee"},
+    };
+    for (const auto& [operation, expected] : cases) {
+        shrincs_dev::PublicKey opening{};
+        std::vector<unsigned char> signature;
+        BOOST_REQUIRE(DeriveShrincsOwner(master, nullptr, 0, {}, opening, operation, digest, &signature));
+        BOOST_CHECK_EQUAL(HexStr(opening), "c3f11c3f7c22e7be3169764f661f6d22460b22d3b8e11554b2ff3a3307bade433f262d26e5424b9ddbb79ec601b365f6");
+        HashWriter hash;
+        hash.write(AsBytes(Span{signature}));
+        BOOST_CHECK_EQUAL(HexStr(hash.GetSHA256()), expected);
+    }
+}
+#endif
+
 #ifdef USE_SQLITE
 // SYSCOIN: Exercise the RPC result after encryption commits but the new P2MR pool cannot be saved.
 struct PQPaymentEncryptionSetup : TestingSetup {

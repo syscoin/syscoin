@@ -268,8 +268,8 @@ bool CProRegTx::IsTriviallyValid(TxValidationState& state, bool) const
         return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-funded-collateral");
     }
     if (IsOwnerBoundExternalCollateral() && (collateralOutpoint.hash.IsNull() || collateralKeyCommitment.IsNull() ||
-        !keyIDOwner.IsNull() || !keyIDVoting.IsNull() || llmq::pq::IsNullOwnerPublicKey(bootstrapOwnerOpening) || bootstrapOwnerNonce.IsNull() ||
-        vchSig.size() != slhdsa::SIGNATURE_SIZE)) {
+        !keyIDOwner.IsNull() || !keyIDVoting.IsNull() || (HasShrincsOwner() ? shrincsBootstrapOpening == shrincs_dev::PublicKey{} : llmq::pq::IsNullOwnerPublicKey(bootstrapOwnerOpening)) || bootstrapOwnerNonce.IsNull() ||
+        (HasShrincsOwner() ? !shrincs_dev::HasValidSignatureSize(vchSig) : vchSig.size() != slhdsa::SIGNATURE_SIZE))) {
         return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-bound-collateral");
     }
 
@@ -379,6 +379,9 @@ bool CheckProRegTx(const CTransaction& tx, const CBlockIndex* pindexPrev, TxVali
     if (!GetProviderPayload(tx, auth_era, ptx)) {
         return FormatSyscoinErrorMessage(state, "bad-protx-payload", fJustCheck);
     }
+    if (ptx.HasShrincsOwner() && (!pindexPrev || !(p2mr::ExtraPaymentVerificationFlags(Params().GetConsensus(), pindexPrev->nHeight) & SCRIPT_VERIFY_REGTEST_SHRINCS_OWNER))) {
+        return FormatSyscoinErrorMessage(state, "bad-protx-shrincs-owner-inactive", fJustCheck);
+    }
     const bool basic_scheme = pindexPrev != nullptr &&
         llmq::CLLMQUtils::IsV19Active(pindexPrev->nHeight);
     if (!CheckProviderVersion(ptx.nVersion,
@@ -412,23 +415,22 @@ bool CheckProRegTx(const CTransaction& tx, const CBlockIndex* pindexPrev, TxVali
         if (ptx.IsOwnerBoundExternalCollateral()) {
             const uint256& genesis{Params().GetConsensus().hashGenesisBlock};
             const auto& opening{ptx.bootstrapOwnerOpening};
-            const auto bootstrap{llmq::pq::OwnerAuthorityCommitment(genesis, opening)};
+            const auto bootstrap{llmq::pq::OwnerOpeningCommitment(genesis, ptx.OwnerSuite(), opening, ptx.shrincsBootstrapOpening)};
             const auto cold_script{p2mr::BoundCollateralScript(genesis, ptx.collateralKeyCommitment, uint256{Span{bootstrap}})};
             if (cold_script != coin.out.scriptPubKey ||
                 std::any_of(tx.vin.begin(), tx.vin.end(), [&](const CTxIn& in) { return in.prevout == ptx.collateralOutpoint; })) {
                 return FormatSyscoinErrorMessage(state, "bad-protx-bound-collateral", fJustCheck);
             }
             if (bootstrap == ptx.pqOwnerCommitment || bootstrap == ptx.pqVotingCommitment ||
-                llmq::pq::VotingAuthorityCommitment(genesis, opening) == ptx.pqVotingCommitment ||
-                p2mr::KeyCommitment(genesis, opening) == ptx.collateralKeyCommitment ||
+                (!ptx.HasShrincsOwner() && (llmq::pq::VotingAuthorityCommitment(genesis, opening) == ptx.pqVotingCommitment ||
+                p2mr::KeyCommitment(genesis, opening) == ptx.collateralKeyCommitment)) ||
                 p2mr::MatchesRoot(ptx.scriptPayout, bootstrap) || ptx.scriptPayout == cold_script ||
-                ptx.scriptPayout == p2mr::AuthorityScript(genesis, p2mr::KeyCommitment(genesis, opening, p2mr::Role::PAYMENT), p2mr::Role::PAYMENT)) {
+                ptx.scriptPayout == llmq::pq::OwnerOpeningPaymentScript(genesis, ptx.OwnerSuite(), opening, ptx.shrincsBootstrapOpening)) {
                 return FormatSyscoinErrorMessage(state, "bad-protx-bound-key-reuse", fJustCheck);
             }
             const auto digest{GetProRegCollateralOwnerAuthorizationHash(genesis, CMutableTransaction{tx}, ptx)};
             if (!digest || (ShouldCheckProviderAuthorization(auth_era, check_sigs, validation_context) &&
-                !p2mr::VerifySignature(p2mr::SLH_LEAF_VERSION, opening, *digest,
-                    {reinterpret_cast<const uint8_t*>(PQ_BOUND_COLLATERAL_REGISTER_CONTEXT.data()), PQ_BOUND_COLLATERAL_REGISTER_CONTEXT.size()}, ptx.vchSig))) {
+                !llmq::pq::VerifyOwnerOpening(ptx.OwnerSuite(), opening, ptx.shrincsBootstrapOpening, *digest, PQ_BOUND_COLLATERAL_REGISTER_CONTEXT, ptx.vchSig))) {
                 return FormatSyscoinErrorMessage(state, "bad-protx-bootstrap-owner-sig", fJustCheck);
             }
         } else {
@@ -681,6 +683,10 @@ bool CheckProUpRegTx(const CTransaction& tx, const CBlockIndex* pindexPrev, TxVa
     if (!GetProviderPayload(tx, auth_era, ptx)) {
         return FormatSyscoinErrorMessage(state, "bad-protx-payload", fJustCheck);
     }
+    if ((ptx.pqOwnerLeafVersion == shrincs_dev::OWNER_SUITE || ptx.NextOwnerSuite() == shrincs_dev::OWNER_SUITE) &&
+        (!pindexPrev || !(p2mr::ExtraPaymentVerificationFlags(Params().GetConsensus(), pindexPrev->nHeight) & SCRIPT_VERIFY_REGTEST_SHRINCS_OWNER))) {
+        return FormatSyscoinErrorMessage(state, "bad-protx-shrincs-owner-inactive", fJustCheck);
+    }
     // SYSCOIN: Preparation permits owner enrollment/rotation and initial
     // PQ voting enrollment in the same owner-authorized transaction.
     // General provider metadata keeps its existing activation boundary.
@@ -843,16 +849,15 @@ bool CheckProUpRegTx(const CTransaction& tx, const CBlockIndex* pindexPrev, TxVa
             }
             const auto& genesis = Params().GetConsensus().hashGenesisBlock;
             if (owner.HasActiveKey()) {
-                if (llmq::pq::IsNullOwnerPublicKey(ptx.pqOwnerOpening) ||
-                    llmq::pq::OwnerAuthorityCommitment(genesis, ptx.pqOwnerOpening, ptx.pqOwnerLeafVersion) != owner.commitment) {
+                if (ptx.pqOwnerLeafVersion != owner.suite ||
+                    llmq::pq::OwnerOpeningCommitment(genesis, owner.suite, ptx.pqOwnerOpening, ptx.shrincsOwnerOpening) != owner.commitment) {
                     return FormatSyscoinErrorMessage(state, "bad-protx-pq-owner-opening", fJustCheck);
                 }
                 const auto opened_voter = llmq::pq::VotingAuthorityCommitment(genesis, ptx.pqOwnerOpening, ptx.pqOwnerLeafVersion);
-                if (opened_voter == ptx.pqVotingCommitment) {
+                if (owner.suite == p2mr::SLH_LEAF_VERSION && opened_voter == ptx.pqVotingCommitment) {
                     return FormatSyscoinErrorMessage(state, "bad-protx-pq-voting-reuse", fJustCheck);
                 }
-                const auto opened_payment{p2mr::AuthorityScript(genesis,
-                    p2mr::KeyCommitment(genesis, ptx.pqOwnerOpening, p2mr::Role::PAYMENT), p2mr::Role::PAYMENT)};
+                const auto opened_payment{llmq::pq::OwnerOpeningPaymentScript(genesis, owner.suite, ptx.pqOwnerOpening, ptx.shrincsOwnerOpening)};
                 if (ptx.scriptPayout == opened_payment || dmn->pdmnState->scriptOperatorPayout == opened_payment) {
                     return FormatSyscoinErrorMessage(state, "bad-protx-payee-reuse", fJustCheck);
                 }
@@ -864,7 +869,7 @@ bool CheckProUpRegTx(const CTransaction& tx, const CBlockIndex* pindexPrev, TxVa
             }
             if (enrolls_owner) {
                 auto successor = owner;
-                if (!successor.UpdateCommitment(ptx.pqOwnerCommitment, pindexPrev->nHeight + 1, ptx.pqOwnerDerivationNonce)) {
+                if (!successor.UpdateCommitment(ptx.pqOwnerCommitment, pindexPrev->nHeight + 1, ptx.pqOwnerDerivationNonce, ptx.NextOwnerSuite())) {
                     return FormatSyscoinErrorMessage(state, "bad-protx-pq-owner-key", fJustCheck);
                 }
             }
@@ -887,8 +892,7 @@ bool CheckProUpRegTx(const CTransaction& tx, const CBlockIndex* pindexPrev, TxVa
             if (ShouldCheckProviderAuthorization(registrar_era, check_sigs, validation_context)) {
                 if (owner.HasActiveKey()) {
                     constexpr auto context{llmq::pq::PQ_OWNER_UPDATE_CONTEXT};
-                    if (!p2mr::VerifySignature(ptx.pqOwnerLeafVersion, ptx.pqOwnerOpening, digest,
-                            {reinterpret_cast<const uint8_t*>(context.data()), context.size()}, ptx.vchSig)) {
+                    if (!llmq::pq::VerifyOwnerOpening(ptx.pqOwnerLeafVersion, ptx.pqOwnerOpening, ptx.shrincsOwnerOpening, digest, context, ptx.vchSig)) {
                         return FormatSyscoinErrorMessage(state, "bad-protx-pq-owner-sig", fJustCheck);
                     }
                 } else if (dmn->pdmnState->keyIDOwner.IsNull() ||
@@ -1045,7 +1049,8 @@ bool CProUpRegTx::IsTriviallyValid(TxValidationState& state, bool) const
     if (nVersion == 0 || nVersion > PQ_VERSION) {
         return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-version");
     }
-    if ((nMode != 0 && !IsCollateralRollover()) ||
+    if ((nMode != 0 && nMode != SHRINCS_SUCCESSOR && !IsCollateralRollover()) ||
+        ((nMode & SHRINCS_SUCCESSOR) && (nVersion != PQ_VERSION || llmq::pq::IsNullOwnerPublicKey(pqOwnerCommitment))) ||
         (IsCollateralRollover() && collateralKeyCommitment.IsNull())) {
         return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-mode");
     }
@@ -1063,8 +1068,9 @@ bool CProUpRegTx::IsTriviallyValid(TxValidationState& state, bool) const
     if (nVersion == PQ_VERSION && p2mr::MatchesAuthority(scriptPayout, pqOwnerCommitment, pqVotingCommitment)) {
         return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-payee-reuse");
     }
-    if (nVersion == PQ_VERSION && ((ownerKeyVersion == 0) != llmq::pq::IsNullOwnerPublicKey(pqOwnerOpening) ||
-        (ownerKeyVersion == 0 ? pqOwnerLeafVersion != 0 : !p2mr::IsSupportedSignatureLeaf(pqOwnerLeafVersion)))) {
+    if (nVersion == PQ_VERSION && ((ownerKeyVersion == 0) != (pqOwnerLeafVersion == shrincs_dev::OWNER_SUITE ? shrincsOwnerOpening == shrincs_dev::PublicKey{} : llmq::pq::IsNullOwnerPublicKey(pqOwnerOpening)) ||
+        (ownerKeyVersion == 0 ? pqOwnerLeafVersion != 0 : !llmq::pq::IsOwnerSuite(pqOwnerLeafVersion)) ||
+        (pqOwnerLeafVersion == shrincs_dev::OWNER_SUITE && !shrincs_dev::HasValidSignatureSize(vchSig)))) {
         return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-pq-owner-opening");
     }
     return true;

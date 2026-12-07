@@ -77,7 +77,9 @@ static bool verify_flags(unsigned int flags)
     // SYSCOIN: Requesting P2MR verification must enter native witness evaluation.
     constexpr unsigned int witness_flags{syscoinconsensus_SCRIPT_FLAGS_VERIFY_P2SH | syscoinconsensus_SCRIPT_FLAGS_VERIFY_WITNESS};
     constexpr unsigned int dev_payment{syscoinconsensus_SCRIPT_FLAGS_VERIFY_REGTEST_SHRINCS_PAYMENT};
-    return (flags & ~(syscoinconsensus_SCRIPT_FLAGS_VERIFY_ALL | dev_payment)) == 0 &&
+    constexpr unsigned int dev_owner{syscoinconsensus_SCRIPT_FLAGS_VERIFY_REGTEST_SHRINCS_OWNER};
+    return (flags & ~(syscoinconsensus_SCRIPT_FLAGS_VERIFY_ALL | dev_payment | dev_owner)) == 0 &&
+           (!(flags & dev_owner) || (flags & dev_payment)) &&
            (!(flags & dev_payment) || (flags & syscoinconsensus_SCRIPT_FLAGS_VERIFY_P2MR)) &&
            (!(flags & syscoinconsensus_SCRIPT_FLAGS_VERIFY_P2MR) || (flags & witness_flags) == witness_flags);
 }

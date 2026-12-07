@@ -59,7 +59,7 @@ unsigned ExtraPaymentVerificationFlags(const Consensus::Params& params, int tip_
     if (!params.regtest_shrincs_payment || tip_height < 0 || tip_height == std::numeric_limits<int>::max()) return 0;
     const int next_height{tip_height + 1};
     if (IsActive(params.nPQPreparationHeight, next_height) && next_height >= params.SegwitHeight) {
-        return SCRIPT_VERIFY_REGTEST_SHRINCS_PAYMENT;
+        return SCRIPT_VERIFY_REGTEST_SHRINCS_PAYMENT | (params.regtest_shrincs_owner ? SCRIPT_VERIFY_REGTEST_SHRINCS_OWNER : 0U);
     }
     return 0;
 }
@@ -172,6 +172,42 @@ std::optional<SpendOpening> AuthenticateSpendOpening(Span<const unsigned char> s
 }
 } // namespace
 
+static uint256 ShrincsOwnerKeyCommitment(const uint256& genesis, Span<const unsigned char> key)
+{
+    static const HashWriter tag{TaggedHash("Syscoin/SHRINCS/OwnerAuthority/v1")};
+    auto writer{tag};
+    writer << genesis;
+    writer.write(AsBytes(key));
+    return writer.GetSHA256();
+}
+
+uint256 ShrincsOwnerRoot(const uint256& genesis, Span<const unsigned char> key)
+{
+    if (genesis.IsNull() || key.size() != 48 || std::all_of(key.begin(), key.end(), [](auto b) { return b == 0; })) return {};
+    return SpendRoot(REGTEST_SHRINCS_PAYMENT_LEAF, SpendLeaf(genesis, ShrincsOwnerKeyCommitment(genesis, key), Role::OWNER));
+}
+
+bool CheckRegtestShrincsOwnerLeaf(Span<const unsigned char> script, Span<const unsigned char> control,
+                                 Span<const unsigned char> key)
+{
+    if (key.size() != 48 || script.size() != 68 || script[0] != OP_1 ||
+        control.size() != 33 || control[0] != (REGTEST_SHRINCS_PAYMENT_LEAF | 1) ||
+        !std::equal(Sibling().begin(), Sibling().end(), control.begin() + 1)) return false;
+    const uint256 genesis{script.subspan(2,32)};
+    const auto expected{SpendLeaf(genesis, ShrincsOwnerKeyCommitment(genesis, key), Role::OWNER)};
+    return std::equal(script.begin(), script.end(), expected.begin(), expected.end());
+}
+
+uint256 ShrincsPaymentRoot(const uint256& genesis, Span<const unsigned char> key)
+{
+    if (genesis.IsNull() || key.size() != 48) return {};
+    static const HashWriter tag{TaggedHash("Syscoin/P2MR/SHRINCS/PaymentKey/dev")};
+    auto writer{tag};
+    writer << genesis;
+    writer.write(AsBytes(key));
+    return SpendRoot(REGTEST_SHRINCS_PAYMENT_LEAF, SpendLeaf(genesis, writer.GetSHA256(), Role::PAYMENT));
+}
+
 bool CheckRegtestShrincsPaymentLeaf(Span<const unsigned char> script, Span<const unsigned char> control,
                                   Span<const unsigned char> public_key)
 {
@@ -218,6 +254,39 @@ bool VerifySignature(uint8_t leaf_version, std::span<const uint8_t> public_key,
            slhdsa::Verify(public_key, {digest.begin(), digest.size()}, context, signature);
 }
 
+static bool SpendDigest(uint8_t version, const CScript& leaf, const CMutableTransaction& tx,
+                        uint32_t input_index, const PrecomputedTransactionData& txdata, uint256& digest)
+{
+    if (input_index >= tx.vin.size() || !txdata.m_bip341_taproot_ready ||
+        !txdata.m_spent_outputs_ready || txdata.m_spent_outputs.size() != tx.vin.size()) return false;
+    const CScript output{CScript{} << OP_2 << ToByteVector(SpendRoot(version, leaf))};
+    if (txdata.m_spent_outputs[input_index].scriptPubKey != output) return false;
+    ScriptExecutionData execdata;
+    execdata.m_tapleaf_hash = ComputeTapleafHash(version, leaf);
+    execdata.m_tapleaf_hash_init = true;
+    execdata.m_annex_present = false;
+    execdata.m_annex_init = true;
+    execdata.m_codeseparator_pos = std::numeric_limits<uint32_t>::max();
+    execdata.m_codeseparator_pos_init = true;
+
+    if (!SignatureHashSchnorr(digest, execdata, tx, input_index, SIGHASH_DEFAULT, SigVersion::TAPSCRIPT,
+                              txdata, MissingDataBehavior::FAIL)) return false;
+    return true;
+}
+
+bool PrepareShrincsOwnerSpend(const uint256& genesis, Span<const unsigned char> key, const CMutableTransaction& tx,
+                             uint32_t input_index, const PrecomputedTransactionData& txdata, CScriptWitness& witness,
+                             uint256& digest)
+{
+    if (key.size() != 48) return false;
+    const auto leaf{SpendLeaf(genesis, ShrincsOwnerKeyCommitment(genesis, key), Role::OWNER)};
+    if (!SpendDigest(REGTEST_SHRINCS_PAYMENT_LEAF, leaf, tx, input_index, txdata, digest)) return false;
+    std::vector<unsigned char> control{REGTEST_SHRINCS_PAYMENT_LEAF | 1};
+    control.insert(control.end(), Sibling().begin(), Sibling().end());
+    witness.stack = {{}, {key.begin(), key.end()}, {leaf.begin(), leaf.end()}, std::move(control)};
+    return true;
+}
+
 bool SignSpend(const uint256& genesis, const slhdsa::SecretKey& secret,
                const CMutableTransaction& tx, uint32_t input_index,
                const PrecomputedTransactionData& txdata, CScriptWitness& witness, Role role,
@@ -233,19 +302,8 @@ bool SignSpend(const uint256& genesis, const slhdsa::SecretKey& secret,
     const CScript leaf{bootstrap_owner_root.IsNull() ? SpendLeaf(genesis, commitment, role)
                                                      : BoundCollateralLeaf(genesis, commitment, bootstrap_owner_root)};
     if (leaf.empty()) return false;
-    const CScript output{CScript{} << OP_2 << ToByteVector(SpendRoot(SLH_LEAF_VERSION, leaf))};
-    if (txdata.m_spent_outputs[input_index].scriptPubKey != output) return false;
-    ScriptExecutionData execdata;
-    execdata.m_tapleaf_hash = ComputeTapleafHash(SLH_LEAF_VERSION, leaf);
-    execdata.m_tapleaf_hash_init = true;
-    execdata.m_annex_present = false;
-    execdata.m_annex_init = true;
-    execdata.m_codeseparator_pos = std::numeric_limits<uint32_t>::max();
-    execdata.m_codeseparator_pos_init = true;
-
     uint256 digest;
-    if (!SignatureHashSchnorr(digest, execdata, tx, input_index, SIGHASH_DEFAULT, SigVersion::TAPSCRIPT,
-                              txdata, MissingDataBehavior::FAIL)) return false;
+    if (!SpendDigest(SLH_LEAF_VERSION, leaf, tx, input_index, txdata, digest)) return false;
     std::vector<unsigned char> signature(slhdsa::SIGNATURE_SIZE);
     if (!slhdsa::SignDeterministic(secret, {digest.begin(), digest.size()},
                                    {SPEND_CONTEXT, sizeof(SPEND_CONTEXT) - 1}, signature)) return false;

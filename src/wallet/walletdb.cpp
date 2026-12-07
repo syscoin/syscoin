@@ -68,6 +68,8 @@ const std::string WATCHS{"watchs"};
 const std::string GOBJECT{"gobject"};
 const std::string PQ_VOTING_KEY{"pqvotingkey"};
 const std::string PQ_VOTING_CRYPTED_KEY{"pqvotingckey"};
+const std::string SHRINCS_OWNER_KEY{"shrincsownerkey"};
+const std::string SHRINCS_OWNER_CRYPTED_KEY{"shrincsownerckey"};
 const std::string PQ_OWNER_KEY{"pqownerkey"};
 const std::string PQ_BOUND_COLLATERAL{"pqboundcollateral"};
 const std::string PQ_OWNER_SUCCESSOR{"pqownersuccessor"};
@@ -177,6 +179,7 @@ static const std::string& PQRecordType(PQKeyRole role, bool encrypted)
 {
     switch (role) {
     case PQKeyRole::VOTING: return encrypted ? DBKeys::PQ_VOTING_CRYPTED_KEY : DBKeys::PQ_VOTING_KEY;
+    case PQKeyRole::SHRINCS_OWNER: return encrypted ? DBKeys::SHRINCS_OWNER_CRYPTED_KEY : DBKeys::SHRINCS_OWNER_KEY;
     case PQKeyRole::OWNER: return encrypted ? DBKeys::PQ_OWNER_CRYPTED_KEY : DBKeys::PQ_OWNER_KEY;
     case PQKeyRole::COLLATERAL: return encrypted ? DBKeys::PQ_COLLATERAL_CRYPTED_KEY : DBKeys::PQ_COLLATERAL_KEY;
     case PQKeyRole::PAYMENT: return encrypted ? DBKeys::PQ_PAYMENT_CRYPTED_KEY : DBKeys::PQ_PAYMENT_KEY;
@@ -1444,7 +1447,7 @@ DBErrors WalletBatch::LoadWallet(CWallet* pwallet)
         // Load decryption keys
         result = std::max(LoadDecryptionKeys(pwallet, *m_batch), result);
 
-        for (const auto role : {PQKeyRole::VOTING, PQKeyRole::OWNER, PQKeyRole::COLLATERAL, PQKeyRole::PAYMENT}) {
+        for (const auto role : {PQKeyRole::VOTING, PQKeyRole::OWNER, PQKeyRole::COLLATERAL, PQKeyRole::PAYMENT, PQKeyRole::SHRINCS_OWNER}) {
             result = std::max(LoadPQKeys(pwallet, *m_batch, role), result);
         }
         result = std::max(LoadPQPaymentChain(pwallet, *m_batch), result);

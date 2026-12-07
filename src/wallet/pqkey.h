@@ -6,6 +6,7 @@
 #define SYSCOIN_WALLET_PQKEY_H
 
 #include <crypto/slhdsa/slhdsa.h>
+#include <crypto/shrincs_dev.h>
 #include <wallet/crypter.h>
 #include <uint256.h>
 
@@ -21,8 +22,14 @@ enum class PQKeyRole : uint8_t {
     OWNER = 2,
     COLLATERAL = 4,
     PAYMENT = 8,
+    SHRINCS_OWNER = 16,
 };
 
+enum class ShrincsOwnerOperation : uint8_t { KEY = 0, DETACHED = 1, DETACHED_SHORT = 2, SPEND = 3, SPEND_SHORT = 4 };
+bool DeriveShrincsOwner(const CKeyingMaterial& master, const uint256* anchor, uint32_t version,
+                       const uint256& nonce, shrincs_dev::PublicKey& public_key, ShrincsOwnerOperation operation = ShrincsOwnerOperation::KEY,
+                       const uint256& digest = {}, std::vector<unsigned char>* signature = nullptr);
+slhdsa::PublicKey ShrincsOwnerIdentifier(const CKeyingMaterial& master);
 struct PQKeyInfo {
     slhdsa::PublicKey public_key{};
     uint8_t roles{0};
@@ -58,7 +65,7 @@ struct OwnerDumpPath {
 };
 
 /** Validate the public address and derivation coordinates against the backed-up owner master. */
-[[nodiscard]] bool MatchesOwnerDerivation(const CKeyingMaterial& master, const DerivedOwnerAddress& address);
+[[nodiscard]] bool MatchesOwnerDerivation(const CKeyingMaterial& master, const DerivedOwnerAddress& address, bool shrincs = false);
 
 /** Selective plaintext export. Roles describe wallet use, not on-chain authority. */
 struct PQKeyExport {
@@ -78,6 +85,7 @@ struct PreparedOwnerKey {
     slhdsa::PublicKey successor_commitment{};
     uint256 successor_nonce;
     std::optional<slhdsa::SecretKey> signing_key;
+    shrincs_dev::PublicKey shrincs_opening{};
 };
 
 /** Network-independent, versioned checksummed hex record for SLH-DSA-SHAKE-128s. */

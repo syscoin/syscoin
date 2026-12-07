@@ -72,6 +72,9 @@ struct GlobalKeyTxPayload {
     uint32_t owner_key_version{0};
     uint8_t owner_leaf_version{0};
     GlobalPublicKey owner_opening{};
+    shrincs_dev::PublicKey shrincs_owner_opening{};
+    uint8_t next_owner_suite{p2mr::SLH_LEAF_VERSION};
+    std::vector<unsigned char> shrincs_owner_authorization;
     GlobalPublicKey next_owner_commitment{};
     uint256 next_owner_nonce;
     GlobalSignature pq_owner_authorization{};
@@ -89,11 +92,35 @@ struct GlobalKeyTxPayload {
                   obj.transaction_inputs_hash);
         SER_READ(obj, obj.owner_type = static_cast<GlobalKeyOwner>(owner_type));
         if (obj.owner_type == GlobalKeyOwner::P2MR) {
-            READWRITE(obj.owner_key_version, obj.owner_leaf_version, obj.owner_opening, obj.next_owner_commitment, obj.next_owner_nonce, obj.pq_owner_authorization);
+            READWRITE(obj.owner_key_version, obj.owner_leaf_version);
+            const bool shrincs{obj.version == 2 && obj.owner_leaf_version == shrincs_dev::OWNER_SUITE};
+            if (shrincs) {
+                READWRITE(obj.shrincs_owner_opening);
+                SER_READ(obj, obj.owner_opening = {});
+            } else {
+                READWRITE(obj.owner_opening);
+                SER_READ(obj, obj.shrincs_owner_opening = {});
+            }
+            if (obj.version == 2) READWRITE(obj.next_owner_suite);
+            else SER_READ(obj, obj.next_owner_suite = p2mr::SLH_LEAF_VERSION);
+            READWRITE(obj.next_owner_commitment, obj.next_owner_nonce);
+            if (shrincs) {
+                SER_WRITE(obj, s << obj.shrincs_owner_authorization);
+                SER_READ(obj, {
+                    const auto n{ReadCompactSize(s)};
+                    if (n > 5777) throw std::ios_base::failure("oversized SHRINCS owner signature");
+                    obj.shrincs_owner_authorization.resize(n);
+                    s.read(AsWritableBytes(Span{obj.shrincs_owner_authorization}));
+                    obj.pq_owner_authorization = {};
+                });
+            } else {
+                READWRITE(obj.pq_owner_authorization);
+                SER_READ(obj, obj.shrincs_owner_authorization.clear());
+            }
             SER_READ(obj, obj.owner_authorization = {});
         } else {
             READWRITE(obj.owner_authorization);
-            SER_READ(obj, obj.owner_key_version = 0; obj.owner_leaf_version = 0; obj.owner_opening = {}; obj.next_owner_commitment = {}; obj.next_owner_nonce.SetNull(); obj.pq_owner_authorization = {});
+            SER_READ(obj, obj.owner_key_version = 0; obj.owner_leaf_version = 0; obj.owner_opening = {}; obj.shrincs_owner_opening = {}; obj.shrincs_owner_authorization.clear(); obj.next_owner_suite = p2mr::SLH_LEAF_VERSION; obj.next_owner_commitment = {}; obj.next_owner_nonce.SetNull(); obj.pq_owner_authorization = {});
         }
         READWRITE(obj.authorization);
         SER_READ(obj, obj.operation = static_cast<GlobalKeyOperation>(operation));

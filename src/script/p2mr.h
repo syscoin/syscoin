@@ -21,6 +21,12 @@ struct PrecomputedTransactionData;
 namespace p2mr {
 
 // BIP 360 native witness v2, with a Syscoin-specific SLH-DSA leaf version.
+// A cache discriminator for the owner-spend signature context. The wire leaf remains 0xc4.
+inline constexpr uint8_t SHRINCS_OWNER_SPEND_SIGNATURE{0x01};
+uint256 ShrincsPaymentRoot(const uint256& genesis, Span<const unsigned char> public_key);
+uint256 ShrincsOwnerRoot(const uint256& genesis, Span<const unsigned char> public_key);
+bool CheckRegtestShrincsOwnerLeaf(Span<const unsigned char> script, Span<const unsigned char> control,
+                                 Span<const unsigned char> public_key);
 inline constexpr uint8_t REGTEST_SHRINCS_PAYMENT_LEAF{0xc4};
 bool CheckRegtestShrincsPaymentLeaf(Span<const unsigned char> script, Span<const unsigned char> control,
                                   Span<const unsigned char> public_key);
@@ -77,6 +83,9 @@ bool IsValidNEVMBurnInput(const uint256& genesis, const CTxOut& prevout, const C
                                    std::span<const uint8_t> signature) noexcept;
 
 /** Sign SIGHASH_DEFAULT using all input prevouts in txdata.Init(..., true). */
+bool PrepareShrincsOwnerSpend(const uint256& genesis, Span<const unsigned char> key, const CMutableTransaction& tx,
+                             uint32_t input_index, const PrecomputedTransactionData& txdata, CScriptWitness& witness,
+                             uint256& digest);
 bool SignSpend(const uint256& genesis, const slhdsa::SecretKey& secret,
                const CMutableTransaction& tx, uint32_t input_index,
                const PrecomputedTransactionData& txdata, CScriptWitness& witness, Role role = Role::COLLATERAL,

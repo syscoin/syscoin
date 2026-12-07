@@ -493,16 +493,23 @@ static void ConfigureProviderVotingKey(CProRegTx& payload, const std::string& vo
 static void ConfigureProviderOwnerKey(CProRegTx& payload, const std::string& owner)
 {
     if (payload.nVersion == CProRegTx::PQ_VERSION) {
-        payload.pqOwnerCommitment = ParseAuthorityAddress(owner);
+        constexpr std::string_view prefix{"shrincs-sha256:"};
+        if (owner.starts_with(prefix)) payload.nMode = CProRegTx::SHRINCS_FUNDED_COLLATERAL;
+        payload.pqOwnerCommitment = ParseAuthorityAddress(owner.starts_with(prefix) ? owner.substr(prefix.size()) : owner);
         payload.keyIDOwner = {};
     } else {
         payload.keyIDOwner = ParsePubKeyIDFromAddress(owner, "owner address");
     }
 }
 
-static void CheckLocalOwnerCommitment(const CWallet& wallet, const slhdsa::PublicKey& commitment)
+static void CheckLocalOwnerCommitment(const CWallet& wallet, const slhdsa::PublicKey& commitment, std::optional<uint8_t> suite = {})
 {
     if (llmq::pq::IsNullOwnerPublicKey(commitment)) return;
+    if (suite) {
+        const auto master{wallet.KnownOwnerMaster(commitment)};
+        if (master && (wallet.HasOwnerKey(*master) != (*suite == p2mr::SLH_LEAF_VERSION)))
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "Owner address suite mismatch; prefix a SHRINCS owner address with shrincs-sha256:");
+    }
     if (wallet.HasIssuedOwnerCommitment(commitment)) {
         throw JSONRPCError(RPC_INVALID_PARAMETER, "This owner commitment was already used. Supply a fresh P2MR address from protx_generate_owner_key.");
     }
@@ -555,29 +562,36 @@ static void SignRegistrarOwner(CWallet& wallet, const CDeterministicMN& dmn,
 {
     const auto& state{*dmn.pdmnState};
     payload.vchSig.clear();
-    CheckLocalOwnerCommitment(wallet, payload.pqOwnerCommitment);
+    CheckLocalOwnerCommitment(wallet, payload.pqOwnerCommitment, payload.NextOwnerSuite());
     if (state.pqOwnerKey.HasActiveKey()) {
         PreparedOwnerKey signer;
         std::string error;
-        if (!wallet.PrepareOwnerKey(state.pqOwnerKey.commitment, payload.proTxHash, state.pqOwnerKey.key_version, state.pqOwnerKey.derivation_nonce, signer, error, dmn.collateralOutpoint)) {
+        if (!wallet.PrepareOwnerKey(state.pqOwnerKey.commitment, payload.proTxHash, state.pqOwnerKey.key_version, state.pqOwnerKey.derivation_nonce, signer, error, dmn.collateralOutpoint, state.pqOwnerKey.suite)) {
             throw JSONRPCError(RPC_WALLET_ERROR, error);
         }
-        payload.pqOwnerLeafVersion = p2mr::SLH_LEAF_VERSION;
+        payload.pqOwnerLeafVersion = state.pqOwnerKey.suite;
         payload.pqOwnerOpening = signer.opening;
+        payload.shrincsOwnerOpening = signer.shrincs_opening;
+        const bool shrincs{payload.pqOwnerLeafVersion == shrincs_dev::OWNER_SUITE};
+        if (shrincs && llmq::pq::IsNullOwnerPublicKey(payload.pqOwnerCommitment)) payload.nMode |= CProUpRegTx::SHRINCS_SUCCESSOR;
         SelectOwnerSuccessor(signer, state.pqOwnerKey.commitment, payload.pqOwnerCommitment, payload.pqOwnerDerivationNonce);
-        if (llmq::pq::VotingAuthorityCommitment(Params().GetConsensus().hashGenesisBlock, signer.opening) == state.pqVotingKey.commitment) {
+        if (state.pqOwnerKey.suite == p2mr::SLH_LEAF_VERSION && llmq::pq::VotingAuthorityCommitment(Params().GetConsensus().hashGenesisBlock, signer.opening) == state.pqVotingKey.commitment) {
             throw JSONRPCError(RPC_INVALID_PARAMETER, "Owner update would reveal the registered voting key");
+        }
+        if (state.pqOwnerKey.suite == shrincs_dev::OWNER_SUITE) {
+            payload.vchSig.assign(5777, 0);
+            payload.vchSig.front() = 255;
         }
         CheckUnsignedRegistrar(wallet, tx, payload);
         slhdsa::Signature signature{};
         const auto digest{GetProUpRegOwnerAuthorizationHash(Params().GetConsensus().hashGenesisBlock, payload)};
-        if (!wallet.SignPreparedOwner(signer, digest, llmq::pq::PQ_OWNER_UPDATE_CONTEXT, signature, error)) {
+        if (state.pqOwnerKey.suite == shrincs_dev::OWNER_SUITE ? !wallet.SignShrincsOwner(signer, digest, false, payload.vchSig, error) : !wallet.SignPreparedOwner(signer, digest, llmq::pq::PQ_OWNER_UPDATE_CONTEXT, signature, error)) {
             throw JSONRPCError(RPC_WALLET_ERROR, error);
         }
         if (!wallet.RecordOwnerAuthorization(state.pqOwnerKey.commitment, payload.pqOwnerCommitment, signer, error)) {
             throw JSONRPCError(RPC_WALLET_ERROR, error);
         }
-        payload.vchSig.assign(signature.begin(), signature.end());
+        if (state.pqOwnerKey.suite == p2mr::SLH_LEAF_VERSION) payload.vchSig.assign(signature.begin(), signature.end());
     } else {
         CKey key;
         if (!wallet.GetKey(state.keyIDOwner, key)) {
@@ -856,28 +870,39 @@ static void CheckWalletGlobalCollateral(CWallet& wallet, const CDeterministicMN&
 
 static void SignHiddenGlobalOwner(CWallet& wallet, const CDeterministicMN& dmn,
                                   llmq::pq::GlobalKeyTxPayload& payload, bool prepare_only,
-                                  const llmq::pq::GlobalPublicKey& explicit_successor = {})
+                                  const llmq::pq::GlobalPublicKey& explicit_successor = {}, uint8_t explicit_suite = p2mr::SLH_LEAF_VERSION)
 {
     const auto& state{*dmn.pdmnState};
     payload.owner_type = llmq::pq::GlobalKeyOwner::P2MR;
     payload.owner_key_version = state.pqOwnerKey.key_version;
-    payload.owner_leaf_version = p2mr::SLH_LEAF_VERSION;
+    payload.owner_leaf_version = state.pqOwnerKey.suite;
+    const bool shrincs{payload.owner_leaf_version == shrincs_dev::OWNER_SUITE};
+    payload.next_owner_suite = llmq::pq::IsNullOwnerPublicKey(explicit_successor) ? state.pqOwnerKey.suite : explicit_suite;
+    payload.version = shrincs || payload.next_owner_suite == shrincs_dev::OWNER_SUITE ? 2 : llmq::pq::PQ_GLOBAL_KEY_PAYLOAD_VERSION;
     payload.pq_owner_authorization = {};
     if (prepare_only) {
-        payload.owner_opening = OwnerRequestPlaceholder();
+        if (shrincs) {
+            payload.shrincs_owner_opening = {};
+            payload.shrincs_owner_opening.front() = 1;
+            payload.shrincs_owner_authorization.assign(5777, 0);
+            payload.shrincs_owner_authorization.front() = 255;
+        } else {
+            payload.owner_opening = OwnerRequestPlaceholder();
+            payload.pq_owner_authorization.front() = 1;
+        }
         payload.next_owner_commitment = OwnerRequestPlaceholder();
         payload.next_owner_nonce.SetNull();
-        payload.pq_owner_authorization.front() = 1;
         CheckWalletGlobalCollateral(wallet, dmn, payload);
         return;
     }
     PreparedOwnerKey signer;
     std::string error;
-    if (!wallet.PrepareOwnerKey(state.pqOwnerKey.commitment, payload.pro_tx_hash, payload.owner_key_version, state.pqOwnerKey.derivation_nonce, signer, error, dmn.collateralOutpoint)) {
+    if (!wallet.PrepareOwnerKey(state.pqOwnerKey.commitment, payload.pro_tx_hash, payload.owner_key_version, state.pqOwnerKey.derivation_nonce, signer, error, dmn.collateralOutpoint, state.pqOwnerKey.suite)) {
         throw JSONRPCError(RPC_WALLET_ERROR, error);
     }
-    CheckLocalOwnerCommitment(wallet, explicit_successor);
+    CheckLocalOwnerCommitment(wallet, explicit_successor, explicit_suite);
     payload.owner_opening = signer.opening;
+    payload.shrincs_owner_opening = signer.shrincs_opening;
     payload.next_owner_commitment = explicit_successor;
     SelectOwnerSuccessor(signer, state.pqOwnerKey.commitment, payload.next_owner_commitment, payload.next_owner_nonce);
     CheckWalletGlobalCollateral(wallet, dmn, payload);
@@ -903,7 +928,8 @@ static void SignHiddenGlobalOwner(CWallet& wallet, const CDeterministicMN& dmn,
         }
     }
     const auto digest{llmq::pq::GetGlobalOwnerRegistrationAuthorizationHash(Params().GetConsensus().hashGenesisBlock, payload)};
-    if (!digest || !wallet.SignPreparedOwner(signer, *digest, llmq::pq::PQ_GLOBAL_OWNER_REGISTER_CONTEXT, payload.pq_owner_authorization, error)) {
+    if (!digest || (shrincs ? !wallet.SignShrincsOwner(signer, *digest, false, payload.shrincs_owner_authorization, error) :
+                    !wallet.SignPreparedOwner(signer, *digest, llmq::pq::PQ_GLOBAL_OWNER_REGISTER_CONTEXT, payload.pq_owner_authorization, error))) {
         throw JSONRPCError(RPC_WALLET_ERROR, error.empty() ? "Invalid owner commitment transition" : error);
     }
     if (!wallet.RecordOwnerAuthorization(state.pqOwnerKey.commitment, payload.next_owner_commitment, signer, error)) {
@@ -1092,7 +1118,7 @@ static uint256 BoundColdCommitment(const CWallet& wallet, const CScript& script,
 
 static uint256 BootstrapNonce(const CWallet& wallet, const slhdsa::PublicKey& root, const COutPoint& outpoint)
 {
-    const auto master{wallet.FindAuthorityOpening(PQKeyRole::OWNER, root)};
+    const auto master{wallet.KnownOwnerMaster(root)};
     if (master && wallet.HasIssuedOwnerCommitment(root)) {
         const auto anchor{SerializeHash(outpoint)};
         for (const auto& [live, parent] : wallet.KnownOwnerMasters()) {
@@ -1116,15 +1142,14 @@ static PreparedOwnerKey PrepareBoundOwner(CWallet& wallet, const slhdsa::PublicK
 
 static void ReserveBoundOwner(CWallet& wallet, const PreparedOwnerKey& signer)
 {
-    const auto bootstrap{llmq::pq::OwnerAuthorityCommitment(Params().GetConsensus().hashGenesisBlock, signer.opening)};
+    const auto bootstrap{signer.signing_key ? llmq::pq::OwnerAuthorityCommitment(Params().GetConsensus().hashGenesisBlock, signer.opening) : signer.master_public_key};
     const auto& genesis{Params().GetConsensus().hashGenesisBlock};
     const auto voting{llmq::pq::VotingAuthorityCommitment(genesis, signer.opening)};
     const auto cold{p2mr::KeyCommitment(genesis, signer.opening)};
     const auto members{deterministicMNManager->GetListAtChainTip()};
     members.ForEachMN(false, [&](const CDeterministicMN& member) {
         const auto& state{*member.pdmnState};
-        if (state.pqOwnerKey.commitment == bootstrap || state.pqVotingKey.commitment == voting ||
-            state.boundCollateralKeyCommitment == cold || state.boundCollateralOwnerRoot == uint256{Span{bootstrap}}) {
+        if (state.pqOwnerKey.commitment == bootstrap || (signer.signing_key && (state.pqVotingKey.commitment == voting || state.boundCollateralKeyCommitment == cold)) || state.boundCollateralOwnerRoot == uint256{Span{bootstrap}}) {
             throw JSONRPCError(RPC_INVALID_PARAMETER, "The bootstrap key is already assigned to a registered sentry");
         }
     });
@@ -1140,7 +1165,10 @@ static void CheckBoundRegistration(const CWallet& wallet, const CMutableTransact
 {
     auto checked_tx{tx};
     auto checked_payload{ptx};
-    if (!signed_payload) checked_payload.vchSig.resize(slhdsa::SIGNATURE_SIZE);
+    if (!signed_payload) {
+        checked_payload.vchSig.resize(ptx.HasShrincsOwner() ? 5777 : slhdsa::SIGNATURE_SIZE);
+        if (ptx.HasShrincsOwner()) checked_payload.vchSig.front() = 255;
+    }
     SetTxPayload(checked_tx, checked_payload);
     const CTransaction registration{checked_tx};
     CheckSpecialTxFeeInputs(wallet, registration, node::DEFAULT_MAX_RAW_TX_FEE_RATE.GetFee(GetVirtualTransactionSize(registration)));
@@ -1158,7 +1186,7 @@ static std::vector<unsigned char> SignBoundRegistration(CWallet& wallet, const C
     if (!ptx.IsOwnerBoundExternalCollateral() || !ptx.vchSig.empty()) throw JSONRPCError(RPC_INVALID_PARAMETER, "Expected an unsigned bound collateral registration");
     CheckBoundRegistration(wallet, tx, ptx, false);
     const auto& genesis{Params().GetConsensus().hashGenesisBlock};
-    const auto bootstrap{llmq::pq::OwnerAuthorityCommitment(genesis, ptx.bootstrapOwnerOpening)};
+    const auto bootstrap{llmq::pq::OwnerOpeningCommitment(genesis, ptx.OwnerSuite(), ptx.bootstrapOwnerOpening, ptx.shrincsBootstrapOpening)};
     const auto signer{PrepareBoundOwner(wallet, bootstrap, ptx.collateralOutpoint, ptx.bootstrapOwnerNonce)};
     if (signer.successor_commitment != ptx.pqOwnerCommitment) throw JSONRPCError(RPC_INVALID_PARAMETER, "Live owner does not match the authorized bootstrap derivation");
     const auto digest{GetProRegCollateralOwnerAuthorizationHash(genesis, tx, ptx)};
@@ -1171,6 +1199,11 @@ static std::vector<unsigned char> SignBoundRegistration(CWallet& wallet, const C
     policy.inputsHash.SetNull();
     policy.vchSig.clear();
     if (!wallet.RecordBootstrapPolicy(signer.successor_commitment, SerializeHash(policy), error)) throw JSONRPCError(RPC_WALLET_ERROR, error);
+    if (ptx.HasShrincsOwner()) {
+        std::vector<unsigned char> signature;
+        if (!wallet.SignShrincsOwner(signer, *digest, false, signature, error)) throw JSONRPCError(RPC_WALLET_ERROR, error);
+        return signature;
+    }
     slhdsa::Signature sig;
     if (!wallet.SignPreparedOwner(signer, *digest, PQ_BOUND_COLLATERAL_REGISTER_CONTEXT, sig, error)) throw JSONRPCError(RPC_WALLET_ERROR, error);
     return {sig.begin(), sig.end()};
@@ -1190,9 +1223,12 @@ static CTxDestination ConfigureExternalCollateral(CWallet& wallet, CProRegTx& pt
         auto root{ptx.pqOwnerCommitment};
         if (explicit_opening) {
             const auto bytes{ParseHexV(opening, "bootstrapOwnerOpening")};
-            if (bytes.size() != ptx.bootstrapOwnerOpening.size()) throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid bootstrap owner opening");
-            std::copy(bytes.begin(), bytes.end(), ptx.bootstrapOwnerOpening.begin());
-            root = llmq::pq::OwnerAuthorityCommitment(genesis, ptx.bootstrapOwnerOpening);
+            if (ptx.HasShrincsOwner() && bytes.size() == ptx.shrincsBootstrapOpening.size())
+                std::copy(bytes.begin(), bytes.end(), ptx.shrincsBootstrapOpening.begin());
+            else if (!ptx.HasShrincsOwner() && bytes.size() == ptx.bootstrapOwnerOpening.size())
+                std::copy(bytes.begin(), bytes.end(), ptx.bootstrapOwnerOpening.begin());
+            else throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid bootstrap owner opening");
+            root = llmq::pq::OwnerOpeningCommitment(genesis, ptx.OwnerSuite(), ptx.bootstrapOwnerOpening, ptx.shrincsBootstrapOpening);
             ptx.bootstrapOwnerNonce = ParseHashV(nonce, "bootstrapOwnerNonce");
         }
         ptx.collateralKeyCommitment = BoundColdCommitment(wallet, coin.out.scriptPubKey, root, cold);
@@ -1200,10 +1236,13 @@ static CTxDestination ConfigureExternalCollateral(CWallet& wallet, CProRegTx& pt
             ptx.bootstrapOwnerNonce = BootstrapNonce(wallet, root, ptx.collateralOutpoint);
             const auto signer{PrepareBoundOwner(wallet, root, ptx.collateralOutpoint, ptx.bootstrapOwnerNonce)};
             ptx.pqOwnerCommitment = signer.successor_commitment;
+            if (ptx.HasShrincsOwner() == bool(signer.signing_key)) throw JSONRPCError(RPC_INVALID_PARAMETER, "Bootstrap owner address suite mismatch");
             ptx.bootstrapOwnerOpening = signer.opening;
+            ptx.shrincsBootstrapOpening = signer.shrincs_opening;
         }
-        ptx.nMode = CProRegTx::OWNER_BOUND_EXTERNAL_COLLATERAL;
-        ptx.vchSig.resize(slhdsa::SIGNATURE_SIZE);
+        ptx.nMode = ptx.HasShrincsOwner() ? CProRegTx::SHRINCS_BOUND_EXTERNAL_COLLATERAL : CProRegTx::OWNER_BOUND_EXTERNAL_COLLATERAL;
+        ptx.vchSig.resize(ptx.HasShrincsOwner() ? 5777 : slhdsa::SIGNATURE_SIZE);
+        if (ptx.HasShrincsOwner()) ptx.vchSig.front() = 255;
     } else {
         if ((!cold.isNull() && !cold.get_str().empty()) || (!opening.isNull() && !opening.get_str().empty()) || (!nonce.isNull() && !nonce.get_str().empty())) {
             throw JSONRPCError(RPC_INVALID_PARAMETER, "Bootstrap registration requires an owner-bound P2MR outpoint");
@@ -1211,7 +1250,7 @@ static CTxDestination ConfigureExternalCollateral(CWallet& wallet, CProRegTx& pt
         if (!std::holds_alternative<WitnessV0KeyHash>(dest) && !std::holds_alternative<PKHash>(dest)) {
             throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "collateral type not supported");
         }
-        CheckLocalOwnerCommitment(wallet, ptx.pqOwnerCommitment);
+        CheckLocalOwnerCommitment(wallet, ptx.pqOwnerCommitment, ptx.OwnerSuite());
     }
     LOCK(wallet.cs_wallet);
     wallet.LockCoin(ptx.collateralOutpoint);
@@ -1443,7 +1482,7 @@ static RPCHelpMan protx_register_fund()
     ConfigureProviderOwnerKey(ptx, request.params[paramIdx + 1].get_str());
     ConfigureProviderVotingKey(ptx, request.params[paramIdx + 3].get_str());
     CheckLocalVotingAddress(*pwallet, ptx.pqVotingCommitment);
-    CheckLocalOwnerCommitment(*pwallet, ptx.pqOwnerCommitment);
+    CheckLocalOwnerCommitment(*pwallet, ptx.pqOwnerCommitment, ptx.OwnerSuite());
 
     int64_t operatorReward;
     if (!ParseFixedPoint(request.params[paramIdx + 4].getValStr(), 2, &operatorReward)) {
@@ -1474,7 +1513,7 @@ static RPCHelpMan protx_register_fund()
     if (collateral_root && (supplied_commitment || p2mr::IsActive(Params().GetConsensus().nPQPreparationHeight, current_height + 1))) {
         funding.target_cold_commitment = ResolveCollateralCommitment(*pwallet, *collateral_root, request.params[9]);
         if (ptx.nVersion == CProRegTx::PQ_VERSION) {
-            ptx.nMode = CProRegTx::FUNDED_P2MR_COLLATERAL;
+            ptx.nMode = ptx.HasShrincsOwner() ? CProRegTx::SHRINCS_FUNDED_COLLATERAL : CProRegTx::FUNDED_P2MR_COLLATERAL;
             ptx.collateralKeyCommitment = funding.target_cold_commitment;
         }
     }
@@ -1548,7 +1587,7 @@ static RPCHelpMan protx_register_prepare()
                                     "If not specified, payoutAddress is the one that is going to be used.\n"
                                     "The private key belonging to this address must be known in your wallet."},
                 {"collateralKeyCommitment", RPCArg::Type::STR, RPCArg::Default{""}, "Public commitment of the owner-bound cold collateral key."},
-                {"bootstrapOwnerOpening", RPCArg::Type::STR, RPCArg::Default{""}, "Public bootstrap opening for independent owner custody. Supply the derived live owner in ownerAddress."},
+                {"bootstrapOwnerOpening", RPCArg::Type::STR, RPCArg::Default{""}, "Public bootstrap opening for independent owner custody. Supply the derived live owner in ownerAddress, prefixed with shrincs-sha256: for SHRINCS."},
                 {"bootstrapOwnerNonce", RPCArg::Type::STR, RPCArg::Default{""}, "Public recovery nonce from protx_prepare_bootstrap_owner."},
             },
             RPCResult{RPCResult::Type::ANY, "", "Unsigned ProTX transaction object"},
@@ -1643,7 +1682,7 @@ static RPCHelpMan protx_register_prepare()
     if (ptx.IsOwnerBoundExternalCollateral()) {
         CheckBoundRegistration(*pwallet, tx, ptx, false);
         if (request.params[10].isNull() || request.params[10].get_str().empty()) {
-            const auto root{llmq::pq::OwnerAuthorityCommitment(Params().GetConsensus().hashGenesisBlock, ptx.bootstrapOwnerOpening)};
+            const auto root{llmq::pq::OwnerOpeningCommitment(Params().GetConsensus().hashGenesisBlock, ptx.OwnerSuite(), ptx.bootstrapOwnerOpening, ptx.shrincsBootstrapOpening)};
             ReserveBoundOwner(*pwallet, PrepareBoundOwner(*pwallet, root, ptx.collateralOutpoint, ptx.bootstrapOwnerNonce));
         }
         const auto digest{GetProRegCollateralOwnerAuthorizationHash(Params().GetConsensus().hashGenesisBlock, tx, ptx)};
@@ -1710,7 +1749,7 @@ static RPCHelpMan protx_prepare_bootstrap_owner()
             const auto signer{PrepareBoundOwner(*wallet, root, outpoint, BootstrapNonce(*wallet, root, outpoint))};
             ReserveBoundOwner(*wallet, signer);
             UniValue result{UniValue::VOBJ};
-            result.pushKV("bootstrapOwnerOpening", HexStr(signer.opening));
+            result.pushKV("bootstrapOwnerOpening", signer.signing_key ? HexStr(signer.opening) : HexStr(signer.shrincs_opening));
             result.pushKV("bootstrapOwnerNonce", signer.successor_nonce.GetHex());
             result.pushKV("ownerAddress", EncodeP2MRAddress(signer.successor_commitment));
             return result;
@@ -1893,7 +1932,7 @@ static CheckedOperatorRegistration CheckOperatorRegistrationRequest(
         const auto& owner{result.dmn->pdmnState->pqOwnerKey};
         if (owner.HasActiveKey()) {
             if (payload.owner_type != llmq::pq::GlobalKeyOwner::P2MR ||
-                payload.owner_key_version != owner.key_version) {
+                payload.owner_key_version != owner.key_version || payload.owner_leaf_version != owner.suite) {
                 throw JSONRPCError(RPC_INVALID_PARAMETER, "Operator request has stale owner authority");
             }
         } else if (payload.owner_type != llmq::pq::GlobalKeyOwner::ECDSA) {
@@ -1936,16 +1975,26 @@ static CheckedOperatorRegistration CheckOperatorRegistrationRequest(
     // inside the envelope so each owner signs the same canonical template.
     llmq::pq::CompactECDSAOwnerSignature compact{};
     llmq::pq::GlobalSignature pq{};
+    const bool shrincs{payload.owner_leaf_version == shrincs_dev::OWNER_SUITE};
     if (result.dmn->pdmnState->pqOwnerKey.HasActiveKey()) {
-        pq.front() = 1;
+        if (!shrincs) pq.front() = 1;
     } else {
         compact[0] = 27;
         compact[32] = 1;
         compact[64] = 1;
     }
+    if (shrincs) {
+        shrincs_dev::PublicKey opening{};
+        opening.front() = 1;
+        std::vector<unsigned char> signature(5777);
+        signature.front() = 255;
+        if (payload.shrincs_owner_opening != opening || payload.shrincs_owner_authorization != signature ||
+            payload.next_owner_suite != payload.owner_leaf_version)
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "Operator request contains a noncanonical SHRINCS placeholder");
+    }
     if (payload.owner_authorization != compact || payload.pq_owner_authorization != pq ||
         (result.dmn->pdmnState->pqOwnerKey.HasActiveKey() &&
-         (payload.owner_opening != OwnerRequestPlaceholder() || payload.next_owner_commitment != OwnerRequestPlaceholder() || !payload.next_owner_nonce.IsNull()))) {
+         ((!shrincs && payload.owner_opening != OwnerRequestPlaceholder()) || payload.next_owner_commitment != OwnerRequestPlaceholder() || !payload.next_owner_nonce.IsNull()))) {
         throw JSONRPCError(RPC_INVALID_PARAMETER, "Operator request contains a noncanonical owner placeholder");
     }
     return result;
@@ -1959,7 +2008,7 @@ static UniValue DescribeOperatorRegistration(const CheckedOperatorRegistration& 
     UniValue result{UniValue::VOBJ};
     result.pushKV("proTxHash", payload.pro_tx_hash.ToString());
     result.pushKV("genesisHash", Params().GetConsensus().hashGenesisBlock.ToString());
-    result.pushKV("ownerType", pq ? "slh-dsa" : "ecdsa");
+    result.pushKV("ownerType", pq ? (state.pqOwnerKey.suite == shrincs_dev::OWNER_SUITE ? "shrincs-sha256" : "slh-dsa") : "ecdsa");
     result.pushKV("ownerKeyVersion", state.pqOwnerKey.key_version);
     result.pushKV("ownerAddress", state.GetOwnerAddress());
     result.pushKV("operation", payload.operation == llmq::pq::GlobalKeyOperation::ROTATE ? "rotate" : "register");
@@ -2005,10 +2054,26 @@ static RPCHelpMan protx_register_operator_sign()
             const auto& state{*registration.dmn->pdmnState};
             if (state.pqOwnerKey.HasActiveKey()) {
                 llmq::pq::GlobalPublicKey successor{};
-                if (!request.params[1].isNull() && !request.params[1].get_str().empty()) successor = ParseAuthorityAddress(request.params[1].get_str());
-                SignHiddenGlobalOwner(*wallet, *registration.dmn, registration.payload, false, successor);
+                uint8_t next_suite{p2mr::SLH_LEAF_VERSION};
+                if (!request.params[1].isNull() && !request.params[1].get_str().empty()) {
+                    std::string address{request.params[1].get_str()};
+                    if (address.starts_with("shrincs-sha256:")) {
+                        address.erase(0, std::string_view{"shrincs-sha256:"}.size());
+                        next_suite = shrincs_dev::OWNER_SUITE;
+                    }
+                    successor = ParseAuthorityAddress(address);
+                }
+                auto& payload{registration.payload};
+                SignHiddenGlobalOwner(*wallet, *registration.dmn, payload, false, successor, next_suite);
                 CDataStream response{SER_NETWORK, PROTOCOL_VERSION};
-                response << registration.payload.owner_leaf_version << registration.payload.owner_opening << registration.payload.next_owner_commitment << registration.payload.next_owner_nonce << registration.payload.pq_owner_authorization;
+                response << payload.owner_leaf_version;
+                if (payload.version == 2) response << payload.next_owner_suite;
+                if (payload.owner_leaf_version == shrincs_dev::OWNER_SUITE) {
+                    response << payload.shrincs_owner_opening << payload.next_owner_commitment << payload.next_owner_nonce;
+                    response.write(AsBytes(Span{payload.shrincs_owner_authorization}));
+                } else {
+                    response << payload.owner_opening << payload.next_owner_commitment << payload.next_owner_nonce << payload.pq_owner_authorization;
+                }
                 return HexStr(response);
             }
             if (!request.params[1].isNull() && !request.params[1].get_str().empty()) throw JSONRPCError(RPC_INVALID_PARAMETER, "A successor owner address requires an enrolled PQ owner");
@@ -2056,13 +2121,31 @@ static RPCHelpMan protx_register_operator_submit()
             const auto& encoded{request.params[1].get_str()};
             const bool pq{registration.dmn->pdmnState->pqOwnerKey.HasActiveKey()};
             const size_t expected{pq ? sizeof(uint8_t) + slhdsa::SIGNATURE_SIZE + 2 * slhdsa::PUBLIC_KEY_SIZE + uint256::size() : llmq::pq::COMPACT_ECDSA_SIGNATURE_SIZE};
-            if (encoded.size() != expected * 2 || !IsHex(encoded)) {
+            const bool shrincs_incumbent{pq && registration.dmn->pdmnState->pqOwnerKey.suite == shrincs_dev::OWNER_SUITE};
+            const size_t header{2 + shrincs_dev::PublicKey{}.size() + llmq::pq::GlobalPublicKey{}.size() + uint256::size()};
+            const bool valid_size{shrincs_incumbent ? (encoded.size() > 2 * header && encoded.size() <= 2 * (header + 5777)) :
+                (encoded.size() == expected * 2 || (pq && encoded.size() == (expected + 1) * 2))};
+            if (!valid_size || !IsHex(encoded)) {
                 throw JSONRPCError(RPC_INVALID_PARAMETER, "Wrong owner authorization size or encoding");
             }
             const auto signature{ParseHex(encoded)};
             if (pq) {
                 CDataStream response{signature, SER_NETWORK, PROTOCOL_VERSION};
-                response >> registration.payload.owner_leaf_version >> registration.payload.owner_opening >> registration.payload.next_owner_commitment >> registration.payload.next_owner_nonce >> registration.payload.pq_owner_authorization;
+                auto& payload{registration.payload};
+                response >> payload.owner_leaf_version;
+                if (payload.owner_leaf_version != registration.dmn->pdmnState->pqOwnerKey.suite)
+                    throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid owner authorization: suite mismatch");
+                const bool shrincs{payload.owner_leaf_version == shrincs_dev::OWNER_SUITE};
+                payload.version = shrincs || signature.size() == expected + 1 ? 2 : llmq::pq::PQ_GLOBAL_KEY_PAYLOAD_VERSION;
+                if (payload.version == 2) response >> payload.next_owner_suite;
+                if (shrincs) {
+                    response >> payload.shrincs_owner_opening >> payload.next_owner_commitment >> payload.next_owner_nonce;
+                    payload.shrincs_owner_authorization.resize(response.size());
+                    response.read(AsWritableBytes(Span{payload.shrincs_owner_authorization}));
+                } else {
+                    response >> payload.owner_opening >> payload.next_owner_commitment >> payload.next_owner_nonce >> payload.pq_owner_authorization;
+                    if (!response.empty()) throw JSONRPCError(RPC_INVALID_PARAMETER, "Trailing owner authorization bytes");
+                }
             } else {
                 std::copy(signature.begin(), signature.end(), registration.payload.owner_authorization.begin());
             }
@@ -2249,8 +2332,8 @@ static RPCHelpMan protx_register_operator_prepare() { return MakeRegisterOperato
 static RPCHelpMan protx_generate_owner_key()
 {
     return RPCHelpMan{"protx_generate_owner_key",
-        "\nGenerates an independent SLH owner key in this wallet and returns its initial P2MR owner address. Back up the wallet after generation.\n",
-        {}, RPCResult{RPCResult::Type::STR, "", "P2MR owner address"},
+        "\nGenerates an independent owner key in this wallet and returns its initial P2MR owner address. Back up the wallet after generation.\n",
+        {{"scheme", RPCArg::Type::STR, RPCArg::Default{"slh-shake-128s"}, "slh-shake-128s or opted-in regtest shrincs-sha256"}}, RPCResult{RPCResult::Type::STR, "", "P2MR owner address"},
         RPCExamples{HelpExampleCli("protx_generate_owner_key", "")},
         [](const RPCHelpMan&, const node::JSONRPCRequest& request) -> UniValue {
             auto wallet{GetWalletForJSONRPCRequest(request)};
@@ -2258,6 +2341,13 @@ static RPCHelpMan protx_generate_owner_key()
             EnsureWalletIsUnlocked(*wallet);
             slhdsa::PublicKey public_key{};
             std::string error;
+            if (!request.params[0].isNull() && request.params[0].get_str() != "slh-shake-128s") {
+                auto& cm{*GetWalletNodeContext(*wallet).chainman};
+                const bool active{WITH_LOCK(cs_main, return (p2mr::ExtraPaymentVerificationFlags(Params().GetConsensus(), cm.ActiveHeight()) & SCRIPT_VERIFY_REGTEST_SHRINCS_OWNER) != 0)};
+                if (request.params[0].get_str() != "shrincs-sha256" || !active) throw JSONRPCError(RPC_INVALID_PARAMETER, "Unsupported or inactive owner scheme");
+                if (!wallet->GenerateShrincsOwner(public_key, error)) throw JSONRPCError(RPC_WALLET_ERROR, error);
+                return EncodeP2MRAddress(public_key);
+            }
             if (!wallet->GenerateOwnerKey(public_key, error)) {
                 throw JSONRPCError(RPC_WALLET_ERROR, error);
             }
@@ -2309,7 +2399,7 @@ static RPCHelpMan protx_generate_collateral_key()
 static RPCHelpMan protx_update_owner()
 {
     return RPCHelpMan{"protx_update_owner",
-        "\nMigrates an existing ECDSA owner to SLH, or rotates its SLH owner key. Requires the current owner key. An explicit successor transfers control to the holder of that P2MR owner address. An empty successor derives a fresh signing key from the existing owner backup. Optionally enrolls the separate PQ voting key in the same transaction. Preserves payout and operator keys. Available from PQ preparation; active PQ owner and voting keys, plus the operator commitment, are required for rewards at activation. An optional P2MR collateral address rolls the whole registered principal into a separate P2MR output and preserves seniority.\n",
+        "\nMigrates an existing ECDSA owner to SLH, or rotates its SLH owner key. Requires the current owner key. Prefix an explicit SHRINCS successor address with shrincs-sha256:. An explicit successor transfers control to the holder of that P2MR owner address. An empty successor derives a fresh signing key from the existing owner backup. Optionally enrolls the separate PQ voting key in the same transaction. Preserves payout and operator keys. Available from PQ preparation; active PQ owner and voting keys, plus the operator commitment, are required for rewards at activation. An optional P2MR collateral address rolls the whole registered principal into a separate P2MR output and preserves seniority.\n",
         {{"proTxHash", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Masternode registration hash."},
          {"ownerAddress", RPCArg::Type::STR, RPCArg::Default{""}, "New P2MR owner address from protx_generate_owner_key. Empty automatically rotates an enrolled owner and preserves wallet control."},
          {"feeSourceAddress", RPCArg::Type::STR, RPCArg::Default{""}, "Fee source, or empty to use the existing payout address."},
@@ -2329,7 +2419,11 @@ static RPCHelpMan protx_update_owner()
             CProUpRegTx payload;
             payload.nVersion = CProUpRegTx::PQ_VERSION;
             payload.proTxHash = ParseHashV(request.params[0], "proTxHash");
-            if (!request.params[1].isNull() && !request.params[1].get_str().empty()) payload.pqOwnerCommitment = ParseAuthorityAddress(request.params[1].get_str());
+            if (!request.params[1].isNull() && !request.params[1].get_str().empty()) {
+                std::string address{request.params[1].get_str()};
+                if (address.starts_with("shrincs-sha256:")) { payload.nMode |= CProUpRegTx::SHRINCS_SUCCESSOR; address.erase(0, std::string_view{"shrincs-sha256:"}.size()); }
+                payload.pqOwnerCommitment = ParseAuthorityAddress(address);
+            }
             CDeterministicMNCPtr dmn;
             bool preparation{false};
             {
@@ -2361,7 +2455,7 @@ static RPCHelpMan protx_update_owner()
             const bool rollover{!request.params[4].isNull() && !request.params[4].get_str().empty()};
             const bool submit{request.params[5].isNull() || request.params[5].get_bool()};
             if (rollover) {
-                payload.nMode = CProUpRegTx::COLLATERAL_ROLLOVER;
+                payload.nMode |= CProUpRegTx::COLLATERAL_ROLLOVER;
                 const auto root{DecodeP2MRAddress(request.params[4].get_str())};
                 if (!root || root->IsNull()) throw JSONRPCError(RPC_INVALID_PARAMETER, "Expected a P2MR collateral address for this network");
                 payload.collateralKeyCommitment = ResolveCollateralCommitment(*wallet, *root, request.params[7]);
@@ -2369,7 +2463,8 @@ static RPCHelpMan protx_update_owner()
                 throw JSONRPCError(RPC_INVALID_PARAMETER, "collateralKeyCommitment requires a collateral address");
             }
             payload.scriptPayout = state.scriptPayout;
-            payload.vchSig.resize(state.pqOwnerKey.HasActiveKey() ? slhdsa::SIGNATURE_SIZE : 65);
+            payload.pqOwnerLeafVersion = state.pqOwnerKey.HasActiveKey() ? state.pqOwnerKey.suite : 0;
+            payload.vchSig.resize(payload.pqOwnerLeafVersion == shrincs_dev::OWNER_SUITE ? 5777 : state.pqOwnerKey.HasActiveKey() ? slhdsa::SIGNATURE_SIZE : 65);
             CTxDestination fee_source;
             if (!request.params[2].isNull() && !request.params[2].get_str().empty()) {
                 fee_source = DecodeDestination(request.params[2].get_str());
@@ -2970,8 +3065,8 @@ static RPCHelpMan protx_update_service()
 
         // SYSCOIN: migrated ownership carries a full SLH signature.
         ptx.ownerKeyVersion = dmn->pdmnState->pqOwnerKey.key_version;
-        ptx.vchSig.resize(dmn->pdmnState->pqOwnerKey.HasActiveKey()
-            ? slhdsa::SIGNATURE_SIZE : 65);
+        ptx.pqOwnerLeafVersion = dmn->pdmnState->pqOwnerKey.HasActiveKey() ? dmn->pdmnState->pqOwnerKey.suite : 0;
+        ptx.vchSig.resize(ptx.pqOwnerLeafVersion == shrincs_dev::OWNER_SUITE ? 5777 : dmn->pdmnState->pqOwnerKey.HasActiveKey() ? slhdsa::SIGNATURE_SIZE : 65);
 
         CTxDestination feeSourceDest = payoutDest;
         if (!request.params[4].isNull()) {
@@ -3156,6 +3251,7 @@ UniValue BuildDMNListEntry(CWallet* pwallet, const CDeterministicMN& dmn, int de
         o.pushKV("hasVotingKey", WalletHasMasternodeVotingKey(pwallet, dmn, height));
         o.pushKV("pqOwnerCommitment", HexStr(dmn.pdmnState->pqOwnerKey.commitment));
         o.pushKV("pqOwnerKeyVersion", dmn.pdmnState->pqOwnerKey.key_version);
+        o.pushKV("pqOwnerSuite", dmn.pdmnState->pqOwnerKey.suite == shrincs_dev::OWNER_SUITE ? "shrincs-sha256" : "slh-shake-128s");
         o.pushKV("pqOwnerDerivationNonce", dmn.pdmnState->pqOwnerKey.derivation_nonce.GetHex());
         o.pushKV("hasOwnerKey", WalletHasMasternodeOwnerKey(pwallet, dmn));
         if (pwallet && !voting_address.empty()) {

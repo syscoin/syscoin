@@ -170,6 +170,7 @@ BASE_SCRIPTS = [
     # SYSCOIN: PQ operator registration and rotation lifecycle.
     'feature_pq_operator_lifecycle.py --descriptors',
     'feature_pq_owner_key.py --descriptors',
+    'feature_shrincs_owner.py --descriptors',
     'feature_pq_voting_key.py --descriptors',
     'feature_nevm_connect_after_consensus.py --descriptors',
     # SYSCOIN: Restart with an empty execution engine across masternode snapshot pruning.

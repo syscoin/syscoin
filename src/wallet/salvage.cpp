@@ -155,6 +155,7 @@ bool RecoverDatabaseFile(const ArgsManager& args, const fs::path& file_path, bil
             std::string type;
             key >> type;
             bool contains_pq{type == DBKeys::PQ_VOTING_KEY || type == DBKeys::PQ_VOTING_CRYPTED_KEY ||
+                             type == DBKeys::SHRINCS_OWNER_KEY || type == DBKeys::SHRINCS_OWNER_CRYPTED_KEY ||
                              type == DBKeys::PQ_OWNER_KEY || type == DBKeys::PQ_OWNER_CRYPTED_KEY ||
                              type == DBKeys::PQ_COLLATERAL_KEY || type == DBKeys::PQ_COLLATERAL_CRYPTED_KEY ||
                              type == DBKeys::PQ_PAYMENT_KEY || type == DBKeys::PQ_PAYMENT_CRYPTED_KEY ||
@@ -165,7 +166,7 @@ bool RecoverDatabaseFile(const ArgsManager& args, const fs::path& file_path, bil
                 DataStream value{row.second};
                 uint64_t flags;
                 value >> flags;
-                contains_pq = (flags & (WALLET_FLAG_PQ_VOTING_KEYS | WALLET_FLAG_PQ_OWNER_KEYS | WALLET_FLAG_PQ_COLLATERAL_KEYS |
+                contains_pq = (flags & (WALLET_FLAG_PQ_VOTING_KEYS | WALLET_FLAG_PQ_OWNER_KEYS | WALLET_FLAG_SHRINCS_OWNER | WALLET_FLAG_PQ_COLLATERAL_KEYS |
                                         WALLET_FLAG_PQ_PAYMENT_KEYS | WALLET_FLAG_PQ_PAYMENT_HD | WALLET_FLAG_PQ_PAYMENT_HD_RETIRED)) != 0;
             }
             if (contains_pq) {

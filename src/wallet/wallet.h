@@ -30,6 +30,7 @@
 #include <util/ui_change_type.h>
 #include <wallet/crypter.h>
 #include <wallet/db.h>
+#include <script/p2mr.h>
 #include <wallet/pqkey.h>
 #include <wallet/scriptpubkeyman.h>
 #include <wallet/transaction.h>
@@ -165,6 +166,7 @@ static constexpr uint64_t KNOWN_WALLET_FLAGS =
     |   WALLET_FLAG_DESCRIPTORS
     |   WALLET_FLAG_EXTERNAL_SIGNER
     |   WALLET_FLAG_PQ_VOTING_KEYS
+    |   WALLET_FLAG_SHRINCS_OWNER
     |   WALLET_FLAG_PQ_OWNER_KEYS
     |   WALLET_FLAG_PQ_COLLATERAL_KEYS
     |   WALLET_FLAG_PQ_PAYMENT_KEYS
@@ -184,6 +186,7 @@ static const std::map<std::string,WalletFlags> WALLET_FLAG_MAP{
     {"external_signer", WALLET_FLAG_EXTERNAL_SIGNER},
     {"pq_voting_keys", WALLET_FLAG_PQ_VOTING_KEYS},
     {"pq_owner_keys", WALLET_FLAG_PQ_OWNER_KEYS},
+    {"shrincs_owner", WALLET_FLAG_SHRINCS_OWNER},
     {"pq_collateral_keys", WALLET_FLAG_PQ_COLLATERAL_KEYS},
     {"pq_payment_keys", WALLET_FLAG_PQ_PAYMENT_KEYS},
     {"pq_payment_hd", WALLET_FLAG_PQ_PAYMENT_HD},
@@ -335,6 +338,10 @@ private:
     };
     // Signing updates the durable exposure journal before releasing a witness.
     mutable std::map<slhdsa::PublicKey, OwnerKeyAssociation> m_owner_successors GUARDED_BY(cs_wallet);
+    std::map<slhdsa::PublicKey, CKeyingMaterial> m_shrincs_owners GUARDED_BY(cs_wallet);
+    std::map<slhdsa::PublicKey, std::vector<unsigned char>> m_crypted_shrincs_owners GUARDED_BY(cs_wallet);
+    // Restores and restarts never reconstruct the right to use a stateful leaf.
+    mutable std::set<slhdsa::PublicKey> m_fresh_shrincs_owners GUARDED_BY(cs_wallet);
     std::map<slhdsa::PublicKey, CKeyingMaterial> m_owner_keys GUARDED_BY(cs_wallet);
     std::map<slhdsa::PublicKey, std::vector<unsigned char>> m_crypted_owner_keys GUARDED_BY(cs_wallet);
     using PQPlainKeyMap = std::map<slhdsa::PublicKey, CKeyingMaterial>;
@@ -1015,7 +1022,8 @@ public:
     bool RecordOwnerAuthorization(const slhdsa::PublicKey& current, const slhdsa::PublicKey& next,
                                  const PreparedOwnerKey& signer, std::string& error);
     bool PrepareOwnerKey(const slhdsa::PublicKey& commitment, const uint256& pro_tx_hash,
-                         uint32_t version, const uint256& active_nonce, PreparedOwnerKey& key, std::string& error, const COutPoint& collateral = {}) const;
+                         uint32_t version, const uint256& active_nonce, PreparedOwnerKey& key, std::string& error, const COutPoint& collateral = {}, uint8_t suite = p2mr::SLH_LEAF_VERSION) const;
+    bool SignShrincsOwner(const PreparedOwnerKey&, const uint256&, bool spend, std::vector<unsigned char>&, std::string&) const;
     static bool SignPreparedOwner(const PreparedOwnerKey& key, const uint256& digest,
                                   std::string_view context, slhdsa::Signature& signature, std::string& error);
     bool GenerateVotingKey(slhdsa::PublicKey& public_key, std::string& error);
@@ -1053,6 +1061,7 @@ public:
     bool ValidatePQPaymentChain() const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     // SYSCOIN END: Deterministic payment key recovery.
     util::Result<CTxDestination> GeneratePaymentDestination(bool internal);
+    bool GenerateShrincsOwner(slhdsa::PublicKey& identifier, std::string& error);
     bool GenerateOwnerKey(slhdsa::PublicKey& public_key, std::string& error);
     bool HasOwnerKey(const slhdsa::PublicKey& public_key) const;
     bool ExportOwnerKeys(std::map<slhdsa::PublicKey, CKeyingMaterial>& keys, std::string& error) const;
@@ -1067,7 +1076,8 @@ public:
                       const std::vector<OwnerDumpPath>& owner_paths = {},
                       const std::map<slhdsa::PublicKey, CKeyingMaterial>& payment_keys = {},
                       const std::map<slhdsa::PublicKey, uint256>& bound_collateral = {},
-                      const PQPaymentDumpAddresses& payment_addresses = {});
+                      const PQPaymentDumpAddresses& payment_addresses = {},
+                      const std::map<slhdsa::PublicKey, CKeyingMaterial>& shrincs_keys = {});
     /** All locally stored public keys, including unregistered keys; safe while locked. */
     std::vector<PQKeyInfo> ListPQKeys() const;
     /** Export one key and its roles, or clear the output on failure. Requires unlock. */

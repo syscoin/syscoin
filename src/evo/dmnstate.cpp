@@ -63,10 +63,11 @@ void CDeterministicMNState::ToJson(UniValue& obj) const
         obj.pushKV("boundCollateralOwnerRoot", HexStr(boundCollateralOwnerRoot));
     }
     obj.pushKV("votingAddress", GetVotingAddress());
-    obj.pushKV("ownerKeyType", pqOwnerKey.HasActiveKey() ? "slh-dsa" : "ecdsa");
+    obj.pushKV("ownerKeyType", pqOwnerKey.HasActiveKey() ? (pqOwnerKey.suite == shrincs_dev::OWNER_SUITE ? "shrincs-sha256" : "slh-dsa") : "ecdsa");
     if (pqOwnerKey.HasActiveKey()) {
         obj.pushKV("pqOwnerCommitment", HexStr(pqOwnerKey.commitment));
         obj.pushKV("pqOwnerKeyVersion", pqOwnerKey.key_version);
+        obj.pushKV("pqOwnerSuite", pqOwnerKey.suite == shrincs_dev::OWNER_SUITE ? "shrincs-sha256" : "slh-shake-128s");
         obj.pushKV("pqOwnerDerivationNonce", pqOwnerKey.derivation_nonce.GetHex());
         obj.pushKV("pqOwnerKeyActivationHeight", pqOwnerKey.activated_height);
         obj.pushKV("pqOwnerKeyEnrollmentHeight", pqOwnerKey.enrolled_height);
@@ -141,6 +142,7 @@ UniValue CDeterministicMNStateDiff::ToJson() const
     if (fields & Field_pqOwnerKey) {
         obj.pushKV("pqOwnerCommitment", HexStr(state.pqOwnerKey.commitment));
         obj.pushKV("pqOwnerKeyVersion", state.pqOwnerKey.key_version);
+        obj.pushKV("pqOwnerSuite", state.pqOwnerKey.suite == shrincs_dev::OWNER_SUITE ? "shrincs-sha256" : "slh-shake-128s");
         obj.pushKV("pqOwnerDerivationNonce", state.pqOwnerKey.derivation_nonce.GetHex());
         obj.pushKV("pqOwnerKeyActivationHeight", state.pqOwnerKey.activated_height);
         obj.pushKV("pqOwnerKeyEnrollmentHeight", state.pqOwnerKey.enrolled_height);

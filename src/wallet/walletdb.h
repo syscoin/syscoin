@@ -102,6 +102,8 @@ extern const std::string GOBJECT;
 extern const std::string PQ_VOTING_KEY;
 extern const std::string PQ_VOTING_CRYPTED_KEY;
 extern const std::string PQ_OWNER_KEY;
+extern const std::string SHRINCS_OWNER_KEY;
+extern const std::string SHRINCS_OWNER_CRYPTED_KEY;
 extern const std::string PQ_BOUND_COLLATERAL;
 extern const std::string PQ_OWNER_SUCCESSOR;
 extern const std::string PQ_OWNER_CRYPTED_KEY;

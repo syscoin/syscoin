@@ -77,6 +77,7 @@ inline constexpr std::size_t MAX_PQ_MEMPOOL_OPERATOR_REQUESTS{
 
 struct PQRegistryConfig {
     int32_t preparation_height{-1};
+    int32_t shrincs_owner_height{std::numeric_limits<int32_t>::max()};
     ChainLockScheduleConfig schedule;
     uint32_t registration_cutoff_blocks{0};
     uint32_t future_horizon_epochs{0};

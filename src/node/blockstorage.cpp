@@ -126,11 +126,14 @@ bool BlockTreeDB::ReadPQActivationHandoff(
 }
 // SYSCOIN END: Persist the local BLS-to-PQ activation handoff atomically.
 
-bool BlockTreeDB::BindRegtestPaymentProfile(int32_t height, const std::function<bool()>& interrupted)
+bool BlockTreeDB::BindRegtestPaymentProfile(int32_t height, const std::function<bool()>& interrupted, bool owner)
 {
-    const std::string profile_key{"regtest-shrincs-payment-height"};
+    const std::string profile_key{owner ? "regtest-shrincs-owner-height" : "regtest-shrincs-payment-height"};
     int32_t saved_height;
     if (Exists(profile_key)) return Read(profile_key, saved_height) && saved_height == height;
+
+    // Before owner-suite support all unmarked indexes necessarily used the disabled owner profile.
+    if (owner && height == std::numeric_limits<int32_t>::max()) return Write(profile_key, height, true);
 
     // An unmarked index may have used either rule. Under a stricter profile
     // cached successes matter, and under a weaker one cached failures matter.

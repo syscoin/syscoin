@@ -108,6 +108,7 @@ struct Params {
     // derived-state checkpoint; fresh replay may additionally be constrained
     // by the optional release-authenticated legacy predecessor below.
     bool regtest_shrincs_payment{false};
+    bool regtest_shrincs_owner{false};
     int nPQActivationHeight{std::numeric_limits<int>::max()};
     // Optional release-authenticated A-1 block for fresh BLS-free replay.
     // This local legacy-history trust anchor is deliberately excluded from

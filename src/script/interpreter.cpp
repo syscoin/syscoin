@@ -1730,6 +1730,7 @@ template <class T>
 bool GenericTransactionSignatureChecker<T>::VerifyP2MRSignature(uint8_t leaf_version, Span<const unsigned char> sig,
                                                                Span<const unsigned char> pubkey, const uint256& digest) const
 {
+    if (leaf_version == p2mr::SHRINCS_OWNER_SPEND_SIGNATURE) return shrincs_dev::VerifyOwnerSpend(pubkey, {digest.begin(), digest.size()}, sig);
     if (leaf_version == p2mr::REGTEST_SHRINCS_PAYMENT_LEAF) {
         return shrincs_dev::VerifyPayment(pubkey, {digest.begin(), digest.size()}, sig);
     }
@@ -1993,14 +1994,15 @@ static bool VerifyWitnessProgram(const CScriptWitness& witness, int witversion, 
                                        (flags & SCRIPT_VERIFY_REGTEST_SHRINCS_PAYMENT)};
                 if (p2mr::IsSupportedSignatureLeaf(leaf_version) || dev_payment) {
                     if (execdata.m_annex_present || stack.size() != 2) return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
+                    const bool owner_spend{dev_payment && (flags & SCRIPT_VERIFY_REGTEST_SHRINCS_OWNER) && !script.empty() && script[0] == OP_1};
                     if (dev_payment) {
-                        if (!shrincs_dev::HasValidSignatureSize(stack.front()) || !p2mr::CheckRegtestShrincsPaymentLeaf(script, control, stack.back())) return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
+                        if (!shrincs_dev::HasValidSignatureSize(stack.front()) || !(owner_spend ? p2mr::CheckRegtestShrincsOwnerLeaf(script, control, stack.back()) : p2mr::CheckRegtestShrincsPaymentLeaf(script, control, stack.back()))) return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
                     } else if (stack.front().size() != slhdsa::SIGNATURE_SIZE || !p2mr::CheckSpendLeaf(script, control, stack.back())) {
                         return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
                     }
                     execdata.m_codeseparator_pos = std::numeric_limits<uint32_t>::max();
                     execdata.m_codeseparator_pos_init = true;
-                    if (!checker.CheckP2MRSignature(leaf_version, stack.front(), stack.back(), execdata)) return set_error(serror, SCRIPT_ERR_EVAL_FALSE);
+                    if (!checker.CheckP2MRSignature(owner_spend ? p2mr::SHRINCS_OWNER_SPEND_SIGNATURE : leaf_version, stack.front(), stack.back(), execdata)) return set_error(serror, SCRIPT_ERR_EVAL_FALSE);
                     return set_success(serror);
                 }
             } else if (!VerifyTaprootCommitment(control, program, execdata.m_tapleaf_hash)) {

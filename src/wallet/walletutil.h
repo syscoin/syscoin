@@ -89,6 +89,7 @@ enum WalletFlags : uint64_t {
     WALLET_FLAG_PQ_PAYMENT_HD = (1ULL << 40),
     //! SYSCOIN: This encrypted wallet retains a pre-encryption payment seed for discovery.
     WALLET_FLAG_PQ_PAYMENT_HD_RETIRED = (1ULL << 41),
+    WALLET_FLAG_SHRINCS_OWNER = (1ULL << 42),
 };
 
 //! Get the path of the wallet directory.

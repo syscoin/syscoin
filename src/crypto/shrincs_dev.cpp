@@ -16,7 +16,7 @@ using Bytes = Span<const Byte>;
 using Node = std::array<Byte, 16>;
 using Digest = std::array<Byte, 32>;
 using Address = std::array<Byte, 22>;
-constexpr Byte CONTEXT[]{"SYS_P2MR_SHRINCS_DEV"};
+
 constexpr unsigned WOTS_C_HASH{16}, WOTS_C_PK{17}, FXMSS_TREE{18}, WOTS_C_GRIND{22};
 constexpr unsigned WOTS_HASH{0}, WOTS_PK{1}, XMSS_TREE{2}, FORS_TREE{3}, FORS_ROOTS{4};
 
@@ -165,13 +165,14 @@ bool HasValidSignatureSize(Bytes signature)
     return signature.size() == 17 + (std::min(depth, 64U) + 7) / 8 + 514 + 16 * depth;
 }
 
-bool VerifyPayment(Bytes key, Bytes digest, Bytes signature)
+template <size_t N>
+static bool Verify(const char (&context)[N], Bytes key, Bytes digest, Bytes signature)
 {
     if (key.size() != 48 || digest.size() != 32 || !HasValidSignatureSize(signature)) return false;
-    constexpr size_t context_size{sizeof(CONTEXT) - 1};
+    constexpr size_t context_size{N - 1};
     std::array<Byte, 2 + context_size + 16 + 32> message{};
     message[1] = context_size;
-    std::copy_n(CONTEXT, context_size, message.begin() + 2);
+    std::copy_n(context, context_size, message.begin() + 2);
     const bool stateless{signature[0] == 255};
     // Each component binds the other component's root.
     std::copy_n(key.begin() + (stateless ? 32 : 16), 16, message.begin() + 2 + context_size);
@@ -180,5 +181,17 @@ bool VerifyPayment(Bytes key, Bytes digest, Bytes signature)
     const std::array<Byte, 48> padding{};
     seed.Write(key.data(), 16).Write(padding.data(), 48);
     return stateless ? Stateless(key, signature, seed, message) : Stateful(key, signature, seed, message);
+}
+bool VerifyPayment(Bytes key, Bytes digest, Bytes signature)
+{
+    return Verify("SYS_P2MR_SHRINCS_DEV", key, digest, signature);
+}
+bool VerifyOwner(Bytes key, Bytes digest, Bytes signature)
+{
+    return Verify("SYS_SENTRY_SHRINCS_OWNER_V1", key, digest, signature);
+}
+bool VerifyOwnerSpend(Bytes key, Bytes digest, Bytes signature)
+{
+    return Verify("SYS_P2MR_SHRINCS_OWNER_DEV", key, digest, signature);
 }
 } // namespace shrincs_dev

@@ -58,6 +58,7 @@ enum
     syscoinconsensus_SCRIPT_FLAGS_VERIFY_WITNESS             = (1U << 11), // enable WITNESS (BIP141)
     syscoinconsensus_SCRIPT_FLAGS_VERIFY_TAPROOT             = (1U << 17), // enable TAPROOT (BIPs 341 & 342)
     syscoinconsensus_SCRIPT_FLAGS_VERIFY_P2MR                = (1U << 21), // SYSCOIN native v2, from PQ preparation
+    syscoinconsensus_SCRIPT_FLAGS_VERIFY_REGTEST_SHRINCS_OWNER = (1U << 23), // Requires opt-in regtest SHRINCS payment rules.
     syscoinconsensus_SCRIPT_FLAGS_VERIFY_REGTEST_SHRINCS_PAYMENT = (1U << 22), // Opted-in regtest only, requires P2MR.
     syscoinconsensus_SCRIPT_FLAGS_VERIFY_ALL                 = syscoinconsensus_SCRIPT_FLAGS_VERIFY_P2SH | syscoinconsensus_SCRIPT_FLAGS_VERIFY_DERSIG |
                                                                syscoinconsensus_SCRIPT_FLAGS_VERIFY_NULLDUMMY | syscoinconsensus_SCRIPT_FLAGS_VERIFY_CHECKLOCKTIMEVERIFY |

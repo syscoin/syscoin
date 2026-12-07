@@ -121,6 +121,15 @@ AC_ARG_ENABLE([wallet],
   [enable_wallet=$enableval],
   [enable_wallet=auto])
 
+AC_ARG_WITH([shrincs-owner-wallet],
+  [AS_HELP_STRING([--with-shrincs-owner-wallet=FILE], [link the optional native regtest SHRINCS owner signer built by contrib/devtools/shrincs-owner-wallet/build.sh])],
+  [AS_IF([test "x$withval" != xno], [
+    AS_IF([test ! -f "$withval"], [AC_MSG_ERROR([SHRINCS wallet signer archive not found])])
+    enable_shrincs_owner_wallet=yes
+    LIBS="$withval $LIBS"
+    AC_DEFINE([ENABLE_SHRINCS_OWNER_WALLET], [1], [Enable the optional regtest SHRINCS owner wallet])
+  ])])
+
 AC_ARG_WITH([sqlite],
   [AS_HELP_STRING([--with-sqlite=yes|no|auto],
   [enable sqlite wallet support (default: auto, i.e., enabled if wallet is enabled and sqlite is found)])],
@@ -1913,6 +1922,7 @@ AM_CONDITIONAL([TARGET_DARWIN], [test "$TARGET_OS" = "darwin"])
 AM_CONDITIONAL([BUILD_DARWIN], [test "$BUILD_OS" = "darwin"])
 AM_CONDITIONAL([TARGET_LINUX], [test "$TARGET_OS" = "linux"])
 AM_CONDITIONAL([TARGET_WINDOWS], [test "$TARGET_OS" = "windows"])
+AM_CONDITIONAL([ENABLE_SHRINCS_OWNER_WALLET], [test "x$enable_shrincs_owner_wallet" = xyes])
 AM_CONDITIONAL([ENABLE_WALLET], [test "$enable_wallet" = "yes"])
 AM_CONDITIONAL([USE_SQLITE], [test "$use_sqlite" = "yes"])
 AM_CONDITIONAL([USE_BDB], [test "$use_bdb" = "yes"])

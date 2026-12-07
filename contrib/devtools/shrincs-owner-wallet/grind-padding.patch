@@ -1,0 +1,13 @@
+diff --git a/src/hash.rs b/src/hash.rs
+index 7522d02..8a6505f 100644
+--- a/src/hash.rs
++++ b/src/hash.rs
+@@ -88,7 +88,7 @@ pub trait HashSuite {
+             &ZEROS[..Self::SEED_PAD],
+             &adrs.as_bytes()[..10],
+             digest,
+-            &[0u8; 4],
++            &[0u8; 8],
+             &counter.to_be_bytes(),
+         ]))
+     }

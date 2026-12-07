@@ -1,0 +1,15 @@
+[package]
+name = "syscoin-shrincs-owner-wallet"
+version = "0.0.1"
+edition = "2021"
+publish = false
+
+[lib]
+path = "signer.rs"
+crate-type = ["staticlib"]
+
+[dependencies]
+shrincs = { path = "../implementation", default-features = false }
+
+[profile.release]
+panic = "abort"

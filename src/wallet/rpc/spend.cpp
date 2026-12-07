@@ -943,7 +943,7 @@ RPCHelpMan signrawtransactionwithwallet()
 
     // SYSCOIN: ParsePrevouts may replace a chain coin with caller-supplied metadata.
     // Retain trusted owner outputs before parsing: a signature opens the hidden owner key.
-    const bool check_owner_claims{!request.params[1].isNull() && pwallet->IsWalletFlagSet(WALLET_FLAG_PQ_OWNER_KEYS)};
+    const bool check_owner_claims{!request.params[1].isNull() && pwallet->IsWalletFlagSet(WALLET_FLAG_PQ_OWNER_KEYS | WALLET_FLAG_SHRINCS_OWNER)};
     std::map<COutPoint, CTxOut> chain_owner_outputs;
     if (check_owner_claims) {
         for (const auto& [prevout, coin] : coins) {

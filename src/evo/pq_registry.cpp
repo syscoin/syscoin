@@ -858,6 +858,9 @@ bool ApplyDecodedUpdate(
     }
     if (const auto* global{
             std::get_if<GlobalKeyTxPayload>(&update.payload)}) {
+        if (global->version == 2 && (config.shrincs_owner_height == std::numeric_limits<int32_t>::max() || schedule_view.block_height < config.shrincs_owner_height)) {
+            return SetError(error, PQRegistryResult::INVALID_GLOBAL_KEY_PAYLOAD, update.transaction_index, update.pro_tx_hash);
+        }
         if (global->transaction_inputs_hash !=
             CalcTxInputsHash(*update.transaction)) {
             return SetError(
@@ -1182,6 +1185,7 @@ PQRegistryDeploymentResult GetPQRegistryConfig(
         MakeChainLockScheduleConfig(params.nPQChainLockEpochOrigin)};
     if (!schedule) return PQRegistryDeploymentResult::INVALID_CONFIGURATION;
     config.preparation_height = params.nPQPreparationHeight;
+    if (params.regtest_shrincs_payment && params.regtest_shrincs_owner) config.shrincs_owner_height = std::max(params.nPQPreparationHeight, params.SegwitHeight);
     config.activation_height = params.nPQActivationHeight;
     config.schedule = *schedule;
     config.registration_cutoff_blocks = params.nPQRegistrationCutoffBlocks;
