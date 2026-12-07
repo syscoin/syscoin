@@ -53,6 +53,7 @@ class InitStressTest(SyscoinTestFramework):
             node.assert_start_raises_init_error(
                 extra_args=['-txindex=1', '-blockfilterindex=1', '-coinstatsindex=1', '-checkblocks=200', '-checklevel=3'],
                 expected_msg=err_fragment,
+                expected_exit_code=1,
                 match=ErrorMatch.PARTIAL_REGEX,
             )
 
@@ -105,7 +106,9 @@ class InitStressTest(SyscoinTestFramework):
         }
 
         files_to_perturb = {
-            'blocks/index/*.ldb': 'Error loading block database.',
+            # A damaged table may first be read by the persisted reindex marker probe
+            # or by the subsequent block index scan, depending on its LevelDB layout.
+            'blocks/index/*.ldb': r'Error (opening|loading) block database\.',
             'chainstate/*.ldb': 'Error opening block database.',
             'blocks/blk*.dat': 'Corrupted block database detected.',
         }

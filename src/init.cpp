@@ -413,7 +413,8 @@ void Shutdown(NodeContext& node)
     // Drop transactions we were still watching, and record fee estimations.
     if (node.fee_estimator) node.fee_estimator->Flush();
 
-    if (node.chainman) {
+    // Database startup may fail before InitializeChainstate, before either child is started.
+    if (node.chainman && !node.chainman->GetAll().empty()) {
         // SYSCOIN: both children perform bounded shutdown outside cs_main.
         // The Bitcoin-header child is independent of deterministic block
         // replay, but leaving it behind would make the next managed startup

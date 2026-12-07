@@ -641,7 +641,7 @@ class TestNode():
             report_cmd = "perf report -i {}".format(output_path)
             self.log.info("See perf output by running '{}'".format(report_cmd))
 
-    def assert_start_raises_init_error(self, extra_args=None, expected_msg=None, match=ErrorMatch.FULL_TEXT, *args, **kwargs):
+    def assert_start_raises_init_error(self, extra_args=None, expected_msg=None, match=ErrorMatch.FULL_TEXT, *args, expected_exit_code=None, **kwargs):
         """Attempt to start the node and expect it to raise an error.
 
         extra_args: extra arguments to pass through to syscoind
@@ -657,6 +657,8 @@ class TestNode():
                 ret = self.process.wait(timeout=self.rpc_timeout)
                 self.log.debug(self._node_msg(f'syscoind exited with status {ret} during initialization'))
                 assert ret != 0  # Exit code must indicate failure
+                if expected_exit_code is not None:
+                    assert ret == expected_exit_code, self._node_msg(f"Expected exit {expected_exit_code}, got {ret}")
                 self.running = False
                 self.process = None
                 # Check stderr for expected message
