@@ -2071,7 +2071,7 @@ BOOST_AUTO_TEST_CASE(p2mr_regtest_draft_shrincs_payment)
         check_signing(0, false);
 #if defined(HAVE_CONSENSUS_LIB)
         BOOST_CHECK_EQUAL(lib_verify(lib_flags, err), 1);
-        for (const auto required : {syscoinconsensus_SCRIPT_FLAGS_VERIFY_P2MR, syscoinconsensus_SCRIPT_FLAGS_VERIFY_WITNESS, syscoinconsensus_SCRIPT_FLAGS_VERIFY_P2SH}) {
+        for (const unsigned required : {syscoinconsensus_SCRIPT_FLAGS_VERIFY_P2MR, syscoinconsensus_SCRIPT_FLAGS_VERIFY_WITNESS, syscoinconsensus_SCRIPT_FLAGS_VERIFY_P2SH}) {
             BOOST_CHECK_EQUAL(lib_verify(lib_flags & ~required, err), 0);
             BOOST_CHECK_EQUAL(err, syscoinconsensus_ERR_INVALID_FLAGS);
         }
