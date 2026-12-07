@@ -323,6 +323,7 @@ BOOST_AUTO_TEST_CASE(regtest_shrincs_profile_migrates_unmarked_index)
 {
     constexpr int disabled{std::numeric_limits<int>::max()};
     const auto migrated = [&](int status, int requested) {
+        LOCK(::cs_main);
         node::BlockTreeDB db{DBParams{.path = {}, .cache_bytes = 1 << 16, .memory_only = true}};
         CDiskBlockIndex block;
         block.nHeight = 7;
