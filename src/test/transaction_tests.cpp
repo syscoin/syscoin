@@ -1332,6 +1332,19 @@ BOOST_AUTO_TEST_CASE(nevm_burn_payment_opening)
         BOOST_CHECK_EQUAL(check_inputs(spend, coin, activation + 1), payment);
         if (!payment) continue;
 
+        // Even a matching root cannot turn an unrecognized payment suite
+        // into a valid bridge opening.
+        auto future_spend{spend};
+        auto& future_stack{future_spend.vin[0].scriptWitness.stack};
+        constexpr uint8_t future_leaf_version{0xc4};
+        future_stack[3][0] = future_leaf_version | 1;
+        const uint256 sibling{Span{future_stack[3]}.subspan(1)};
+        const uint256 future_root{ComputeTapbranchHash(ComputeTapleafHash(future_leaf_version, future_stack[2]), sibling)};
+        CTxOut future_coin{coin};
+        future_coin.scriptPubKey = CScript{} << OP_2 << ToByteVector(future_root);
+        BOOST_CHECK(verify_script(future_spend, future_coin));
+        BOOST_CHECK(!check_inputs(future_spend, future_coin, activation));
+
         CTxOut other_root{coin};
         other_root.scriptPubKey.back() ^= 1;
         BOOST_CHECK(!check_inputs(spend, other_root, activation));

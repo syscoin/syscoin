@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <optional>
 
 namespace p2mr {
 namespace {
@@ -45,7 +46,7 @@ bool IsSpendControl(Span<const unsigned char> control)
            std::equal(Sibling().begin(), Sibling().end(), control.begin() + 1);
 }
 
-uint256 SpendRoot(uint8_t leaf_version, const CScript& leaf)
+uint256 SpendRoot(uint8_t leaf_version, Span<const unsigned char> leaf)
 {
     return ComputeTapbranchHash(ComputeTapleafHash(leaf_version, leaf), Sibling());
 }
@@ -125,30 +126,45 @@ bool MatchesAuthority(const CScript& output, const slhdsa::PublicKey& owner_root
     return MatchesRoot(output, owner_root) || MatchesRoot(output, voting_root);
 }
 
-bool CheckSpendLeaf(Span<const unsigned char> script, Span<const unsigned char> control,
-                    Span<const unsigned char> public_key)
+namespace {
+struct SpendOpening {
+    Role role;
+    uint256 genesis;
+};
+
+std::optional<SpendOpening> AuthenticateSpendOpening(Span<const unsigned char> script, Span<const unsigned char> control,
+                                                     Span<const unsigned char> public_key)
 {
-    if (public_key.size() != slhdsa::PUBLIC_KEY_SIZE || !IsSpendControl(control)) return false;
+    if (public_key.size() != slhdsa::PUBLIC_KEY_SIZE || !IsSpendControl(control)) return std::nullopt;
     slhdsa::PublicKey key;
     std::copy(public_key.begin(), public_key.end(), key.begin());
     if (script.size() == BOUND_COLLATERAL_LEAF_SIZE) {
         const uint256 genesis{script.subspan(2, 32)};
         const CScript expected{BoundCollateralLeaf(genesis, KeyCommitment(genesis, key),
                                                   uint256{script.subspan(68, 32)})};
-        return std::equal(script.begin(), script.end(), expected.begin(), expected.end());
+        if (!std::equal(script.begin(), script.end(), expected.begin(), expected.end())) return std::nullopt;
+        return SpendOpening{Role::COLLATERAL, genesis};
     }
     Role role{Role::COLLATERAL};
     if (script.size() == 68) {
         if (script.front() == OP_1) role = Role::OWNER;
         else if (script.front() == OP_2) role = Role::VOTING;
         else if (script.front() == OP_3) role = Role::PAYMENT;
-        else return false;
+        else return std::nullopt;
         script = script.subspan(1);
     }
-    if (script.size() != 67 || script[0] != 32 || script[33] != 32 || script[66] != OP_CHECKSIG) return false;
+    if (script.size() != 67 || script[0] != 32 || script[33] != 32 || script[66] != OP_CHECKSIG) return std::nullopt;
 
     const uint256 genesis{script.subspan(1, 32)};
-    return uint256{script.subspan(34, 32)} == KeyCommitment(genesis, key, role);
+    if (uint256{script.subspan(34, 32)} != KeyCommitment(genesis, key, role)) return std::nullopt;
+    return SpendOpening{role, genesis};
+}
+} // namespace
+
+bool CheckSpendLeaf(Span<const unsigned char> script, Span<const unsigned char> control,
+                    Span<const unsigned char> public_key)
+{
+    return AuthenticateSpendOpening(script, control, public_key).has_value();
 }
 
 bool IsValidNEVMBurnInput(const uint256& genesis, const CTxOut& prevout, const CTxIn& input)
@@ -157,13 +173,13 @@ bool IsValidNEVMBurnInput(const uint256& genesis, const CTxOut& prevout, const C
     const CScript& script{prevout.scriptPubKey};
     const auto& stack{input.scriptWitness.stack};
     if (!IsOutput(script) || !input.scriptSig.empty() || stack.size() != 4 ||
-        stack[0].size() != slhdsa::SIGNATURE_SIZE || stack[1].size() != slhdsa::PUBLIC_KEY_SIZE ||
-        !IsSpendControl(stack[3])) return false;
+        stack[0].size() != slhdsa::SIGNATURE_SIZE) return false;
 
-    slhdsa::PublicKey key;
-    std::copy(stack[1].begin(), stack[1].end(), key.begin());
-    const CScript leaf{SpendLeaf(genesis, KeyCommitment(genesis, key, Role::PAYMENT), Role::PAYMENT)};
-    if (!std::equal(stack[2].begin(), stack[2].end(), leaf.begin(), leaf.end())) return false;
+    const Span<const unsigned char> leaf{stack[2]};
+    const auto opening{AuthenticateSpendOpening(leaf, stack[3], stack[1])};
+    // A normal spend authenticates the genesis embedded in its own leaf. Bridge
+    // burns additionally require that the payment commitment belongs to this chain.
+    if (!opening || opening->role != Role::PAYMENT || opening->genesis != genesis) return false;
     const uint256 root{SpendRoot(SLH_LEAF_VERSION, leaf)};
     return std::equal(root.begin(), root.end(), script.begin() + 2);
 }
