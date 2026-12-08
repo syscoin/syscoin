@@ -1,0 +1,37 @@
+name: Core PoDA wallet regression
+on:
+  push:
+    branches: [codex/qualify-poda-wallet-linux]
+permissions:
+  contents: read
+jobs:
+  linux-descriptor-wallet:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          ref: 13adc40342b3d5b8ae23e8f9a8bc6e8a2ce0e84d
+          persist-credentials: false
+      - name: Verify target and install wallet dependencies
+        run: |
+          test "$(git rev-parse HEAD)" = 13adc40342b3d5b8ae23e8f9a8bc6e8a2ce0e84d
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends autoconf automake libtool pkg-config bsdextrautils cmake clang libevent-dev libboost-dev libsqlite3-dev libzmq3-dev libgmp-dev python3-zmq
+      - name: Build wallet-enabled daemon and CLI
+        run: |
+          ./autogen.sh
+          CC=clang CXX=clang++ CFLAGS="-O1 -g0" CXXFLAGS="-O1 -g0" ./configure \
+            --without-gui --enable-wallet --with-sqlite --without-bdb --enable-zmq --disable-tests --disable-bench
+          grep -Fx ENABLE_WALLET=true test/config.ini
+          grep -Fx USE_SQLITE=true test/config.ini
+          grep -Fx ENABLE_ZMQ=true test/config.ini
+          make -C src -j"$(nproc)" syscoind syscoin-cli
+          src/syscoind --version
+          sha256sum src/syscoind src/syscoin-cli
+      - name: Recover the saved publication with a descriptor wallet after restart
+        run: |
+          /usr/bin/python3 test/functional/feature_nevm_publication_restart.py --descriptors --tmpdir="$RUNNER_TEMP/poda-restart"
+      - name: Verify five-node NEVM publication, ChainLocks and reindex
+        run: |
+          /usr/bin/python3 test/functional/feature_nevm_data.py --descriptors --tmpdir="$RUNNER_TEMP/poda-nevm"
