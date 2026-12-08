@@ -75,7 +75,8 @@ static RPCHelpMan syscoinpreparenevmblob()
                     const int index = GetSyscoinDataOutput(*wtx.tx);
                     if (index < 0 || wtx.tx->vout[index].scriptPubKey != script || wtx.tx->vout[index].nValue != 0) continue;
                     // Transactions learned from relay callbacks may have no wallet commit flag.
-                    if (!wtx.fFromMe && !AllInputsMine(*wallet, *wtx.tx, ISMINE_SPENDABLE)) continue;
+                    if (!wtx.fFromMe && (wallet->IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS) ||
+                        !AllInputsMine(*wallet, *wtx.tx, ISMINE_SPENDABLE))) continue;
                     if (tx) throw JSONRPCError(RPC_WALLET_ERROR, "Multiple wallet transactions match the PoDA blob");
                     tx = wtx.tx;
                 }

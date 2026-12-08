@@ -29,12 +29,19 @@ class PoDAPublicationRestartTest(SyscoinTestFramework):
         address = source.getnewaddress()
         self.generatetoaddress(node, 110, address)
 
+        node.createwallet("mirror", disable_private_keys=True, load_on_startup=False)
+        mirror = node.get_wallet_rpc("mirror")
+        descriptor = node.getdescriptorinfo(f"addr({address})")["descriptor"]
+        imported = mirror.importdescriptors([{"desc": descriptor, "timestamp": 0}])
+        assert imported[0]["success"]
+
         data = b"PoDA publication recovery".hex()
         signed = source.syscoinpreparenevmblob(data, False)
         txid, blob = signed["txid"], signed["versionhash"]
         assert_equal(relay.syscoinrelaynevmblob(signed["hex"], txid, data), txid)
         assert_equal(source.syscoinpreparenevmblob(data, True), signed)
-        assert_raises_rpc_error(-4, "no matching transaction", relay.syscoinpreparenevmblob, data, True)
+        assert_equal(mirror.gettransaction(txid)["txid"], txid)
+        assert_raises_rpc_error(-4, "no matching transaction", mirror.syscoinpreparenevmblob, data, True)
         # Keep wallet rebroadcast separate from the publisher's own journal recovery.
         node.unloadwallet("source", load_on_startup=False)
         assert txid in node.getrawmempool()
