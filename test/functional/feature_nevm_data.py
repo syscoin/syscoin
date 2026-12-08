@@ -10,7 +10,7 @@ from io import BytesIO
 from test_framework.authproxy import JSONRPCException
 from test_framework.test_framework import DashTestFramework
 from test_framework.auxpow_testing import mineAuxpowBlock
-from test_framework.util import assert_equal, assert_raises_rpc_error, force_finish_mnsync, set_node_times
+from test_framework.util import assert_equal, assert_raises_rpc_error, force_finish_mnsync
 from test_framework.messages import (
     NEVM_DATA_EXPIRE_TIME,
     MAX_DATA_BLOBS,
@@ -205,6 +205,18 @@ class NEVMDataTest(DashTestFramework):
         print('Creating a few blobs across nodes...')
         startblockhash = self.nodes[0].getbestblockhash()
         self.nodes[0].syscoincreatenevmblob(secrets.token_hex(55))
+        node = self.nodes[1]
+        payload = secrets.token_hex(55)
+        assert_raises_rpc_error(-4, "no matching transaction", node.syscoinpreparenevmblob, payload, True)
+        prepared = node.syscoinpreparenevmblob(payload, False)
+        assert prepared["txid"] not in node.getrawmempool()
+        assert_raises_rpc_error(-8, "identity", node.syscoinrelaynevmblob, prepared["hex"], "00" * 32, payload)
+        assert_raises_rpc_error(-8, "does not commit", node.syscoinrelaynevmblob, prepared["hex"], prepared["txid"], payload + "01")
+        for _ in range(2):
+            assert_equal(node.syscoinrelaynevmblob(prepared["hex"], prepared["txid"], payload), prepared["txid"])
+        legacy_payload = secrets.token_hex(55)
+        legacy = node.syscoincreatenevmblob(legacy_payload, False, "blake2s")
+        assert_equal(node.syscoinpreparenevmblob(legacy_payload, True)["txid"], legacy["txid"])
         txidData = secrets.token_hex(55)
         txid = self.nodes[1].syscoincreatenevmblob(txidData)['txid']
         txid1Data = secrets.token_hex(55)
@@ -228,6 +240,9 @@ class NEVMDataTest(DashTestFramework):
         self.wait_until(lambda: self.sync_mempools_helper(self.nodes[0:4]))
         self.nodes[3].syscoincreatenevmblob(secrets.token_hex(55))
         self.wait_until(lambda: self.sync_mempools_helper(self.nodes[0:4]))
+        prepared_receipt = self.nodes[0].getnevmblobdata(prepared["versionhash"], True)
+        assert_equal(prepared_receipt["txid"], prepared["txid"])
+        assert_equal(prepared_receipt["data"], payload)
         assert_equal(self.nodes[0].getnevmblobdata(txid, True)['data'], txidData)
         assert_equal(self.nodes[1].getnevmblobdata(vh, True)['data'], vhData)
         assert_equal(self.nodes[1].getnevmblobdata(txid, True)['data'], txidData)
@@ -436,12 +451,10 @@ class NEVMDataTest(DashTestFramework):
         saw_non_null_receipt_anchor = False
 
         # Restart regular node and ensure forwarding remains deterministic.
-        restart_mocktime = max(
-            self.mocktime,
-            producer.getblockheader(producer.getbestblockhash())["time"],
-        )
+        tip_time = producer.getblockheader(producer.getbestblockhash())["time"]
+        self.bump_mocktime(max(0, tip_time - self.mocktime))
         restart_args = [a for a in self.extra_args[restart_idx] if not a.startswith("-mocktime=")]
-        restart_args.append(f"-mocktime={restart_mocktime}")
+        restart_args.append(f"-mocktime={self.mocktime}")
         self.restart_node(restart_idx, restart_args)
         consumer = self.nodes[restart_idx]
         force_finish_mnsync(consumer)
@@ -472,7 +485,7 @@ class NEVMDataTest(DashTestFramework):
             # at the sign height before expecting aggregate propagation. Keep steps small to
             # avoid expiring LLMQ signing sessions while they exchange shares.
             for _ in range(3):
-                self._advance_mock_time(1)
+                self.bump_mocktime(1)
                 self.wait_until(lambda: self.sync_blocks_helper(self.nodes), timeout=30)
             # Deterministically require BTCC aggregation for this sign-height before
             # mining through its carrier window.
@@ -529,9 +542,8 @@ class NEVMDataTest(DashTestFramework):
 
     def _mine_slowly_to_height(self, producer, target_height, step_seconds=6):
         """Mine one block at a time while advancing mocktime."""
-        self._init_mock_time_cursor(producer)
         while producer.getblockcount() < target_height:
-            self._advance_mock_time(step_seconds)
+            self.bump_mocktime(step_seconds)
             mineAuxpowBlock(producer, None)
             self.wait_until(lambda: self.sync_blocks_helper(self.nodes), timeout=180)
 
@@ -548,48 +560,39 @@ class NEVMDataTest(DashTestFramework):
         BTCCSIG inv/getdata scheduling is mocktime-driven for regular nodes.
         Without advancing time in this wait window, getdata may never fire.
         """
-        self._init_mock_time_cursor(node)
         deadline = time.monotonic() + timeout
-        advances = 0
+        start_mocktime = self.mocktime
         while time.monotonic() < deadline:
             if self._has_btcc_at_or_above(node, height):
                 return
 
-            # Let existing share/recovery traffic settle without changing mocktime.
+            # sync_blocks_helper also advances the framework clock. This wait
+            # owns its entire mocktime budget while quorum traffic settles.
             for _ in range(5):
-                self.wait_until(lambda: self.sync_blocks_helper(self.nodes), timeout=30)
+                self.sync_blocks(self.nodes, timeout=30)
                 if self._has_btcc_at_or_above(node, height):
                     return
                 if time.monotonic() >= deadline:
                     break
                 time.sleep(0.1)
 
-            if advances >= max_total_advance:
+            remaining = max_total_advance - (self.mocktime - start_mocktime)
+            if remaining <= 0:
                 break
-            self._advance_mock_time(step_seconds)
-            advances += 1
+            self.bump_mocktime(min(step_seconds, remaining))
 
         assert False, (
             f"BTCC aggregate not observed at/above height={height} "
-            f"(mocktime_advances={advances}, step_seconds={step_seconds})"
+            f"(mocktime_seconds={self.mocktime - start_mocktime}, step_seconds={step_seconds})"
         )
 
     def _wait_for_mempools_with_time_advance(self, timeout=120, step_seconds=1):
-        self._init_mock_time_cursor(self.nodes[0])
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if self.sync_mempools_helper(self.nodes):
                 return
-            self._advance_mock_time(step_seconds)
+            self.bump_mocktime(step_seconds)
         assert False, "Mempools did not synchronize before timeout"
-
-    def _init_mock_time_cursor(self, node):
-        if not hasattr(self, "_mock_time_cursor"):
-            self._mock_time_cursor = node.getblockheader(node.getbestblockhash())["time"]
-
-    def _advance_mock_time(self, step_seconds):
-        self._mock_time_cursor += step_seconds
-        set_node_times(self.nodes, self._mock_time_cursor)
 
     @staticmethod
     def _has_inbound_and_outbound(node):
