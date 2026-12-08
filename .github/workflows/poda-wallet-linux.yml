@@ -5,17 +5,21 @@ on:
 permissions:
   contents: read
 jobs:
-  linux-descriptor-wallet:
+  candidate:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    outputs:
+      nevm: ${{ steps.nevm.outcome }}
+    env:
+      CORE_SHA: 13adc40342b3d5b8ae23e8f9a8bc6e8a2ce0e84d
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
         with:
-          ref: 13adc40342b3d5b8ae23e8f9a8bc6e8a2ce0e84d
+          ref: ${{ env.CORE_SHA }}
           persist-credentials: false
-      - name: Verify target and install wallet dependencies
+      - name: Verify source and install wallet dependencies
         run: |
-          test "$(git rev-parse HEAD)" = 13adc40342b3d5b8ae23e8f9a8bc6e8a2ce0e84d
+          test "$(git rev-parse HEAD)" = "$CORE_SHA"
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends autoconf automake libtool pkg-config bsdextrautils cmake clang libevent-dev libboost-dev libsqlite3-dev libzmq3-dev libgmp-dev python3-zmq
       - name: Build wallet-enabled daemon and CLI
@@ -30,8 +34,70 @@ jobs:
           src/syscoind --version
           sha256sum src/syscoind src/syscoin-cli
       - name: Recover the saved publication with a descriptor wallet after restart
+        run: /usr/bin/python3 test/functional/feature_nevm_publication_restart.py --descriptors --randomseed=4796700317384026004 --tmpdir="$RUNNER_TEMP/poda-restart"
+      - name: Reproduce five-node publication, ChainLocks and reindex at the original seed
+        id: nevm
         run: |
-          /usr/bin/python3 test/functional/feature_nevm_publication_restart.py --descriptors --tmpdir="$RUNNER_TEMP/poda-restart"
-      - name: Verify five-node NEVM publication, ChainLocks and reindex
+          /usr/bin/python3 test/functional/feature_nevm_data.py --descriptors --randomseed=5710781649763469330 --nocleanup --tmpdir="$RUNNER_TEMP/poda-nevm"
+      - name: Collect the test log and quorum diagnostics
+        if: ${{ always() && steps.nevm.outcome != 'skipped' }}
         run: |
-          /usr/bin/python3 test/functional/feature_nevm_data.py --descriptors --tmpdir="$RUNNER_TEMP/poda-nevm"
+          mkdir -p "$RUNNER_TEMP/qualification"
+          cp "$RUNNER_TEMP/poda-nevm/test_framework.log" "$RUNNER_TEMP/qualification/framework.log"
+          for path in "$RUNNER_TEMP"/poda-nevm/node*/regtest/debug.log; do
+            name=$(basename "$(dirname "$(dirname "$path")")")
+            grep -Ei 'btcc|btcp|recovered.?sig|quorum.*(member|share|sign|invalid)' "$path" | tail -3000 | cut -c1-950 > "$RUNNER_TEMP/qualification/$name.log" || true
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: ${{ always() && steps.nevm.outcome != 'skipped' }}
+        with:
+          name: poda-wallet-quorum-${{ env.CORE_SHA }}
+          path: ${{ runner.temp }}/qualification/*.log
+          retention-days: 7
+  baseline:
+    if: ${{ failure() && needs.candidate.outputs.nevm == 'failure' }}
+    needs: candidate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CORE_SHA: de30f6155497c33010697a61bc6f8797789a5491
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          ref: ${{ env.CORE_SHA }}
+          persist-credentials: false
+      - name: Verify source and install wallet dependencies
+        run: |
+          test "$(git rev-parse HEAD)" = "$CORE_SHA"
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends autoconf automake libtool pkg-config bsdextrautils cmake clang libevent-dev libboost-dev libsqlite3-dev libzmq3-dev libgmp-dev python3-zmq
+      - name: Build wallet-enabled daemon and CLI
+        run: |
+          ./autogen.sh
+          CC=clang CXX=clang++ CFLAGS="-O1 -g0" CXXFLAGS="-O1 -g0" ./configure \
+            --without-gui --enable-wallet --with-sqlite --without-bdb --enable-zmq --disable-tests --disable-bench
+          grep -Fx ENABLE_WALLET=true test/config.ini
+          grep -Fx USE_SQLITE=true test/config.ini
+          grep -Fx ENABLE_ZMQ=true test/config.ini
+          make -C src -j"$(nproc)" syscoind syscoin-cli
+          src/syscoind --version
+          sha256sum src/syscoind src/syscoin-cli
+      - name: Reproduce five-node publication, ChainLocks and reindex at the original seed
+        id: nevm
+        run: |
+          /usr/bin/python3 test/functional/feature_nevm_data.py --descriptors --randomseed=5710781649763469330 --nocleanup --tmpdir="$RUNNER_TEMP/poda-nevm"
+      - name: Collect the test log and quorum diagnostics
+        if: ${{ always() && steps.nevm.outcome != 'skipped' }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/qualification"
+          cp "$RUNNER_TEMP/poda-nevm/test_framework.log" "$RUNNER_TEMP/qualification/framework.log"
+          for path in "$RUNNER_TEMP"/poda-nevm/node*/regtest/debug.log; do
+            name=$(basename "$(dirname "$(dirname "$path")")")
+            grep -Ei 'btcc|btcp|recovered.?sig|quorum.*(member|share|sign|invalid)' "$path" | tail -3000 | cut -c1-950 > "$RUNNER_TEMP/qualification/$name.log" || true
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: ${{ always() && steps.nevm.outcome != 'skipped' }}
+        with:
+          name: poda-wallet-quorum-${{ env.CORE_SHA }}
+          path: ${{ runner.temp }}/qualification/*.log
+          retention-days: 7
