@@ -66,17 +66,16 @@ static RPCHelpMan syscoinpreparenevmblob()
             LOCK(wallet->cs_wallet);
             // SYSCOIN: A legacy publisher may have lost its reply after wallet commit. Recover
             // only a signed outgoing transaction whose actual output commits to these bytes.
-            for (const auto& [hash, wtx] : wallet->mapWallet) {
-                if (!wtx.fFromMe || !IsSyscoinNEVMDataTx(wtx.tx->nVersion)) continue;
-                const int index = GetSyscoinDataOutput(*wtx.tx);
-                if (index < 0 || wtx.tx->vout[index].scriptPubKey != script || wtx.tx->vout[index].nValue != 0) continue;
-                if (tx) throw JSONRPCError(RPC_WALLET_ERROR, "Multiple wallet transactions match the PoDA blob");
-                tx = wtx.tx;
-            }
-            if (!tx) {
-                if (request.params[1].get_bool()) {
-                    throw JSONRPCError(RPC_WALLET_ERROR, "Legacy PoDA claim has no matching transaction in this wallet");
+            if (request.params[1].get_bool()) {
+                for (const auto& [hash, wtx] : wallet->mapWallet) {
+                    if (!wtx.fFromMe || !IsSyscoinNEVMDataTx(wtx.tx->nVersion)) continue;
+                    const int index = GetSyscoinDataOutput(*wtx.tx);
+                    if (index < 0 || wtx.tx->vout[index].scriptPubKey != script || wtx.tx->vout[index].nValue != 0) continue;
+                    if (tx) throw JSONRPCError(RPC_WALLET_ERROR, "Multiple wallet transactions match the PoDA blob");
+                    tx = wtx.tx;
                 }
+                if (!tx) throw JSONRPCError(RPC_WALLET_ERROR, "Legacy PoDA claim has no matching transaction in this wallet");
+            } else {
                 EnsureWalletIsUnlocked(*wallet);
                 if (wallet->IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS)) {
                     throw JSONRPCError(RPC_WALLET_ERROR, "Private keys are disabled for this wallet");
