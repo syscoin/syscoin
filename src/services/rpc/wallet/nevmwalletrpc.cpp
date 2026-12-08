@@ -2,6 +2,11 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 #include <rpc/util.h>
+#include <core_io.h>
+#include <node/transaction.h>
+#include <rpc/server_util.h>
+#include <util/translation.h>
+#include <wallet/spend.h>
 #include <wallet/wallet.h>
 #include <wallet/rpc/util.h>
 #include <wallet/rpc/wallet.h>
@@ -16,6 +21,122 @@
 #include <util/strencodings.h>
 #include <util/string.h>
 using namespace wallet;
+
+static std::vector<uint8_t> PublicationData(const UniValue& value)
+{
+    auto data = ParseHexV(value, "data");
+    if (data.empty() || data.size() > MAX_NEVM_DATA_BLOB) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid PoDA blob size");
+    }
+    return data;
+}
+
+static CScript PublicationScript(const std::vector<uint8_t>& digest)
+{
+    CNEVMData blob;
+    blob.nVersionHashType = NEVM_DATA_BLAKE2S_VERSION_BYTE;
+    blob.vchVersionHash = digest;
+    std::vector<unsigned char> encoded;
+    blob.SerializeData(encoded);
+    return CScript() << OP_RETURN << encoded;
+}
+
+static RPCHelpMan syscoinpreparenevmblob()
+{
+    return RPCHelpMan{"syscoinpreparenevmblob",
+        "Prepare a signed BLAKE2s blob transaction without committing or broadcasting it.",
+        {
+            {"data", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Blob bytes"},
+            {"recover_only", RPCArg::Type::BOOL, RPCArg::Optional::NO, "Only return an existing wallet publication"},
+        },
+        RPCResult{RPCResult::Type::OBJ, "", "", {
+            {RPCResult::Type::STR_HEX, "versionhash", "BLAKE2s digest"},
+            {RPCResult::Type::STR_HEX, "txid", "Transaction ID"},
+            {RPCResult::Type::STR_HEX, "hex", "Signed transaction without the sidecar"},
+        }},
+        RPCExamples{HelpExampleCli("syscoinpreparenevmblob", "\"abcd\" false")},
+        [&](const RPCHelpMan&, const node::JSONRPCRequest& request) -> UniValue {
+            const auto wallet = GetWalletForJSONRPCRequest(request);
+            if (!wallet) return NullUniValue;
+            wallet->BlockUntilSyncedToCurrentChain();
+            const auto data = PublicationData(request.params[0]);
+            const auto digest = dev::blake2s(dev::bytesConstRef(&data)).asBytes();
+            const auto script = PublicationScript(digest);
+            CTransactionRef tx;
+            LOCK(wallet->cs_wallet);
+            // SYSCOIN: A legacy publisher may have lost its reply after wallet commit. Recover
+            // only a signed outgoing transaction whose actual output commits to these bytes.
+            for (const auto& [hash, wtx] : wallet->mapWallet) {
+                if (!wtx.fFromMe || !IsSyscoinNEVMDataTx(wtx.tx->nVersion)) continue;
+                const int index = GetSyscoinDataOutput(*wtx.tx);
+                if (index < 0 || wtx.tx->vout[index].scriptPubKey != script || wtx.tx->vout[index].nValue != 0) continue;
+                if (tx) throw JSONRPCError(RPC_WALLET_ERROR, "Multiple wallet transactions match the PoDA blob");
+                tx = wtx.tx;
+            }
+            if (!tx) {
+                if (request.params[1].get_bool()) {
+                    throw JSONRPCError(RPC_WALLET_ERROR, "Legacy PoDA claim has no matching transaction in this wallet");
+                }
+                EnsureWalletIsUnlocked(*wallet);
+                if (wallet->IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS)) {
+                    throw JSONRPCError(RPC_WALLET_ERROR, "Private keys are disabled for this wallet");
+                }
+                CCoinControl control;
+                control.m_version = SYSCOIN_TX_VERSION_NEVM_DATA_SHA3;
+                control.m_nevmdata = data;
+                CTxDestination dest;
+                ExtractDestination(script, dest);
+                auto created = CreateTransaction(*wallet, {CRecipient{dest, 0, false}}, -1, control, true);
+                if (!created) throw JSONRPCError(RPC_WALLET_INSUFFICIENT_FUNDS, util::ErrorString(created).original);
+                tx = created->tx;
+            }
+            UniValue result(UniValue::VOBJ);
+            result.pushKV("versionhash", HexStr(digest));
+            result.pushKV("txid", tx->GetHash().GetHex());
+            result.pushKV("hex", EncodeHexTx(*tx));
+            return result;
+        }};
+}
+
+static RPCHelpMan syscoinrelaynevmblob()
+{
+    return RPCHelpMan{"syscoinrelaynevmblob",
+        "Validate and relay a prepared signed blob transaction with its original sidecar.",
+        {
+            {"hex", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Signed transaction"},
+            {"txid", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Expected transaction ID"},
+            {"data", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Blob bytes"},
+        },
+        RPCResult{RPCResult::Type::STR_HEX, "", "Transaction ID"},
+        RPCExamples{HelpExampleCli("syscoinrelaynevmblob", "\"hex\" \"txid\" \"data\"")},
+        [&](const RPCHelpMan&, const node::JSONRPCRequest& request) -> UniValue {
+            const auto wallet = GetWalletForJSONRPCRequest(request);
+            if (!wallet) return NullUniValue;
+            auto data = PublicationData(request.params[2]);
+            CMutableTransaction tx;
+            if (!DecodeHexTx(tx, request.params[0].get_str()) || !IsSyscoinNEVMDataTx(tx.nVersion)
+                || tx.GetHash() != ParseHashV(request.params[1], "txid")) {
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid prepared PoDA transaction identity");
+            }
+            const auto digest = dev::blake2s(dev::bytesConstRef(&data)).asBytes();
+            const int index = GetSyscoinDataOutput(tx);
+            if (index < 0 || tx.vout[index].scriptPubKey != PublicationScript(digest) || tx.vout[index].nValue != 0) {
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Signed PoDA output does not commit to the supplied bytes");
+            }
+            // SYSCOIN: RPC hex excludes out-of-band PoDA bytes. Reattach only after checking
+            // the signed commitment; the wallet's original inputs, fees and signatures survive.
+            tx.vout[index].vchNEVMData = std::move(data);
+            const auto signed_tx = MakeTransactionRef(std::move(tx));
+            if (!wallet->GetBroadcastTransactions()) throw JSONRPCError(RPC_WALLET_ERROR, "Wallet broadcast disabled");
+            std::string error;
+            const auto status = node::BroadcastTransaction(EnsureAnyNodeContext(request.context), signed_tx, error,
+                wallet->m_default_max_tx_fee, /*relay=*/true, /*wait_callback=*/true);
+            if (status != TransactionError::OK) {
+                throw JSONRPCTransactionError(status, error);
+            }
+            return signed_tx->GetHash().GetHex();
+        }};
+}
 
 static RPCHelpMan syscoincreaterawnevmblob()
 {
@@ -373,6 +494,8 @@ Span<const CRPCCommand> wallet::GetNEVMWalletRPCCommands()
 {
     static const CRPCCommand commands[]{ 
         {"syscoinwallet", &syscoincreatenevmblob},
+        {"syscoinwallet", &syscoinpreparenevmblob},
+        {"syscoinwallet", &syscoinrelaynevmblob},
         {"syscoinwallet", &syscoincreaterawnevmblob},
         /** Auxpow wallet functions */
         {"syscoinwallet", &getauxblock},

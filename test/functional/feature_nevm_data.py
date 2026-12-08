@@ -205,6 +205,18 @@ class NEVMDataTest(DashTestFramework):
         print('Creating a few blobs across nodes...')
         startblockhash = self.nodes[0].getbestblockhash()
         self.nodes[0].syscoincreatenevmblob(secrets.token_hex(55))
+        node = self.nodes[1]
+        payload = secrets.token_hex(55)
+        assert_raises_rpc_error(-4, "no matching transaction", node.syscoinpreparenevmblob, payload, True)
+        prepared = node.syscoinpreparenevmblob(payload, False)
+        assert prepared["txid"] not in node.getrawmempool()
+        assert_raises_rpc_error(-8, "identity", node.syscoinrelaynevmblob, prepared["hex"], "00" * 32, payload)
+        assert_raises_rpc_error(-8, "does not commit", node.syscoinrelaynevmblob, prepared["hex"], prepared["txid"], payload + "01")
+        for _ in range(2):
+            assert_equal(node.syscoinrelaynevmblob(prepared["hex"], prepared["txid"], payload), prepared["txid"])
+        legacy_payload = secrets.token_hex(55)
+        legacy = node.syscoincreatenevmblob(legacy_payload, False, "blake2s")
+        assert_equal(node.syscoinpreparenevmblob(legacy_payload, True)["txid"], legacy["txid"])
         txidData = secrets.token_hex(55)
         txid = self.nodes[1].syscoincreatenevmblob(txidData)['txid']
         txid1Data = secrets.token_hex(55)

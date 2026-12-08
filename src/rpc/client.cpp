@@ -314,6 +314,7 @@ static const CRPCConvertParam vRPCConvertParams[] =
     { "listnevmblobdata", 2, "options" },
     { "getnevmblobdata", 1, "getdata" },
     { "syscoincreatenevmblob", 1, "overwrite_existing" },
+    { "syscoinpreparenevmblob", 1, "recover_only" },
     { "protx_list_wallet", 0, "detailed" },
     { "protx_list_wallet", 1, "height" },
     { "protx_list", 1, "detailed" },
