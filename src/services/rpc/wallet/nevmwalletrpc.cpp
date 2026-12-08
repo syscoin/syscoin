@@ -3,8 +3,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 #include <rpc/util.h>
 #include <core_io.h>
-#include <node/transaction.h>
-#include <rpc/server_util.h>
+#include <interfaces/chain.h>
 #include <util/translation.h>
 #include <wallet/spend.h>
 #include <wallet/wallet.h>
@@ -128,11 +127,12 @@ static RPCHelpMan syscoinrelaynevmblob()
             const auto signed_tx = MakeTransactionRef(std::move(tx));
             if (!wallet->GetBroadcastTransactions()) throw JSONRPCError(RPC_WALLET_ERROR, "Wallet broadcast disabled");
             std::string error;
-            const auto status = node::BroadcastTransaction(EnsureAnyNodeContext(request.context), signed_tx, error,
-                wallet->m_default_max_tx_fee, /*relay=*/true, /*wait_callback=*/true);
-            if (status != TransactionError::OK) {
-                throw JSONRPCTransactionError(status, error);
+            if (!wallet->chain().broadcastTransaction(signed_tx, wallet->m_default_max_tx_fee, true, error)) {
+                throw JSONRPCError(RPC_TRANSACTION_ERROR, "Cannot relay PoDA transaction " + signed_tx->GetHash().GetHex() + ": " + error);
             }
+            // SYSCOIN: The next prepare can immediately select new inputs. Drain notifications
+            // even when the chain tip did not change so its wallet sees this mempool spend.
+            wallet->chain().waitForNotificationsIfTipChanged({});
             return signed_tx->GetHash().GetHex();
         }};
 }
