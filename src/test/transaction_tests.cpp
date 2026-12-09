@@ -10,11 +10,13 @@
 #include <checkqueue.h>
 #include <clientversion.h>
 #include <consensus/amount.h>
+#include <consensus/pq_migration_config.h>
 #include <consensus/tx_check.h>
 #include <consensus/tx_verify.h>
 #include <consensus/validation.h>
 #include <core_io.h>
 #include <crypto/slhdsa/slhdsa.h>
+#include <evo/pq_registry.h>
 #include <key.h>
 #include <key_io.h>
 #include <llmq/pq_btcc.h> // SYSCOIN: PQ BTCC activation schedule coverage.
@@ -1282,63 +1284,57 @@ struct NEVMBurnChainSetup : TestChain100Setup {
 };
 } // namespace
 
-BOOST_AUTO_TEST_CASE(shrincs_scheduled_regtest_parameters)
+BOOST_AUTO_TEST_CASE(shrincs_preparation_phase)
 {
-    ArgsManager args;
-    args.AddArg("-testactivationheight=<name>@<height>", "", ArgsManager::ALLOW_ANY, OptionsCategory::DEBUG_TEST);
-    const char* argv[]{"test", "-testactivationheight=segwit@5", "-testactivationheight=shrincs-payment@6", "-testactivationheight=shrincs-owner@7"};
-    std::string error;
-    BOOST_REQUIRE_MESSAGE(args.ParseParameters(std::size(argv), argv, error), error);
-    args.ForceSetArg("-pqpreparationheight", "3");
-    const auto regtest{CreateChainParams(args, ChainType::REGTEST)};
-    BOOST_CHECK_EQUAL(regtest->GetConsensus().nShrincsPaymentActivationHeight, 6);
-    BOOST_CHECK_EQUAL(regtest->GetConsensus().nShrincsOwnerActivationHeight, 7);
-    for (const auto chain : {ChainType::MAIN, ChainType::TESTNET, ChainType::SIGNET}) {
-        BOOST_CHECK(!p2mr::HasShrincsPaymentSchedule(CreateChainParams(args, chain)->GetConsensus()));
-    }
-}
-
-BOOST_AUTO_TEST_CASE(shrincs_payment_release_schedule)
-{
+    constexpr int disabled{std::numeric_limits<int>::max()};
+    constexpr unsigned shrincs_flags{SCRIPT_VERIFY_SHRINCS_PAYMENT | SCRIPT_VERIFY_SHRINCS_OWNER};
     for (const auto chain : {ChainType::MAIN, ChainType::TESTNET, ChainType::SIGNET, ChainType::REGTEST}) {
         ArgsManager args;
         const auto params{CreateChainParams(args, chain)->GetConsensus()};
-        BOOST_CHECK(!p2mr::HasShrincsPaymentSchedule(params));
-        BOOST_CHECK_EQUAL(p2mr::PaymentVerificationFlagsAtHeight(params, std::numeric_limits<int>::max()), 0U);
+        BOOST_CHECK_EQUAL(p2mr::ShrincsPreparationStart(params), disabled);
+        BOOST_CHECK_EQUAL(p2mr::PaymentVerificationFlagsAtHeight(params, disabled), 0U);
     }
 
     auto params{Params().GetConsensus()};
+    constexpr int P{10}, A{2305};
     params.DIP0003Height = 9;
-    params.nPQPreparationHeight = 10;
-    params.SegwitHeight = 11;
-    params.nShrincsPaymentActivationHeight = 12;
-    BOOST_CHECK(p2mr::HasShrincsPaymentSchedule(params));
-    BOOST_CHECK_EQUAL(p2mr::PaymentVerificationFlagsAtHeight(params, 11), 0U);
-    BOOST_CHECK_EQUAL(p2mr::PaymentVerificationFlagsAtHeight(params, 12), SCRIPT_VERIFY_SHRINCS_PAYMENT);
-    BOOST_CHECK_EQUAL(p2mr::ExtraPaymentVerificationFlags(params, 11), SCRIPT_VERIFY_SHRINCS_PAYMENT);
-    BOOST_CHECK_EQUAL(p2mr::ExtraPaymentVerificationFlags(params, 10), 0U);
+    params.SegwitHeight = 8;
+    params.nPQPreparationHeight = P;
+    params.nPQActivationHeight = A;
+    params.nPQChainLockEpochOrigin = 1440;
+    params.nPQRegistrationCutoffBlocks = 288;
+    params.nPQFutureHorizonEpochs = 8;
+    BOOST_CHECK_EQUAL(p2mr::ShrincsPreparationStart(params), P);
+    BOOST_CHECK_EQUAL(p2mr::PaymentVerificationFlagsAtHeight(params, P - 1), 0U);
+    BOOST_CHECK_EQUAL(p2mr::PaymentVerificationFlagsAtHeight(params, P), shrincs_flags);
+    BOOST_CHECK_EQUAL(p2mr::ExtraPaymentVerificationFlags(params, P - 2), 0U);
+    BOOST_CHECK_EQUAL(p2mr::ExtraPaymentVerificationFlags(params, P - 1), shrincs_flags);
     BOOST_CHECK_EQUAL(p2mr::ExtraPaymentVerificationFlags(params, -1), 0U);
-    BOOST_CHECK_EQUAL(p2mr::ExtraPaymentVerificationFlags(params, std::numeric_limits<int>::max()), 0U);
+    BOOST_CHECK_EQUAL(p2mr::ExtraPaymentVerificationFlags(params, disabled), 0U);
 
-    // Owner has an independent boundary and cannot precede payment.
-    params.nShrincsOwnerActivationHeight = 11;
-    BOOST_CHECK(!p2mr::HasShrincsOwnerSchedule(params));
-    params.nShrincsOwnerActivationHeight = 13;
-    BOOST_CHECK(p2mr::HasShrincsOwnerSchedule(params));
-    BOOST_CHECK_EQUAL(p2mr::PaymentVerificationFlagsAtHeight(params, 12), SCRIPT_VERIFY_SHRINCS_PAYMENT);
-    BOOST_CHECK_EQUAL(p2mr::PaymentVerificationFlagsAtHeight(params, 13), SCRIPT_VERIFY_SHRINCS_PAYMENT | SCRIPT_VERIFY_SHRINCS_OWNER);
-    params.nShrincsPaymentActivationHeight = 9;
-    BOOST_CHECK(!p2mr::HasShrincsPaymentSchedule(params));
-    BOOST_CHECK_EQUAL(p2mr::PaymentVerificationFlagsAtHeight(params, 12), 0U);
-    params.nShrincsPaymentActivationHeight = 10;
-    BOOST_CHECK(!p2mr::HasShrincsPaymentSchedule(params));
-    BOOST_CHECK_EQUAL(p2mr::PaymentVerificationFlagsAtHeight(params, 12), 0U);
-    params.nShrincsPaymentActivationHeight = 12;
-    params.nPQPreparationHeight = std::numeric_limits<int>::max();
-    BOOST_CHECK(!p2mr::HasShrincsPaymentSchedule(params));
-    BOOST_CHECK_EQUAL(p2mr::PaymentVerificationFlagsAtHeight(params, 12), 0U);
+    // Preparation enables the SHRINCS suites without changing the provider era.
+    BOOST_CHECK(Consensus::CheckPQLegacyReplay(params, A - 1) == Consensus::PQLegacyReplayResult::ALLOWED);
+    BOOST_CHECK(Consensus::CheckPQLegacyReplay(params, A) == Consensus::PQLegacyReplayResult::RETIRED);
+    BOOST_CHECK_EQUAL(p2mr::PaymentVerificationFlagsAtHeight(params, A - 1), shrincs_flags);
+    BOOST_CHECK_EQUAL(p2mr::PaymentVerificationFlagsAtHeight(params, A), shrincs_flags);
+    BOOST_CHECK(!Consensus::IsPQProviderMempoolTransitionTip(params, A - 2));
+    BOOST_CHECK(Consensus::IsPQProviderMempoolTransitionTip(params, A - 1));
 
+    // The registry admits the version-2 format on the same derived boundary.
+    // Finality isn't required to opt in during preparation.
+    params.nPQActivationHeight = disabled;
+    llmq::pq::PQRegistryConfig registry;
+    BOOST_REQUIRE(llmq::pq::GetPQRegistryConfig(params, registry) == llmq::pq::PQRegistryDeploymentResult::VALID);
+    BOOST_CHECK_EQUAL(registry.shrincs_preparation_start, P);
+    BOOST_CHECK_EQUAL(p2mr::PaymentVerificationFlagsAtHeight(params, P), shrincs_flags);
 
+    params.SegwitHeight = P + 2;
+    BOOST_CHECK_EQUAL(p2mr::PaymentVerificationFlagsAtHeight(params, P + 1), 0U);
+    BOOST_CHECK_EQUAL(p2mr::PaymentVerificationFlagsAtHeight(params, P + 2), shrincs_flags);
+    BOOST_REQUIRE(llmq::pq::GetPQRegistryConfig(params, registry) == llmq::pq::PQRegistryDeploymentResult::VALID);
+    BOOST_CHECK_EQUAL(registry.shrincs_preparation_start, P + 2);
+    params.SegwitHeight = disabled;
+    BOOST_CHECK_EQUAL(p2mr::PaymentVerificationFlagsAtHeight(params, A), 0U);
 }
 
 BOOST_AUTO_TEST_CASE(nevm_burn_payment_opening)

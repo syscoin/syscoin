@@ -288,20 +288,21 @@ protx_generate_voting_key
 protx_update_owner "proTxHash" "ownerAddress" "feeSourceAddress" "votingAddress"
 ```
 
-Exercise scheduled SHA-256 SHRINCS Sentry owners on regtest. Build the
-native signer with `contrib/devtools/shrincs-owner-wallet/build.sh /tmp/shrincs-owner-build`
+Exercise SHA-256 SHRINCS Sentry owners on regtest. Build the native
+signer with `contrib/devtools/shrincs-owner-wallet/build.sh /tmp/shrincs-owner-build`
 and pass `--with-shrincs-owner-wallet=/tmp/shrincs-owner-build/wrapper/target/release/libsyscoin_shrincs_owner_wallet.a`
-to configure. Exercise the same scheduled rules on regtest with the ordinary
-test-chain activation override, for example
-`-testactivationheight=shrincs-payment@10 -testactivationheight=shrincs-owner@11`.
-Set the existing P2MR preparation and Segwit heights no later than the payment
-height, and configure PQ registry preparation before enabling the owner role.
-Use a fresh datadir or `-reindex` when changing a pinned schedule or upgrading
-an index that used the retired experimental switches. This does not set public
-chain activation heights or change historical SLH rules.
-At the owner activation boundary, `protx_capabilities.shrincsOwnerActive`
-reports next-block consensus support. Changes to a pinned schedule
-require reindexing. Mainnet and testnet retain their existing rules.
+to configure. Use the ordinary PQ registry preparation profile
+(`-pqpreparationheight`, epoch, cutoff and horizon settings). The payment and
+Sentry-owner SHRINCS suites are available starting at preparation `P`, once
+SegWit and DIP3 are active. Existing operators can opt in during preparation
+without waiting for `A`. The existing mandatory PQ provider/finality
+boundary `A` and the older SLH leaf rules do not change.
+
+`protx_capabilities.shrincsOwnerActive` and
+`getblockchaininfo.p2mr.{shrincsPaymentActive,shrincsOwnerActive}` describe the
+next block. Use a fresh datadir or `-reindex` when changing the effective
+preparation boundary or when a previously pinned experimental profile differs.
+No public preparation or activation heights are assigned by this change.
 
 `protx_generate_owner_key "shrincs-sha256"` returns a P2MR address. Give the bare
 address to the cold custodian or to `dumppqkey`. Prefix the address with

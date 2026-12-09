@@ -174,8 +174,6 @@ public:
         int dip3enforcement{432};
         int nevmstartblock{2050};
         int clreceiptstartblock{std::numeric_limits<int>::max()};
-        int shrincs_payment_height{std::numeric_limits<int>::max()};
-        int shrincs_owner_height{std::numeric_limits<int>::max()};
         int pqactivationheight{std::numeric_limits<int>::max()};
         std::optional<PQBTCCReceiptAnchorOptions> pqbtccreceiptanchor;
         int pqpreparationheight{std::numeric_limits<int>::max()};

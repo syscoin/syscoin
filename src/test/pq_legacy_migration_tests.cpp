@@ -330,7 +330,7 @@ BOOST_AUTO_TEST_CASE(shrincs_schedule_migrates_unmarked_index)
         block.nStatus = status;
         BOOST_REQUIRE(db.Write(std::make_pair(uint8_t{'b'}, uint256{}), block));
         BOOST_REQUIRE(db.WriteFlag("other-index-flag", true));
-        return db.BindShrincsSchedule(requested);
+        return db.BindShrincsPreparation(requested);
     };
     BOOST_CHECK(migrated(BLOCK_VALID_SCRIPTS, disabled));
     BOOST_CHECK(migrated(BLOCK_VALID_SCRIPTS, 8));
@@ -340,14 +340,36 @@ BOOST_AUTO_TEST_CASE(shrincs_schedule_migrates_unmarked_index)
     LOCK(::cs_main);
     node::BlockTreeDB legacy{DBParams{.path = {}, .cache_bytes = 1 << 16, .memory_only = true}};
     BOOST_REQUIRE(legacy.Write(std::string{"regtest-shrincs-payment-height"}, int32_t{8}));
-    BOOST_CHECK(!legacy.BindShrincsSchedule(8));
-    BOOST_CHECK(!legacy.BindShrincsSchedule(disabled));
+    BOOST_CHECK(!legacy.BindShrincsPreparation(8));
+    BOOST_CHECK(!legacy.BindShrincsPreparation(disabled));
 
     node::BlockTreeDB fresh{DBParams{.path = {}, .cache_bytes = 1 << 16, .memory_only = true}};
-    BOOST_CHECK(fresh.BindShrincsSchedule(disabled, {}, false, false));
-    BOOST_CHECK(fresh.BindShrincsSchedule(8, {}, false, false));
-    BOOST_CHECK(fresh.BindShrincsSchedule(8, {}, false, false));
-    BOOST_CHECK(!fresh.BindShrincsSchedule(9, {}, false, false));
+    BOOST_CHECK(fresh.BindShrincsPreparation(disabled, {}, false));
+    BOOST_CHECK(fresh.BindShrincsPreparation(8, {}, false));
+    BOOST_CHECK(fresh.BindShrincsPreparation(8, {}, false));
+    BOOST_CHECK(!fresh.BindShrincsPreparation(9, {}, false));
+
+    node::BlockTreeDB split{DBParams{.path = {}, .cache_bytes = 1 << 16, .memory_only = true}};
+    const std::string payment_key{"shrincs-scheduled-payment-height"};
+    const std::string owner_key{"shrincs-scheduled-owner-height"};
+    BOOST_REQUIRE(split.Write(payment_key, int32_t{8}));
+    BOOST_REQUIRE(split.Write(owner_key, int32_t{9}));
+    BOOST_CHECK(!split.BindShrincsPreparation(8));
+    BOOST_CHECK(!split.BindShrincsPreparation(9));
+    BOOST_CHECK(!split.BindShrincsPreparation(disabled));
+    int32_t payment{0}, owner{0};
+    BOOST_CHECK(split.Read(payment_key, payment));
+    BOOST_CHECK(split.Read(owner_key, owner));
+    BOOST_CHECK_EQUAL(payment, 8);
+    BOOST_CHECK_EQUAL(owner, 9);
+
+    node::BlockTreeDB partial{DBParams{.path = {}, .cache_bytes = 1 << 16, .memory_only = true}};
+    BOOST_REQUIRE(partial.Write(owner_key, int32_t{9}));
+    BOOST_CHECK(!partial.BindShrincsPreparation(8));
+    BOOST_CHECK(!partial.Exists(payment_key));
+    BOOST_CHECK(partial.BindShrincsPreparation(9));
+    BOOST_CHECK(partial.Read(payment_key, payment));
+    BOOST_CHECK_EQUAL(payment, 9);
 }
 
 BOOST_AUTO_TEST_CASE(header_only_retained_tip_fails_before_capture)

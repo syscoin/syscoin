@@ -42,6 +42,7 @@
 #include <validation.h>
 #include <validationinterface.h>
 
+#include <limits>
 #include <numeric>
 #include <stdint.h>
 
@@ -86,7 +87,7 @@ void TxToJSON(const CTransaction& tx, const uint256 hashBlock, UniValue& entry,
 static unsigned ExtraPaymentVerificationFlags(const std::any& context)
 {
     const auto& consensus{Params().GetConsensus()};
-    if (!p2mr::HasShrincsPaymentSchedule(consensus)) return 0;
+    if (p2mr::ShrincsPreparationStart(consensus) == std::numeric_limits<int>::max()) return 0;
     auto& chainman{EnsureAnyChainman(context)};
     LOCK(cs_main);
     return p2mr::ExtraPaymentVerificationFlags(consensus, chainman.ActiveHeight());
