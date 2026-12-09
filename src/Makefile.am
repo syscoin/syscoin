@@ -148,6 +148,7 @@ SYSCOIN_CORE_H = \
   evo/pq_registry.h \
   evo/pq_voting_key.h \
   evo/pq_owner_key.h \
+  evo/pq_role_types.h \
   evo/specialtx_payload.h \
   evo/specialtx.h \
   masternode/activemasternode.h \
