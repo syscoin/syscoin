@@ -198,6 +198,7 @@ SYSCOIN_TESTS =\
   test/script_segwit_tests.cpp \
   test/script_standard_tests.cpp \
   test/data/shrincs_operator_vector.h \
+  test/data/shrincs_scheduled_share_vector.h \
   test/data/shrincs_payment_vectors.h \
   test/script_tests.cpp \
   test/scriptnum10.h \

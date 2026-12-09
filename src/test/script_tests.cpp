@@ -7,6 +7,7 @@
 #include <test/data/script_tests.json.h>
 #include <test/data/shrincs_payment_vectors.h>
 #include <test/data/shrincs_operator_vector.h>
+#include <test/data/shrincs_scheduled_share_vector.h>
 #include <test/data/bip341_wallet_vectors.json.h>
 
 #include <common/system.h>
@@ -2047,6 +2048,25 @@ BOOST_AUTO_TEST_CASE(shrincs_operator_requires_exact_stateless_role_proof)
     digest.front() ^= 1;
     proof[200] ^= 1;
     BOOST_CHECK(!shrincs_dev::VerifyStatelessOperator(key, digest, proof));
+}
+
+BOOST_AUTO_TEST_CASE(shrincs_scheduled_share_exact_slot)
+{
+    namespace v = shrincs_scheduled_share_vector;
+    const auto key = ParseHex(v::KEY);
+    const auto digest = ParseHex(v::DIGEST);
+    const auto compact = ParseHex(v::COMPACT);
+    BOOST_CHECK(shrincs_dev::VerifyScheduledShare(key, digest, compact, 234));
+    BOOST_CHECK(!shrincs_dev::VerifyScheduledShare(key, digest, compact, 233));
+    BOOST_CHECK(!shrincs_dev::VerifyScheduledShare(key, digest, compact, 235));
+    BOOST_CHECK(!shrincs_dev::VerifyScheduledShare(key, digest, compact, 256));
+    BOOST_CHECK(!shrincs_dev::VerifyOwner(key, digest, compact));
+    BOOST_CHECK(!shrincs_dev::VerifyPayment(key, digest, compact));
+    auto changed = compact;
+    changed.back() ^= 1;
+    BOOST_CHECK(!shrincs_dev::VerifyScheduledShare(key, digest, changed, 234));
+    const auto stateless = ParseHex(shrincs_operator_vector::STATELESS);
+    BOOST_CHECK(!shrincs_dev::VerifyScheduledShare(key, digest, stateless, 234));
 }
 
 BOOST_AUTO_TEST_CASE(p2mr_shrincs_payment_profiles)
