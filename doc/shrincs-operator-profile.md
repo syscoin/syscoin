@@ -31,3 +31,18 @@ Run the offline native wrapper regression with
 `cargo test --locked --release --manifest-path BUILD/wrapper/Cargo.toml`
 after using the existing pinned build procedure. The isolated native ABI
 was also cross-checked from C++ against Core's optimized verifier.
+
+## Versioned wire candidate (not selected by a live path)
+- Stored record: 140 bytes, version/profile 2, exact 48-byte public key. The stored-record decoder rejects v1, unknown profiles and height zero; height zero is reserved for a not-yet-admitted candidate in a transition.
+- Provider transition inner object: 5,983 bytes for INITIAL/RECOVERY, 11,760 bytes for ROTATE (candidate PoP and incumbent authorization). INITIAL and RECOVERY require independent owner authorization from the enclosing provider transaction: the inner codec is not sufficient for admission. The child commitment continues to use the current child policy in this draft; changing the child profile is separate.
+- MNAUTH v2 payload: 5,816 bytes. An exact v2 decoder rejects v1 version, variable lengths and compact selector. A live consumer must require the new negotiated capability/protocol, select it before allocating verification work, and never fall back to v1 on failure. No protocol version bump is made by this draft.
+- Require v2 proof handling on provider service and revocation; bind the exact enclosing version, operator record, Sentry identity, input hash and operation-specific fields to the signature. The digest helpers here are not provider payload parsers and do not switch any currently active RPC.
+
+To adopt these types, version the whole registry snapshot, registry disk header and signed provider envelopes before selecting the new branch in consensus. Do not decode v1 rows as v2. In a confirmed undeployed test-only environment, either reconstruct from the last supported common history (with a demonstrably valid v2 reenrollment plan) or start a fresh test datadir; a full reindex of v1 operator blocks is not itself a migration. Preserve existing public ECDSA/BLS replay before the existing PQ preparation/activation boundaries. Document the independent registry limits and derive provider relay/special transaction and signature-size bounds from the new enveloped sizes rather than reusing the old 7,856-byte assumption (the inner ROTATE may already be larger). Keep live v2 selection contingent on full two-node native qualification and coordinated operator capability changes. The existing P/A schedule is not modified.
+
+To run the isolated exact-codec checks on Linux after building the native Rust archive:
+```sh
+contrib/devtools/shrincs-owner-wallet/test-operator-v2.sh /path/to/pinned/signer.a
+SHRINCS_TEST_SHA_NI=1 contrib/devtools/shrincs-owner-wallet/test-operator-v2.sh /path/to/pinned/signer.a
+```
+These checks are not a daemon or network handshake.
