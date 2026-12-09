@@ -1984,6 +1984,56 @@ BOOST_AUTO_TEST_CASE(activation_requires_parent_enrollment_for_registry_updates)
     check(revoke, PQRegistryResult::OK);
 }
 
+BOOST_AUTO_TEST_CASE(shrincs_successor_registration_during_preparation)
+{
+    auto config{FastConfig()};
+    const int P{config.preparation_height};
+    config.shrincs_preparation_start = P;
+    const uint256 genesis{NonNullHash(761)}, pro_tx_hash{NonNullHash(762)};
+    const auto owner{DeterministicKey(77)}, operator_key{DeterministicKey(78)};
+    CMutableTransaction tx{BaseTransaction(763, PQ_GLOBAL_KEY_TX_VERSION)};
+    GlobalKeyTxPayload payload;
+    payload.version = 2;
+    payload.owner_type = GlobalKeyOwner::P2MR;
+    payload.pro_tx_hash = pro_tx_hash;
+    payload.candidate = Candidate(operator_key, 1, CommitmentAt(config, genesis, pro_tx_hash, P, 1, 764));
+    payload.transaction_inputs_hash = CalcTxInputsHash(CTransaction{tx});
+    payload.owner_key_version = 1;
+    payload.owner_leaf_version = p2mr::SLH_LEAF_VERSION;
+    BOOST_REQUIRE(owner.GetPublicKey(payload.owner_opening));
+    payload.next_owner_suite = shrincs_dev::OWNER_SUITE;
+    const shrincs_dev::PublicKey successor{42};
+    const auto root{p2mr::ShrincsOwnerRoot(genesis, successor)};
+    std::copy(root.begin(), root.end(), payload.next_owner_commitment.begin());
+    const auto owner_digest{GetGlobalOwnerRegistrationAuthorizationHash(genesis, payload)};
+    BOOST_REQUIRE(owner_digest);
+    BOOST_REQUIRE(slhdsa::SignDeterministic(owner, {owner_digest->begin(), owner_digest->size()},
+        {reinterpret_cast<const uint8_t*>(PQ_GLOBAL_OWNER_REGISTER_CONTEXT.data()), PQ_GLOBAL_OWNER_REGISTER_CONTEXT.size()},
+        payload.pq_owner_authorization));
+    const auto operator_digest{GetGlobalRegistrationAuthorizationHash(
+        genesis, pro_tx_hash, payload.candidate, payload.transaction_inputs_hash)};
+    BOOST_REQUIRE(operator_digest);
+    payload.authorization = SignDigest(operator_key, GlobalAuthPurpose::GLOBAL_REGISTRATION, *operator_digest);
+    SetTxPayload(tx, payload);
+
+    auto callbacks{Member(genesis, pro_tx_hash, CKeyID{})};
+    OwnerKeyRecord current_owner;
+    BOOST_REQUIRE(current_owner.UpdateCommitment(OwnerAuthorityCommitment(genesis, payload.owner_opening), P - 1));
+    callbacks.verify_owner_authorization = [&](const GlobalKeyTxPayload& input, const uint256&) {
+        return VerifyGlobalOwnerRegistrationAuthorization(genesis, input, CKeyID{}, current_owner);
+    };
+    const auto preparation{Block(NonNullHash(765), 765, {OrdinaryTransaction(765), MakeTransactionRef(std::move(tx))})};
+    PQRegistryError error;
+    PQRegistryManager ready(MemoryDB(761), genesis, config);
+    BOOST_REQUIRE_MESSAGE(ready.ProcessBlock(preparation, P, callbacks, {}, /*check_sigs=*/true, error),
+        PQRegistryResultString(error.result));
+
+    ++config.shrincs_preparation_start; // For example, SegWit is not active at P.
+    PQRegistryManager not_ready(MemoryDB(762), genesis, config);
+    BOOST_CHECK(!not_ready.ProcessBlock(preparation, P, callbacks, {}, /*check_sigs=*/true, error));
+    BOOST_CHECK(error.result == PQRegistryResult::INVALID_GLOBAL_KEY_PAYLOAD);
+}
+
 BOOST_AUTO_TEST_CASE(mempool_prepass_defers_owner_and_slh_authorization)
 {
     const auto config{FastConfig()};

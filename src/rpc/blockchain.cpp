@@ -1459,7 +1459,7 @@ RPCHelpMan getblockchaininfo()
                     {RPCResult::Type::STR_HEX, "genesisHash", "Network genesis hash"},
                     {RPCResult::Type::NUM, "nextBlockHeight", "Height for payment spending rules"},
                     {RPCResult::Type::BOOL, "preparationActive", "Whether P2MR payment spends are active for the next block"},
-                    {RPCResult::Type::BOOL, "shrincsOwnerActive", "Whether the next block enforces experimental SHRINCS Sentry owners and owner spends"},
+                    {RPCResult::Type::BOOL, "shrincsOwnerActive", "Whether the next block enforces SHA-256 SHRINCS Sentry owners and owner spends"},
                     {RPCResult::Type::BOOL, "shrincsPaymentActive", "Whether the next block enforces SHA-256 SHRINCS payment spends"},
                     {RPCResult::Type::STR, "paymentSignatureSuite", /*optional=*/true, "Active compiled release payment suite for the next block (not set by the regtest profile)"},
                     {RPCResult::Type::NUM, "bridgeActivationHeight", "Syscoin bridge fork height, or zero when disabled"},
