@@ -424,6 +424,7 @@ SYSCOIN_CORE_H = \
   wallet/scriptpubkeyman.h \
   wallet/spend.h \
   wallet/sqlite.h \
+  wallet/shrincs_slot_journal.h \
   wallet/transaction.h \
   wallet/types.h \
   wallet/wallet.h \

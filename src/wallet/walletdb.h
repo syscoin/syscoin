@@ -325,6 +325,8 @@ public:
     bool WriteGovernanceObject(const Governance::Object& obj);
     bool RememberBootstrapPolicy(const slhdsa::PublicKey& live_root, const uint256& digest);
     bool WriteBoundCollateral(const slhdsa::PublicKey& cold_key, const uint256& bootstrap_owner);
+    bool ReadShrincsCompactBinding(uint256& binding);
+    bool WriteShrincsCompactBinding(const uint256& binding);
     bool WriteOwnerSuccessor(const slhdsa::PublicKey& commitment, const slhdsa::PublicKey& master_public_key, bool opened, const OwnerKeyDerivation& derivation);
     bool WritePQKey(PQKeyRole role, const slhdsa::PublicKey& public_key, const CKeyingMaterial& secret);
     bool WriteCryptedPQKey(PQKeyRole role, const slhdsa::PublicKey& public_key,

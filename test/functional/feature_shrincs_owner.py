@@ -8,7 +8,7 @@ from base64 import b64decode
 
 from feature_pq_owner_key import PQOwnerKeyTest
 from test_framework.test_framework import SkipTest
-from test_framework.util import Decimal, assert_equal, assert_raises_rpc_error
+from test_framework.util import Decimal, assert_equal, assert_raises_rpc_error, force_finish_mnsync
 
 
 class ShrincsOwnerTest(PQOwnerKeyTest):
@@ -87,12 +87,37 @@ class ShrincsOwnerTest(PQOwnerKeyTest):
         self.generate(node, 1)
         coin = self.customer.listunspent(1, 10, [fresh])[0]
         tx = node.createrawtransaction([{"txid": coin["txid"], "vout": coin["vout"]}], {recipient: Decimal("0.99")})
+        backup_file = self.nodes[0].datadir_path / "shrincs-before-first-slot.dat"
+        self.customer.backupwallet(str(backup_file))
+        # The archived wallet still contains the original binding, but the
+        # explicit restore must not inherit the live installation's grant.
+        node.restorewallet("slot_backup", str(backup_file), False)
+        node.unloadwallet("slot_backup")
+        node.loadwallet("slot_backup", False)
+        restored_copy = node.get_wallet_rpc("slot_backup")
+        restored_result = restored_copy.signrawtransactionwithwallet(tx)
+        assert restored_result["complete"], restored_result
+        assert_equal(node.decoderawtransaction(restored_result["hex"])["vin"][0]["txinwitness"][0][:2], "ff")
+
+        self.restart_node(0)
+        force_finish_mnsync(node)
+        self.wallets()
+        if "restored" not in node.listwallets():
+            node.loadwallet("restored")
         result = self.customer.signrawtransactionwithwallet(tx)
         assert result["complete"], result
         witness = node.decoderawtransaction(result["hex"])["vin"][0]["txinwitness"]
         assert_equal(witness[0][:2], "fe")
         assert_equal(witness[2][:2], "51")
         assert node.testmempoolaccept([result["hex"]])[0]["allowed"]
+        # No spend has entered the pool. Reopening still knows the slot is spent.
+        node.unloadwallet("customer")
+        node.loadwallet("customer")
+        self.wallets()
+        alternative = node.createrawtransaction([{"txid": coin["txid"], "vout": coin["vout"]}], {recipient: Decimal("0.98")})
+        signed_again = self.customer.signrawtransactionwithwallet(alternative)
+        assert signed_again["complete"], signed_again
+        assert_equal(node.decoderawtransaction(signed_again["hex"])["vin"][0]["txinwitness"][0][:2], "ff")
         backup = self.customer.dumppqkey(fresh)
         restored = node.get_wallet_rpc("restored")
         restored.importpqkey(backup)
