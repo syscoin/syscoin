@@ -5,6 +5,7 @@
 #include <crypto/aes.h>
 #include <crypto/chacha20.h>
 #include <crypto/chacha20poly1305.h>
+#include <crypto/common.h>
 #include <crypto/hkdf_sha256_32.h>
 #include <crypto/hmac_sha256.h>
 #include <crypto/hmac_sha512.h>
@@ -21,6 +22,7 @@
 #include <test/util/setup_common.h>
 #include <util/strencodings.h>
 
+#include <array>
 #include <vector>
 
 #include <boost/test/unit_test.hpp>
@@ -1058,6 +1060,31 @@ BOOST_AUTO_TEST_CASE(hkdf_hmac_sha256_l32_tests)
                 "",
                 "",
                 "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d");
+}
+
+BOOST_AUTO_TEST_CASE(sha256_padded_blocks)
+{
+    constexpr size_t block_size{64};
+    constexpr size_t output_size{CSHA256::OUTPUT_SIZE};
+    std::array<unsigned char, block_size> prefix_bytes{};
+    prefix_bytes[0] = 0x73;
+    prefix_bytes.back() = 0xA2;
+    const CSHA256 prefix{CSHA256{}.Write(prefix_bytes.data(), prefix_bytes.size())};
+    for (const size_t len : {0, 1, 38, 54, 55}) {
+        std::array<unsigned char, 2 * block_size> blocks{};
+        std::array<unsigned char, 2 * output_size> expected, actual, scalar;
+        for (size_t lane = 0; lane < 2; ++lane) {
+            auto* input = blocks.data() + lane * block_size;
+            for (size_t i = 0; i < len; ++i) input[i] = i + 13 * lane;
+            CSHA256{prefix}.Write(input, len).Finalize(expected.data() + lane * output_size);
+            input[len] = 0x80;
+            WriteBE64(input + 56, (prefix_bytes.size() + len) * 8);
+            prefix.FinalizePaddedBlock(scalar.data() + lane * output_size, input);
+        }
+        prefix.FinalizePaddedBlocks2(actual.data(), blocks.data());
+        BOOST_CHECK(actual == expected);
+        BOOST_CHECK(scalar == expected);
+    }
 }
 
 BOOST_AUTO_TEST_CASE(sha256d64)

@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cassert>
 #include <numeric>
 
 namespace shrincs_dev {
@@ -57,16 +58,77 @@ Node Parent(const CSHA256& seed, const Address& addr, const Node& node, Bytes si
 Node RecoverWots(const CSHA256& seed, const Bytes sig, Byte layer, uint64_t tree, uint32_t key,
                  Bytes digits, Byte chain_type, Byte public_type)
 {
+    constexpr size_t block_size{64};
+    constexpr size_t node_offset{std::tuple_size_v<Address>};
+    constexpr size_t suffix_size{node_offset + std::tuple_size_v<Node>};
+    static_assert(suffix_size < 56);
+    constexpr unsigned chain_end{15};
+    constexpr size_t no_chain{35};
+    assert(digits.size() <= no_chain);
+
     CSHA256 tips{seed};
     const auto pk_addr{Addr(layer, tree, public_type, key)};
     tips.Write(pk_addr.data(), pk_addr.size());
-    for (size_t i = 0; i < digits.size(); ++i) {
-        Node node;
-        std::copy_n(sig.begin() + 16 * i, 16, node.begin());
-        for (unsigned step = digits[i]; step < 15; ++step)
-            node = Truncate(Hash(seed, {Addr(layer, tree, chain_type, key, i, step), node}));
-        tips.Write(node.data(), node.size());
+    std::array<Node, no_chain> recovered;
+    std::array<Byte, 2 * block_size> blocks{};
+    const auto init_padding = [&](size_t lane) {
+        auto* block = blocks.data() + lane * block_size;
+        block[suffix_size] = 0x80;
+        WriteBE64(block + 56, (block_size + suffix_size) * 8);
+    };
+    init_padding(0);
+    init_padding(1);
+    struct Lane {
+        size_t chain{no_chain};
+        unsigned step{chain_end};
+    } lanes[2];
+    size_t next{0};
+    const auto fill = [&](size_t lane) {
+        auto* block = blocks.data() + lane * block_size;
+        while (next < digits.size()) {
+            const size_t i = next++;
+            if (digits[i] == chain_end) {
+                std::copy_n(sig.begin() + 16 * i, 16, recovered[i].begin());
+                continue;
+            }
+            const auto address = Addr(layer, tree, chain_type, key, i, digits[i]);
+            std::copy(address.begin(), address.end(), block);
+            std::copy_n(sig.begin() + 16 * i, 16, block + node_offset);
+            lanes[lane] = {i, digits[i]};
+            return;
+        }
+        lanes[lane] = {};
+    };
+    const auto advance = [&](size_t lane, const Byte* digest) {
+        auto* block = blocks.data() + lane * block_size;
+        auto& item = lanes[lane];
+        if (++item.step == chain_end) {
+            std::copy_n(digest, 16, recovered[item.chain].begin());
+            fill(lane);
+        } else {
+            block[node_offset - 1] = item.step; // Low byte of the WOTS hash step.
+            std::copy_n(digest, 16, block + node_offset);
+        }
+    };
+    fill(0);
+    if (CSHA256::HasPaddedBlocks2Acceleration()) {
+        fill(1);
+        while (lanes[0].chain != no_chain && lanes[1].chain != no_chain) {
+            std::array<Byte, 2 * CSHA256::OUTPUT_SIZE> digests;
+            seed.FinalizePaddedBlocks2(digests.data(), blocks.data());
+            advance(0, digests.data());
+            advance(1, digests.data() + CSHA256::OUTPUT_SIZE);
+        }
     }
+    for (size_t lane = 0; lane != 2; ++lane) {
+        while (lanes[lane].chain != no_chain) {
+            Digest digest;
+            seed.FinalizePaddedBlock(digest.data(), blocks.data() + lane * block_size);
+            advance(lane, digest.data());
+        }
+    }
+    // Lane completion order is unrelated to the WOTS public-key order.
+    for (size_t i = 0; i < digits.size(); ++i) tips.Write(recovered[i].data(), recovered[i].size());
     return Truncate(Hash(tips, {}));
 }
 

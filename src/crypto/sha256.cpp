@@ -54,6 +54,7 @@ void Transform_2way(unsigned char* out, const unsigned char* in);
 namespace sha256_x86_shani
 {
 void Transform(uint32_t* s, const unsigned char* chunk, size_t blocks);
+void Finalize_2way(unsigned char* out, const uint32_t* state, const unsigned char* chunks);
 }
 
 namespace sha256_arm_shani
@@ -484,6 +485,8 @@ void TransformD64Wrapper(unsigned char* out, const unsigned char* in)
 }
 
 TransformType Transform = sha256::Transform;
+using FinalizeBlocks2Type = void (*)(unsigned char*, const uint32_t*, const unsigned char*);
+FinalizeBlocks2Type FinalizeBlocks2 = nullptr;
 TransformD64Type TransformD64 = sha256::TransformD64;
 TransformD64Type TransformD64_2way = nullptr;
 TransformD64Type TransformD64_4way = nullptr;
@@ -550,6 +553,17 @@ bool SelfTest() {
     TransformD64(out, data + 1);
     if (!std::equal(out, out + 32, result_d64)) return false;
 
+    // The two finalized blocks share a non-IV chaining state but not input.
+    if (FinalizeBlocks2) {
+        CSHA256 prefix;
+        prefix.Write(data + 1, 64);
+        unsigned char expected[64], actual[64];
+        prefix.FinalizePaddedBlock(expected, data + 65);
+        prefix.FinalizePaddedBlock(expected + 32, data + 129);
+        prefix.FinalizePaddedBlocks2(actual, data + 65);
+        if (!std::equal(actual, actual + 64, expected)) return false;
+    }
+
     // Test TransformD64_2way, if available.
     if (TransformD64_2way) {
         unsigned char out[64];
@@ -590,6 +604,7 @@ std::string SHA256AutoDetect(sha256_implementation::UseImplementation use_implem
 {
     std::string ret = "standard";
     Transform = sha256::Transform;
+    FinalizeBlocks2 = nullptr;
     TransformD64 = sha256::TransformD64;
     TransformD64_2way = nullptr;
     TransformD64_4way = nullptr;
@@ -626,6 +641,7 @@ std::string SHA256AutoDetect(sha256_implementation::UseImplementation use_implem
 #if defined(ENABLE_X86_SHANI) && !defined(BUILD_SYSCOIN_INTERNAL)
     if (have_x86_shani) {
         Transform = sha256_x86_shani::Transform;
+        FinalizeBlocks2 = sha256_x86_shani::Finalize_2way;
         TransformD64 = TransformD64Wrapper<sha256_x86_shani::Transform>;
         TransformD64_2way = sha256d64_x86_shani::Transform_2way;
         ret = "x86_shani(1way,2way)";
@@ -746,6 +762,31 @@ CSHA256& CSHA256::Reset()
     bytes = 0;
     sha256::Initialize(s);
     return *this;
+}
+
+void CSHA256::FinalizePaddedBlock(unsigned char hash[OUTPUT_SIZE], const unsigned char block[64]) const
+{
+    assert(bytes % 64 == 0);
+    uint32_t state[8];
+    std::copy(s, s + 8, state);
+    Transform(state, block, 1);
+    for (unsigned i = 0; i < 8; ++i) WriteBE32(hash + i * 4, state[i]);
+}
+
+void CSHA256::FinalizePaddedBlocks2(unsigned char hashes[2 * OUTPUT_SIZE], const unsigned char blocks[128]) const
+{
+    assert(bytes % 64 == 0);
+    if (FinalizeBlocks2) {
+        FinalizeBlocks2(hashes, s, blocks);
+    } else {
+        FinalizePaddedBlock(hashes, blocks);
+        FinalizePaddedBlock(hashes + OUTPUT_SIZE, blocks + 64);
+    }
+}
+
+bool CSHA256::HasPaddedBlocks2Acceleration()
+{
+    return FinalizeBlocks2 != nullptr;
 }
 
 void SHA256D64(unsigned char* out, const unsigned char* in, size_t blocks)
