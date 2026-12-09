@@ -16,5 +16,10 @@ bool VerifyPayment(Span<const unsigned char> key, Span<const unsigned char> dige
 /** Operator-only signature primitive. The 32-byte digest must already bind the
  * operation purpose, network and authority context. No stateful encoding is valid. */
 bool VerifyStatelessOperator(Span<const unsigned char> key, Span<const unsigned char> digest, Span<const unsigned char> signature);
+/** Research profile: balanced depth 8, exactly the protocol-assigned slot.
+ * The caller must authenticate the epoch key and derive the expected slot
+ * and digest from the frozen consensus context; no fallback is accepted. */
+bool VerifyScheduledShare(Span<const unsigned char> key, Span<const unsigned char> digest,
+                          Span<const unsigned char> signature, uint16_t expected_slot);
 } // namespace shrincs_dev
 #endif
