@@ -54,28 +54,18 @@ uint256 SpendRoot(uint8_t leaf_version, Span<const unsigned char> leaf)
 
 } // namespace
 
-bool HasShrincsPaymentSchedule(const Consensus::Params& params)
+int ShrincsPreparationStart(const Consensus::Params& params)
 {
-    const int activation{params.nShrincsPaymentActivationHeight};
-    return activation > 0 && activation != std::numeric_limits<int>::max() &&
-           activation >= params.nPQPreparationHeight && activation >= params.SegwitHeight;
-}
-
-bool HasShrincsOwnerSchedule(const Consensus::Params& params)
-{
-    const int activation{params.nShrincsOwnerActivationHeight};
-    return HasShrincsPaymentSchedule(params) && activation != std::numeric_limits<int>::max() &&
-           activation >= params.nShrincsPaymentActivationHeight &&
-           activation >= params.DIP0003Height;
+    if (params.nPQPreparationHeight <= 0) return std::numeric_limits<int>::max();
+    // P is the only SHRINCS phase input. A regtest can deliberately start
+    // preparing before SegWit; neither witness suite can be used until SegWit.
+    return std::max({params.nPQPreparationHeight, params.SegwitHeight, params.DIP0003Height});
 }
 
 unsigned PaymentVerificationFlagsAtHeight(const Consensus::Params& params, int block_height)
 {
-    if (!HasShrincsPaymentSchedule(params) ||
-        block_height < params.nShrincsPaymentActivationHeight) return 0;
-    const bool owner{HasShrincsOwnerSchedule(params) &&
-                     block_height >= params.nShrincsOwnerActivationHeight};
-    return SCRIPT_VERIFY_SHRINCS_PAYMENT | (owner ? SCRIPT_VERIFY_SHRINCS_OWNER : 0U);
+    return IsActive(ShrincsPreparationStart(params), block_height)
+        ? SCRIPT_VERIFY_SHRINCS_PAYMENT | SCRIPT_VERIFY_SHRINCS_OWNER : 0U;
 }
 
 unsigned ExtraPaymentVerificationFlags(const Consensus::Params& params, int tip_height)

@@ -54,9 +54,9 @@ inline bool IsActive(int activation_height, int height)
 }
 
 
+/** First eligible block derived from P and existing prerequisites; INT_MAX means disabled. */
+int ShrincsPreparationStart(const Consensus::Params& params);
 /** Exact block-height rules. Never select a payment profile from user input. */
-bool HasShrincsPaymentSchedule(const Consensus::Params& params);
-bool HasShrincsOwnerSchedule(const Consensus::Params& params);
 unsigned PaymentVerificationFlagsAtHeight(const Consensus::Params& params, int block_height);
 /** Policy, wallet and RPC verification for the candidate block after the tip. */
 unsigned ExtraPaymentVerificationFlags(const Consensus::Params& params, int tip_height);

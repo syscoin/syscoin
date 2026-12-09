@@ -1466,16 +1466,10 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
     // assigns the complete height-based profile. Regtest additionally has an
     // explicit registry preparation state with finality disabled.
     const auto& consensus{chainparams.GetConsensus()};
-    if ((consensus.nShrincsPaymentActivationHeight != std::numeric_limits<int>::max() &&
-         !p2mr::HasShrincsPaymentSchedule(consensus)) ||
-        (consensus.nShrincsOwnerActivationHeight != std::numeric_limits<int>::max() &&
-         !p2mr::HasShrincsOwnerSchedule(consensus))) {
-        return InitError(Untranslated("Invalid SHRINCS activation schedule: payment must follow P2MR preparation and Segwit; owner must not precede payment."));
-    }
-    if (p2mr::HasShrincsOwnerSchedule(consensus)) {
+    if (p2mr::ShrincsPreparationStart(consensus) != std::numeric_limits<int>::max()) {
         llmq::pq::PQRegistryConfig config;
         if (llmq::pq::GetPQRegistryConfig(consensus, config) != llmq::pq::PQRegistryDeploymentResult::VALID) {
-            return InitError(Untranslated("SHRINCS owner activation requires a complete PQ registry preparation schedule."));
+            return InitError(Untranslated("SHRINCS preparation requires a complete PQ registry profile."));
         }
     }
     static constexpr std::array<const char*, 18> REGTEST_PQ_DEPLOYMENT_ARGS{

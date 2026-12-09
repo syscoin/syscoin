@@ -859,7 +859,7 @@ bool ApplyDecodedUpdate(
     }
     if (const auto* global{
             std::get_if<GlobalKeyTxPayload>(&update.payload)}) {
-        if (global->version == 2 && (config.shrincs_owner_height == std::numeric_limits<int32_t>::max() || schedule_view.block_height < config.shrincs_owner_height)) {
+        if (global->version == 2 && !p2mr::IsActive(config.shrincs_preparation_start, schedule_view.block_height)) {
             return SetError(error, PQRegistryResult::INVALID_GLOBAL_KEY_PAYLOAD, update.transaction_index, update.pro_tx_hash);
         }
         if (global->transaction_inputs_hash !=
@@ -1115,7 +1115,8 @@ bool PQRegistryReadView::SharesStateWith(
 
 bool PQRegistryConfig::IsValid() const noexcept
 {
-    if (preparation_height <= 0 || activation_height <= preparation_height || !schedule.IsValid() ||
+    if (preparation_height <= 0 || activation_height <= preparation_height ||
+        shrincs_preparation_start < preparation_height || !schedule.IsValid() ||
         registration_cutoff_blocks == 0 ||
         future_horizon_epochs < ACTIVE_QUORUMS ||
         future_horizon_epochs > MAX_OPERATOR_SCHEDULE_EPOCHS ||
@@ -1186,7 +1187,7 @@ PQRegistryDeploymentResult GetPQRegistryConfig(
         MakeChainLockScheduleConfig(params.nPQChainLockEpochOrigin)};
     if (!schedule) return PQRegistryDeploymentResult::INVALID_CONFIGURATION;
     config.preparation_height = params.nPQPreparationHeight;
-    if (p2mr::HasShrincsOwnerSchedule(params)) config.shrincs_owner_height = params.nShrincsOwnerActivationHeight;
+    config.shrincs_preparation_start = p2mr::ShrincsPreparationStart(params);
     config.activation_height = params.nPQActivationHeight;
     config.schedule = *schedule;
     config.registration_cutoff_blocks = params.nPQRegistrationCutoffBlocks;

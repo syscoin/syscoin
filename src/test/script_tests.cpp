@@ -2067,9 +2067,8 @@ BOOST_AUTO_TEST_CASE(p2mr_shrincs_payment_profiles)
         BOOST_CHECK_EQUAL(FinalizeAndExtractPSBT(psbt, copy, extra_flags), expected);
     };
     Consensus::Params profile{};
-    profile.nPQPreparationHeight = 1;
+    profile.nPQPreparationHeight = 2;
     profile.SegwitHeight = 1;
-    profile.nShrincsPaymentActivationHeight = 2;
     const unsigned release_flags{STANDARD_SCRIPT_VERIFY_FLAGS | p2mr::PaymentVerificationFlagsAtHeight(profile, 2)};
     BOOST_REQUIRE_EQUAL(STANDARD_SCRIPT_VERIFY_FLAGS, STANDARD_SCRIPT_VERIFY_FLAGS | p2mr::PaymentVerificationFlagsAtHeight(profile, 1));
     for (const auto signature : {vectors::stateful, vectors::stateless}) {
@@ -2181,6 +2180,11 @@ BOOST_AUTO_TEST_CASE(p2mr_slh_spend)
         return VerifyScript(tx.vin[0].scriptSig, collateral.scriptPubKey, &tx.vin[0].scriptWitness, flags, checker);
     };
     BOOST_REQUIRE(verify(spend, fee_coin));
+    Consensus::Params prepared{};
+    prepared.nPQPreparationHeight = 2;
+    prepared.SegwitHeight = 1;
+    BOOST_REQUIRE(verify(spend, fee_coin, STANDARD_SCRIPT_VERIFY_FLAGS |
+        p2mr::PaymentVerificationFlagsAtHeight(prepared, 2)));
     // All prevout amounts, scripts, outpoints, sequences and every output are signed.
     CTxOut changed_fee_coin{fee_coin};
     changed_fee_coin.nValue++;

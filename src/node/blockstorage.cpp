@@ -126,41 +126,51 @@ bool BlockTreeDB::ReadPQActivationHandoff(
 }
 // SYSCOIN END: Persist the local BLS-to-PQ activation handoff atomically.
 
-bool BlockTreeDB::BindShrincsSchedule(int32_t height, const std::function<bool()>& interrupted, bool owner, bool regtest)
+bool BlockTreeDB::BindShrincsPreparation(int32_t height, const std::function<bool()>& interrupted, bool regtest)
 {
     constexpr int32_t disabled{std::numeric_limits<int32_t>::max()};
-    const std::string prior_key{owner ? "regtest-shrincs-owner-height" : "regtest-shrincs-payment-height"};
-    const std::string profile_key{owner ? "shrincs-scheduled-owner-height" : "shrincs-scheduled-payment-height"};
-    // The old payment marker did not bind the effective Segwit boundary.
-    // Do not trust an index that could have cached the experimental rules.
-    if (Exists(prior_key)) {
-        int32_t old_height;
-        if (!Read(prior_key, old_height) || old_height != disabled) return false;
+    // These keys are compatibility markers, not independent settings. An
+    // experimental index with different rules must be rebuilt, not relabeled.
+    for (const std::string prior_key : {"regtest-shrincs-payment-height", "regtest-shrincs-owner-height"}) {
+        if (Exists(prior_key)) {
+            int32_t old_height;
+            if (!Read(prior_key, old_height) || old_height != disabled) return false;
+        }
     }
+    const std::string payment_key{"shrincs-scheduled-payment-height"};
+    const std::string owner_key{"shrincs-scheduled-owner-height"};
+    const bool payment_saved{Exists(payment_key)};
+    const bool owner_saved{Exists(owner_key)};
     int32_t saved_height;
-    if (Exists(profile_key)) return Read(profile_key, saved_height) && saved_height == height;
+    if (payment_saved && (!Read(payment_key, saved_height) || saved_height != height)) return false;
+    if (owner_saved && (!Read(owner_key, saved_height) || saved_height != height)) return false;
+    if (payment_saved && owner_saved) return true;
 
     // Do not add disabled markers to unscheduled public chains: a future
     // release must be able to pin a schedule before its first effective block.
     if (!regtest && height == disabled) return true;
-    // Before owner-suite support all unmarked indexes necessarily used the disabled owner profile.
-    if (owner && height == disabled) return Write(profile_key, height, true);
 
-    // An unmarked index may have used either rule. Under a stricter profile
-    // cached successes matter, and under a weaker one cached failures matter.
-    const std::unique_ptr<CDBIterator> cursor{NewIterator()};
-    cursor->Seek(std::make_pair(DB_BLOCK_INDEX, uint256{}));
-    while (cursor->Valid()) {
-        if (interrupted && interrupted()) return false;
-        uint8_t type;
-        if (!cursor->GetKey(type)) return false;
-        if (type != DB_BLOCK_INDEX) break;
-        CDiskBlockIndex index;
-        if (!cursor->GetValue(index) || index.nHeight >= height || (index.nStatus & BLOCK_FAILED_MASK)) return false;
-        cursor->Next();
+    // An unmarked payment index may have used either rule. Under a stricter
+    // profile cached successes matter, and under a weaker one cached failures
+    // matter. An unmarked owner index only predates owner-suite support.
+    if (!payment_saved || (!owner_saved && height != disabled)) {
+        const std::unique_ptr<CDBIterator> cursor{NewIterator()};
+        cursor->Seek(std::make_pair(DB_BLOCK_INDEX, uint256{}));
+        while (cursor->Valid()) {
+            if (interrupted && interrupted()) return false;
+            uint8_t type;
+            if (!cursor->GetKey(type)) return false;
+            if (type != DB_BLOCK_INDEX) break;
+            CDiskBlockIndex index;
+            if (!cursor->GetValue(index) || index.nHeight >= height || (index.nStatus & BLOCK_FAILED_MASK)) return false;
+            cursor->Next();
+        }
+        cursor->CheckStatus();
     }
-    cursor->CheckStatus();
-    return Write(profile_key, height, /*fSync=*/true);
+    CDBBatch batch{*this};
+    if (!payment_saved) batch.Write(payment_key, height);
+    if (!owner_saved) batch.Write(owner_key, height);
+    return WriteBatch(batch, /*fSync=*/true);
 }
 
 bool BlockTreeDB::LoadBlockIndexGuts(const Consensus::Params& consensusParams, std::function<CBlockIndex*(const uint256&)> insertBlockIndex, const util::SignalInterrupt& interrupt)

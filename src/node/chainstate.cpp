@@ -13,6 +13,7 @@
 #include <node/blockstorage.h>
 #include <node/caches.h>
 #include <node/pq_legacy_migration.h> // SYSCOIN: preserve legacy provenance before paired replay.
+#include <script/p2mr.h>
 #include <sync.h>
 #include <threadsafety.h>
 #include <tinyformat.h>
@@ -104,8 +105,7 @@ static ChainstateLoadResult CompleteChainstateInitialization(
     if (options.reindex) pblocktree->WriteReindexing(true);
     const bool regtest{chainman.GetParams().GetChainType() == ChainType::REGTEST};
     const auto& params{chainman.GetConsensus()};
-    if (!pblocktree->BindShrincsSchedule(params.nShrincsOwnerActivationHeight, options.check_interrupt, true, regtest) ||
-        !pblocktree->BindShrincsSchedule(params.nShrincsPaymentActivationHeight, options.check_interrupt, false, regtest)) {
+    if (!pblocktree->BindShrincsPreparation(p2mr::ShrincsPreparationStart(params), options.check_interrupt, regtest)) {
         if (options.check_interrupt && options.check_interrupt()) return {ChainstateLoadStatus::INTERRUPTED, {}};
         return {ChainstateLoadStatus::FAILURE_INCOMPATIBLE_DB,
                 Untranslated("SHRINCS schedule differs from the block index or cannot be pinned. Use -reindex or a fresh datadir.")};

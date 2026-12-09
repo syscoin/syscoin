@@ -30,12 +30,11 @@ class ShrincsOwnerTest(PQOwnerKeyTest):
         assert_raises_rpc_error(-8, "inactive", self.customer.protx_generate_owner_key, "shrincs-sha256")
         while self.controller.getbalance() < Decimal("210"):
             self.generatetoaddress(node, 10, self.controller.getnewaddress())
-        activation = node.getblockcount() + 1
-        self.extra_args.extend([
-            f"-testactivationheight=shrincs-payment@{activation}",
-            f"-testactivationheight=shrincs-owner@{activation}",
-        ])
-        self.configure_pq_preparation(preparation_height=activation)
+        preparation_height = node.getblockcount() + 1
+        self.configure_pq_preparation(preparation_height=preparation_height)
+        assert_equal(node.protx_capabilities()["nextBlockHeight"], preparation_height)
+        assert node.protx_capabilities()["shrincsOwnerActive"]
+        assert not node.protx_capabilities()["pqActive"]
         self.wallets()
         self.generate(node, 1)
         mn = self.create_owned_masternode(2)
@@ -58,6 +57,8 @@ class ShrincsOwnerTest(PQOwnerKeyTest):
         tx = self.provider.protx_register_operator_submit(request, signature)
         self.generate(node, 1)
         assert_equal(node.getrawtransaction(tx, True)["confirmations"], 1)
+        assert_equal(node.protx_operator_key_info(mn["protx_hash"])["keyVersion"], 1)
+        assert not node.protx_capabilities()["pqActive"]
         active = self.state(mn)["ownerAddress"]
         assert active != owner
         node.createwallet("restored", descriptors=True)
