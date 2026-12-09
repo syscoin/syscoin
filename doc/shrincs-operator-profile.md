@@ -46,3 +46,30 @@ contrib/devtools/shrincs-owner-wallet/test-operator-v2.sh /path/to/pinned/signer
 SHRINCS_TEST_SHA_NI=1 contrib/devtools/shrincs-owner-wallet/test-operator-v2.sh /path/to/pinned/signer.a
 ```
 These checks are not a daemon or network handshake.
+
+## Provider v3 boundary candidate
+A standalone typed provider v3 encoder, decoder and checked transition accepts
+the native SHRINCS owner envelope only. It validates the real special
+transaction's canonical zero-value OP_RETURN and exact funded input hash,
+then requires authorization from the incumbent owner independently from the
+operator proofs. Same-key role openings and reuse against the known collateral
+and payout bindings are rejected. The approved successor owner commitment and
+new operator record are returned together, without publishing either to disk.
+
+Registry callers must supply the prior branch's owner, operator and revoked
+height, the exact current mutable cutoff, and the known voting/collateral/payout
+bindings. Ordinary rotation requires the live incumbent and candidate; recovery
+requires the recorded revocation plus the unchanged recovery delay. A new
+child commitment starts at the existing first mutable epoch; an unchanged one
+may survive ordinary operator rotation. Funding-input signature checks,
+genesis/P/A selection, owner/voting scheme cutover, duplicate key rejection,
+subsequent activation state, key reservations, atomic registry mutations and
+undo/replay remain the caller's responsibility. This patch does not change them.
+
+The maximum body is 17,660 bytes; the canonical OP_RETURN script is 17,664 bytes.
+The current special relay policy rejects v3 and caps the old provider scripts at
+16,736 bytes. A matching exact v3 output envelope must be enabled in relay with
+any future consensus adoption; do not raise global script/data limits.
+The operator v2 peer negotiation, branch-indexed disk metadata, retirement of
+experimental SHAKE paths, RPC signing and two-node handshake remain open.
+Existing public legacy replay and all activation defaults are unchanged.
