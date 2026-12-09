@@ -13,5 +13,8 @@ bool VerifyOwnerSpend(Span<const unsigned char> key, Span<const unsigned char> d
 /** SHRINCS implementation pinned to SHRINCS/shrincs-bip 0dc3bf328c2e20527e726a8b09f76b4613740c7e. */
 bool HasValidSignatureSize(Span<const unsigned char> signature);
 bool VerifyPayment(Span<const unsigned char> key, Span<const unsigned char> digest, Span<const unsigned char> signature);
+/** Operator-only signature primitive. The 32-byte digest must already bind the
+ * operation purpose, network and authority context. No stateful encoding is valid. */
+bool VerifyStatelessOperator(Span<const unsigned char> key, Span<const unsigned char> digest, Span<const unsigned char> signature);
 } // namespace shrincs_dev
 #endif
