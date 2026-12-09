@@ -5,6 +5,8 @@
 #ifndef SYSCOIN_WALLET_SHRINCS_SLOT_JOURNAL_H
 #define SYSCOIN_WALLET_SHRINCS_SLOT_JOURNAL_H
 
+#include <wallet/sqlite.h>
+
 #include <sqlite3.h>
 
 #include <cstring>
@@ -23,6 +25,8 @@ inline bool UpdateShrincsSlot(const std::string& filename, std::span<const unsig
                               std::span<const unsigned char> binding, ShrincsSlotOp op)
 {
     if (key.size() != 32 || (op != ShrincsSlotOp::Retire && binding.size() != 32)) return false;
+    const SQLiteConnectionGuard sqlite;
+    if (sqlite.Result() != SQLITE_OK) return false;
     sqlite3* handle{nullptr};
     const bool enroll{op == ShrincsSlotOp::Enroll};
     const int opened = sqlite3_open_v2(filename.c_str(), &handle,

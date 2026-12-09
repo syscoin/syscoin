@@ -39,5 +39,21 @@ BOOST_AUTO_TEST_CASE(reopen_restore_and_concurrent_reservation)
     BOOST_CHECK(!UpdateShrincsSlot(path, exported_key, binding, ShrincsSlotOp::Consume));
 }
 
+BOOST_AUTO_TEST_CASE(journal_and_wallet_share_sqlite_lifetime)
+{
+    const auto root = m_args.GetDataDirNet();
+    const auto path = fs::PathToString(root / "compact-wallet.sqlite");
+    const std::array<unsigned char, 32> first{44}, second{45}, binding{1};
+    BOOST_REQUIRE(UpdateShrincsSlot(path, first, binding, ShrincsSlotOp::Enroll));
+    {
+        SQLiteDatabase wallet{root, root / "wallet-mock.sqlite", DatabaseOptions{}, /*mock=*/true};
+        BOOST_REQUIRE(UpdateShrincsSlot(path, first, binding, ShrincsSlotOp::Consume));
+        BOOST_REQUIRE(wallet.Rewrite(nullptr));
+        BOOST_REQUIRE(UpdateShrincsSlot(path, second, binding, ShrincsSlotOp::Enroll));
+    }
+    BOOST_REQUIRE(UpdateShrincsSlot(path, second, binding, ShrincsSlotOp::Consume));
+    BOOST_CHECK(!UpdateShrincsSlot(path, first, binding, ShrincsSlotOp::Consume));
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 } // namespace wallet

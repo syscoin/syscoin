@@ -14,6 +14,9 @@ from test_framework.util import Decimal, assert_equal, assert_raises_rpc_error, 
 class ShrincsOwnerTest(PQOwnerKeyTest):
     def set_test_params(self):
         super().set_test_params()
+        # The general test configuration disables SQLite syncing for speed.
+        # Compact reservations require the production durability policy.
+        self.extra_args.append("-unsafesqlitesync=0")
 
     def skip_test_if_missing_module(self):
         super().skip_test_if_missing_module()
