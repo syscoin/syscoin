@@ -256,4 +256,9 @@ bool VerifyOwnerSpend(Bytes key, Bytes digest, Bytes signature)
 {
     return Verify("SYS_P2MR_SHRINCS_OWNER_DEV", key, digest, signature);
 }
+bool VerifyStatelessOperator(Bytes key, Bytes digest, Bytes signature)
+{
+    if (signature.size() != 5777 || signature.front() != 0xff) return false;
+    return Verify("SYS_SENTRY_SHRINCS_OPERATOR_V1", key, digest, signature);
+}
 } // namespace shrincs_dev

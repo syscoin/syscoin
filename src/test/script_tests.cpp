@@ -6,10 +6,12 @@
 #include <node/psbt.h>
 #include <test/data/script_tests.json.h>
 #include <test/data/shrincs_payment_vectors.h>
+#include <test/data/shrincs_operator_vector.h>
 #include <test/data/bip341_wallet_vectors.json.h>
 
 #include <common/system.h>
 #include <core_io.h>
+#include <crypto/shrincs_dev.h>
 #include <key.h>
 #include <key_io.h>
 #include <policy/policy.h>
@@ -2023,6 +2025,28 @@ BOOST_AUTO_TEST_CASE(p2mr_owner_and_voting_spends)
         BOOST_CHECK(!verify());
         BOOST_CHECK(!verify(STANDARD_SCRIPT_VERIFY_FLAGS | SCRIPT_VERIFY_SHRINCS_PAYMENT));
     }
+}
+
+BOOST_AUTO_TEST_CASE(shrincs_operator_requires_exact_stateless_role_proof)
+{
+    namespace v = shrincs_operator_vector;
+    const auto key{ParseHex(v::KEY)};
+    auto digest{ParseHex(v::DIGEST)};
+    auto proof{ParseHex(v::STATELESS)};
+    const auto compact{ParseHex(v::COMPACT)};
+    BOOST_REQUIRE(shrincs_dev::VerifyStatelessOperator(key, digest, proof));
+    BOOST_REQUIRE(shrincs_dev::HasValidSignatureSize(compact));
+    BOOST_CHECK(!shrincs_dev::VerifyStatelessOperator(key, digest, compact));
+    BOOST_CHECK(!shrincs_dev::VerifyStatelessOperator(key, digest, Span{proof}.first(5776)));
+    BOOST_CHECK(!shrincs_dev::VerifyStatelessOperator(Span{key}.first(32), digest, proof));
+    BOOST_CHECK(!shrincs_dev::VerifyPayment(key, digest, proof));
+    BOOST_CHECK(!shrincs_dev::VerifyOwner(key, digest, proof));
+    BOOST_CHECK(!shrincs_dev::VerifyOwnerSpend(key, digest, proof));
+    digest.front() ^= 1;
+    BOOST_CHECK(!shrincs_dev::VerifyStatelessOperator(key, digest, proof));
+    digest.front() ^= 1;
+    proof[200] ^= 1;
+    BOOST_CHECK(!shrincs_dev::VerifyStatelessOperator(key, digest, proof));
 }
 
 BOOST_AUTO_TEST_CASE(p2mr_shrincs_payment_profiles)
