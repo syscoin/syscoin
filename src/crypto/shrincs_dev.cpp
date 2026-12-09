@@ -263,11 +263,8 @@ bool VerifyStatelessOperator(Bytes key, Bytes digest, Bytes signature)
 }
 bool VerifyScheduledShare(Bytes key, Bytes digest, Bytes signature, uint16_t expected_slot)
 {
-    constexpr uint8_t EPOCH_LEAF_HEIGHT{247};
-    constexpr uint16_t SCHEDULED_SLOTS{235};
-    constexpr size_t FIXED_SIGNATURE_SIZE{1 + 16 + 1 + 514 + 8 * 16};
-    if (expected_slot >= SCHEDULED_SLOTS || signature.size() != FIXED_SIGNATURE_SIZE ||
-        signature[0] != EPOCH_LEAF_HEIGHT || signature[17] != expected_slot) return false;
+    if (expected_slot >= SCHEDULED_SHARE_SLOTS || signature.size() != SCHEDULED_SHARE_BYTES ||
+        signature[0] != SCHEDULED_SHARE_LEAF_HEIGHT || signature[17] != expected_slot) return false;
     return Verify("SYS_SENTRY_SHRINCS_SCHEDULED_V1", key, digest, signature);
 }
 } // namespace shrincs_dev
