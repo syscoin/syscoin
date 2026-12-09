@@ -58,7 +58,7 @@ struct GlobalKeyTxPayload {
         COMPACT_ECDSA_SIGNATURE_SIZE + GLOBAL_SIGNATURE_SIZE};
 
     static constexpr std::size_t PQ_OWNER_WIRE_SIZE{
-        WIRE_SIZE - COMPACT_ECDSA_SIGNATURE_SIZE + sizeof(uint32_t) + sizeof(uint8_t) + 2 * GLOBAL_PUBLIC_KEY_SIZE + uint256::size() + GLOBAL_SIGNATURE_SIZE};
+        WIRE_SIZE - COMPACT_ECDSA_SIGNATURE_SIZE + sizeof(uint32_t) + sizeof(uint8_t) + LEGACY_ROLE_OPENING_SIZE + ROLE_COMMITMENT_SIZE + uint256::size() + LEGACY_ROLE_PROOF_SIZE};
 
     uint8_t version{PQ_GLOBAL_KEY_PAYLOAD_VERSION};
     GlobalKeyOwner owner_type{GlobalKeyOwner::ECDSA};
@@ -71,13 +71,13 @@ struct GlobalKeyTxPayload {
     /** Enrolled owners approve all root installations and atomically rotate their own authority. */
     uint32_t owner_key_version{0};
     uint8_t owner_leaf_version{0};
-    GlobalPublicKey owner_opening{};
+    LegacyRoleOpening owner_opening{};
     shrincs_dev::PublicKey shrincs_owner_opening{};
     uint8_t next_owner_suite{p2mr::SLH_LEAF_VERSION};
     std::vector<unsigned char> shrincs_owner_authorization;
-    GlobalPublicKey next_owner_commitment{};
+    RoleCommitment next_owner_commitment{};
     uint256 next_owner_nonce;
-    GlobalSignature pq_owner_authorization{};
+    LegacyRoleProof pq_owner_authorization{};
     /** New-key PoP for INITIAL/recovery, current-key auth for ROTATE. */
     GlobalSignature authorization{};
 
@@ -186,7 +186,7 @@ static_assert(RecoveryReadinessTxPayload::WIRE_SIZE == 7'966);
 
 /** Public operator keys cannot serve as an owner's or a delegate's secret. */
 [[nodiscard]] bool OperatorOpensAuthority(const uint256& genesis, const GlobalPublicKey& operator_key,
-                                          const GlobalPublicKey& owner_root, const GlobalPublicKey& voting_root);
+                                          const RoleCommitment& owner_root, const RoleCommitment& voting_root);
 
 /** Check a proposed global key and its owner successor against the sentry's other registered roles. */
 [[nodiscard]] const char* GlobalAuthorityError(const uint256& genesis, const GlobalKeyTxPayload& payload,
@@ -194,7 +194,7 @@ static_assert(RecoveryReadinessTxPayload::WIRE_SIZE == 7'966);
 
 /** Does either public authority in this update open the sentry's cold collateral? */
 [[nodiscard]] bool OpensCollateral(const uint256& genesis, const CScript& collateral_script, const uint256& bound_commitment,
-                                   const GlobalPublicKey& key);
+                                   const LegacyRoleOpening& key);
 [[nodiscard]] bool GlobalKeyExposesCollateral(const uint256& genesis, const GlobalKeyTxPayload& payload,
                                              const CScript& collateral_script, const uint256& bound_commitment = {});
 

@@ -199,7 +199,7 @@ bool VerifyGlobalOwnerRegistrationAuthorization(
 }
 
 bool OperatorOpensAuthority(const uint256& genesis, const GlobalPublicKey& operator_key,
-                            const GlobalPublicKey& owner_root, const GlobalPublicKey& voting_root)
+                            const RoleCommitment& owner_root, const RoleCommitment& voting_root)
 {
     if (IsNullOwnerPublicKey(operator_key)) return false;
     return OwnerAuthorityCommitment(genesis, operator_key) == owner_root ||
@@ -236,7 +236,7 @@ const char* GlobalAuthorityError(const uint256& genesis, const GlobalKeyTxPayloa
 }
 
 bool OpensCollateral(const uint256& genesis, const CScript& collateral_script, const uint256& bound_commitment,
-                     const GlobalPublicKey& key)
+                     const LegacyRoleOpening& key)
 {
     if (IsNullOwnerPublicKey(key) || !p2mr::IsOutput(collateral_script)) return false;
     const uint256 commitment{p2mr::KeyCommitment(genesis, key)};
@@ -247,7 +247,7 @@ bool GlobalKeyExposesCollateral(const uint256& genesis, const GlobalKeyTxPayload
                                 const CScript& collateral_script, const uint256& bound_commitment)
 {
     if (!p2mr::IsOutput(collateral_script)) return false;
-    const auto opens_collateral = [&](const GlobalPublicKey& key) {
+    const auto opens_collateral = [&](const LegacyRoleOpening& key) {
         return OpensCollateral(genesis, collateral_script, bound_commitment, key);
     };
     return opens_collateral(payload.candidate.public_key) ||

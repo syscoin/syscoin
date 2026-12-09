@@ -127,6 +127,8 @@ static_assert(ACTIVE_QUORUMS * QUORUM_SIZE <=
     uint32_t generation,
     uint32_t first_epoch) noexcept;
 
+// Experimental v1 operator record/proof. Never use these constants to size
+// an owner/voter commitment or a role opening.
 using GlobalPublicKey = std::array<uint8_t, GLOBAL_PUBLIC_KEY_SIZE>;
 using GlobalSignature = std::array<uint8_t, GLOBAL_SIGNATURE_SIZE>;
 using ChildPublicKey = std::array<uint8_t, CHILD_PUBLIC_KEY_SIZE>;

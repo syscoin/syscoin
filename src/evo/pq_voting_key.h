@@ -5,7 +5,7 @@
 #ifndef SYSCOIN_EVO_PQ_VOTING_KEY_H
 #define SYSCOIN_EVO_PQ_VOTING_KEY_H
 
-#include <llmq/pq_chainlock_types.h>
+#include <evo/pq_role_types.h>
 #include <script/p2mr.h>
 #include <span.h>
 
@@ -17,15 +17,15 @@
 
 namespace llmq::pq {
 
-[[nodiscard]] inline bool IsNullVotingPublicKey(const GlobalPublicKey& public_key) noexcept
+[[nodiscard]] inline bool IsNullVotingPublicKey(const RoleCommitment& public_key) noexcept
 {
     return std::all_of(public_key.begin(), public_key.end(),
                        [](uint8_t byte) { return byte == 0; });
 }
 
 /** Commitment recorded at delegation. A funding vote supplies the opening key. */
-[[nodiscard]] inline GlobalPublicKey VotingAuthorityCommitment(const uint256& genesis,
-                                                               const GlobalPublicKey& public_key,
+[[nodiscard]] inline RoleCommitment VotingAuthorityCommitment(const uint256& genesis,
+                                                               const LegacyRoleOpening& public_key,
                                                                uint8_t leaf_version = p2mr::SLH_LEAF_VERSION)
 {
     return p2mr::OpenAuthority(genesis, public_key, p2mr::Role::VOTING, leaf_version);
@@ -33,7 +33,7 @@ namespace llmq::pq {
 
 /** Owner-delegated funding authority, independent of the operator key lifecycle. */
 struct VotingKeyRecord {
-    GlobalPublicKey commitment{};
+    RoleCommitment commitment{};
     uint32_t key_version{0};
     int32_t activated_height{-1};
 
@@ -50,7 +50,7 @@ struct VotingKeyRecord {
                !IsNullVotingPublicKey(commitment);
     }
 
-    [[nodiscard]] bool UpdateCommitment(const GlobalPublicKey& next_commitment,
+    [[nodiscard]] bool UpdateCommitment(const RoleCommitment& next_commitment,
                                       int32_t height) noexcept
     {
         if (!IsStructurallyValid() || height < 0) return false;
