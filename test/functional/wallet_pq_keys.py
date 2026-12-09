@@ -415,7 +415,8 @@ class WalletPQKeysTest(SyscoinTestFramework):
         chain_info = node.getblockchaininfo()
         assert_equal(chain_info["p2mr"], {"genesisHash": node.getblockhash(0),
                      "nextBlockHeight": chain_info["blocks"] + 1, "preparationActive": True,
-                     "shrincsPaymentActive": False, "bridgeRequiresP2MR": False, "bridgeActivationHeight": 0, "nevmStartHeight": 2050})
+                     "shrincsPaymentActive": False, "shrincsOwnerActive": False,
+                     "bridgeRequiresP2MR": False, "bridgeActivationHeight": 0, "nevmStartHeight": 2050})
         payment_label = "invoice #7 % café\tpaid"
         payment_address = selected.getnewaddress(label=payment_label, address_type="p2mr")
         raw_change = selected.getrawchangeaddress("p2mr")
