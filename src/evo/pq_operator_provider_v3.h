@@ -18,9 +18,14 @@ inline constexpr size_t MAX_OWNER_PROOF_SIZE{5777};
 /** Version 3 funded provider data. Only the native SHRINCS owner path is implemented.
  * Other owner formats are not inferred from payload length or opening bytes. */
 struct ProviderKeyPayload {
+    static constexpr size_t OWNER_FIELDS_SIZE{
+        2 + 4 + 2 + PublicKey{}.size() + ROLE_COMMITMENT_SIZE + uint256::size()};
+    static constexpr size_t MAX_OWNER_ENCODING_SIZE{
+        OWNER_FIELDS_SIZE + 3 + MAX_OWNER_PROOF_SIZE};
+    static constexpr size_t MAX_INITIAL_OR_RECOVERY_WIRE_SIZE{
+        KeyTransition::WIRE_SIZE + MAX_OWNER_ENCODING_SIZE};
     static constexpr size_t MAX_WIRE_SIZE{
-        2 + KeyTransition::ROTATE_WIRE_SIZE + 4 + 2 + PublicKey{}.size() + ROLE_COMMITMENT_SIZE +
-        uint256::size() + 3 + MAX_OWNER_PROOF_SIZE};
+        KeyTransition::ROTATE_WIRE_SIZE + MAX_OWNER_ENCODING_SIZE};
     uint8_t version{PROVIDER_PAYLOAD_VERSION};
     uint8_t owner_type{PROVIDER_OWNER_P2MR};
     KeyTransition transition;
@@ -58,6 +63,7 @@ struct ProviderKeyPayload {
     friend bool operator==(const ProviderKeyPayload&, const ProviderKeyPayload&) = default;
 };
 
+static_assert(ProviderKeyPayload::MAX_INITIAL_OR_RECOVERY_WIRE_SIZE == 11'883);
 static_assert(ProviderKeyPayload::MAX_WIRE_SIZE == 17'660);
 
 /** Parent-view values: supplied by the branch-indexed registry and DMN list, never by the transaction. */
@@ -80,6 +86,12 @@ struct ProviderSuccessor {
 };
 
 [[nodiscard]] bool DecodeProviderKeyPayload(const CTransaction& tx, ProviderKeyPayload& out);
+/** Reserved v3 envelope predicate, not a relay permission. A future caller may
+ * exempt only output_index from the normal data-push size limit, after exact
+ * chain-preparation admission and active v3 provider validation are available.
+ * UTXO/value conservation, fee, ordinary output, script and signature checks
+ * remain mandatory in their normal positions. */
+[[nodiscard]] bool IsProviderKeyRelayEnvelope(const CTransaction& tx, size_t output_index);
 [[nodiscard]] std::optional<uint256> GetProviderOwnerDigest(const uint256& genesis,
     const ProviderParentState& parent, const ProviderKeyPayload& payload);
 

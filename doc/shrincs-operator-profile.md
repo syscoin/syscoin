@@ -73,3 +73,18 @@ any future consensus adoption; do not raise global script/data limits.
 The operator v2 peer negotiation, branch-indexed disk metadata, retirement of
 experimental SHAKE paths, RPC signing and two-node handshake remain open.
 Existing public legacy replay and all activation defaults are unchanged.
+
+The reserved v3 policy predicate remains dormant. It checks the exact ProTx type,
+one zero-value minimal OP_RETURN push at the claimed index, canonical payload
+and proof lengths, a non-null funding prevout, and the signed inputs hash.
+The script maximum is 11,887 bytes for registration/recovery and 17,664 bytes
+for ordinary rotation; shorter compact owner proofs must match their own
+canonical signed length. An alternate or additional data output is not covered.
+
+This does not itself validate signatures or authorize relay. When the v3
+provider and registry checks are actually enabled under the common preparation
+gate, the policy caller may apply this predicate to exempt only the selected
+v3 output from the data-push limit. Existing dust, value/fee, input scripts,
+v3 owner and operator verification and all remaining standardness checks still
+apply. Ordinary and older supported data outputs are not handled by this
+predicate; their existing policy is unchanged.
