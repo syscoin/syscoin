@@ -188,9 +188,14 @@ jobs:
     # SYSCOIN: The serial native suite exceeded six hours. Preserve every
     # enabled case in disjoint shards; the two expensive groups each took
     # about two hours of test execution each. Keep auxiliary coverage in
-    # remaining, including the original six-hour budget when master also
+    # remaining, including the original six-hour budget whenever it also
     # runs the extended functional suite.
-    timeout-minutes: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' && matrix.shard == 'remaining' && 360 || 240 }}
+    timeout-minutes: >-
+      ${{ matrix.shard == 'remaining' &&
+          ((github.event_name == 'push' && github.ref == 'refs/heads/master') ||
+           (github.event_name == 'pull_request' &&
+            contains(github.event.pull_request.labels.*.name, 'ci-windows-functional'))) &&
+          360 || 240 }}
     strategy:
       fail-fast: false
       matrix:
