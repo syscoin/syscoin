@@ -1357,7 +1357,7 @@ bool MemPoolAccept::PolicyScriptChecks(const ATMPArgs& args, Workspace& ws)
     if (!p2mr::IsActive(m_active_chainstate.m_chainman.GetConsensus().nPQPreparationHeight,
                          m_active_chainstate.m_chain.Height() + 1)) {
         scriptVerifyFlags &= ~SCRIPT_VERIFY_P2MR;
-    } else if (m_active_chainstate.m_chainman.GetConsensus().regtest_shrincs_payment) {
+    } else {
         scriptVerifyFlags |= p2mr::ExtraPaymentVerificationFlags(m_active_chainstate.m_chainman.GetConsensus(), m_active_chainstate.m_chain.Height());
     }
 
@@ -6444,9 +6444,7 @@ static unsigned int GetBlockScriptFlags(const CBlockIndex& block_index, const Ch
     // SYSCOIN: Native P2MR rules must protect every migrated collateral output from its first block.
     if (p2mr::IsActive(consensusparams.nPQPreparationHeight, block_index.nHeight)) {
         flags |= SCRIPT_VERIFY_P2MR;
-        if (consensusparams.regtest_shrincs_payment) flags |= SCRIPT_VERIFY_REGTEST_SHRINCS_PAYMENT;
-        if (consensusparams.regtest_shrincs_payment && consensusparams.regtest_shrincs_owner &&
-            block_index.nHeight >= consensusparams.SegwitHeight) flags |= SCRIPT_VERIFY_REGTEST_SHRINCS_OWNER;
+        flags |= p2mr::PaymentVerificationFlagsAtHeight(consensusparams, block_index.nHeight);
     }
 
     // Enforce the DERSIG (BIP66) rule

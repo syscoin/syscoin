@@ -143,7 +143,8 @@ enum : uint32_t {
 
     // SYSCOIN: Native witness v2 P2MR activates at PQ preparation.
     SCRIPT_VERIFY_P2MR = (1U << 21),
-    SCRIPT_VERIFY_REGTEST_SHRINCS_PAYMENT = (1U << 22),
+    SCRIPT_VERIFY_SHRINCS_PAYMENT = (1U << 22),
+    SCRIPT_VERIFY_REGTEST_SHRINCS_PAYMENT = SCRIPT_VERIFY_SHRINCS_PAYMENT,
     SCRIPT_VERIFY_REGTEST_SHRINCS_OWNER = (1U << 23),
 
     // Constants to point to the highest flag in use. Add new flags above this line.

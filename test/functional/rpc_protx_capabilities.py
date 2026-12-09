@@ -71,7 +71,9 @@ class ProTxCapabilitiesTest(SyscoinTestFramework):
         assert_equal(node.getblockchaininfo()["p2mr"]["shrincsPaymentActive"], False)
         self.generatetoaddress(node, 1, "mneYUmWYsuk7kySiURxCi3AGxrAqZxLgPZ")
         assert_equal(node.getblockchaininfo()["p2mr"]["nextBlockHeight"], 5)
-        assert_equal(node.getblockchaininfo()["p2mr"]["shrincsPaymentActive"], True)
+        p2mr_profile = node.getblockchaininfo()["p2mr"]
+        assert_equal(p2mr_profile["shrincsPaymentActive"], True)
+        assert "paymentSignatureSuite" not in p2mr_profile
         disabled_args = [arg for arg in preparation_args if arg not in ("-regtestshrincspayment", "-reindex")]
         self.stop_node(0)
         node.assert_start_raises_init_error(disabled_args, "Regtest SHRINCS payment rules differ", match=ErrorMatch.PARTIAL_REGEX)

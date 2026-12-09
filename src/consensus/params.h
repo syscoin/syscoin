@@ -109,6 +109,9 @@ struct Params {
     // by the optional release-authenticated legacy predecessor below.
     bool regtest_shrincs_payment{false};
     bool regtest_shrincs_owner{false};
+    // Compiled release schedule for ordinary SHA-256 SHRINCS payment spends.
+    // INT_MAX disables it. No public network or runtime option sets it yet.
+    int nShrincsPaymentActivationHeight{std::numeric_limits<int>::max()};
     int nPQActivationHeight{std::numeric_limits<int>::max()};
     // Optional release-authenticated A-1 block for fresh BLS-free replay.
     // This local legacy-history trust anchor is deliberately excluded from
