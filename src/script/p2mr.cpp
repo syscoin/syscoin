@@ -10,6 +10,7 @@
 #include <script/interpreter.h>
 
 #include <algorithm>
+#include <array>
 #include <limits>
 #include <optional>
 #include <utility>
@@ -316,6 +317,37 @@ bool CheckShrincsBoundCollateralOpening(const uint256& genesis, const CScript& c
     const uint256 root{Span{collateral_output}.subspan(2)};
     return MatchesShrincsSentryOpening(MakeShrincsBoundCollateralOpening(genesis, bootstrap_owner_root, cold_public_key),
                                       root, script, control);
+}
+
+std::optional<ShrincsFundedCollateral> PrepareShrincsFundedCollateral(
+    const uint256& genesis, Span<const unsigned char> cold_key, Span<const unsigned char> bootstrap_owner_key,
+    Span<const unsigned char> enrolled_owner_key, Span<const unsigned char> voting_key)
+{
+    const std::array keys{cold_key, bootstrap_owner_key, enrolled_owner_key, voting_key};
+    for (size_t i = 0; i < keys.size(); ++i) {
+        if (!IsShrincsSentryOpeningKey(genesis, keys[i])) return std::nullopt;
+        for (size_t j = 0; j < i; ++j) {
+            // Refuse a shared 16-byte public seed even if the stateful tree
+            // was built with a different shape. Fresh role seeds are required.
+            if (std::equal(keys[i].begin(), keys[i].begin() + 16, keys[j].begin())) return std::nullopt;
+        }
+    }
+    const uint256 bootstrap_root{ShrincsOwnerRoot(genesis, bootstrap_owner_key)};
+    const auto opening{MakeShrincsBoundCollateralOpening(genesis, bootstrap_root, cold_key)};
+    if (!opening) return std::nullopt;
+    return ShrincsFundedCollateral{ShrincsColdCollateralKeyCommitment(genesis, cold_key), bootstrap_root,
+                                  CScript{} << OP_2 << ToByteVector(opening->root)};
+}
+
+bool CheckShrincsFundedCollateralOutput(const uint256& genesis, CAmount required_amount,
+                                       const std::vector<CTxOut>& outputs, uint32_t output_index,
+                                       const uint256& cold_commitment, const uint256& bootstrap_owner_root)
+{
+    if (!MoneyRange(required_amount) || required_amount == 0 || output_index >= outputs.size()) return false;
+    const uint256 root{ShrincsBoundCollateralRoot(genesis, cold_commitment, bootstrap_owner_root)};
+    if (root.IsNull()) return false;
+    const auto& selected{outputs[output_index]};
+    return selected.nValue == required_amount && selected.scriptPubKey == (CScript{} << OP_2 << ToByteVector(root));
 }
 
 bool CheckSpendLeaf(Span<const unsigned char> script, Span<const unsigned char> control,
