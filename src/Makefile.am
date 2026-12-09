@@ -566,6 +566,8 @@ libsyscoin_node_a_SOURCES = \
   llmq/pq_global_auth.h \
   llmq/pq_operator_shrincs.cpp \
   llmq/pq_operator_shrincs.h \
+  evo/pq_operator_provider_v3.cpp \
+  evo/pq_operator_provider_v3.h \
   llmq/pq_mnauth.cpp \
   llmq/pq_mnauth.h \
   llmq/pq_operator_key_state.cpp \
