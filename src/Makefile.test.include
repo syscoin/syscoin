@@ -201,6 +201,9 @@ SYSCOIN_TESTS =\
   test/data/shrincs_scheduled_share_vector.h \
   test/data/shrincs_payment_vectors.h \
   test/script_tests.cpp \
+  test/shrincs_warm_cache_tests.cpp \
+  llmq/pq_shrincs_warm_cache.cpp \
+  llmq/pq_shrincs_warm_cache.h \
   test/scriptnum10.h \
   test/scriptnum_tests.cpp \
   test/serfloat_tests.cpp \

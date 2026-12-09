@@ -54,3 +54,36 @@ Rust path took about 60 ms to provision a hybrid balanced epoch key and 19 ms
 to sign with uncached authentication nodes, sampled on the same CPU. Do not
 compare those implementation timings alone to #638's accelerated C++ tree
 provisioning as if they were a lower bound on the scheme.
+
+## Receiver warm-cache comparison
+
+The test-only implementation omits the one-byte height, one-byte index and
+eight 16-byte inner siblings to form an exact 530-byte body. It restores
+canonical per-profile header bytes and authenticates the complete proof using
+the same exact-slot crypto verification. The cache does not store verdicts,
+secret material, writable pointers, or authoritative epoch keys. Only a valid
+full proof can insert a path. A cache miss does not create state; a bad hit is
+invalid, not a miss. It does not promote entries until successful verification.
+An otherwise valid full proof which cannot use a cache entry stays full-only,
+not invalid. Entry count is capped at 4,096 per receiver cache (not per peer).
+
+Lookup identity includes authenticated genesis, profile, registration, tree
+ID and generation, outer root, epoch, complete epoch key and slot. Return to
+the current frozen view before final admission, even when the cache helper
+returns a verified proof. Clear/eviction is not a registry revocation and
+cannot cancel a check already in flight. Across reorg or restart, use only
+the independently selected valid scope; losing the cache loses compression,
+not the ability to verify cold shares. No signer/journal state is read,
+modified, rolled back or freed. Same-slot warm transport still requires
+capability and inventory negotiation, exact cold repair without re-signing,
+a rate-limited miss queue, canonical whole-share ID checks, and handling of
+warm-miss versus full-repair without suppressing valid signer participation.
+No such wire integration is part of this draft.
+
+Standalone tests link the actual cache and SHRINCS verifier with Boost and
+exercise exact cold to warm byte identity; all tuple fields; all single-byte
+mutations of a known full proof and compressed body; changed digest, bad
+lengths, reserved slots; LRU promotion, clamping, eviction, clear, disabled
+cache and concurrent reader/clear/reinsert. ASan and UBSan passed on scalar
+and paired SHA-NI verification. LeakSanitizer was disabled after the sandbox
+refused its process check; full daemon and TSAN qualification did not run.
