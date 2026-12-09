@@ -80,3 +80,43 @@ Representative medians (same Xeon Platinum 8573C, GCC 14.2; no CPU affinity):
 | Complete epoch provisioning, SHA-NI available | 63.38 ms | 10.99 ms | 7.94 ms |
 | Cold share, CPU SHA disabled, baseline AVX512 retained | 72.91 µs | 117.11 µs | 115.70 µs |
 | Complete epoch provisioning, CPU SHA disabled | 65.11 ms | 39.82 ms | 37.47 ms |
+
+## Profile transition checklist (design only)
+
+The extended fixture checks ordered pair reconstruction with both signing
+purposes, wrong siblings and every mutated descriptor entry, the last live
+leaf and prescribed padding, wrong epochs, and rejection of legacy pair roots
+under the candidate profile. The output bytes are not admitted by Core.
+
+1. Define one reviewed profile ID distinct from SHAKE and the test ID here.
+   Select it from the frozen per-epoch roster and matching child-root record,
+   never from a signature selector or by trying both engines. Route
+   `ChildKeyTreeCommitment::IsStructurallyValid`,
+   `ChildKeyTreeConfig::FromCommitment` and `FrozenAuthority::FromRoster`
+   through the same profile policy. Reprovision SHA-256 roots before selecting
+   the new profile. Existing operator updates have a known ProReg hash before
+   child-root derivation, so no identity or registration-tx circularity is needed.
+2. Keep the full fixed body and ordered inner/outer paths unchanged in size.
+   Route both `VerifyFull` and `PairCache::{Build,Expand}` by authenticated
+   profile; prove the descriptor against the frozen outer root before granting
+   cache authority. Cache keys must bind profile and the full existing
+   network/tree/epoch/generation/roster/member context; verification success
+   must still require the exact serialized proof hash. Cache files need exact
+   profile in header/checksum and namespaces to avoid same-root-path aliases.
+   No cache may authorize another digest, alternate path or profile merely
+   because its body parses.
+3. Use `SignBoundShare`'s existing full path preflight, reserve-before-sign,
+   and persist-before-announcement ordering for both purposes. Namespace the
+   new physical keys by their versioned secret derivation context and protect
+   the existing operator-wide statement lock across rollout; a parallel
+   journal made from scratch would silently discard that lock. Journal,
+   payment-audit/staging, relay descriptor, final record, and archive/profile
+   formats must be reviewed together. Legacy rows stay readable and must never
+   be interpreted or replayed as the new profile with unchanged body widths.
+4. Before any release selection, run cold import and cache hit/mismatch tests
+   across both profiles, audited SHAKE history and new-generation admission,
+   side branches with different frozen rosters, process death after reserve
+   and after storing (exact replay or fail closed), reorg and restart, mixed
+   quorum transition, both ChainLock/audit consumers, and CPU compatibility.
+   Retain all existing SHAKE verification until the history/replay policy is
+   explicitly approved. This checklist is not a default or activation change.

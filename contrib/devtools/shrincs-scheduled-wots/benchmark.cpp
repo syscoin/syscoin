@@ -136,6 +136,22 @@ int main(int argc, char** argv)
     CSHA256().Write(vector->data(), vector->size()).Finalize(vector_hash.data());
     assert(Hex(vector_hash) == "c4746ce59d77ef4828836801e5f9dff47b581f840a93c82133592c350e7bcf2b");
 
+    // Isolated reconstruction only, not production cache or roster admission.
+    const auto descriptor{new_tree->Pairs()};
+    const auto pair_tree{candidate::PairTree::Build(next, descriptor)};
+    assert(pair_tree.Root() == new_tree->Root());
+    for (size_t i{0}; i < descriptor.size(); ++i) {
+        auto bad_descriptor{descriptor};
+        bad_descriptor[i][0] ^= 1;
+        assert(candidate::PairTree::Build(next, bad_descriptor).Root() != new_tree->Root());
+        assert(pair_tree.Pair(i) == descriptor[i]);
+    }
+    assert(!pair_tree.Pair(candidate::PAIR_COUNT));
+    auto wrong_epoch{next};
+    ++wrong_epoch.epoch;
+    assert(candidate::PairTree::Build(wrong_epoch, descriptor).Root() != new_tree->Root());
+    assert(candidate::PairTree::Build(next, old_tree->Pairs()).Root() != new_tree->Root());
+
     const auto siblings{SyntheticSiblings()};
     const auto old_outer{OuterRoot(config_old, old_tree->Root(), siblings)};
     const auto new_outer{OuterRoot(config_next, new_tree->Root(), siblings)};
@@ -156,6 +172,19 @@ int main(int argc, char** argv)
         assert(recovered == candidate::RecoverLeaf(next, slot, HashBytes(new_outer), msg,
              new_bodies[i], candidate::Backend::Scalar));
         assert(candidate::RootFromPath(next, slot, *recovered, new_paths[i]) == new_tree->Root());
+        const auto sibling{new_paths[i].front()};
+        const auto pair_index{slot / 2};
+        const auto left{slot % 2 == 0 ? *recovered : sibling};
+        const auto right{slot % 2 == 0 ? sibling : *recovered};
+        assert(candidate::PairRoot(next, pair_index, left, right) == pair_tree.Pair(pair_index));
+        assert(candidate::PairRoot(next, pair_index, right, left) != pair_tree.Pair(pair_index));
+        auto bad_sibling{sibling};
+        bad_sibling[0] ^= 1;
+        assert(candidate::PairRoot(next, pair_index, slot % 2 == 0 ? *recovered : bad_sibling,
+                                   slot % 2 == 0 ? bad_sibling : *recovered) != pair_tree.Pair(pair_index));
+        if (slot == 234) assert(sibling == candidate::PaddingLeaf(next, 235));
+        const auto upper{pair_tree.Path(pair_index)};
+        assert(upper && std::equal(upper->begin(), upper->end(), new_paths[i].begin() + 1));
         assert(!wire::VerifyChildKeyTreePath(config_next, new_outer, EPOCH, new_tree->Root(), siblings));
         candidate::Body old_bytes;
         std::copy(old_bodies[i].begin(), old_bodies[i].end(), old_bytes.begin());
