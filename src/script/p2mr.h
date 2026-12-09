@@ -25,18 +25,13 @@ namespace p2mr {
 inline constexpr uint8_t SHRINCS_OWNER_SPEND_SIGNATURE{0x01};
 uint256 ShrincsPaymentRoot(const uint256& genesis, Span<const unsigned char> public_key);
 uint256 ShrincsOwnerRoot(const uint256& genesis, Span<const unsigned char> public_key);
-bool CheckRegtestShrincsOwnerLeaf(Span<const unsigned char> script, Span<const unsigned char> control,
+bool CheckShrincsOwnerLeaf(Span<const unsigned char> script, Span<const unsigned char> control,
                                  Span<const unsigned char> public_key);
 // Keep the audited prototype wire leaf and commitment domain unchanged.
 inline constexpr uint8_t SHRINCS_PAYMENT_LEAF{0xc4};
-inline constexpr uint8_t REGTEST_SHRINCS_PAYMENT_LEAF{SHRINCS_PAYMENT_LEAF};
 bool CheckShrincsPaymentLeaf(Span<const unsigned char> script, Span<const unsigned char> control,
                              Span<const unsigned char> public_key);
-inline bool CheckRegtestShrincsPaymentLeaf(Span<const unsigned char> script, Span<const unsigned char> control,
-                                          Span<const unsigned char> public_key)
-{
-    return CheckShrincsPaymentLeaf(script, control, public_key);
-}
+
 inline constexpr uint8_t SLH_LEAF_VERSION{0xc2};
 [[nodiscard]] constexpr bool IsSupportedSignatureLeaf(uint8_t leaf_version) noexcept
 {
@@ -58,11 +53,10 @@ inline bool IsActive(int activation_height, int height)
     return activation_height != std::numeric_limits<int>::max() && height >= activation_height;
 }
 
-enum class ShrincsPaymentProfile { Disabled, Regtest, Release };
 
 /** Exact block-height rules. Never select a payment profile from user input. */
 bool HasShrincsPaymentSchedule(const Consensus::Params& params);
-ShrincsPaymentProfile GetShrincsPaymentProfile(const Consensus::Params& params, int block_height);
+bool HasShrincsOwnerSchedule(const Consensus::Params& params);
 unsigned PaymentVerificationFlagsAtHeight(const Consensus::Params& params, int block_height);
 /** Policy, wallet and RPC verification for the candidate block after the tip. */
 unsigned ExtraPaymentVerificationFlags(const Consensus::Params& params, int tip_height);

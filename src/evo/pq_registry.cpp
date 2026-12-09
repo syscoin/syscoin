@@ -3,6 +3,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <evo/pq_registry.h>
+#include <script/p2mr.h>
 
 #include <consensus/pq_migration_config.h>
 #include <evo/provider_revoke_payload.h>
@@ -1185,7 +1186,7 @@ PQRegistryDeploymentResult GetPQRegistryConfig(
         MakeChainLockScheduleConfig(params.nPQChainLockEpochOrigin)};
     if (!schedule) return PQRegistryDeploymentResult::INVALID_CONFIGURATION;
     config.preparation_height = params.nPQPreparationHeight;
-    if (params.regtest_shrincs_payment && params.regtest_shrincs_owner) config.shrincs_owner_height = std::max(params.nPQPreparationHeight, params.SegwitHeight);
+    if (p2mr::HasShrincsOwnerSchedule(params)) config.shrincs_owner_height = params.nShrincsOwnerActivationHeight;
     config.activation_height = params.nPQActivationHeight;
     config.schedule = *schedule;
     config.registration_cutoff_blocks = params.nPQRegistrationCutoffBlocks;

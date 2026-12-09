@@ -954,7 +954,7 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws, NEVMMintTxSet& mint
     // Rather not work on nonstandard transactions (unless -testnet/-regtest)
     std::string reason;
     if (m_pool.m_require_standard && !IsStandardTx(tx, m_pool.m_max_datacarrier_bytes, m_pool.m_permit_bare_multisig, m_pool.m_dust_relay_feerate, reason, p2mr_active,
-            (p2mr::ExtraPaymentVerificationFlags(m_active_chainstate.m_chainman.GetConsensus(), m_active_chainstate.m_chain.Height()) & SCRIPT_VERIFY_REGTEST_SHRINCS_OWNER) != 0)) {
+            (p2mr::ExtraPaymentVerificationFlags(m_active_chainstate.m_chainman.GetConsensus(), m_active_chainstate.m_chain.Height()) & SCRIPT_VERIFY_SHRINCS_OWNER) != 0)) {
         return state.Invalid(TxValidationResult::TX_NOT_STANDARD, reason);
     }
 

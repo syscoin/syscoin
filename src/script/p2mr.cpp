@@ -54,41 +54,28 @@ uint256 SpendRoot(uint8_t leaf_version, Span<const unsigned char> leaf)
 
 } // namespace
 
-namespace {
-
-bool HasReleaseShrincsPaymentSchedule(const Consensus::Params& params)
+bool HasShrincsPaymentSchedule(const Consensus::Params& params)
 {
     const int activation{params.nShrincsPaymentActivationHeight};
-    // An incomplete or inconsistent release profile must not turn on.
     return activation > 0 && activation != std::numeric_limits<int>::max() &&
            activation >= params.nPQPreparationHeight && activation >= params.SegwitHeight;
 }
 
-} // namespace
-
-bool HasShrincsPaymentSchedule(const Consensus::Params& params)
+bool HasShrincsOwnerSchedule(const Consensus::Params& params)
 {
-    return params.regtest_shrincs_payment || HasReleaseShrincsPaymentSchedule(params);
-}
-
-ShrincsPaymentProfile GetShrincsPaymentProfile(const Consensus::Params& params, int block_height)
-{
-    // A block cannot contain a witness before Segwit, even when P2MR
-    // preparation starts earlier. Use the effective boundary on every path.
-    if (block_height < 0 || block_height < params.SegwitHeight ||
-        !IsActive(params.nPQPreparationHeight, block_height)) return ShrincsPaymentProfile::Disabled;
-    // The experimental owner profile still only follows the regtest opt-in.
-    if (params.regtest_shrincs_payment) return ShrincsPaymentProfile::Regtest;
-    if (HasReleaseShrincsPaymentSchedule(params) && block_height >= params.nShrincsPaymentActivationHeight) return ShrincsPaymentProfile::Release;
-    return ShrincsPaymentProfile::Disabled;
+    const int activation{params.nShrincsOwnerActivationHeight};
+    return HasShrincsPaymentSchedule(params) && activation != std::numeric_limits<int>::max() &&
+           activation >= params.nShrincsPaymentActivationHeight &&
+           activation >= params.DIP0003Height;
 }
 
 unsigned PaymentVerificationFlagsAtHeight(const Consensus::Params& params, int block_height)
 {
-    const auto profile{GetShrincsPaymentProfile(params, block_height)};
-    if (profile == ShrincsPaymentProfile::Disabled) return 0;
-    const bool owner{profile == ShrincsPaymentProfile::Regtest && params.regtest_shrincs_owner};
-    return SCRIPT_VERIFY_SHRINCS_PAYMENT | (owner ? SCRIPT_VERIFY_REGTEST_SHRINCS_OWNER : 0U);
+    if (!HasShrincsPaymentSchedule(params) ||
+        block_height < params.nShrincsPaymentActivationHeight) return 0;
+    const bool owner{HasShrincsOwnerSchedule(params) &&
+                     block_height >= params.nShrincsOwnerActivationHeight};
+    return SCRIPT_VERIFY_SHRINCS_PAYMENT | (owner ? SCRIPT_VERIFY_SHRINCS_OWNER : 0U);
 }
 
 unsigned ExtraPaymentVerificationFlags(const Consensus::Params& params, int tip_height)
@@ -217,14 +204,14 @@ static uint256 ShrincsOwnerKeyCommitment(const uint256& genesis, Span<const unsi
 uint256 ShrincsOwnerRoot(const uint256& genesis, Span<const unsigned char> key)
 {
     if (genesis.IsNull() || key.size() != 48 || std::all_of(key.begin(), key.end(), [](auto b) { return b == 0; })) return {};
-    return SpendRoot(REGTEST_SHRINCS_PAYMENT_LEAF, SpendLeaf(genesis, ShrincsOwnerKeyCommitment(genesis, key), Role::OWNER));
+    return SpendRoot(SHRINCS_PAYMENT_LEAF, SpendLeaf(genesis, ShrincsOwnerKeyCommitment(genesis, key), Role::OWNER));
 }
 
-bool CheckRegtestShrincsOwnerLeaf(Span<const unsigned char> script, Span<const unsigned char> control,
+bool CheckShrincsOwnerLeaf(Span<const unsigned char> script, Span<const unsigned char> control,
                                  Span<const unsigned char> key)
 {
     if (key.size() != 48 || script.size() != 68 || script[0] != OP_1 ||
-        control.size() != 33 || control[0] != (REGTEST_SHRINCS_PAYMENT_LEAF | 1) ||
+        control.size() != 33 || control[0] != (SHRINCS_PAYMENT_LEAF | 1) ||
         !std::equal(Sibling().begin(), Sibling().end(), control.begin() + 1)) return false;
     const uint256 genesis{script.subspan(2,32)};
     const auto expected{SpendLeaf(genesis, ShrincsOwnerKeyCommitment(genesis, key), Role::OWNER)};
@@ -313,8 +300,8 @@ bool PrepareShrincsOwnerSpend(const uint256& genesis, Span<const unsigned char> 
 {
     if (key.size() != 48) return false;
     const auto leaf{SpendLeaf(genesis, ShrincsOwnerKeyCommitment(genesis, key), Role::OWNER)};
-    if (!SpendDigest(REGTEST_SHRINCS_PAYMENT_LEAF, leaf, tx, input_index, txdata, digest)) return false;
-    std::vector<unsigned char> control{REGTEST_SHRINCS_PAYMENT_LEAF | 1};
+    if (!SpendDigest(SHRINCS_PAYMENT_LEAF, leaf, tx, input_index, txdata, digest)) return false;
+    std::vector<unsigned char> control{SHRINCS_PAYMENT_LEAF | 1};
     control.insert(control.end(), Sibling().begin(), Sibling().end());
     witness.stack = {{}, {key.begin(), key.end()}, {leaf.begin(), leaf.end()}, std::move(control)};
     return true;

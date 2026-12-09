@@ -2069,15 +2069,11 @@ BOOST_AUTO_TEST_CASE(p2mr_shrincs_payment_profiles)
     Consensus::Params profile{};
     profile.nPQPreparationHeight = 1;
     profile.SegwitHeight = 1;
-    profile.regtest_shrincs_payment = true;
-    const unsigned regtest_flags{STANDARD_SCRIPT_VERIFY_FLAGS | p2mr::PaymentVerificationFlagsAtHeight(profile, 2)};
-    profile.regtest_shrincs_payment = false;
     profile.nShrincsPaymentActivationHeight = 2;
     const unsigned release_flags{STANDARD_SCRIPT_VERIFY_FLAGS | p2mr::PaymentVerificationFlagsAtHeight(profile, 2)};
-    BOOST_REQUIRE_EQUAL(regtest_flags, release_flags);
+    BOOST_REQUIRE_EQUAL(STANDARD_SCRIPT_VERIFY_FLAGS, STANDARD_SCRIPT_VERIFY_FLAGS | p2mr::PaymentVerificationFlagsAtHeight(profile, 1));
     for (const auto signature : {vectors::stateful, vectors::stateless}) {
         witness.stack = {ParseHex(signature), ParseHex(vectors::key), ParseHex(vectors::leaf), ParseHex(vectors::control)};
-        BOOST_REQUIRE(verify(regtest_flags));
         BOOST_REQUIRE(verify(release_flags));
         check_signing(SCRIPT_VERIFY_REGTEST_SHRINCS_PAYMENT, true);
         check_signing(0, false);
@@ -2094,7 +2090,7 @@ BOOST_AUTO_TEST_CASE(p2mr_shrincs_payment_profiles)
         spend.vout[0].nValue++;
         auto wrong_role{witness.stack[2]};
         wrong_role[0] = OP_1;
-        BOOST_CHECK(!p2mr::CheckRegtestShrincsPaymentLeaf(wrong_role, witness.stack[3], witness.stack[1]));
+        BOOST_CHECK(!p2mr::CheckShrincsPaymentLeaf(wrong_role, witness.stack[3], witness.stack[1]));
         witness.stack[0].back() ^= 1;
         check_signing(SCRIPT_VERIFY_REGTEST_SHRINCS_PAYMENT, false);
         BOOST_CHECK(!verify(release_flags));
@@ -2105,7 +2101,7 @@ BOOST_AUTO_TEST_CASE(p2mr_shrincs_payment_profiles)
         witness.stack[0].pop_back();
         BOOST_CHECK(!verify(release_flags));
         BOOST_CHECK(!p2mr::CheckSpendLeaf(witness.stack[2], witness.stack[3], witness.stack[1]));
-        BOOST_CHECK(!p2mr::IsSupportedSignatureLeaf(p2mr::REGTEST_SHRINCS_PAYMENT_LEAF));
+        BOOST_CHECK(!p2mr::IsSupportedSignatureLeaf(p2mr::SHRINCS_PAYMENT_LEAF));
     }
 }
 

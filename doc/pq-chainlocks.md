@@ -288,12 +288,19 @@ protx_generate_voting_key
 protx_update_owner "proTxHash" "ownerAddress" "feeSourceAddress" "votingAddress"
 ```
 
-Private regtest can select experimental SHA-256 SHRINCS Sentry owners. Build the
+Exercise scheduled SHA-256 SHRINCS Sentry owners on regtest. Build the
 native signer with `contrib/devtools/shrincs-owner-wallet/build.sh /tmp/shrincs-owner-build`
 and pass `--with-shrincs-owner-wallet=/tmp/shrincs-owner-build/wrapper/target/release/libsyscoin_shrincs_owner_wallet.a`
-to configure. Start the private regtest nodes with `-regtestshrincspayment -regtestshrincsowner`.
-After witness and PQ preparation activation, `protx_capabilities.shrincsOwnerActive`
-reports consensus support. Changes to the historical regtest verification profile
+to configure. Exercise the same scheduled rules on regtest with the ordinary
+test-chain activation override, for example
+`-testactivationheight=shrincs-payment@10 -testactivationheight=shrincs-owner@11`.
+Set the existing P2MR preparation and Segwit heights no later than the payment
+height, and configure PQ registry preparation before enabling the owner role.
+Use a fresh datadir or `-reindex` when changing a pinned schedule or upgrading
+an index that used the retired experimental switches. This does not set public
+chain activation heights or change historical SLH rules.
+At the owner activation boundary, `protx_capabilities.shrincsOwnerActive`
+reports next-block consensus support. Changes to a pinned schedule
 require reindexing. Mainnet and testnet retain their existing rules.
 
 `protx_generate_owner_key "shrincs-sha256"` returns a P2MR address. Give the bare

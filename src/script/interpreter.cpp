@@ -1731,7 +1731,7 @@ bool GenericTransactionSignatureChecker<T>::VerifyP2MRSignature(uint8_t leaf_ver
                                                                Span<const unsigned char> pubkey, const uint256& digest) const
 {
     if (leaf_version == p2mr::SHRINCS_OWNER_SPEND_SIGNATURE) return shrincs_dev::VerifyOwnerSpend(pubkey, {digest.begin(), digest.size()}, sig);
-    if (leaf_version == p2mr::REGTEST_SHRINCS_PAYMENT_LEAF) {
+    if (leaf_version == p2mr::SHRINCS_PAYMENT_LEAF) {
         return shrincs_dev::VerifyPayment(pubkey, {digest.begin(), digest.size()}, sig);
     }
     return p2mr::VerifySignature(leaf_version, {pubkey.data(), pubkey.size()}, digest,
@@ -1994,9 +1994,9 @@ static bool VerifyWitnessProgram(const CScriptWitness& witness, int witversion, 
                                            (flags & SCRIPT_VERIFY_SHRINCS_PAYMENT)};
                 if (p2mr::IsSupportedSignatureLeaf(leaf_version) || shrincs_payment) {
                     if (execdata.m_annex_present || stack.size() != 2) return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
-                    const bool owner_spend{shrincs_payment && (flags & SCRIPT_VERIFY_REGTEST_SHRINCS_OWNER) && !script.empty() && script[0] == OP_1};
+                    const bool owner_spend{shrincs_payment && (flags & SCRIPT_VERIFY_SHRINCS_OWNER) && !script.empty() && script[0] == OP_1};
                     if (shrincs_payment) {
-                        if (!shrincs_dev::HasValidSignatureSize(stack.front()) || !(owner_spend ? p2mr::CheckRegtestShrincsOwnerLeaf(script, control, stack.back()) : p2mr::CheckShrincsPaymentLeaf(script, control, stack.back()))) return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
+                        if (!shrincs_dev::HasValidSignatureSize(stack.front()) || !(owner_spend ? p2mr::CheckShrincsOwnerLeaf(script, control, stack.back()) : p2mr::CheckShrincsPaymentLeaf(script, control, stack.back()))) return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
                     } else if (stack.front().size() != slhdsa::SIGNATURE_SIZE || !p2mr::CheckSpendLeaf(script, control, stack.back())) {
                         return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
                     }

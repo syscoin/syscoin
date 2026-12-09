@@ -48,7 +48,7 @@ static RPCHelpMan protx_capabilities()
              {RPCResult::Type::STR, "requiredCollateralSatoshis", "Required node collateral in atomic units"},
              {RPCResult::Type::ANY, "preparationHeight", "PQ preparation height or null"},
              {RPCResult::Type::ANY, "activationHeight", "PQ activation height or null"},
-             {RPCResult::Type::BOOL, "shrincsOwnerActive", "Experimental SHA-256 SHRINCS owner authority is enforced for the next block"},
+             {RPCResult::Type::BOOL, "shrincsOwnerActive", "Scheduled SHA-256 SHRINCS owner authority is enforced for the next block"},
              {RPCResult::Type::BOOL, "preparationActive", "PQ preparation is active for the next block"},
              {RPCResult::Type::BOOL, "boundCollateralRegistration", "Fund-first owner-bound registration is available"},
              {RPCResult::Type::BOOL, "fundedRegistration", "PQ registration verifies the cold policy of a newly funded P2MR collateral output"},
@@ -98,7 +98,7 @@ static RPCHelpMan protx_capabilities()
             result.pushKV("requiredCollateralSatoshis", std::to_string(nMNCollateralRequired));
             result.pushKV("preparationHeight", preparation_height);
             result.pushKV("activationHeight", activation_height);
-            result.pushKV("shrincsOwnerActive", (p2mr::ExtraPaymentVerificationFlags(Params().GetConsensus(), next_height - 1) & SCRIPT_VERIFY_REGTEST_SHRINCS_OWNER) != 0);
+            result.pushKV("shrincsOwnerActive", (p2mr::ExtraPaymentVerificationFlags(Params().GetConsensus(), next_height - 1) & SCRIPT_VERIFY_SHRINCS_OWNER) != 0);
             result.pushKV("preparationActive", preparation_active);
             result.pushKV("boundCollateralRegistration", pq_active);
             result.pushKV("fundedRegistration", pq_active);

@@ -126,14 +126,25 @@ bool BlockTreeDB::ReadPQActivationHandoff(
 }
 // SYSCOIN END: Persist the local BLS-to-PQ activation handoff atomically.
 
-bool BlockTreeDB::BindRegtestPaymentProfile(int32_t height, const std::function<bool()>& interrupted, bool owner)
+bool BlockTreeDB::BindShrincsSchedule(int32_t height, const std::function<bool()>& interrupted, bool owner, bool regtest)
 {
-    const std::string profile_key{owner ? "regtest-shrincs-owner-height" : "regtest-shrincs-payment-height"};
+    constexpr int32_t disabled{std::numeric_limits<int32_t>::max()};
+    const std::string prior_key{owner ? "regtest-shrincs-owner-height" : "regtest-shrincs-payment-height"};
+    const std::string profile_key{owner ? "shrincs-scheduled-owner-height" : "shrincs-scheduled-payment-height"};
+    // The old payment marker did not bind the effective Segwit boundary.
+    // Do not trust an index that could have cached the experimental rules.
+    if (Exists(prior_key)) {
+        int32_t old_height;
+        if (!Read(prior_key, old_height) || old_height != disabled) return false;
+    }
     int32_t saved_height;
     if (Exists(profile_key)) return Read(profile_key, saved_height) && saved_height == height;
 
+    // Do not add disabled markers to unscheduled public chains: a future
+    // release must be able to pin a schedule before its first effective block.
+    if (!regtest && height == disabled) return true;
     // Before owner-suite support all unmarked indexes necessarily used the disabled owner profile.
-    if (owner && height == std::numeric_limits<int32_t>::max()) return Write(profile_key, height, true);
+    if (owner && height == disabled) return Write(profile_key, height, true);
 
     // An unmarked index may have used either rule. Under a stricter profile
     // cached successes matter, and under a weaker one cached failures matter.

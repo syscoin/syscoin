@@ -30,8 +30,12 @@ class ShrincsOwnerTest(PQOwnerKeyTest):
         assert_raises_rpc_error(-8, "inactive", self.customer.protx_generate_owner_key, "shrincs-sha256")
         while self.controller.getbalance() < Decimal("210"):
             self.generatetoaddress(node, 10, self.controller.getnewaddress())
-        self.extra_args.extend(["-regtestshrincspayment", "-regtestshrincsowner"])
-        self.configure_pq_preparation(preparation_height=node.getblockcount() + 1)
+        activation = node.getblockcount() + 1
+        self.extra_args.extend([
+            f"-testactivationheight=shrincs-payment@{activation}",
+            f"-testactivationheight=shrincs-owner@{activation}",
+        ])
+        self.configure_pq_preparation(preparation_height=activation)
         self.wallets()
         self.generate(node, 1)
         mn = self.create_owned_masternode(2)

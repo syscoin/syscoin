@@ -1505,10 +1505,9 @@ RPCHelpMan getblockchaininfo()
         p2mr::IsActive(consensus.nPQPreparationHeight, static_cast<int>(next_height))};
     payment.pushKV("preparationActive", preparation_active);
     const unsigned payment_flags{p2mr::ExtraPaymentVerificationFlags(consensus, height)};
-    payment.pushKV("shrincsOwnerActive", (payment_flags & SCRIPT_VERIFY_REGTEST_SHRINCS_OWNER) != 0);
+    payment.pushKV("shrincsOwnerActive", (payment_flags & SCRIPT_VERIFY_SHRINCS_OWNER) != 0);
     payment.pushKV("shrincsPaymentActive", (payment_flags & SCRIPT_VERIFY_SHRINCS_PAYMENT) != 0);
-    if (next_height <= std::numeric_limits<int>::max() &&
-        p2mr::GetShrincsPaymentProfile(consensus, static_cast<int>(next_height)) == p2mr::ShrincsPaymentProfile::Release) {
+    if (payment_flags & SCRIPT_VERIFY_SHRINCS_PAYMENT) {
         payment.pushKV("paymentSignatureSuite", "shrincs-sha256-v1");
     }
     payment.pushKV("bridgeActivationHeight", consensus.nPQActivationHeight == std::numeric_limits<int>::max() ? 0 : consensus.nPQActivationHeight);

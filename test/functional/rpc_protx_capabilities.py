@@ -46,7 +46,8 @@ class ProTxCapabilitiesTest(SyscoinTestFramework):
             "-mncollateral=200", "-dip3params=1:1", "-pqpreparationheight=3",
             "-pqchainlockepochorigin=1440", "-pqregistrationcutoffblocks=288",
             "-pqrostersnapshotlag=288", "-pqfuturehorizonepochs=8",
-            "-pqfinalitypreparation=1", "-regtestshrincspayment", "-reindex",
+            "-pqfinalitypreparation=1", "-testactivationheight=shrincs-payment@5",
+            "-testactivationheight=shrincs-owner@6", "-reindex",
             self.segwit,
         ]
         self.restart_node(0, extra_args=preparation_args)
@@ -73,15 +74,29 @@ class ProTxCapabilitiesTest(SyscoinTestFramework):
         assert_equal(node.getblockchaininfo()["p2mr"]["nextBlockHeight"], 5)
         p2mr_profile = node.getblockchaininfo()["p2mr"]
         assert_equal(p2mr_profile["shrincsPaymentActive"], True)
-        assert "paymentSignatureSuite" not in p2mr_profile
-        disabled_args = [arg for arg in preparation_args if arg not in ("-regtestshrincspayment", "-reindex")]
+        assert_equal(p2mr_profile["paymentSignatureSuite"], "shrincs-sha256-v1")
+        assert_equal(p2mr_profile["genesisHash"], node.getblockhash(0))
+        assert_equal(p2mr_profile["shrincsOwnerActive"], False)
+        assert_equal(node.protx_capabilities()["shrincsOwnerActive"], False)
+        self.generatetoaddress(node, 1, "mneYUmWYsuk7kySiURxCi3AGxrAqZxLgPZ")
+        assert_equal(node.getblockchaininfo()["p2mr"]["shrincsOwnerActive"], True)
+        assert_equal(node.protx_capabilities()["shrincsOwnerActive"], True)
+        unchanged_args = [arg for arg in preparation_args if arg != "-reindex"]
+        self.restart_node(0, extra_args=unchanged_args)
+        assert_equal(node.getblockchaininfo()["p2mr"]["paymentSignatureSuite"], "shrincs-sha256-v1")
+        disabled_args = [arg for arg in unchanged_args if "shrincs-" not in arg]
         self.stop_node(0)
-        node.assert_start_raises_init_error(disabled_args, "Regtest SHRINCS payment rules differ", match=ErrorMatch.PARTIAL_REGEX)
+        node.assert_start_raises_init_error(disabled_args, "SHRINCS schedule differs", match=ErrorMatch.PARTIAL_REGEX)
         self.start_node(0, extra_args=[*disabled_args, "-reindex"])
-        self.wait_until(lambda: node.getblockcount() == 4)
+        self.wait_until(lambda: node.getblockcount() == 5)
         assert_equal(node.getblockchaininfo()["p2mr"]["shrincsPaymentActive"], False)
         self.stop_node(0)
-        node.assert_start_raises_init_error([*disabled_args, "-regtestshrincspayment"], "Regtest SHRINCS payment rules differ", match=ErrorMatch.PARTIAL_REGEX)
+        node.assert_start_raises_init_error(unchanged_args, "SHRINCS schedule differs", match=ErrorMatch.PARTIAL_REGEX)
+        node.assert_start_raises_init_error(
+            [*disabled_args, "-testactivationheight=shrincs-owner@6"],
+            "Invalid SHRINCS activation schedule",
+            match=ErrorMatch.PARTIAL_REGEX,
+        )
         self.start_node(0, extra_args=disabled_args)
 
 

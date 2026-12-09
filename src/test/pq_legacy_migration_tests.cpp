@@ -319,7 +319,7 @@ struct LegacyMigrationSetup : ChainTestingSetup {
 
 BOOST_FIXTURE_TEST_SUITE(pq_legacy_migration_tests, LegacyMigrationSetup)
 
-BOOST_AUTO_TEST_CASE(regtest_shrincs_profile_migrates_unmarked_index)
+BOOST_AUTO_TEST_CASE(shrincs_schedule_migrates_unmarked_index)
 {
     constexpr int disabled{std::numeric_limits<int>::max()};
     const auto migrated = [&](int status, int requested) {
@@ -330,12 +330,24 @@ BOOST_AUTO_TEST_CASE(regtest_shrincs_profile_migrates_unmarked_index)
         block.nStatus = status;
         BOOST_REQUIRE(db.Write(std::make_pair(uint8_t{'b'}, uint256{}), block));
         BOOST_REQUIRE(db.WriteFlag("other-index-flag", true));
-        return db.BindRegtestPaymentProfile(requested);
+        return db.BindShrincsSchedule(requested);
     };
     BOOST_CHECK(migrated(BLOCK_VALID_SCRIPTS, disabled));
     BOOST_CHECK(migrated(BLOCK_VALID_SCRIPTS, 8));
     BOOST_CHECK(!migrated(BLOCK_VALID_SCRIPTS, 7));
     BOOST_CHECK(!migrated(BLOCK_FAILED_VALID, disabled));
+
+    LOCK(::cs_main);
+    node::BlockTreeDB legacy{DBParams{.path = {}, .cache_bytes = 1 << 16, .memory_only = true}};
+    BOOST_REQUIRE(legacy.Write(std::string{"regtest-shrincs-payment-height"}, int32_t{8}));
+    BOOST_CHECK(!legacy.BindShrincsSchedule(8));
+    BOOST_CHECK(!legacy.BindShrincsSchedule(disabled));
+
+    node::BlockTreeDB fresh{DBParams{.path = {}, .cache_bytes = 1 << 16, .memory_only = true}};
+    BOOST_CHECK(fresh.BindShrincsSchedule(disabled, {}, false, false));
+    BOOST_CHECK(fresh.BindShrincsSchedule(8, {}, false, false));
+    BOOST_CHECK(fresh.BindShrincsSchedule(8, {}, false, false));
+    BOOST_CHECK(!fresh.BindShrincsSchedule(9, {}, false, false));
 }
 
 BOOST_AUTO_TEST_CASE(header_only_retained_tip_fails_before_capture)

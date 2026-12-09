@@ -347,7 +347,7 @@ bool CWallet::DiscoverConfirmedOwner(const CTransaction& tx, std::string& error)
         const auto key{m_pq_scripts.find(script)};
         if (key == m_pq_scripts.end()) continue;
         if (key->second.role == PQKeyRole::SHRINCS_OWNER) {
-            if (p2mr::CheckRegtestShrincsOwnerLeaf(stack[2], stack[3], stack[1]) &&
+            if (p2mr::CheckShrincsOwnerLeaf(stack[2], stack[3], stack[1]) &&
                 !MarkOwnerSpendOpening(script, error)) return false;
             continue;
         }
@@ -3940,7 +3940,7 @@ bool CWallet::SignP2MRInput(const CMutableTransaction& tx, uint32_t index, const
         signer.current_derivation = path;
         uint256 digest;
         CScriptWitness result;
-        if (!(ExtraPaymentVerificationFlags() & SCRIPT_VERIFY_REGTEST_SHRINCS_OWNER) ||
+        if (!(ExtraPaymentVerificationFlags() & SCRIPT_VERIFY_SHRINCS_OWNER) ||
             !DeriveShrincsOwner(bytes, path.nonce.IsNull() ? nullptr : &path.pro_tx_hash, path.version, path.nonce, signer.shrincs_opening) ||
             !p2mr::PrepareShrincsOwnerSpend(genesis, signer.shrincs_opening, tx, index, txdata, result, digest) ||
             !MarkOwnerSpendOpening(txdata.m_spent_outputs[index].scriptPubKey, error) ||

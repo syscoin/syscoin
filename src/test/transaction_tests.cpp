@@ -1282,48 +1282,51 @@ struct NEVMBurnChainSetup : TestChain100Setup {
 };
 } // namespace
 
-BOOST_AUTO_TEST_CASE(regtest_shrincs_payment_opt_in)
+BOOST_AUTO_TEST_CASE(shrincs_scheduled_regtest_parameters)
 {
     ArgsManager args;
-    for (const auto chain : {ChainType::MAIN, ChainType::TESTNET, ChainType::SIGNET, ChainType::REGTEST}) {
-        BOOST_CHECK(!CreateChainParams(args, chain)->GetConsensus().regtest_shrincs_payment);
-    }
-    args.ForceSetArg("-regtestshrincspayment", "1");
-    BOOST_CHECK(CreateChainParams(args, ChainType::REGTEST)->GetConsensus().regtest_shrincs_payment);
+    args.AddArg("-testactivationheight=<name>@<height>", "", ArgsManager::ALLOW_ANY, OptionsCategory::DEBUG_TEST);
+    const char* argv[]{"test", "-testactivationheight=segwit@5", "-testactivationheight=shrincs-payment@6", "-testactivationheight=shrincs-owner@7"};
+    std::string error;
+    BOOST_REQUIRE_MESSAGE(args.ParseParameters(std::size(argv), argv, error), error);
+    args.ForceSetArg("-pqpreparationheight", "3");
+    const auto regtest{CreateChainParams(args, ChainType::REGTEST)};
+    BOOST_CHECK_EQUAL(regtest->GetConsensus().nShrincsPaymentActivationHeight, 6);
+    BOOST_CHECK_EQUAL(regtest->GetConsensus().nShrincsOwnerActivationHeight, 7);
     for (const auto chain : {ChainType::MAIN, ChainType::TESTNET, ChainType::SIGNET}) {
-        BOOST_CHECK(!CreateChainParams(args, chain)->GetConsensus().regtest_shrincs_payment);
+        BOOST_CHECK(!p2mr::HasShrincsPaymentSchedule(CreateChainParams(args, chain)->GetConsensus()));
     }
 }
 
 BOOST_AUTO_TEST_CASE(shrincs_payment_release_schedule)
 {
-    using Profile = p2mr::ShrincsPaymentProfile;
     for (const auto chain : {ChainType::MAIN, ChainType::TESTNET, ChainType::SIGNET, ChainType::REGTEST}) {
         ArgsManager args;
         const auto params{CreateChainParams(args, chain)->GetConsensus()};
         BOOST_CHECK(!p2mr::HasShrincsPaymentSchedule(params));
-        BOOST_CHECK(p2mr::GetShrincsPaymentProfile(params, std::numeric_limits<int>::max()) == Profile::Disabled);
+        BOOST_CHECK_EQUAL(p2mr::PaymentVerificationFlagsAtHeight(params, std::numeric_limits<int>::max()), 0U);
     }
 
     auto params{Params().GetConsensus()};
-    params.regtest_shrincs_payment = false;
-    params.regtest_shrincs_owner = false;
+    params.DIP0003Height = 9;
     params.nPQPreparationHeight = 10;
     params.SegwitHeight = 11;
     params.nShrincsPaymentActivationHeight = 12;
     BOOST_CHECK(p2mr::HasShrincsPaymentSchedule(params));
     BOOST_CHECK_EQUAL(p2mr::PaymentVerificationFlagsAtHeight(params, 11), 0U);
-    BOOST_CHECK(p2mr::GetShrincsPaymentProfile(params, 12) == Profile::Release);
     BOOST_CHECK_EQUAL(p2mr::PaymentVerificationFlagsAtHeight(params, 12), SCRIPT_VERIFY_SHRINCS_PAYMENT);
     BOOST_CHECK_EQUAL(p2mr::ExtraPaymentVerificationFlags(params, 11), SCRIPT_VERIFY_SHRINCS_PAYMENT);
     BOOST_CHECK_EQUAL(p2mr::ExtraPaymentVerificationFlags(params, 10), 0U);
     BOOST_CHECK_EQUAL(p2mr::ExtraPaymentVerificationFlags(params, -1), 0U);
     BOOST_CHECK_EQUAL(p2mr::ExtraPaymentVerificationFlags(params, std::numeric_limits<int>::max()), 0U);
 
-    // A release schedule neither activates the experimental owner flag nor
-    // falls forward from a misconfigured prep/Segwit order.
-    params.regtest_shrincs_owner = true;
+    // Owner has an independent boundary and cannot precede payment.
+    params.nShrincsOwnerActivationHeight = 11;
+    BOOST_CHECK(!p2mr::HasShrincsOwnerSchedule(params));
+    params.nShrincsOwnerActivationHeight = 13;
+    BOOST_CHECK(p2mr::HasShrincsOwnerSchedule(params));
     BOOST_CHECK_EQUAL(p2mr::PaymentVerificationFlagsAtHeight(params, 12), SCRIPT_VERIFY_SHRINCS_PAYMENT);
+    BOOST_CHECK_EQUAL(p2mr::PaymentVerificationFlagsAtHeight(params, 13), SCRIPT_VERIFY_SHRINCS_PAYMENT | SCRIPT_VERIFY_SHRINCS_OWNER);
     params.nShrincsPaymentActivationHeight = 9;
     BOOST_CHECK(!p2mr::HasShrincsPaymentSchedule(params));
     BOOST_CHECK_EQUAL(p2mr::PaymentVerificationFlagsAtHeight(params, 12), 0U);
@@ -1335,16 +1338,7 @@ BOOST_AUTO_TEST_CASE(shrincs_payment_release_schedule)
     BOOST_CHECK(!p2mr::HasShrincsPaymentSchedule(params));
     BOOST_CHECK_EQUAL(p2mr::PaymentVerificationFlagsAtHeight(params, 12), 0U);
 
-    // The explicitly opted-in regtest path retains its original effective
-    // boundary and remains independent of a release height.
-    params.nPQPreparationHeight = 10;
-    params.nShrincsPaymentActivationHeight = std::numeric_limits<int>::max();
-    params.regtest_shrincs_payment = true;
-    BOOST_CHECK(p2mr::HasShrincsPaymentSchedule(params));
-    BOOST_CHECK_EQUAL(p2mr::PaymentVerificationFlagsAtHeight(params, 10), 0U);
-    BOOST_CHECK(p2mr::GetShrincsPaymentProfile(params, 11) == Profile::Regtest);
-    BOOST_CHECK_EQUAL(p2mr::PaymentVerificationFlagsAtHeight(params, 11), SCRIPT_VERIFY_SHRINCS_PAYMENT | SCRIPT_VERIFY_REGTEST_SHRINCS_OWNER);
-    BOOST_CHECK_EQUAL(p2mr::ExtraPaymentVerificationFlags(params, 10), p2mr::PaymentVerificationFlagsAtHeight(params, 11));
+
 }
 
 BOOST_AUTO_TEST_CASE(nevm_burn_payment_opening)

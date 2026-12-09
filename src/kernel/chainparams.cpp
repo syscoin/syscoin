@@ -597,8 +597,8 @@ public:
         consensus.nNEVMStartBlock = opts.nevmstartblock;
         consensus.nCLReceiptStartBlock = opts.clreceiptstartblock;
         // SYSCOIN BEGIN: Regtest PQ activation and receipt-anchor configuration.
-        consensus.regtest_shrincs_payment = opts.shrincs_payment;
-        consensus.regtest_shrincs_owner = opts.shrincs_owner;
+        consensus.nShrincsPaymentActivationHeight = opts.shrincs_payment_height;
+        consensus.nShrincsOwnerActivationHeight = opts.shrincs_owner_height;
         consensus.nPQActivationHeight = opts.pqactivationheight;
         consensus.nPQPreparationHeight = opts.pqpreparationheight;
         consensus.nPQChainLockEpochOrigin = opts.pqchainlockepochorigin;

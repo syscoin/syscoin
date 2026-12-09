@@ -72,7 +72,7 @@ public:
         const node::PQActivationHandoffRecord& record);
     bool ReadPQActivationHandoff(node::PQActivationHandoffRecord& record);
     // SYSCOIN END: Persist the local BLS-to-PQ activation handoff atomically.
-    bool BindRegtestPaymentProfile(int32_t height, const std::function<bool()>& interrupted = {}, bool owner = false)
+    bool BindShrincsSchedule(int32_t height, const std::function<bool()>& interrupted = {}, bool owner = false, bool regtest = true)
         EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
     bool LoadBlockIndexGuts(const Consensus::Params& consensusParams, std::function<CBlockIndex*(const uint256&)> insertBlockIndex, const util::SignalInterrupt& interrupt)
         EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
