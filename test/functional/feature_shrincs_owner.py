@@ -83,6 +83,23 @@ class ShrincsOwnerTest(PQOwnerKeyTest):
         self.check_shrincs_bootstrap()
         self.check_funded_registration()
 
+    def sign_owner_partial(self, wallet, tx):
+        node = self.nodes[0]
+        unsigned = node.converttopsbt(tx)
+        signed = wallet.walletprocesspsbt(unsigned, True, "DEFAULT", True, False)
+        assert not signed["complete"], signed
+        assert "hex" not in signed, signed
+
+        # Both finalization paths consume the same already-signed witness.
+        # Neither should use a second one-time slot.
+        combined = node.combinepsbt([unsigned, signed["psbt"]])
+        direct = node.finalizepsbt(combined)
+        via_wallet = wallet.walletprocesspsbt(combined, False, "DEFAULT", True, True)
+        assert direct["complete"], direct
+        assert via_wallet["complete"], via_wallet
+        assert_equal(direct["hex"], via_wallet["hex"])
+        return direct
+
     def check_owner_spending(self):
         node = self.nodes[0]
         fresh = self.customer.protx_generate_owner_key("shrincs-sha256")
@@ -99,7 +116,7 @@ class ShrincsOwnerTest(PQOwnerKeyTest):
         node.unloadwallet("slot_backup")
         node.loadwallet("slot_backup", False)
         restored_copy = node.get_wallet_rpc("slot_backup")
-        restored_result = restored_copy.signrawtransactionwithwallet(tx)
+        restored_result = self.sign_owner_partial(restored_copy, tx)
         assert restored_result["complete"], restored_result
         assert_equal(node.decoderawtransaction(restored_result["hex"])["vin"][0]["txinwitness"][0][:2], "ff")
 
@@ -108,7 +125,7 @@ class ShrincsOwnerTest(PQOwnerKeyTest):
         self.wallets()
         if "restored" not in node.listwallets():
             node.loadwallet("restored")
-        result = self.customer.signrawtransactionwithwallet(tx)
+        result = self.sign_owner_partial(self.customer, tx)
         assert result["complete"], result
         witness = node.decoderawtransaction(result["hex"])["vin"][0]["txinwitness"]
         assert_equal(witness[0][:2], "fe")
