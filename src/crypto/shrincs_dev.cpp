@@ -97,7 +97,8 @@ Node RecoverWots(const CSHA256& seed, const Bytes sig, Byte layer, uint64_t tree
             lanes[lane] = {i, digits[i]};
             return;
         }
-        lanes[lane] = {};
+        lanes[lane].chain = no_chain;
+        lanes[lane].step = chain_end;
     };
     const auto advance = [&](size_t lane, const Byte* digest) {
         auto* block = blocks.data() + lane * block_size;
