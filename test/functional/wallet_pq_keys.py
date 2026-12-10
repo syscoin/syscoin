@@ -573,12 +573,30 @@ class WalletPQKeysTest(SyscoinTestFramework):
         self.generatetoaddress(node, 1, ordinary_address)
         [classical_coin] = selected.listunspent(1, 9999999, [classical_address])
         classical_input = {"txid": classical_coin["txid"], "vout": classical_coin["vout"]}
-        for inputs in ([pq_input, classical_input], []):
-            mixed = selected.walletcreatefundedpsbt(
-                inputs, output, 0, {**fee_options, "add_inputs": not inputs})
-            mixed_tx = node.decodepsbt(mixed["psbt"])["tx"]
-            assert any(item["txid"] == pq_input["txid"] and item["vout"] == pq_input["vout"] for item in mixed_tx["vin"])
-            assert_equal(mixed_tx["vout"][mixed["changepos"]]["scriptPubKey"]["type"], "witness_unknown")
+        mixed = selected.walletcreatefundedpsbt([pq_input, classical_input], output, 0, fee_options)
+        mixed_tx = node.decodepsbt(mixed["psbt"])["tx"]
+        assert_equal(
+            {(item["txid"], item["vout"]) for item in mixed_tx["vin"]},
+            {(coin["txid"], coin["vout"]), (classical_coin["txid"], classical_coin["vout"])},
+        )
+        assert_equal(mixed_tx["vout"][mixed["changepos"]]["scriptPubKey"]["type"], "witness_unknown")
+
+        # Another equal-value P2MR receipt can otherwise win the randomized
+        # selection. Hold it aside without preselecting the tested payment.
+        [other_coin] = selected.listunspent(1, 9999999, [raw_change])
+        other_input = {"txid": other_coin["txid"], "vout": other_coin["vout"]}
+        assert selected.lockunspent(False, [other_input])
+        try:
+            automatic = selected.walletcreatefundedpsbt(
+                [], output, 0, {**fee_options, "add_inputs": True})
+            automatic_tx = node.decodepsbt(automatic["psbt"])["tx"]
+            assert any(
+                item["txid"] == pq_input["txid"] and item["vout"] == pq_input["vout"]
+                for item in automatic_tx["vin"]
+            )
+            assert_equal(automatic_tx["vout"][automatic["changepos"]]["scriptPubKey"]["type"], "witness_unknown")
+        finally:
+            assert selected.lockunspent(True, [other_input])
         classical = selected.walletcreatefundedpsbt(
             [classical_input], [{destination: Decimal("0.1")}], 0, {**fee_options, "change_type": "bech32"})
         classical_tx = node.decodepsbt(classical["psbt"])["tx"]
