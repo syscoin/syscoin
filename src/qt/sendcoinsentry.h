@@ -56,6 +56,7 @@ public Q_SLOTS:
 Q_SIGNALS:
     void removeEntry(SendCoinsEntry *entry);
     void useAvailableBalance(SendCoinsEntry* entry);
+    void payToChanged();
     void payAmountChanged();
     void subtractFeeFromAmountChanged();
 

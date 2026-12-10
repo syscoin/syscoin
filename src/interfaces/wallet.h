@@ -57,6 +57,12 @@ struct WalletMigrationResult;
 using WalletOrderForm = std::vector<std::pair<std::string, std::string>>;
 using WalletValueMap = std::map<std::string, std::string>;
 
+struct CoinControlEstimate {
+    int64_t vsize;
+    CAmount fee;
+    CAmount change;
+};
+
 //! Interface for accessing a wallet.
 class Wallet
 {
@@ -257,6 +263,10 @@ public:
         FeeReason* reason) = 0;
 
     //! Get tx confirm target.
+    //! Estimate an ordinary send using only the specified inputs. Does not reserve a key or sign.
+    virtual std::optional<CoinControlEstimate> estimateCoinControl(const std::vector<COutPoint>& inputs,
+        const std::vector<wallet::CRecipient>& recipients, const wallet::CCoinControl& coin_control) = 0;
+
     virtual unsigned int getConfirmTarget() = 0;
 
     // Return whether HD enabled.

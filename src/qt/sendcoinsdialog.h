@@ -13,12 +13,15 @@
 #include <QString>
 #include <QTimer>
 
+#include <vector>
+
 class PlatformStyle;
 class SendCoinsEntry;
 class SendCoinsRecipient;
 enum class SynchronizationState;
 namespace wallet {
 class CCoinControl;
+struct CRecipient;
 } // namespace wallet
 
 namespace Ui {
@@ -94,6 +97,7 @@ private:
     bool signWithExternalSigner(PartiallySignedTransaction& psbt, CMutableTransaction& mtx, bool& complete);
     void updateFeeMinimizedLabel();
     void updateCoinControlState();
+    std::vector<wallet::CRecipient> coinControlRecipients() const;
 
 private Q_SLOTS:
     void sendButtonClicked(bool checked);
