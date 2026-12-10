@@ -25,6 +25,8 @@ namespace p2mr {
 // BIP 360 native witness v2, with a Syscoin-specific SLH-DSA leaf version.
 // A cache discriminator for the owner-spend signature context. The wire leaf remains 0xc4.
 inline constexpr uint8_t SHRINCS_OWNER_SPEND_SIGNATURE{0x01};
+// This is a cache/signature discriminator, not a wire leaf version.
+inline constexpr uint8_t SHRINCS_COLD_SPEND_SIGNATURE{0x02};
 uint256 ShrincsPaymentRoot(const uint256& genesis, Span<const unsigned char> public_key);
 uint256 ShrincsOwnerRoot(const uint256& genesis, Span<const unsigned char> public_key);
 bool CheckShrincsOwnerLeaf(Span<const unsigned char> script, Span<const unsigned char> control,

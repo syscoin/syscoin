@@ -197,6 +197,7 @@ SYSCOIN_TESTS =\
   test/script_parse_tests.cpp \
   test/script_segwit_tests.cpp \
   test/script_standard_tests.cpp \
+  test/data/shrincs_cold_collateral_vector.h \
   test/data/shrincs_payment_vectors.h \
   test/script_tests.cpp \
   test/scriptnum10.h \

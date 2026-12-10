@@ -220,10 +220,15 @@ bool Stateless(Bytes pk, Bytes sig, const CSHA256& seed, Bytes message)
 }
 } // namespace
 
+bool HasStatelessSignatureEncoding(Bytes signature)
+{
+    return signature.size() == 5777 && signature.front() == 255;
+}
+
 bool HasValidSignatureSize(Bytes signature)
 {
     if (signature.empty()) return false;
-    if (signature.front() == 255) return signature.size() == 5777;
+    if (signature.front() == 255) return HasStatelessSignatureEncoding(signature);
     const unsigned depth{255U - signature.front()};
     return signature.size() == 17 + (std::min(depth, 64U) + 7) / 8 + 514 + 16 * depth;
 }
@@ -256,5 +261,10 @@ bool VerifyOwner(Bytes key, Bytes digest, Bytes signature)
 bool VerifyOwnerSpend(Bytes key, Bytes digest, Bytes signature)
 {
     return Verify("SYS_P2MR_SHRINCS_OWNER_DEV", key, digest, signature);
+}
+
+bool VerifyColdCollateralSpend(Bytes key, Bytes digest, Bytes signature)
+{
+    return HasStatelessSignatureEncoding(signature) && Verify("SYS_P2MR_SHRINCS_COLD_COLLATERAL_V1", key, digest, signature);
 }
 } // namespace shrincs_dev
