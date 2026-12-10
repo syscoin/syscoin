@@ -479,6 +479,7 @@ bool CWallet::RecordOwnerAuthorization(const slhdsa::PublicKey& current, const s
         IndexOwnerScript(current, signer.master_public_key, signer.current_derivation);
     }
     if (add_successor) {
+        if (signer.fresh_successor_nonce) EnrollShrincsSuccessor(signer);
         m_owner_successors[next] = {signer.master_public_key, false};
         IndexOwnerScript(next, signer.master_public_key, signer.next_derivation);
     }
@@ -530,6 +531,7 @@ bool CWallet::PrepareOwnerKey(const slhdsa::PublicKey& commitment, const uint256
             result.successor_commitment = llmq::pq::OwnerOpeningCommitment(genesis, suite, {}, next);
             if (anchor) result.current_derivation = {current_anchor, version, active_nonce};
             result.next_derivation = {id, version+1, result.successor_nonce};
+            result.fresh_successor_nonce = true;
             return true;
         }
         auto signer{active_nonce.IsNull() ? DeriveOwnerSigningKey(master) : DeriveOwnerSigningKey(master, &current_anchor, version, active_nonce)};
@@ -802,18 +804,46 @@ bool CWallet::RetireShrincsCompact(const slhdsa::PublicKey& identifier) const
     AssertLockHeld(cs_wallet);
     m_fresh_shrincs_owners.erase(identifier);
 #ifdef USE_SQLITE
-    if (GetDatabase().Format() == "sqlite") {
-        WalletBatch batch(GetDatabase());
-        uint256 binding;
-        if (!batch.ReadShrincsCompactBinding(binding)) return true;
-        std::error_code ec;
-        const auto path = ShrincsJournalPath();
-        const bool exists = std::filesystem::exists(path, ec);
-        if (ec) return false;
-        if (exists) return UpdateShrincsSlot(fs::PathToString(path), identifier, {}, ShrincsSlotOp::Retire);
-    }
+    // Imports in another wallet using this data directory must also revoke the original grant.
+    std::error_code ec;
+    const auto path = ShrincsJournalPath();
+    const bool exists = std::filesystem::exists(path, ec);
+    if (ec) return false;
+    if (exists) return UpdateShrincsSlot(fs::PathToString(path), identifier, {}, ShrincsSlotOp::Retire);
 #endif
     return true;
+}
+
+// Charge the exact derivation used by the native signer, independently of the supplied opening.
+static slhdsa::PublicKey ShrincsSlotId(const slhdsa::PublicKey& master, const OwnerKeyDerivation& path)
+{
+    if (path.nonce.IsNull()) return master;
+    auto writer{TaggedHash("Syscoin/Wallet/SHRINCS/CompactSuccessor/v1")};
+    writer << master << path;
+    const auto hash{writer.GetSHA256()};
+    slhdsa::PublicKey id{};
+    std::copy(hash.begin(), hash.end(), id.begin());
+    return id;
+}
+
+void CWallet::EnrollShrincsSuccessor(const PreparedOwnerKey& signer)
+{
+    AssertLockHeld(cs_wallet);
+    const auto& master{signer.master_public_key};
+    if (!HasPQKey(PQKeyRole::SHRINCS_OWNER, master) || signer.next_derivation.nonce.IsNull()) return;
+    const auto id{ShrincsSlotId(master, signer.next_derivation)};
+    if (auto it = m_fresh_shrincs_owners.find(master); it != m_fresh_shrincs_owners.end()) {
+        it->second.insert(id);
+    }
+#ifdef USE_SQLITE
+    if (UseShrincsJournal(*this)) {
+        uint256 binding;
+        if (WalletBatch(GetDatabase()).ReadShrincsCompactBinding(binding)) {
+            UpdateShrincsSlot(fs::PathToString(ShrincsJournalPath()), id, {binding.begin(), binding.size()},
+                              ShrincsSlotOp::Enroll, master);
+        }
+    }
+#endif
 }
 
 bool CWallet::SignShrincsOwner(const PreparedOwnerKey& signer, const uint256& digest, bool spend,
@@ -824,14 +854,17 @@ bool CWallet::SignShrincsOwner(const PreparedOwnerKey& signer, const uint256& di
     if (!ReadPQKey(PQKeyRole::SHRINCS_OWNER, signer.master_public_key, master, error)) return false;
     const auto& path{signer.current_derivation};
     const uint256* anchor{path.nonce.IsNull() ? nullptr : &path.pro_tx_hash};
-    bool short_sig{!anchor && m_fresh_shrincs_owners.erase(signer.master_public_key) != 0};
+    const auto id{ShrincsSlotId(signer.master_public_key, path)};
+    const auto family{m_fresh_shrincs_owners.find(signer.master_public_key)};
+    bool short_sig{family != m_fresh_shrincs_owners.end() && family->second.erase(id) != 0};
 #ifdef USE_SQLITE
-    if (!short_sig && !anchor && UseShrincsJournal(*this)) {
+    if (!short_sig && UseShrincsJournal(*this)) {
         uint256 binding;
         WalletBatch batch(GetDatabase());
         if (batch.ReadShrincsCompactBinding(binding)) {
-            short_sig = UpdateShrincsSlot(fs::PathToString(ShrincsJournalPath()), signer.master_public_key,
-                {binding.begin(), binding.size()}, ShrincsSlotOp::Consume);
+            short_sig = UpdateShrincsSlot(fs::PathToString(ShrincsJournalPath()), id,
+                {binding.begin(), binding.size()}, ShrincsSlotOp::Consume,
+                anchor ? std::span<const unsigned char>{signer.master_public_key} : std::span<const unsigned char>{});
         }
     }
 #endif
@@ -855,12 +888,12 @@ bool CWallet::GenerateShrincsOwner(slhdsa::PublicKey& identifier, std::string& e
     std::copy(genesis.begin(), genesis.end(), master.begin() + 32);
     identifier = ShrincsOwnerIdentifier(master);
     if (llmq::pq::IsNullOwnerPublicKey(identifier)) {
-        error = "SHRINCS development wallet signer unavailable";
+        error = "SHRINCS owner wallet signer unavailable";
         return false;
     }
     LOCK(cs_wallet);
     if (HasPQKey(PQKeyRole::SHRINCS_OWNER, identifier) ||
-        !ImportPQKeys({}, {}, error, {}, {}, {}, {}, {}, {}, {{identifier, master}})) return false;
+        !StorePQKeys({}, {}, error, {}, {}, {}, {}, {}, {}, {{identifier, master}}, /*locally_generated=*/true)) return false;
 #ifdef USE_SQLITE
     if (UseShrincsJournal(*this)) {
         WalletBatch batch(GetDatabase());
@@ -874,7 +907,7 @@ bool CWallet::GenerateShrincsOwner(slhdsa::PublicKey& identifier, std::string& e
         return true;
     }
 #endif
-    m_fresh_shrincs_owners.insert(identifier);
+    m_fresh_shrincs_owners[identifier].insert(identifier);
     return true;
 }
 
@@ -1473,10 +1506,6 @@ bool CWallet::ImportPQKey(const PQKeyExport& key, std::string& error)
     if (key.roles & static_cast<uint8_t>(PQKeyRole::COLLATERAL)) collateral.emplace(key.public_key, key.secret);
     PQPlainKeyMap shrincs;
     if (key.roles == static_cast<uint8_t>(PQKeyRole::SHRINCS_OWNER)) {
-        if (!RetireShrincsCompact(key.public_key)) {
-            error = "Unable to retire local SHRINCS compact eligibility before key import";
-            return false;
-        }
         shrincs.emplace(key.public_key, key.secret);
     }
     if (key.roles & static_cast<uint8_t>(PQKeyRole::VOTING)) voters.emplace(key.public_key, key.secret);
@@ -1506,6 +1535,17 @@ bool CWallet::ImportPQKeys(const PQPlainKeyMap& voting_keys, const PQPlainKeyMap
                            const std::vector<OwnerDumpPath>& owner_paths, const PQPlainKeyMap& payment_keys,
                            const std::map<slhdsa::PublicKey, uint256>& bound_collateral,
                            const PQPaymentDumpAddresses& payment_addresses, const PQPlainKeyMap& shrincs_keys)
+{
+    return StorePQKeys(voting_keys, owner_keys, error, collateral_keys, opened_owners, owner_paths, payment_keys,
+                       bound_collateral, payment_addresses, shrincs_keys, /*locally_generated=*/false);
+}
+
+bool CWallet::StorePQKeys(const PQPlainKeyMap& voting_keys, const PQPlainKeyMap& owner_keys, std::string& error,
+                          const PQPlainKeyMap& collateral_keys, const std::set<slhdsa::PublicKey>& opened_owners,
+                          const std::vector<OwnerDumpPath>& owner_paths, const PQPlainKeyMap& payment_keys,
+                          const std::map<slhdsa::PublicKey, uint256>& bound_collateral,
+                          const PQPaymentDumpAddresses& payment_addresses, const PQPlainKeyMap& shrincs_keys,
+                          bool locally_generated)
 {
     LOCK(cs_wallet);
     if (voting_keys.empty() && owner_keys.empty() && collateral_keys.empty() && payment_keys.empty() && opened_owners.empty() && owner_paths.empty() && bound_collateral.empty() && payment_addresses.empty() && shrincs_keys.empty()) {
@@ -1539,6 +1579,10 @@ bool CWallet::ImportPQKeys(const PQPlainKeyMap& voting_keys, const PQPlainKeyMap
         for (const auto& [public_key, secret] : *inputs[i]) {
             if (!PQKeyMatchesPublic(role, secret, public_key)) {
                 error = "Invalid PQ key record";
+                return false;
+            }
+            if (role == PQKeyRole::SHRINCS_OWNER && !locally_generated && !RetireShrincsCompact(public_key)) {
+                error = "Unable to retire local SHRINCS compact eligibility before key import";
                 return false;
             }
             if (HasPQKey(role, public_key)) {

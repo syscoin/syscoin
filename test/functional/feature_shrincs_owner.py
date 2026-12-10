@@ -2,7 +2,7 @@
 # Copyright (c) 2026 The Syscoin Core developers
 # Distributed under the MIT software license, see the accompanying
 # file COPYING or http://www.opensource.org/licenses/mit-license.php.
-"""Private regtest provider handoff and portable SHRINCS-owner restoration."""
+"""SHRINCS provider handoff and portable SHRINCS-owner restoration."""
 
 from base64 import b64decode
 
@@ -82,6 +82,7 @@ class ShrincsOwnerTest(PQOwnerKeyTest):
         self.wallets()
         self.check_shrincs_bootstrap()
         self.check_funded_registration()
+        self.check_unavailable_journal()
 
     def sign_owner_partial(self, wallet, tx):
         node = self.nodes[0]
@@ -172,6 +173,38 @@ class ShrincsOwnerTest(PQOwnerKeyTest):
         assert_equal(state["ownerAddress"], fields["ownerAddress"])
         assert_equal(state["pqOwnerDerivationNonce"], fields["bootstrapOwnerNonce"])
 
+        # Reopen before the first live-owner authorization. The bootstrap and its
+        # derived owner have separate slots, and the latter is shared with P2MR spends.
+        node.unloadwallet("customer")
+        node.loadwallet("customer")
+        self.wallets()
+        owner = self.customer
+        child = fields["ownerAddress"]
+        provider.sendtoaddress(child, Decimal("1"))
+        fee = self.fund_customer()
+        coin = owner.listunspent(1, 10, [child])[0]
+        spend = node.createrawtransaction([{"txid": coin["txid"], "vout": coin["vout"]}], {fee: Decimal("0.99")})
+        rotate = owner.protx_update_owner(protx, "", fee)
+        outputs = node.getrawtransaction(rotate, True)["vout"]
+        payload = next(bytes.fromhex(out["scriptPubKey"]["asm"].split()[1]) for out in outputs
+                       if out["scriptPubKey"]["type"] == "nulldata")
+        # The registrar payload ends in its CompactSize-prefixed owner signature.
+        assert_equal(payload[-551:-547], bytes.fromhex("fd2402fe"))
+        retry = owner.signrawtransactionwithwallet(spend)
+        assert retry["complete"], retry
+        assert_equal(node.decoderawtransaction(retry["hex"])["vin"][0]["txinwitness"][0][:2], "ff")
+        self.generate(node, 1)
+
+        successor = node.protx_info(protx)["state"]["ownerAddress"]
+        provider.sendtoaddress(successor, Decimal("1"))
+        self.generate(node, 1)
+        coin = owner.listunspent(1, 10, [successor])[0]
+        spend = node.createrawtransaction([{"txid": coin["txid"], "vout": coin["vout"]}], {fee: Decimal("0.99")})
+        for prefix in ("fe", "ff"):
+            signed = owner.signrawtransactionwithwallet(spend)
+            assert signed["complete"], signed
+            assert_equal(node.decoderawtransaction(signed["hex"])["vin"][0]["txinwitness"][0][:2], prefix)
+
     def check_funded_registration(self):
         node = self.nodes[0]
         owner, provider = self.customer, self.controller
@@ -186,6 +219,27 @@ class ShrincsOwnerTest(PQOwnerKeyTest):
         state = node.protx_info(tx)["state"]
         assert_equal(state["pqOwnerSuite"], "shrincs-sha256")
         assert_equal(state["ownerAddress"], fresh)
+
+
+    def check_unavailable_journal(self):
+        node = self.nodes[0]
+        journal = node.datadir_path / "regtest" / "shrincs-compact-slots-v1.sqlite"
+        saved_journal = journal.with_suffix(".saved")
+        journal.rename(saved_journal)
+        try:
+            journal.mkdir()  # The wallet can persist new keys, but SQLite cannot open the slot journal.
+            owner = self.customer.protx_generate_owner_key("shrincs-sha256")
+        finally:
+            journal.rmdir()
+            saved_journal.rename(journal)
+        self.controller.sendtoaddress(owner, Decimal("1"))
+        self.generate(node, 1)
+        coin = self.customer.listunspent(1, 10, [owner])[0]
+        spend = node.createrawtransaction([{"txid": coin["txid"], "vout": coin["vout"]}],
+                                          {self.controller.getnewaddress(): Decimal("0.99")})
+        signed = self.customer.signrawtransactionwithwallet(spend)
+        assert signed["complete"], signed
+        assert_equal(node.decoderawtransaction(signed["hex"])["vin"][0]["txinwitness"][0][:2], "ff")
 
 
 if __name__ == "__main__":

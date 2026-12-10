@@ -78,6 +78,7 @@ struct PQKeyExport {
 };
 
 struct PreparedOwnerKey {
+    bool fresh_successor_nonce{false};
     OwnerKeyDerivation current_derivation;
     OwnerKeyDerivation next_derivation;
     slhdsa::PublicKey master_public_key{};

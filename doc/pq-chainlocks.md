@@ -288,11 +288,11 @@ protx_generate_voting_key
 protx_update_owner "proTxHash" "ownerAddress" "feeSourceAddress" "votingAddress"
 ```
 
-Exercise SHA-256 SHRINCS Sentry owners on regtest. Build the native
+To sign for SHA-256 SHRINCS Sentry owners in Core, build the native
 signer with `contrib/devtools/shrincs-owner-wallet/build.sh /tmp/shrincs-owner-build`
 and pass `--with-shrincs-owner-wallet=/tmp/shrincs-owner-build/wrapper/target/release/libsyscoin_shrincs_owner_wallet.a`
-to configure. Use the ordinary PQ registry preparation profile
-(`-pqpreparationheight`, epoch, cutoff and horizon settings). The payment and
+to configure. The network’s ordinary PQ registry preparation schedule applies.
+For regtest, use `-pqpreparationheight` with the epoch, cutoff and horizon settings. The payment and
 Sentry-owner SHRINCS suites are available starting at preparation `P`, once
 SegWit and DIP3 are active. Existing operators can opt in during preparation
 without waiting for `A`. The existing mandatory PQ provider/finality
@@ -312,16 +312,18 @@ registrar or operator successor. An empty successor keeps the incumbent suite.
 payload uses suite byte `0xc6`. Spending the corresponding owner output opens
 a witness-v2 tree with an `OP_1` owner leaf at version `0xc4`.
 
-A new Core owner has one short-signature reservation, shared by provider
-authorization and spending. SQLite wallets with normal sync consume it in a
-separate local journal before signing. Reopening the same wallet can use an
-unused reservation. `restorewallet` gives the restored wallet a different
-binding, and importing or exporting that master with `importpqkey` or
-`dumppqkey` discards its local reservation. Missing eligibility, retries after
-consumption, and automatically derived successors sign statelessly. Without
-SQLite or with unsafe wallet sync the reservation remains process-local. The
-journal is not part of wallet backups; rolling back or cloning the entire
-data directory, including the journal, is not supported.
+A locally generated Core owner and each successor the wallet derives with a fresh
+local nonce have one index-0 signature shared by provider authorization and P2MR
+spending. SQLite wallets with normal sync consume each reservation in a separate
+local journal before signing. Reopening the same wallet preserves unused slots.
+Retries use stateless signatures. Exporting or importing the master retires its
+reservations, including those for future rotations. A restored wallet, a successor
+recovered from the chain, or a bootstrap nonce supplied by the caller cannot
+establish eligibility. An older journal proves continued custody only when the
+initial slot is still unused and matches the wallet binding. Without SQLite or with unsafe sync, reservations last for the current wallet
+session. Rolling back or cloning the entire data directory together with the slot
+journal is unsupported.
+
 A `syspqkey2:` record contains the private owner master and its chain binding.
 Use `importpqkey` on the same network to recover the active successor from the
 chain. Keep the backup private and use an independently funded fee address.

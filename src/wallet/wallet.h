@@ -341,7 +341,8 @@ private:
     std::map<slhdsa::PublicKey, CKeyingMaterial> m_shrincs_owners GUARDED_BY(cs_wallet);
     std::map<slhdsa::PublicKey, std::vector<unsigned char>> m_crypted_shrincs_owners GUARDED_BY(cs_wallet);
     // Volatile fallback for legacy/non-journalled wallets only.
-    mutable std::set<slhdsa::PublicKey> m_fresh_shrincs_owners GUARDED_BY(cs_wallet);
+    mutable std::map<slhdsa::PublicKey, std::set<slhdsa::PublicKey>> m_fresh_shrincs_owners GUARDED_BY(cs_wallet);
+    void EnrollShrincsSuccessor(const PreparedOwnerKey& signer) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     bool RetireShrincsCompact(const slhdsa::PublicKey& identifier) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     std::map<slhdsa::PublicKey, CKeyingMaterial> m_owner_keys GUARDED_BY(cs_wallet);
     std::map<slhdsa::PublicKey, std::vector<unsigned char>> m_crypted_owner_keys GUARDED_BY(cs_wallet);
@@ -1070,6 +1071,14 @@ public:
     bool ImportOwnerKeys(const std::map<slhdsa::PublicKey, CKeyingMaterial>& keys, std::string& error);
     // SYSCOIN: Only explicitly backed-up payment keys can carry address-book metadata.
     using PQPaymentDumpAddresses = std::map<slhdsa::PublicKey, std::pair<AddressPurpose, std::string>>;
+private:
+    bool StorePQKeys(const PQPlainKeyMap& voting_keys, const PQPlainKeyMap& owner_keys, std::string& error,
+                     const PQPlainKeyMap& collateral_keys, const std::set<slhdsa::PublicKey>& opened_owners,
+                     const std::vector<OwnerDumpPath>& owner_paths, const PQPlainKeyMap& payment_keys,
+                     const std::map<slhdsa::PublicKey, uint256>& bound_collateral,
+                     const PQPaymentDumpAddresses& payment_addresses, const PQPlainKeyMap& shrincs_keys,
+                     bool locally_generated);
+public:
     /** Persist the imported PQ keys, address metadata and known owner openings in one transaction. */
     bool ImportPQKeys(const std::map<slhdsa::PublicKey, CKeyingMaterial>& voting_keys,
                       const std::map<slhdsa::PublicKey, CKeyingMaterial>& owner_keys, std::string& error,

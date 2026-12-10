@@ -5,8 +5,12 @@ on:
     paths:
       - '.github/workflows/shrincs-owner-journal.yml'
       - 'contrib/devtools/shrincs-owner-wallet/**'
+      - 'src/wallet/pqkey.*'
+      - 'src/wallet/rpcevo.cpp'
+      - 'src/wallet/wallet.*'
       - 'src/wallet/shrincs_slot_journal.h'
       - 'src/wallet/test/shrincs_slot_journal_tests.cpp'
+      - 'src/wallet/test/wallet_tests.cpp'
       - 'test/functional/feature_shrincs_owner.py'
 
 permissions:
@@ -44,4 +48,5 @@ jobs:
       - name: Verify journal concurrency and wallet restart/restore
         run: |
           src/test/test_syscoin --run_test=shrincs_slot_journal_tests
+          src/test/test_syscoin --run_test='wallet_tests/shrincs_owner*'
           python3 test/functional/feature_shrincs_owner.py --descriptors --configfile=test/config.ini

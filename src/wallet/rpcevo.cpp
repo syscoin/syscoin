@@ -1116,27 +1116,28 @@ static uint256 BoundColdCommitment(const CWallet& wallet, const CScript& script,
     throw JSONRPCError(RPC_INVALID_PARAMETER, "Supply the cold key commitment and bootstrap owner bound to this collateral outpoint");
 }
 
-static uint256 BootstrapNonce(const CWallet& wallet, const slhdsa::PublicKey& root, const COutPoint& outpoint)
+static std::pair<uint256, bool> BootstrapNonce(const CWallet& wallet, const slhdsa::PublicKey& root, const COutPoint& outpoint)
 {
     const auto master{wallet.KnownOwnerMaster(root)};
     if (master && wallet.HasIssuedOwnerCommitment(root)) {
         const auto anchor{SerializeHash(outpoint)};
         for (const auto& [live, parent] : wallet.KnownOwnerMasters()) {
             const auto path{wallet.GetOwnerDerivation(live)};
-            if (parent == *master && path && path->version == 1 && path->pro_tx_hash == anchor) return path->nonce;
+            if (parent == *master && path && path->version == 1 && path->pro_tx_hash == anchor) return {path->nonce, false};
         }
         throw JSONRPCError(RPC_INVALID_PARAMETER, "This bootstrap owner was already used");
     }
     uint256 nonce;
     do { nonce = GetRandHash(); } while (nonce.IsNull());
-    return nonce;
+    return {nonce, true};
 }
 
-static PreparedOwnerKey PrepareBoundOwner(CWallet& wallet, const slhdsa::PublicKey& root, const COutPoint& outpoint, const uint256& nonce)
+static PreparedOwnerKey PrepareBoundOwner(CWallet& wallet, const slhdsa::PublicKey& root, const COutPoint& outpoint, const uint256& nonce, bool fresh_nonce = false)
 {
     PreparedOwnerKey signer;
     std::string error;
     if (!wallet.PrepareBootstrapOwner(root, outpoint, nonce, signer, error)) throw JSONRPCError(RPC_WALLET_ERROR, error);
+    signer.fresh_successor_nonce = fresh_nonce;
     return signer;
 }
 
@@ -1181,13 +1182,13 @@ static void CheckBoundRegistration(const CWallet& wallet, const CMutableTransact
     }
 }
 
-static std::vector<unsigned char> SignBoundRegistration(CWallet& wallet, const CMutableTransaction& tx, const CProRegTx& ptx)
+static std::vector<unsigned char> SignBoundRegistration(CWallet& wallet, const CMutableTransaction& tx, const CProRegTx& ptx, bool fresh_nonce = false)
 {
     if (!ptx.IsOwnerBoundExternalCollateral() || !ptx.vchSig.empty()) throw JSONRPCError(RPC_INVALID_PARAMETER, "Expected an unsigned bound collateral registration");
     CheckBoundRegistration(wallet, tx, ptx, false);
     const auto& genesis{Params().GetConsensus().hashGenesisBlock};
     const auto bootstrap{llmq::pq::OwnerOpeningCommitment(genesis, ptx.OwnerSuite(), ptx.bootstrapOwnerOpening, ptx.shrincsBootstrapOpening)};
-    const auto signer{PrepareBoundOwner(wallet, bootstrap, ptx.collateralOutpoint, ptx.bootstrapOwnerNonce)};
+    const auto signer{PrepareBoundOwner(wallet, bootstrap, ptx.collateralOutpoint, ptx.bootstrapOwnerNonce, fresh_nonce)};
     if (signer.successor_commitment != ptx.pqOwnerCommitment) throw JSONRPCError(RPC_INVALID_PARAMETER, "Live owner does not match the authorized bootstrap derivation");
     const auto digest{GetProRegCollateralOwnerAuthorizationHash(genesis, tx, ptx)};
     if (!digest) throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid bound registration transaction");
@@ -1210,7 +1211,7 @@ static std::vector<unsigned char> SignBoundRegistration(CWallet& wallet, const C
 }
 
 static CTxDestination ConfigureExternalCollateral(CWallet& wallet, CProRegTx& ptx, const UniValue& cold,
-                                                 const UniValue& opening, const UniValue& nonce)
+                                                 const UniValue& opening, const UniValue& nonce, bool& fresh_nonce)
 {
     const auto coin{ExternalRegistrationCoin(wallet, ptx.collateralOutpoint)};
     CTxDestination dest;
@@ -1233,7 +1234,7 @@ static CTxDestination ConfigureExternalCollateral(CWallet& wallet, CProRegTx& pt
         }
         ptx.collateralKeyCommitment = BoundColdCommitment(wallet, coin.out.scriptPubKey, root, cold);
         if (!explicit_opening) {
-            ptx.bootstrapOwnerNonce = BootstrapNonce(wallet, root, ptx.collateralOutpoint);
+            std::tie(ptx.bootstrapOwnerNonce, fresh_nonce) = BootstrapNonce(wallet, root, ptx.collateralOutpoint);
             const auto signer{PrepareBoundOwner(wallet, root, ptx.collateralOutpoint, ptx.bootstrapOwnerNonce)};
             ptx.pqOwnerCommitment = signer.successor_commitment;
             if (ptx.HasShrincsOwner() == bool(signer.signing_key)) throw JSONRPCError(RPC_INVALID_PARAMETER, "Bootstrap owner address suite mismatch");
@@ -1367,7 +1368,8 @@ static RPCHelpMan protx_register()
     if (!request.params[paramIdx + 7].isNull()) {
         fSubmit = request.params[paramIdx + 7].get_bool();
     }
-    const CTxDestination txDest{ConfigureExternalCollateral(*pwallet, ptx, request.params[10], NullUniValue, NullUniValue)};
+    bool fresh_bootstrap_nonce{false};
+    const CTxDestination txDest{ConfigureExternalCollateral(*pwallet, ptx, request.params[10], NullUniValue, NullUniValue, fresh_bootstrap_nonce)};
     FundSpecialTx(*pwallet, tx, ptx, fundDest);
     UpdateSpecialTxInputsHash(tx, ptx);
 
@@ -1375,7 +1377,7 @@ static RPCHelpMan protx_register()
     ptx.vchSig.clear();
     if (ptx.IsOwnerBoundExternalCollateral()) {
         SetTxPayload(tx, ptx);
-        ptx.vchSig = SignBoundRegistration(*pwallet, tx, ptx);
+        ptx.vchSig = SignBoundRegistration(*pwallet, tx, ptx, fresh_bootstrap_nonce);
         SetTxPayload(tx, ptx);
         return SignAndSendSpecialTx(request, *pwallet, tx, fSubmit, [&] { CheckBoundRegistration(*pwallet, tx, ptx, true); }, true);
     }
@@ -1667,7 +1669,8 @@ static RPCHelpMan protx_register_prepare()
 
         fundDest = RegistrationFundingDestination(payoutDest, request.params[paramIdx + 6]);
     }
-    const CTxDestination txDest{ConfigureExternalCollateral(*pwallet, ptx, request.params[9], request.params[10], request.params[11])};
+    bool fresh_bootstrap_nonce{false};
+    const CTxDestination txDest{ConfigureExternalCollateral(*pwallet, ptx, request.params[9], request.params[10], request.params[11], fresh_bootstrap_nonce)};
     FundSpecialTx(*pwallet, tx, ptx, fundDest);
     UpdateSpecialTxInputsHash(tx, ptx);
 
@@ -1683,7 +1686,7 @@ static RPCHelpMan protx_register_prepare()
         CheckBoundRegistration(*pwallet, tx, ptx, false);
         if (request.params[10].isNull() || request.params[10].get_str().empty()) {
             const auto root{llmq::pq::OwnerOpeningCommitment(Params().GetConsensus().hashGenesisBlock, ptx.OwnerSuite(), ptx.bootstrapOwnerOpening, ptx.shrincsBootstrapOpening)};
-            ReserveBoundOwner(*pwallet, PrepareBoundOwner(*pwallet, root, ptx.collateralOutpoint, ptx.bootstrapOwnerNonce));
+            ReserveBoundOwner(*pwallet, PrepareBoundOwner(*pwallet, root, ptx.collateralOutpoint, ptx.bootstrapOwnerNonce, fresh_bootstrap_nonce));
         }
         const auto digest{GetProRegCollateralOwnerAuthorizationHash(Params().GetConsensus().hashGenesisBlock, tx, ptx)};
         CHECK_NONFATAL(digest.has_value());
@@ -1746,7 +1749,8 @@ static RPCHelpMan protx_prepare_bootstrap_owner()
                     deterministicMNManager->GetListForBlock(tip).HasMNByCollateral(outpoint))
                     throw JSONRPCError(RPC_INVALID_PARAMETER, "Bound registration requires PQ activation and unused collateral");
             }
-            const auto signer{PrepareBoundOwner(*wallet, root, outpoint, BootstrapNonce(*wallet, root, outpoint))};
+            const auto [nonce, fresh]{BootstrapNonce(*wallet, root, outpoint)};
+            const auto signer{PrepareBoundOwner(*wallet, root, outpoint, nonce, fresh)};
             ReserveBoundOwner(*wallet, signer);
             UniValue result{UniValue::VOBJ};
             result.pushKV("bootstrapOwnerOpening", signer.signing_key ? HexStr(signer.opening) : HexStr(signer.shrincs_opening));

@@ -122,12 +122,12 @@ AC_ARG_ENABLE([wallet],
   [enable_wallet=auto])
 
 AC_ARG_WITH([shrincs-owner-wallet],
-  [AS_HELP_STRING([--with-shrincs-owner-wallet=FILE], [link the optional native regtest SHRINCS owner signer built by contrib/devtools/shrincs-owner-wallet/build.sh])],
+  [AS_HELP_STRING([--with-shrincs-owner-wallet=FILE], [link the optional native SHRINCS owner signer built by contrib/devtools/shrincs-owner-wallet/build.sh])],
   [AS_IF([test "x$withval" != xno], [
     AS_IF([test ! -f "$withval"], [AC_MSG_ERROR([SHRINCS wallet signer archive not found])])
     enable_shrincs_owner_wallet=yes
     LIBS="$withval $LIBS"
-    AC_DEFINE([ENABLE_SHRINCS_OWNER_WALLET], [1], [Enable the optional regtest SHRINCS owner wallet])
+    AC_DEFINE([ENABLE_SHRINCS_OWNER_WALLET], [1], [Enable the optional SHRINCS owner wallet])
   ])])
 
 AC_ARG_WITH([sqlite],

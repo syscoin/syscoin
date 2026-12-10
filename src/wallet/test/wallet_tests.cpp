@@ -90,6 +90,40 @@ BOOST_AUTO_TEST_CASE(shrincs_owner_conformance)
         BOOST_CHECK_EQUAL(HexStr(hash.GetSHA256()), expected);
     }
 }
+
+BOOST_AUTO_TEST_CASE(shrincs_owner_caller_nonce_replay_and_export)
+{
+    const auto protx{GetRandHash()};
+    const COutPoint collateral{GetRandHash(), 1};
+    const auto external_nonce{GetRandHash()};
+    slhdsa::PublicKey master;
+    std::string error;
+    BOOST_REQUIRE(m_wallet.GenerateShrincsOwner(master, error));
+    PreparedOwnerKey bootstrap, owner, rotate;
+    BOOST_REQUIRE(m_wallet.PrepareBootstrapOwner(master, collateral, external_nonce, bootstrap, error));
+    BOOST_REQUIRE(m_wallet.RecordOwnerAuthorization(master, bootstrap.successor_commitment, bootstrap, error));
+    BOOST_REQUIRE(m_wallet.PrepareOwnerKey(bootstrap.successor_commitment, protx, 1, external_nonce,
+                                          owner, error, collateral, shrincs_dev::OWNER_SUITE));
+    std::vector<unsigned char> sig;
+    BOOST_REQUIRE(m_wallet.SignShrincsOwner(owner, GetRandHash(), false, sig, error));
+    BOOST_CHECK_EQUAL(sig.front(), 255); // Knowing the supplied bootstrap nonce did not grant a slot.
+    BOOST_REQUIRE(m_wallet.RecordOwnerAuthorization(bootstrap.successor_commitment, owner.successor_commitment, owner, error));
+    BOOST_REQUIRE(m_wallet.PrepareOwnerKey(owner.successor_commitment, protx, 2, owner.successor_nonce,
+                                          rotate, error, collateral, shrincs_dev::OWNER_SUITE));
+    BOOST_REQUIRE(m_wallet.SignShrincsOwner(rotate, GetRandHash(), true, sig, error));
+    BOOST_CHECK_EQUAL(sig.front(), 254);
+    BOOST_REQUIRE(m_wallet.RecordOwnerAuthorization(bootstrap.successor_commitment, owner.successor_commitment, owner, error));
+    BOOST_REQUIRE(m_wallet.SignShrincsOwner(rotate, GetRandHash(), false, sig, error));
+    BOOST_CHECK_EQUAL(sig.front(), 255); // Replaying the old association cannot replenish the slot.
+    BOOST_REQUIRE(m_wallet.RecordOwnerAuthorization(owner.successor_commitment, rotate.successor_commitment, rotate, error));
+    PQKeyExport exported;
+    BOOST_REQUIRE(m_wallet.ExportPQKey(master, exported, error));
+    PreparedOwnerKey after_export;
+    BOOST_REQUIRE(m_wallet.PrepareOwnerKey(rotate.successor_commitment, protx, 3, rotate.successor_nonce,
+                                          after_export, error, collateral, shrincs_dev::OWNER_SUITE));
+    BOOST_REQUIRE(m_wallet.SignShrincsOwner(after_export, GetRandHash(), true, sig, error));
+    BOOST_CHECK_EQUAL(sig.front(), 255);
+}
 #endif
 
 #ifdef USE_SQLITE
