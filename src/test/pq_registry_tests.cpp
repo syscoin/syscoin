@@ -1392,6 +1392,7 @@ BOOST_AUTO_TEST_CASE(configuration_requires_real_preparation_window)
     auto expected_config{Config()};
     expected_config.activation_height = params.nPQActivationHeight;
     expected_config.btcc_schedule = GetBTCCScheduleConfig(params);
+    expected_config.shrincs_preparation_start = 1000;
     BOOST_CHECK(from_consensus == expected_config);
     params.nPQPreparationHeight = params.nPQActivationHeight;
     BOOST_CHECK(GetPQRegistryConfig(params, from_consensus) ==
@@ -1467,6 +1468,7 @@ BOOST_AUTO_TEST_CASE(configuration_requires_refresh_roots_inside_snapshot_key_ho
     params.nPQFutureHorizonEpochs = 5;
     BOOST_CHECK(GetPQRegistryConfig(params, from_consensus) ==
                 PQRegistryDeploymentResult::VALID);
+    config.shrincs_preparation_start = 1000;
     BOOST_CHECK(from_consensus == config);
 
     config.future_horizon_epochs = 4;
