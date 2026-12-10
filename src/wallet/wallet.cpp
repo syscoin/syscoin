@@ -4057,7 +4057,7 @@ TransactionError CWallet::FillPSBT(PartiallySignedTransaction& psbtx, bool& comp
         const bool found{psbtx.GetInputUTXO(utxo, i)};
         const bool owned{found && m_pq_scripts.contains(utxo.scriptPubKey)};
         if (input.HasP2MRPartialWitness() && found && p2mr::IsOutput(utxo.scriptPubKey)) {
-            if (!SignPSBTInput(DUMMY_SIGNING_PROVIDER, psbtx, i, &txdata, sighash_type, nullptr, finalize)) return TransactionError::INVALID_PSBT;
+            if (!SignPSBTInput(DUMMY_SIGNING_PROVIDER, psbtx, i, &txdata, sighash_type, nullptr, finalize, ExtraPaymentVerificationFlags())) return TransactionError::INVALID_PSBT;
             continue;
         }
         if (!owned && (input.witness_utxo.IsNull() || !m_pq_scripts.contains(input.witness_utxo.scriptPubKey))) continue;

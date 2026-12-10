@@ -41,7 +41,7 @@ int main() {
 
     auto v3 = [&](const v2::ProviderParentState& prev, v2::Operation op, const Seed& candidate,
                   const Seed* incumbent, const Seed& owner, const Seed& next_owner,
-                  uint32_t version, uint32_t gen) {
+                  uint32_t version, uint32_t gen, bool compact_owner = false) {
         v2::ProviderKeyPayload payload;
         auto& t = payload.transition;
         t.operation = op; t.protx = prev.protx; t.inputs_hash = CalcTxInputsHash(CTransaction{funded});
@@ -67,8 +67,10 @@ int main() {
         assert(authorization);
         v2::Signature owner_sig{};
         const Digest digest{Bytes(*authorization)};
-        assert(syscoin_shrincs_owner_sign(&owner, &digest, 1, &payload.owner_opening, &owner_sig) == 5777);
-        payload.owner_proof.assign(owner_sig.begin(), owner_sig.end());
+        const auto n{syscoin_shrincs_owner_sign(&owner, &digest, compact_owner ? 2 : 1,
+            &payload.owner_opening, &owner_sig)};
+        assert(compact_owner ? (n > 0 && n < 5777) : n == 5777);
+        payload.owner_proof.assign(owner_sig.begin(), owner_sig.begin() + n);
         return payload;
     };
 
@@ -82,9 +84,15 @@ int main() {
         assert(bytes.empty());
         v2::ProviderKeyPayload readback;
         assert(v2::DecodeProviderKeyPayload(CTransaction{parsed}, readback) && payload == readback);
+        assert(v2::IsProviderKeyRelayEnvelope(CTransaction{parsed}, parsed.vout.size() - 1));
+        assert(!v2::IsProviderKeyRelayEnvelope(CTransaction{parsed}, 0));
         return v2::CheckProviderKeyTransition(genesis, prev, CTransaction{parsed}, height);
     };
     auto registration = v3(parent, v2::Operation::INITIAL, initial_op_seed, nullptr, owner_seed, successor_owner_seed, 1, 1);
+    CMutableTransaction maximum_initial = funded;
+    SetTxPayload(maximum_initial, registration);
+    assert(maximum_initial.vout.back().scriptPubKey.size() ==
+           v2::ProviderKeyPayload::MAX_INITIAL_OR_RECOVERY_WIRE_SIZE + 4);
     auto admitted = apply(parent, registration, 9);
     assert(admitted && admitted->global.activated_height == 9 && admitted->owner.key_version == 2);
     assert(!v2::GetProviderOwnerDigest(H(0xff), parent, registration));
@@ -95,6 +103,7 @@ int main() {
     rebound.vin[0].prevout.n = 1;
     SetTxPayload(rebound, registration);
     assert(!v2::CheckProviderKeyTransition(genesis, parent, CTransaction{rebound}, 9));
+    assert(!v2::IsProviderKeyRelayEnvelope(CTransaction{rebound}, 1));
     parent.current_operator = admitted->global;
     parent.owner = admitted->owner;
     auto rotate = v3(parent, v2::Operation::ROTATE, updated_op_seed, &initial_op_seed, successor_owner_seed, next_owner_seed, 2, 1);
@@ -103,6 +112,42 @@ int main() {
     CMutableTransaction boundary = funded;
     SetTxPayload(boundary, rotate);
     assert(boundary.vout.back().scriptPubKey.size() == v2::ProviderKeyPayload::MAX_WIRE_SIZE + 4);
+    assert(v2::IsProviderKeyRelayEnvelope(CTransaction{boundary}, 1));
+    auto wrong_type = boundary; wrong_type.nVersion = 2;
+    assert(!v2::IsProviderKeyRelayEnvelope(CTransaction{wrong_type}, 1));
+    auto no_inputs = boundary; no_inputs.vin.clear();
+    assert(!v2::IsProviderKeyRelayEnvelope(CTransaction{no_inputs}, 1));
+    auto null_prevout = boundary; null_prevout.vin.front().prevout.SetNull();
+    assert(!v2::IsProviderKeyRelayEnvelope(CTransaction{null_prevout}, 1));
+    auto value_burn = boundary; value_burn.vout.back().nValue = 1;
+    assert(!v2::IsProviderKeyRelayEnvelope(CTransaction{value_burn}, 1));
+    auto two_data = boundary; two_data.vout.emplace_back(0, CScript{} << OP_RETURN);
+    assert(!v2::IsProviderKeyRelayEnvelope(CTransaction{two_data}, 1));
+    std::vector<unsigned char> body;
+    assert(GetSyscoinData(boundary.vout.back().scriptPubKey, body));
+    auto nonminimal = boundary;
+    CScript long_push;
+    long_push.push_back(OP_RETURN);
+    long_push.push_back(OP_PUSHDATA4);
+    const uint32_t length{static_cast<uint32_t>(body.size())};
+    for (int i = 0; i < 4; ++i) long_push.push_back(static_cast<uint8_t>(length >> (8 * i)));
+    long_push.insert(long_push.end(), body.begin(), body.end());
+    nonminimal.vout.back().scriptPubKey = long_push;
+    assert(!v2::IsProviderKeyRelayEnvelope(CTransaction{nonminimal}, 1));
+    auto previous_version = boundary;
+    body[0] = 2;
+    previous_version.vout.back().scriptPubKey = CScript{} << OP_RETURN << body;
+    assert(!v2::IsProviderKeyRelayEnvelope(CTransaction{previous_version}, 1));
+    body[0] = 3;
+    auto excess = boundary;
+    body.push_back(0);
+    excess.vout.back().scriptPubKey = CScript{} << OP_RETURN << body;
+    assert(!v2::IsProviderKeyRelayEnvelope(CTransaction{excess}, 1));
+    body.pop_back();
+    body.pop_back();
+    auto truncated = boundary;
+    truncated.vout.back().scriptPubKey = CScript{} << OP_RETURN << body;
+    assert(!v2::IsProviderKeyRelayEnvelope(CTransaction{truncated}, 1));
     altered = rotate;
     altered.transition.current_authorization[150] ^= 1;
     assert(!apply(parent, altered, 10));
@@ -112,7 +157,7 @@ int main() {
     parent.current_operator = updated->global;
     parent.owner = updated->owner;
     parent.revoked_height = 11;
-    auto recovery = v3(parent, v2::Operation::RECOVERY, recovered_op_seed, nullptr, next_owner_seed, owner_seed, 3, 2);
+    auto recovery = v3(parent, v2::Operation::RECOVERY, recovered_op_seed, nullptr, next_owner_seed, owner_seed, 3, 2, /*compact_owner=*/true);
     const int recovery_height{11 + static_cast<int>(OWNER_RECOVERY_DELAY_BLOCKS)};
     assert(!apply(parent, recovery, recovery_height - 1));
     auto live = parent; live.revoked_height = 0;
@@ -121,5 +166,5 @@ int main() {
     assert(!apply(wrong_cutoff, recovery, recovery_height));
     auto recovered = apply(parent, recovery, recovery_height);
     assert(recovered && recovered->global.key_version == 3 && recovered->owner.key_version == 4);
-    std::cout << "funded provider v3 native owner registration, rotation and recovery passed\n";
+    std::cout << "funded provider v3 native owner registration, rotation, recovery and strict reserved relay envelope passed\n";
 }

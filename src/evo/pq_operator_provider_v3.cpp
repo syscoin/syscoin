@@ -56,6 +56,37 @@ bool DecodeProviderKeyPayload(const CTransaction& tx, ProviderKeyPayload& out)
     }
 }
 
+bool IsProviderKeyRelayEnvelope(const CTransaction& tx, size_t output_index)
+{
+    if (tx.nVersion != SYSCOIN_TX_VERSION_PQ_GLOBAL_KEY ||
+        tx.vin.empty() || output_index >= tx.vout.size() ||
+        std::any_of(tx.vin.begin(), tx.vin.end(), [](const CTxIn& in) { return in.prevout.IsNull(); })) {
+        return false;
+    }
+    const int envelope_index{GetSyscoinDataOutput(tx)};
+    if (envelope_index < 0 || static_cast<size_t>(envelope_index) != output_index) return false;
+    for (size_t i{0}; i < tx.vout.size(); ++i) {
+        if (i == output_index) continue;
+        const auto& script{tx.vout[i].scriptPubKey};
+        if (!script.empty() && script.front() == OP_RETURN) return false;
+    }
+    ProviderKeyPayload payload;
+    if (!DecodeProviderKeyPayload(tx, payload) ||
+        payload.transition.inputs_hash != CalcTxInputsHash(tx)) return false;
+    const bool rotate{payload.transition.operation == Operation::ROTATE};
+    const auto inner_size{rotate ? KeyTransition::ROTATE_WIRE_SIZE : KeyTransition::WIRE_SIZE};
+    const auto owner_proof_size{payload.owner_proof.size()};
+    const auto body_size{inner_size + ProviderKeyPayload::OWNER_FIELDS_SIZE +
+                         GetSizeOfCompactSize(owner_proof_size) + owner_proof_size};
+    const auto limit{rotate ? ProviderKeyPayload::MAX_WIRE_SIZE :
+                              ProviderKeyPayload::MAX_INITIAL_OR_RECOVERY_WIRE_SIZE};
+    // Every v3 body is > 255 and < 65536, so the minimal encoding has a
+    // single OP_RETURN and PUSHDATA2 with two length bytes. Decode additionally
+    // reconstructs that exact script and consumes the whole body.
+    static_assert(KeyTransition::WIRE_SIZE > 255 && ProviderKeyPayload::MAX_WIRE_SIZE < 65536);
+    return body_size <= limit && tx.vout[output_index].scriptPubKey.size() == body_size + 4;
+}
+
 std::optional<uint256> GetProviderOwnerDigest(const uint256& genesis,
     const ProviderParentState& parent, const ProviderKeyPayload& payload)
 {

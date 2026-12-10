@@ -80,6 +80,23 @@ class ShrincsOwnerTest(PQOwnerKeyTest):
         self.check_shrincs_bootstrap()
         self.check_funded_registration()
 
+    def sign_owner_partial(self, wallet, tx):
+        node = self.nodes[0]
+        unsigned = node.converttopsbt(tx)
+        signed = wallet.walletprocesspsbt(unsigned, True, "DEFAULT", True, False)
+        assert not signed["complete"], signed
+        assert "hex" not in signed, signed
+
+        # Both finalization paths consume the same already-signed witness.
+        # Neither should use a second one-time slot.
+        combined = node.combinepsbt([unsigned, signed["psbt"]])
+        direct = node.finalizepsbt(combined)
+        via_wallet = wallet.walletprocesspsbt(combined, False, "DEFAULT", True, True)
+        assert direct["complete"], direct
+        assert via_wallet["complete"], via_wallet
+        assert_equal(direct["hex"], via_wallet["hex"])
+        return direct
+
     def check_owner_spending(self):
         node = self.nodes[0]
         fresh = self.customer.protx_generate_owner_key("shrincs-sha256")
@@ -88,7 +105,7 @@ class ShrincsOwnerTest(PQOwnerKeyTest):
         self.generate(node, 1)
         coin = self.customer.listunspent(1, 10, [fresh])[0]
         tx = node.createrawtransaction([{"txid": coin["txid"], "vout": coin["vout"]}], {recipient: Decimal("0.99")})
-        result = self.customer.signrawtransactionwithwallet(tx)
+        result = self.sign_owner_partial(self.customer, tx)
         assert result["complete"], result
         witness = node.decoderawtransaction(result["hex"])["vin"][0]["txinwitness"]
         assert_equal(witness[0][:2], "fe")
@@ -97,7 +114,7 @@ class ShrincsOwnerTest(PQOwnerKeyTest):
         backup = self.customer.dumppqkey(fresh)
         restored = node.get_wallet_rpc("restored")
         restored.importpqkey(backup)
-        retry = restored.signrawtransactionwithwallet(tx)
+        retry = self.sign_owner_partial(restored, tx)
         assert retry["complete"], retry
         assert_equal(node.decoderawtransaction(retry["hex"])["vin"][0]["txinwitness"][0][:2], "ff")
         node.sendrawtransaction(retry["hex"])

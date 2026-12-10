@@ -1461,7 +1461,7 @@ RPCHelpMan getblockchaininfo()
                     {RPCResult::Type::BOOL, "preparationActive", "Whether P2MR payment spends are active for the next block"},
                     {RPCResult::Type::BOOL, "shrincsOwnerActive", "Whether the next block enforces SHA-256 SHRINCS Sentry owners and owner spends"},
                     {RPCResult::Type::BOOL, "shrincsPaymentActive", "Whether the next block enforces SHA-256 SHRINCS payment spends"},
-                    {RPCResult::Type::STR, "paymentSignatureSuite", /*optional=*/true, "Active compiled release payment suite for the next block (not set by the regtest profile)"},
+                    {RPCResult::Type::STR, "paymentSignatureSuite", /*optional=*/true, "Active compiled release payment suite for the next block"},
                     {RPCResult::Type::NUM, "bridgeActivationHeight", "Syscoin bridge fork height, or zero when disabled"},
                     {RPCResult::Type::NUM, "nevmStartHeight", "Syscoin height corresponding to NEVM execution block one"},
                     {RPCResult::Type::BOOL, "bridgeRequiresP2MR", "Whether new bridge transfers require P2MR on the Syscoin side in the next block"},
