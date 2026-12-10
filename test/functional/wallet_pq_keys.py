@@ -533,18 +533,81 @@ class WalletPQKeysTest(SyscoinTestFramework):
             assert_equal(unlabeled["txids"], [boundary_receipt])
         coin = selected.listunspent(1, 9999999, [payment_address])[0]
         destination = source.getnewaddress()
+        pq_input = {"txid": coin["txid"], "vout": coin["vout"]}
+        ordinary_change = selected.getrawchangeaddress("bech32")
+        output = [{destination: Decimal("1")}]
+        fee_options = {"add_inputs": False, "fee_rate": 2}
+        explicit_error = "This transaction spends P2MR funds"
+        for unsafe_change in ({"change_type": "bech32"}, {"changeAddress": ordinary_change}):
+            assert_raises_rpc_error(-4, explicit_error, selected.walletcreatefundedpsbt,
+                                    [pq_input], output, 0, {**fee_options, **unsafe_change})
+        # A custom P2MR payment address owned by the selected wallet is allowed.
+        explicit = selected.walletcreatefundedpsbt(
+            [pq_input], output, 0, {**fee_options, "changeAddress": raw_change})
+        explicit_tx = node.decodepsbt(explicit["psbt"])["tx"]
+        assert_equal(explicit_tx["vout"][explicit["changepos"]]["scriptPubKey"]["address"], raw_change)
+
+        # The same explicitly classical type is harmless for a genuine sweep:
+        # there is no wallet change, and the single output pays the stated fee.
+        sweep = selected.walletcreatefundedpsbt(
+            [pq_input], [{destination: coin["amount"]}], 0,
+            {**fee_options, "subtractFeeFromOutputs": [0], "change_type": "bech32"})
+        assert_equal(sweep["changepos"], -1)
+        [sweep_output] = node.decodepsbt(sweep["psbt"])["tx"]["vout"]
+        assert_equal(sweep_output["value"] + sweep["fee"], coin["amount"])
+
+        subtract = selected.walletcreatefundedpsbt(
+            [pq_input], output, 0, {**fee_options, "subtractFeeFromOutputs": [0]})
+        subtract_tx = node.decodepsbt(subtract["psbt"])["tx"]
+        subtract_change = subtract_tx["vout"][subtract["changepos"]]
+        assert_equal(subtract_change["scriptPubKey"]["type"], "witness_unknown")
+        assert_equal(subtract_change["value"], coin["amount"] - Decimal("1"))
+        [subtract_recipient] = [v for v in subtract_tx["vout"] if v["n"] != subtract["changepos"]]
+        assert_equal(subtract_recipient["scriptPubKey"]["address"], destination)
+        assert_equal(subtract_recipient["value"] + subtract["fee"], Decimal("1"))
+
+        # Both a mixed quote and an automatically selected payment retain
+        # P2MR change. A purely classical selection still follows its normal type.
+        classical_address = selected.getnewaddress(address_type="bech32")
+        source.sendtoaddress(classical_address, Decimal("0.25"))
+        self.generatetoaddress(node, 1, ordinary_address)
+        [classical_coin] = selected.listunspent(1, 9999999, [classical_address])
+        classical_input = {"txid": classical_coin["txid"], "vout": classical_coin["vout"]}
+        for inputs in ([pq_input, classical_input], []):
+            mixed = selected.walletcreatefundedpsbt(
+                inputs, output, 0, {**fee_options, "add_inputs": not inputs})
+            mixed_tx = node.decodepsbt(mixed["psbt"])["tx"]
+            assert any(item["txid"] == pq_input["txid"] and item["vout"] == pq_input["vout"] for item in mixed_tx["vin"])
+            assert_equal(mixed_tx["vout"][mixed["changepos"]]["scriptPubKey"]["type"], "witness_unknown")
+        classical = selected.walletcreatefundedpsbt(
+            [classical_input], [{destination: Decimal("0.1")}], 0, {**fee_options, "change_type": "bech32"})
+        classical_tx = node.decodepsbt(classical["psbt"])["tx"]
+        assert_equal(classical_tx["vout"][classical["changepos"]]["scriptPubKey"]["type"], "witness_v0_keyhash")
+
         funded = selected.walletcreatefundedpsbt(
-            [{"txid": coin["txid"], "vout": coin["vout"]}],
-            [{destination: Decimal("1")}], 0,
-            {"add_inputs": False, "change_type": "p2mr"})
+            [pq_input], output, 0, fee_options)
+        unsigned = node.decodepsbt(funded["psbt"])["tx"]
+        assert funded["changepos"] >= 0
+        assert_equal(unsigned["vout"][funded["changepos"]]["scriptPubKey"]["type"], "witness_unknown")
+        change_address = unsigned["vout"][funded["changepos"]]["scriptPubKey"]["address"]
+        assert selected.getaddressinfo(change_address)["ischange"]
         signed = selected.walletprocesspsbt(funded["psbt"])
         assert signed["complete"]
         finished = selected.finalizepsbt(signed["psbt"])
         assert finished["complete"]
+        final = node.decoderawtransaction(finished["hex"])
+        assert_equal(final["vout"], unsigned["vout"])
+        assert_equal({v["scriptPubKey"]["address"]: v["value"] for v in final["vout"]},
+                     {destination: Decimal("1"), change_address: coin["amount"] - Decimal("1") - funded["fee"]})
         node.sendrawtransaction(finished["hex"])
         self.generatetoaddress(node, 1, ordinary_address)
-        txid = selected.sendtoaddress(source.getnewaddress(), Decimal("1"))
+        send_recipient = source.getnewaddress()
+        txid = selected.sendtoaddress(send_recipient, Decimal("1"))
         assert txid in node.getrawmempool()
+        sent = node.getrawtransaction(txid, True)
+        [sent_change] = [v for v in sent["vout"] if v["scriptPubKey"]["address"] != send_recipient]
+        assert_equal(sent_change["scriptPubKey"]["type"], "witness_unknown")
+        assert selected.getaddressinfo(sent_change["scriptPubKey"]["address"])["ischange"]
 
         self.log.info("Sentry authority and collateral outputs stay out of ordinary coin selection")
         collateral = selected.protx_generate_collateral_key()["address"]
@@ -571,6 +634,9 @@ class WalletPQKeysTest(SyscoinTestFramework):
         assert_raises_rpc_error(-13, "walletpassphrase", selected.dumppqkey, payment_address)
         assert_raises_rpc_error(-13, "walletpassphrase", selected.getnewaddress,
                                 address_type="p2mr")
+        assert_raises_rpc_error(-4, "Could not create P2MR change. Wallet is locked",
+                                selected.walletcreatefundedpsbt, [{"txid": txid, "vout": sent_change["n"]}],
+                                [{destination: Decimal("0.1")}], 0, fee_options)
         selected.walletpassphrase(passphrase, 120)
         assert_equal(selected.dumppqkey(payment_address), payment_record)
         if not self.options.descriptors:
