@@ -23,6 +23,13 @@ public:
     CSHA256();
     CSHA256& Write(const unsigned char* data, size_t len);
     void Finalize(unsigned char hash[OUTPUT_SIZE]);
+    /** Finalize a block-aligned prefix with one already-padded 64-byte block.
+     * The caller supplies the padding including the prefix length. Does not mutate the prefix.
+     */
+    void FinalizePaddedBlock(unsigned char hash[OUTPUT_SIZE], const unsigned char block[64]) const;
+    /** As above, with two independent 64-byte blocks (and two consecutive outputs). */
+    void FinalizePaddedBlocks2(unsigned char hashes[2 * OUTPUT_SIZE], const unsigned char blocks[128]) const;
+    static bool HasPaddedBlocks2Acceleration();
     CSHA256& Reset();
 };
 
