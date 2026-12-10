@@ -4,6 +4,7 @@
 
 #include <psbt.h>
 
+#include <crypto/shrincs_dev.h>
 #include <policy/policy.h>
 #include <script/p2mr.h> // SYSCOIN: verify pending P2MR witnesses on finalization.
 #include <script/signingprovider.h>
@@ -21,21 +22,37 @@ const PSBTProprietary& P2MRPartialKey()
 }
 
 bool VerifyPendingP2MRWitness(const PSBTProprietary& entry, const CMutableTransaction& tx, unsigned int index,
-                              const CTxOut& utxo, const PrecomputedTransactionData& txdata, CScriptWitness& witness)
+                              const CTxOut& utxo, const PrecomputedTransactionData& txdata, CScriptWitness& witness,
+                              unsigned extra_flags)
 {
-    // Fixed concatenation of the four witness items. Check the canonical
-    // lengths before splitting, so attacker-supplied lengths cannot trigger allocations.
-    constexpr size_t key_end{slhdsa::SIGNATURE_SIZE + slhdsa::PUBLIC_KEY_SIZE};
+    // The fixed suffix identifies the leaf without attacker-controlled lengths.
+    // Keep the legacy concatenation so existing partial PSBTs round-trip.
     constexpr size_t control_size{p2mr::CONTROL_BASE_SIZE + uint256::size()};
-    if (entry.value.size() != key_end + 67 + control_size &&
-        entry.value.size() != key_end + 68 + control_size &&
-        entry.value.size() != key_end + p2mr::BOUND_COLLATERAL_LEAF_SIZE + control_size) return false;
+    if (entry.value.size() <= control_size) return false;
     const auto start{entry.value.begin()}, control{entry.value.end() - control_size};
-    witness.stack = {{start, start + slhdsa::SIGNATURE_SIZE}, {start + slhdsa::SIGNATURE_SIZE, start + key_end},
-                     {start + key_end, control}, {control, entry.value.end()}};
-    if (!p2mr::CheckSpendLeaf(witness.stack[2], witness.stack[3], witness.stack[1])) return false;
+    if (*control == (p2mr::SHRINCS_PAYMENT_LEAF | 1)) {
+        constexpr size_t key_size{std::tuple_size_v<shrincs_dev::PublicKey>};
+        constexpr size_t owner_leaf_size{68};
+        constexpr size_t suffix_size{key_size + owner_leaf_size + control_size};
+        if (!(extra_flags & SCRIPT_VERIFY_SHRINCS_OWNER) || entry.value.size() <= suffix_size) return false;
+        const size_t sig_size{entry.value.size() - suffix_size};
+        const Span<const unsigned char> bytes{entry.value};
+        if (!shrincs_dev::HasValidSignatureSize(bytes.first(sig_size)) ||
+            !p2mr::CheckShrincsOwnerLeaf(bytes.subspan(sig_size + key_size, owner_leaf_size),
+                                      bytes.last(control_size), bytes.subspan(sig_size, key_size))) return false;
+        const auto key{start + sig_size}, leaf{key + key_size};
+        witness.stack = {{start, key}, {key, leaf}, {leaf, control}, {control, entry.value.end()}};
+    } else {
+        constexpr size_t key_end{slhdsa::SIGNATURE_SIZE + slhdsa::PUBLIC_KEY_SIZE};
+        if (entry.value.size() != key_end + 67 + control_size &&
+            entry.value.size() != key_end + 68 + control_size &&
+            entry.value.size() != key_end + p2mr::BOUND_COLLATERAL_LEAF_SIZE + control_size) return false;
+        witness.stack = {{start, start + slhdsa::SIGNATURE_SIZE}, {start + slhdsa::SIGNATURE_SIZE, start + key_end},
+                         {start + key_end, control}, {control, entry.value.end()}};
+        if (!p2mr::CheckSpendLeaf(witness.stack[2], witness.stack[3], witness.stack[1])) return false;
+    }
     const MutableTransactionSignatureChecker checker{&tx, index, utxo.nValue, txdata, MissingDataBehavior::FAIL};
-    return VerifyScript({}, utxo.scriptPubKey, &witness, STANDARD_SCRIPT_VERIFY_FLAGS, checker);
+    return VerifyScript({}, utxo.scriptPubKey, &witness, STANDARD_SCRIPT_VERIFY_FLAGS | extra_flags, checker);
 }
 } // namespace
 
@@ -440,7 +457,7 @@ bool SignPSBTInput(const SigningProvider& provider, PartiallySignedTransaction& 
             CScriptWitness witness;
             if (!txdata || !txdata->m_spent_outputs_ready || input.sighash_type.value_or(SIGHASH_DEFAULT) != SIGHASH_DEFAULT ||
                 (!input.witness_utxo.IsNull() && input.witness_utxo != utxo) ||
-                !VerifyPendingP2MRWitness(*pending, tx, index, utxo, *txdata, witness)) return false;
+                !VerifyPendingP2MRWitness(*pending, tx, index, utxo, *txdata, witness, extra_flags)) return false;
             if (finalize) {
                 input.final_script_sig.clear();
                 input.final_script_witness = std::move(witness);
