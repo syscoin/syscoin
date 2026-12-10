@@ -92,12 +92,12 @@ class WalletPQKeysTest(SyscoinTestFramework):
         funding_txid = source.sendmany("", {first: Decimal("3"), receive: Decimal("2")})
         self.generatetoaddress(node, 1, mining_address, sync_fun=self.no_op)
         pending = f"P2MR payment recovery is pending from height {PQ_PREPARATION_HEIGHT}"
-        assert_raises_rpc_error(-12, pending, live.getnewaddress, address_type="p2mr")
-        assert_raises_rpc_error(-12, pending, live.getrawchangeaddress, "p2mr")
+        assert_raises_rpc_error(-4, pending, live.getnewaddress, address_type="p2mr")
+        assert_raises_rpc_error(-4, pending, live.getrawchangeaddress, "p2mr")
         assert_equal(live.getwalletinfo()["pq_payment_rescan_height"], PQ_PREPARATION_HEIGHT)
         tip_height = node.getblockcount()
         live.rescanblockchain(tip_height, tip_height)
-        assert_raises_rpc_error(-12, pending, live.getnewaddress, address_type="p2mr")
+        assert_raises_rpc_error(-4, pending, live.getnewaddress, address_type="p2mr")
         assert_equal(live.getbalance(), Decimal("6.5"))
         assert "pq_payment_rescan_height" not in live.getwalletinfo()
         assert_equal(live.gettransaction(early_txid)["blockhash"], early_block)
@@ -403,6 +403,13 @@ class WalletPQKeysTest(SyscoinTestFramework):
         assert restored.getaddressinfo(cold["address"])["ismine"]
 
         self.generatetoaddress(node, PQ_PREPARATION_HEIGHT - 2, ordinary_address)
+        # Inactive next-block rules are not keypool exhaustion. Classical
+        # receiving/change addresses remain available at this same height.
+        for get_address in (selected.getnewaddress, selected.getrawchangeaddress):
+            assert_raises_rpc_error(-4, "P2MR payment addresses are not active yet", get_address, address_type="p2mr")
+            classical = selected.validateaddress(get_address(address_type="bech32"))
+            assert classical["isvalid"]
+            assert_equal(classical["witness_version"], 0)
         # Keep the funding wallet unlocked for this spend section on instrumented builds.
         source.walletpassphrase(passphrase, 60 * 60)
         if not self.options.descriptors:
