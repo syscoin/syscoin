@@ -5,6 +5,7 @@
 #ifndef SYSCOIN_SCRIPT_P2MR_H
 #define SYSCOIN_SCRIPT_P2MR_H
 
+#include <consensus/amount.h>
 #include <crypto/slhdsa/slhdsa.h>
 #include <script/script.h>
 #include <uint256.h>
@@ -63,6 +64,29 @@ bool CheckShrincsBoundCollateralOpening(const uint256& genesis, const CScript& c
                                         const uint256& bootstrap_owner_root,
                                         Span<const unsigned char> script, Span<const unsigned char> control,
                                         Span<const unsigned char> cold_public_key);
+
+/** Candidate funded-collateral output; still unavailable from any RPC or
+ * provider admission path. The chain and collateral amount are selected by
+ * the trusted caller, not read from the witness or a provider request. */
+struct ShrincsFundedCollateral {
+    uint256 cold_commitment;
+    uint256 bootstrap_owner_root;
+    CScript output;
+};
+
+/** Local-only builder with actual public openings so it can reject key reuse.
+ * Never put the cold opening in the funded provider transaction. Commitments
+ * under different role tags alone cannot prove that their keys are distinct. */
+std::optional<ShrincsFundedCollateral> PrepareShrincsFundedCollateral(
+    const uint256& genesis, Span<const unsigned char> cold_key, Span<const unsigned char> bootstrap_owner_key,
+    Span<const unsigned char> enrolled_owner_key, Span<const unsigned char> voting_key);
+
+/** Check exactly the designated output, without searching for an equal-value
+ * change payment. This authenticates the output, not provider authorization
+ * or key separation; registration must establish the trusted bootstrap root. */
+bool CheckShrincsFundedCollateralOutput(const uint256& genesis, CAmount required_amount,
+                                       const std::vector<CTxOut>& outputs, uint32_t output_index,
+                                       const uint256& cold_commitment, const uint256& bootstrap_owner_root);
 
 inline constexpr uint8_t SLH_LEAF_VERSION{0xc2};
 [[nodiscard]] constexpr bool IsSupportedSignatureLeaf(uint8_t leaf_version) noexcept

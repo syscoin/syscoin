@@ -2301,6 +2301,70 @@ BOOST_AUTO_TEST_CASE(p2mr_typed_sentry_dispatch_dormant)
     BOOST_CHECK_EQUAL(checker.calls, 1U);
 }
 
+BOOST_AUTO_TEST_CASE(p2mr_candidate_funded_shrincs_collateral_output)
+{
+    constexpr CAmount AMOUNT{100000 * COIN};
+    const uint256 genesis{uint256::ONEV};
+    const uint256 other_genesis{uint256S("02")};
+    const std::array keys{std::vector<unsigned char>(48, 1), std::vector<unsigned char>(48, 2),
+                          std::vector<unsigned char>(48, 3), std::vector<unsigned char>(48, 4)};
+    const auto prepare = [&](const uint256& chain, const auto& openings) {
+        return p2mr::PrepareShrincsFundedCollateral(chain, openings[0], openings[1], openings[2], openings[3]);
+    };
+    const auto policy{prepare(genesis, keys)};
+    BOOST_REQUIRE(policy);
+    BOOST_CHECK_EQUAL(policy->bootstrap_owner_root, p2mr::ShrincsOwnerRoot(genesis, keys[1]));
+    const auto spend{p2mr::MakeShrincsBoundCollateralOpening(genesis, policy->bootstrap_owner_root, keys[0])};
+    BOOST_REQUIRE(spend);
+    BOOST_CHECK(p2mr::CheckShrincsBoundCollateralOpening(
+        genesis, policy->output, policy->bootstrap_owner_root, spend->leaf, spend->control, keys[0]));
+
+    for (size_t i = 0; i < keys.size(); ++i) {
+        for (size_t j = 0; j < i; ++j) {
+            auto reused{keys};
+            reused[i] = reused[j];
+            BOOST_CHECK(!prepare(genesis, reused));
+            reused = keys;
+            std::copy_n(reused[j].begin(), 16, reused[i].begin());
+            BOOST_CHECK(reused[i] != reused[j]);
+            BOOST_CHECK(!prepare(genesis, reused));
+        }
+        auto invalid{keys};
+        invalid[i].pop_back();
+        BOOST_CHECK(!prepare(genesis, invalid));
+        invalid[i].assign(48, 0);
+        BOOST_CHECK(!prepare(genesis, invalid));
+    }
+    BOOST_CHECK(!prepare(uint256{}, keys));
+    const auto other_policy{prepare(other_genesis, keys)};
+    BOOST_REQUIRE(other_policy);
+    BOOST_CHECK(other_policy->output != policy->output);
+
+    const CScript change{CScript{} << OP_2 << ToByteVector(p2mr::ShrincsPaymentRoot(genesis, keys[2]))};
+    const CScript legacy_c2{p2mr::BoundCollateralScript(genesis, policy->cold_commitment, policy->bootstrap_owner_root)};
+    std::vector<CTxOut> outputs{{AMOUNT, change}, {AMOUNT, policy->output}, {AMOUNT, legacy_c2}};
+    const auto check = [&](uint32_t index, CAmount amount) {
+        return p2mr::CheckShrincsFundedCollateralOutput(
+            genesis, amount, outputs, index, policy->cold_commitment, policy->bootstrap_owner_root);
+    };
+    BOOST_CHECK(check(1, AMOUNT));
+    BOOST_CHECK(!check(0, AMOUNT)); // equal-value change must never become the collateral
+    BOOST_CHECK(!check(2, AMOUNT)); // independently encoded retired c2 template
+    BOOST_CHECK(!check(3, AMOUNT));
+    BOOST_CHECK(!check(std::numeric_limits<uint32_t>::max(), AMOUNT));
+    BOOST_CHECK(!check(1, -1));
+    BOOST_CHECK(!check(1, 0));
+    BOOST_CHECK(!check(1, AMOUNT - 1));
+    BOOST_CHECK(!p2mr::CheckShrincsFundedCollateralOutput(other_genesis, AMOUNT, outputs, 1,
+        policy->cold_commitment, policy->bootstrap_owner_root));
+    BOOST_CHECK(!p2mr::CheckShrincsFundedCollateralOutput(genesis, AMOUNT, outputs, 1,
+        policy->cold_commitment, p2mr::ShrincsOwnerRoot(genesis, keys[2])));
+    BOOST_CHECK(!p2mr::CheckShrincsFundedCollateralOutput(genesis, AMOUNT, outputs, 1,
+        uint256{}, policy->bootstrap_owner_root));
+    outputs[1].nValue++;
+    BOOST_CHECK(!check(1, AMOUNT));
+}
+
 BOOST_AUTO_TEST_CASE(p2mr_typed_sentry_cold_signed_transaction)
 {
     using namespace shrincs_cold_collateral_vector;
@@ -2313,6 +2377,9 @@ BOOST_AUTO_TEST_CASE(p2mr_typed_sentry_cold_signed_transaction)
         genesis, uint256S("5555555555555555555555555555555555555555555555555555555555555555"), cold)};
     BOOST_REQUIRE(opening);
     const CTxOut prevout{120000, CScript{} << OP_2 << ToByteVector(opening->root)};
+    BOOST_CHECK(p2mr::CheckShrincsFundedCollateralOutput(genesis, prevout.nValue, {prevout}, 0,
+        p2mr::ShrincsColdCollateralKeyCommitment(genesis, cold),
+        uint256S("5555555555555555555555555555555555555555555555555555555555555555")));
     CMutableTransaction spend;
     spend.nVersion = 2;
     spend.vin.emplace_back(uint256::ONEV, 1);
