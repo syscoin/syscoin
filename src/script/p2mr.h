@@ -10,7 +10,9 @@
 #include <uint256.h>
 
 #include <limits>
+#include <optional>
 #include <span>
+#include <vector>
 
 namespace Consensus { struct Params; }
 struct CMutableTransaction;
@@ -31,6 +33,34 @@ bool CheckShrincsOwnerLeaf(Span<const unsigned char> script, Span<const unsigned
 inline constexpr uint8_t SHRINCS_PAYMENT_LEAF{0xc4};
 bool CheckShrincsPaymentLeaf(Span<const unsigned char> script, Span<const unsigned char> control,
                              Span<const unsigned char> public_key);
+
+// Candidate 0xc4 Sentry openings. Not admitted by any interpreter or
+// registration path until the corresponding consensus rollout is wired.
+struct ShrincsSentryOpening {
+    uint256 root;
+    CScript leaf;
+    std::vector<unsigned char> control;
+};
+
+uint256 ShrincsColdCollateralKeyCommitment(const uint256& genesis, Span<const unsigned char> public_key);
+/** Build the public commitment without disclosing the cold public key. This
+ * cannot prove key separation; the opening check enforces it. */
+uint256 ShrincsBoundCollateralRoot(const uint256& genesis, const uint256& cold_commitment,
+                                  const uint256& bootstrap_owner_root);
+std::optional<ShrincsSentryOpening> MakeShrincsVotingOpening(const uint256& genesis, Span<const unsigned char> public_key);
+std::optional<ShrincsSentryOpening> MakeShrincsBoundCollateralOpening(const uint256& genesis,
+                                                                     const uint256& bootstrap_owner_root,
+                                                                     Span<const unsigned char> cold_public_key);
+
+/** Authenticate a depth-one opening against caller-supplied chain and trusted
+ * root/registration; these helpers do not verify signatures. */
+bool CheckShrincsVotingOpening(const uint256& genesis, const uint256& voting_root,
+                               Span<const unsigned char> script, Span<const unsigned char> control,
+                               Span<const unsigned char> public_key);
+bool CheckShrincsBoundCollateralOpening(const uint256& genesis, const CScript& collateral_output,
+                                        const uint256& bootstrap_owner_root,
+                                        Span<const unsigned char> script, Span<const unsigned char> control,
+                                        Span<const unsigned char> cold_public_key);
 
 inline constexpr uint8_t SLH_LEAF_VERSION{0xc2};
 [[nodiscard]] constexpr bool IsSupportedSignatureLeaf(uint8_t leaf_version) noexcept
