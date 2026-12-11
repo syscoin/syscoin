@@ -492,7 +492,8 @@ class BTCHeaderWatchdogTest(SyscoinTestFramework):
             f"-btcheaderwatchdogreindexafter={self.REINDEX_AFTER}",
             "-btcheadercmdtimeout=5",
         ]
-        self.restart_node(0, extra_args=self.extra_args[0])
+        # The key-generation node pinned a different SHRINCS preparation height.
+        self.restart_node(0, extra_args=[*self.extra_args[0], "-reindex"])
         assert node.syscoinbtcheaderstatus()["ready"]
         progress = (self.state["height"], self.state["hash"], self.now)
         self.assert_owner_progress(progress)

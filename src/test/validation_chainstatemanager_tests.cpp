@@ -19679,9 +19679,9 @@ struct SnapshotTestSetup : TestChain100Setup {
     // Note that this means the tests run considerably slower than in-memory DB
     // tests, but we can't otherwise test this functionality since it relies on
     // destructive filesystem operations.
-    SnapshotTestSetup() : TestChain100Setup{
+    explicit SnapshotTestSetup(const std::vector<const char*>& args = {}) : TestChain100Setup{
                               {},
-                              {},
+                              args,
                               // SYSCOIN
                               COINBASE_MATURITY,
                               /*coins_db_in_memory=*/false,
@@ -20020,9 +20020,15 @@ static CDeterministicMNCPtr MakeDeepRollbackMN(
     return member;
 }
 
+// The first block-index load pins the preparation height across restarts.
+struct DeepInvalidateSetup : SnapshotTestSetup {
+    DeepInvalidateSetup() : SnapshotTestSetup{{"-dip3params=101:101", "-pqpreparationheight=101",
+        "-pqchainlockepochorigin=2880", "-pqregistrationcutoffblocks=531", "-pqfuturehorizonepochs=8"}} {}
+};
+
 BOOST_FIXTURE_TEST_CASE(
     deep_invalidate_reconstructs_dmn_and_pq_roots_after_restart,
-    SnapshotTestSetup)
+    DeepInvalidateSetup)
 {
     auto& consensus{
         const_cast<Consensus::Params&>(Params().GetConsensus())};
@@ -21277,7 +21283,10 @@ BOOST_FIXTURE_TEST_CASE(
 
 struct AuditCheckpointStartupSetup : TestChain100Setup {
     AuditCheckpointStartupSetup()
-        : TestChain100Setup{ChainType::REGTEST, {}, COINBASE_MATURITY,
+        : TestChain100Setup{ChainType::REGTEST,
+                            {"-pqpreparationheight=550", "-pqchainlockepochorigin=1440",
+                             "-pqregistrationcutoffblocks=288", "-pqfuturehorizonepochs=8"},
+                            COINBASE_MATURITY,
                             /*coins_db_in_memory=*/false,
                             /*block_tree_db_in_memory=*/false}
     {

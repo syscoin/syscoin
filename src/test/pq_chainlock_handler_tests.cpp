@@ -157,7 +157,7 @@ CBlock PaymentAuditCarrierBlock(
 
 Consensus::Params ValidConsensus()
 {
-    Consensus::Params consensus;
+    Consensus::Params consensus{};
     consensus.hashGenesisBlock = NonNullHash(1);
     consensus.DIP0003Height = 1;
     consensus.nPQActivationHeight = 2305;

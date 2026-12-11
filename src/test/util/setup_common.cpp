@@ -123,6 +123,7 @@ BasicTestingSetup::BasicTestingSetup(const ChainType chainType, const std::vecto
         {
             "dummy",
             "-printtoconsole=0",
+            "-dip3params=550:550",
             "-logsourcelocations",
             "-logtimemicros",
             "-logthreadnames",
@@ -146,7 +147,6 @@ BasicTestingSetup::BasicTestingSetup(const ChainType chainType, const std::vecto
         .memory_only = true,
         .wipe_data = true};
     gArgs.ForceSetArg("-mncollateral", "100");
-    gArgs.ForceSetArg("-dip3params", "550:550");
     gArgs.ClearPathCache();
     {
         SetupServerArgs(*m_node.args);
@@ -389,7 +389,6 @@ TestChain100Setup::TestChain100Setup(
     coinbaseKey.Set(vchKey.begin(), vchKey.end(), true);
 
     // SYSCOIN Generate an n-block chain:
-    gArgs.ForceSetArg("-dip3params", "5050:5050");
     this->mineBlocks(count);
     {
         LOCK(::cs_main);
