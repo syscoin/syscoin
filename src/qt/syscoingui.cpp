@@ -909,7 +909,8 @@ void SyscoinGUI::createTrayIconMenu()
     connect(
         // Using QSystemTrayIcon::Context is not reliable.
         // See https://bugreports.qt.io/browse/QTBUG-91697
-        trayIconMenu.get(), &QMenu::aboutToShow,
+        // Clearing the menu destroys its actions, but the Dock can still request it.
+        trayIconMenu.get(), &QMenu::aboutToShow, node_window_action,
         [this, show_hide_action, send_action, receive_action, sign_action, verify_action, options_action, node_window_action, quit_action] {
             if (m_node.shutdownRequested()) return; // nothing to do, node is shutting down.
 
