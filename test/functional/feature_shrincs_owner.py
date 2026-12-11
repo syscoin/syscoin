@@ -114,6 +114,8 @@ class ShrincsOwnerTest(PQOwnerKeyTest):
         backup = self.customer.dumppqkey(fresh)
         restored = node.get_wallet_rpc("restored")
         restored.importpqkey(backup)
+        # Owner PSBT signing needs the full funding transaction, mined before import.
+        restored.rescanblockchain(node.getblockcount())
         retry = self.sign_owner_partial(restored, tx)
         assert retry["complete"], retry
         assert_equal(node.decoderawtransaction(retry["hex"])["vin"][0]["txinwitness"][0][:2], "ff")
