@@ -773,8 +773,14 @@ BOOST_AUTO_TEST_CASE(PQOperatorUpdateConflicts)
     pool.addUnchecked(entry.FromTx(replacement_service));
     pool.addUnchecked(entry.FromTx(replacement_service_child));
     BOOST_REQUIRE_EQUAL(pool.size(), 4U);
-    PQMempoolTestAccess::RemoveProTxConflicts(
-        pool, CTransaction{replacement}, replacement_list);
+    // During a reorg the published tip can differ from the connecting block's parent.
+    auto parent_list{replacement_list};
+    CBlockIndex parent;
+    parent.nHeight = Params().GetConsensus().DIP0003Height;
+    parent.phashBlock = &parent_list.GetBlockHash();
+    parent_list.SetHeight(parent.nHeight);
+    deterministicMNManager->m_evoDb->WriteCache(parent.GetBlockHash(), parent_list);
+    pool.removeForBlock({MakeTransactionRef(replacement)}, parent.nHeight + 1, &parent);
     BOOST_CHECK_EQUAL(pool.size(), 0U);
 
     CMutableTransaction replacement_child{
@@ -819,7 +825,7 @@ BOOST_AUTO_TEST_CASE(PQOperatorUpdateConflicts)
     for (const auto& [mempool_tx, block_tx] : conflict_cases) {
         pool.addUnchecked(entry.FromTx(*mempool_tx));
         BOOST_REQUIRE_EQUAL(pool.size(), 1U);
-        pool.removeForBlock({MakeTransactionRef(*block_tx)}, 1);
+        pool.removeForBlock({MakeTransactionRef(*block_tx)}, 1, /*pindexPrev=*/nullptr);
         BOOST_CHECK_EQUAL(pool.size(), 0U);
     }
 
@@ -830,7 +836,7 @@ BOOST_AUTO_TEST_CASE(PQOperatorUpdateConflicts)
     pool.addUnchecked(entry.FromTx(registration_a));
     pool.addUnchecked(entry.FromTx(registration_child));
     BOOST_REQUIRE_EQUAL(pool.size(), 2U);
-    pool.removeForBlock({MakeTransactionRef(collateral_spend)}, 1);
+    pool.removeForBlock({MakeTransactionRef(collateral_spend)}, 1, /*pindexPrev=*/nullptr);
     BOOST_CHECK_EQUAL(pool.size(), 0U);
 
     CMutableTransaction global_child{PQMempoolBaseTransaction(2, 500)};
@@ -838,12 +844,12 @@ BOOST_AUTO_TEST_CASE(PQOperatorUpdateConflicts)
     pool.addUnchecked(entry.FromTx(global));
     pool.addUnchecked(entry.FromTx(global_child));
     BOOST_REQUIRE_EQUAL(pool.size(), 2U);
-    pool.removeForBlock({MakeTransactionRef(same_key)}, 1);
+    pool.removeForBlock({MakeTransactionRef(same_key)}, 1, /*pindexPrev=*/nullptr);
     BOOST_CHECK_EQUAL(pool.size(), 0U);
 
     pool.addUnchecked(entry.FromTx(global));
     BOOST_REQUIRE_EQUAL(pool.size(), 1U);
-    pool.removeForBlock({MakeTransactionRef(same_tree)}, 1);
+    pool.removeForBlock({MakeTransactionRef(same_tree)}, 1, /*pindexPrev=*/nullptr);
     BOOST_CHECK_EQUAL(pool.size(), 0U);
 
     const uint256 rotated_operator{PQMempoolHash(80'000)};
@@ -857,7 +863,7 @@ BOOST_AUTO_TEST_CASE(PQOperatorUpdateConflicts)
     BOOST_REQUIRE_EQUAL(pool.size(), 2U);
     pool.removeForBlock(
         {MakeTransactionRef(PQGlobalKeyTransaction(rotated_operator, 30, 30))},
-        1);
+        1, /*pindexPrev=*/nullptr);
     BOOST_CHECK_EQUAL(pool.size(), 0U);
 
     // A reorg changes branch-bound provider membership and signing keys. Drop
@@ -1906,7 +1912,7 @@ BOOST_AUTO_TEST_CASE(MempoolAncestorIndexingTest)
     /* after tx6 is mined, tx7 should move up in the sort */
     std::vector<CTransactionRef> vtx;
     vtx.push_back(MakeTransactionRef(tx6));
-    pool.removeForBlock(vtx, 1);
+    pool.removeForBlock(vtx, 1, /*pindexPrev=*/nullptr);
 
     sortedOrder.erase(sortedOrder.begin()+1);
     // Ties are broken by hash
@@ -2168,7 +2174,7 @@ BOOST_AUTO_TEST_CASE(MempoolSizeLimitTest)
     SetMockTime(42 + CTxMemPool::ROLLING_FEE_HALFLIFE);
     BOOST_CHECK_EQUAL(pool.GetMinFee(1).GetFeePerK(), maxFeeRateRemoved.GetFeePerK() + 1000);
     // ... we should keep the same min fee until we get a block
-    pool.removeForBlock(vtx, 1);
+    pool.removeForBlock(vtx, 1, /*pindexPrev=*/nullptr);
     SetMockTime(42 + 2*CTxMemPool::ROLLING_FEE_HALFLIFE);
     BOOST_CHECK_EQUAL(pool.GetMinFee(1).GetFeePerK(), llround((maxFeeRateRemoved.GetFeePerK() + 1000)/2.0));
     // ... then feerate should drop 1/2 each halflife

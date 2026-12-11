@@ -623,14 +623,14 @@ BOOST_FIXTURE_TEST_CASE(syscoin_mint_mempool_confirmation_conflicts, TestChain10
     const auto confirmed{MempoolMintPlaceholder(proof, COutPoint{uint256S("b4"), 0})};
     BOOST_REQUIRE(confirmed->GetHash() != pending->GetHash());
     BOOST_REQUIRE(confirmed->vin[0].prevout != pending->vin[0].prevout);
-    pool.removeForBlock({confirmed}, 1);
+    pool.removeForBlock({confirmed}, 1, /*pindexPrev=*/nullptr);
     BOOST_REQUIRE_EQUAL(pool.size(), 1U);
     BOOST_CHECK(pool.exists(GenTxid::Txid(unrelated->GetHash())));
     BOOST_CHECK_EQUAL(setMintTxsMempool.count(proof), 0U);
     BOOST_CHECK_EQUAL(setMintTxsMempool.count(uint256S("b2")), 1U);
 
     // Repeated cleanup is harmless, and unrelated proof ownership survives.
-    pool.removeForBlock({confirmed}, 1);
+    pool.removeForBlock({confirmed}, 1, /*pindexPrev=*/nullptr);
     BOOST_CHECK_EQUAL(pool.size(), 1U);
     pool.removeRecursive(*unrelated, MemPoolRemovalReason::EXPIRY);
     BOOST_CHECK_EQUAL(setMintTxsMempool.count(uint256S("b2")), 0U);
@@ -649,7 +649,7 @@ BOOST_FIXTURE_TEST_CASE(syscoin_mint_mempool_exact_confirmation, TestingSetup)
     const auto child{MempoolMintChild(confirmed)};
     BOOST_REQUIRE(pool.addUnchecked(TestMemPoolEntryHelper{}.Time(Now<NodeSeconds>()).FromTx(confirmed)));
     BOOST_REQUIRE(pool.addUnchecked(TestMemPoolEntryHelper{}.Time(Now<NodeSeconds>()).FromTx(child)));
-    pool.removeForBlock({confirmed}, 1);
+    pool.removeForBlock({confirmed}, 1, /*pindexPrev=*/nullptr);
     BOOST_REQUIRE_EQUAL(pool.size(), 1U);
     BOOST_CHECK(pool.exists(GenTxid::Txid(child->GetHash())));
     BOOST_CHECK_EQUAL(setMintTxsMempool.count(proof), 0U);
@@ -661,7 +661,7 @@ BOOST_FIXTURE_TEST_CASE(syscoin_mint_mempool_exact_confirmation, TestingSetup)
     pool.removeRecursive(*replacement, MemPoolRemovalReason::EXPIRY);
     BOOST_CHECK_EQUAL(setMintTxsMempool.count(proof), 0U);
     BOOST_REQUIRE(pool.addUnchecked(TestMemPoolEntryHelper{}.Time(Now<NodeSeconds>()).FromTx(replacement)));
-    pool.removeForBlock({confirmed}, 1);
+    pool.removeForBlock({confirmed}, 1, /*pindexPrev=*/nullptr);
     BOOST_CHECK_EQUAL(pool.size(), 0U);
     BOOST_CHECK_EQUAL(setMintTxsMempool.count(proof), 0U);
 }

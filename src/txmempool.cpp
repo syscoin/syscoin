@@ -1274,17 +1274,6 @@ void CTxMemPool::removeProTxCollateralConflicts(const CTransaction &tx, const CO
     }
 }
 
-void CTxMemPool::removeProTxSpentCollateralConflicts(const CTransaction &tx)
-{
-    AssertLockHeld(cs_main);
-    AssertLockHeld(cs);
-    const CDeterministicMNList mn_list{
-        deterministicMNManager
-            ? deterministicMNManager->GetListAtChainTip()
-            : CDeterministicMNList{}};
-    removeProTxSpentCollateralConflicts(tx, mn_list);
-}
-
 void CTxMemPool::removeProTxSpentCollateralConflicts(
     const CTransaction& tx,
     const CDeterministicMNList& mn_list)
@@ -1330,17 +1319,6 @@ void CTxMemPool::removeProTxSpentCollateralConflicts(
             removeSpentCollateralConflict(dmn->proTxHash);
         }
     }
-}
-
-void CTxMemPool::removeProTxConflicts(const CTransaction &tx)
-{
-    AssertLockHeld(cs_main);
-    AssertLockHeld(cs);
-    const CDeterministicMNList mn_list{
-        deterministicMNManager
-            ? deterministicMNManager->GetListAtChainTip()
-            : CDeterministicMNList{}};
-    removeProTxConflicts(tx, mn_list);
 }
 
 void CTxMemPool::removeProTxConflicts(
@@ -2138,10 +2116,14 @@ void CTxMemPool::RemoveInvalidNEVMBurnsForPQActivation(CCoinsView& coins, const 
 /**
  * Called when a block is connected. Removes from mempool and updates the miner fee estimator.
  */
-void CTxMemPool::removeForBlock(const std::vector<CTransactionRef>& vtx, unsigned int nBlockHeight)
+void CTxMemPool::removeForBlock(const std::vector<CTransactionRef>& vtx, unsigned int nBlockHeight, const CBlockIndex* pindexPrev)
 {
     AssertLockHeld(cs_main);
     AssertLockHeld(cs);
+    // The manager's published tip may still refer to an earlier branch during a reorg.
+    const auto mn_list = pindexPrev && deterministicMNManager && !mapTx.empty()
+        ? deterministicMNManager->GetListForBlock(pindexPrev)
+        : CDeterministicMNList{};
     std::vector<const CTxMemPoolEntry*> entries;
     for (const auto& tx : vtx)
     {
@@ -2180,7 +2162,7 @@ void CTxMemPool::removeForBlock(const std::vector<CTransactionRef>& vtx, unsigne
         removeZDAGConflicts(*tx);
         removeConflicts(*tx);
         // SYSCOIN END: Snapshot both ZDAG spenders before ordinary conflict removal.
-        removeProTxConflicts(*tx);
+        removeProTxConflicts(*tx, mn_list);
         ClearPrioritisation(tx->GetHash());
     }
     lastRollingFeeUpdate = GetTime();

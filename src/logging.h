@@ -18,7 +18,9 @@
 #include <list>
 #include <mutex>
 #include <memory>
+#if __has_include(<source_location>)
 #include <source_location>
+#endif
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -328,15 +330,26 @@ static inline void LogPrintf_(const std::string& logging_function, const std::st
 /** Capture error()'s caller, rather than sharing one quota for every error. */
 struct LogErrorFormat {
     const char* format;
-    std::source_location location;
+    const char* source_function;
+    const char* source_file;
+    int source_line;
+#if defined(__cpp_lib_source_location) && __cpp_lib_source_location >= 201907L
     LogErrorFormat(const char* value, std::source_location source = std::source_location::current())
-        : format{value}, location{source} {}
+        : format{value}, source_function{source.function_name()}, source_file{source.file_name()},
+          source_line{static_cast<int>(source.line())} {}
+#else
+    // Default arguments capture the conversion's caller, even when error()'s
+    // format argument is converted implicitly. Older libraries lack source_location.
+    LogErrorFormat(const char* value, const char* caller_function = __builtin_FUNCTION(),
+                   const char* caller_file = __builtin_FILE(), int caller_line = __builtin_LINE())
+        : format{value}, source_function{caller_function}, source_file{caller_file}, source_line{caller_line} {}
+#endif
 };
 
 template <typename... Args>
 bool error(LogErrorFormat fmt, const Args&... args)
 {
-    LogPrintf_(fmt.location.function_name(), fmt.location.file_name(), fmt.location.line(),
+    LogPrintf_(fmt.source_function, fmt.source_file, fmt.source_line,
                BCLog::LogFlags::NONE, BCLog::Level::None, true,
                "ERROR: %s\n", tfm::format(fmt.format, args...));
     return false;

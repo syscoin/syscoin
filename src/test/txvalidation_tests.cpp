@@ -333,7 +333,7 @@ BOOST_FIXTURE_TEST_CASE(zdag_multi_input_removal_preserves_every_survivor,
     BOOST_CHECK(pool.existsConflicts(*second));
     // The known first spender can confirm even after eviction. Both rows
     // and the surviving conflicting transaction must then be removed.
-    pool.removeForBlock({first}, 111);
+    pool.removeForBlock({first}, 111, /*pindexPrev=*/nullptr);
     BOOST_CHECK(ZdagMempoolTestAccess::Conflicts(pool).empty());
     BOOST_CHECK_EQUAL(pool.size(), 0U);
     for (const auto& input : second->vin) {
@@ -364,7 +364,7 @@ BOOST_FIXTURE_TEST_CASE(zdag_multiple_incumbents_keep_input_indexes_consistent,
         BOOST_CHECK(pool.GetConflictTx(input.prevout) == combined.get());
         BOOST_CHECK(pool.GetZDAGConflict(input.prevout).has_value());
     }
-    pool.removeForBlock({combined}, 111);
+    pool.removeForBlock({combined}, 111, /*pindexPrev=*/nullptr);
     BOOST_CHECK(ZdagMempoolTestAccess::Conflicts(pool).empty());
     BOOST_CHECK_EQUAL(pool.size(), 0U);
 }

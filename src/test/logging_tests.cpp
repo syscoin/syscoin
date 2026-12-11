@@ -326,6 +326,41 @@ BOOST_FIXTURE_TEST_CASE(logging_disk_quota_and_reset, LogSetup)
     BOOST_CHECK_EQUAL(ReadLog(tmp_log_path).size(), reset_size + message.size() + 1);
 }
 
+static LogErrorFormat CaptureErrorFormat(LogErrorFormat format)
+{
+    return format;
+}
+
+BOOST_AUTO_TEST_CASE(logging_error_format_call_sites)
+{
+    const int first_line = __LINE__ + 1;
+    const auto first = CaptureErrorFormat("first implicit conversion");
+    BOOST_CHECK_EQUAL(first.source_file, __FILE__);
+    BOOST_CHECK_EQUAL(first.source_line, first_line);
+    BOOST_CHECK(std::string{first.source_function}.find(__func__) != std::string::npos);
+
+    const auto other_caller = [] {
+        const int line = __LINE__ + 1;
+        return std::pair{CaptureErrorFormat("second implicit conversion"), line};
+    };
+    const auto [second, second_line] = other_caller();
+    BOOST_CHECK_EQUAL(second.source_file, __FILE__);
+    BOOST_CHECK_EQUAL(second.source_line, second_line);
+    BOOST_CHECK_NE(first.source_line, second.source_line);
+    BOOST_CHECK_NE(std::string{first.source_function}, std::string{second.source_function});
+}
+
+BOOST_FIXTURE_TEST_CASE(logging_error_source_location, LogSetup)
+{
+    LogInstance().m_log_sourcelocations = true;
+    const int line = __LINE__ + 1;
+    BOOST_CHECK(!error("source-location marker %d", 42));
+    const auto logged = ReadLog(tmp_log_path);
+    const auto expected_location = "[" + RemovePrefix(std::string{__FILE__}, "./") + ":" + std::to_string(line) + "] [";
+    BOOST_CHECK(logged.find(expected_location) != std::string::npos);
+    BOOST_CHECK(logged.find("ERROR: source-location marker 42") != std::string::npos);
+}
+
 BOOST_FIXTURE_TEST_CASE(logging_debug_exempt_and_error_callers, LogSetup)
 {
     LogInstance().SetRateLimiting(std::make_shared<BCLog::LogRateLimiter>(128));

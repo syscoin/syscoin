@@ -43,6 +43,7 @@
 #include <timedata.h>
 #include <util/strencodings.h>
 #include <util/string.h>
+#include <util/time.h>
 #include <validation.h>
 #include <validationinterface.h>
 #include <version.h>
