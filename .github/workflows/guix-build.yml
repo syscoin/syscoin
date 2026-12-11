@@ -5,6 +5,8 @@ permissions:
 
 on:
   push:
+    branches-ignore: ['codex/launch-integration-*']
+    tags: ['**']
   workflow_dispatch:
     inputs:
       clean_build:
