@@ -13,6 +13,7 @@
 #include <qt/syscoinamountfield.h>
 #include <qt/syscoinunits.h>
 #include <qt/clientmodel.h>
+#include <qt/coincontroldialog.h>
 #include <qt/optionsmodel.h>
 #include <qt/overviewpage.h>
 #include <qt/platformstyle.h>
@@ -25,6 +26,7 @@
 #include <qt/transactiontablemodel.h>
 #include <qt/transactionview.h>
 #include <qt/walletmodel.h>
+#include <script/p2mr.h>
 #include <script/solver.h>
 #include <test/util/setup_common.h>
 #include <validation.h>
@@ -43,6 +45,7 @@
 #include <QClipboard>
 #include <QObject>
 #include <QPushButton>
+#include <QRadioButton>
 #include <QTimer>
 #include <QVBoxLayout>
 #include <QTextEdit>
@@ -79,7 +82,7 @@ void ConfirmSend(QString* text = nullptr, QMessageBox::StandardButton confirm_ty
 
 //! Send coins to address and return txid.
 uint256 SendCoins(CWallet& wallet, SendCoinsDialog& sendCoinsDialog, const CTxDestination& address, CAmount amount, bool rbf,
-                  QMessageBox::StandardButton confirm_type = QMessageBox::Yes)
+                  QMessageBox::StandardButton confirm_type = QMessageBox::Yes, QString* review = nullptr)
 {
     QVBoxLayout* entries = sendCoinsDialog.findChild<QVBoxLayout*>("entries");
     SendCoinsEntry* entry = qobject_cast<SendCoinsEntry*>(entries->itemAt(0)->widget());
@@ -93,7 +96,7 @@ uint256 SendCoins(CWallet& wallet, SendCoinsDialog& sendCoinsDialog, const CTxDe
     boost::signals2::scoped_connection c(wallet.NotifyTransactionChanged.connect([&txid](const uint256& hash, ChangeType status) {
         if (status == CT_NEW) txid = hash;
     }));
-    ConfirmSend(/*text=*/nullptr, confirm_type);
+    ConfirmSend(review, confirm_type);
     bool invoked = QMetaObject::invokeMethod(&sendCoinsDialog, "sendButtonClicked", Q_ARG(bool, false));
     assert(invoked);
     return txid;
@@ -591,4 +594,140 @@ void PQPaymentBalanceTests::livePQPaymentBalance()
     QVERIFY(!notice->isVisibleTo(&overview));
     QVERIFY(!send_notice->isVisibleTo(&send));
     QVERIFY(!restored->PQPaymentRescanHeight());
+}
+
+// Exercise the checkbox callback, fee/change preview, and the normal signed Send.
+void PQPaymentBalanceTests::pqCoinControlSend()
+{
+#ifdef Q_OS_MACOS
+    if (QApplication::platformName() == "minimal") QSKIP("Qt wallet dialogs require the Cocoa platform on macOS.");
+#endif
+    TestChain100Setup test{ChainType::REGTEST,
+        {"-pqpreparationheight=103", "-pqchainlockepochorigin=1440", "-pqregistrationcutoffblocks=288",
+         "-pqfuturehorizonepochs=8", "-fallbackfee=0.0001"}};
+    auto loader{interfaces::MakeWalletLoader(*test.m_node.chain, *test.m_node.args)};
+    test.m_node.wallet_loader = loader.get();
+    m_node.setContext(&test.m_node);
+    const CScript mining_script{GetScriptForRawPubKey(test.coinbaseKey.GetPubKey())};
+    for (int i{0}; i < 5; ++i) test.CreateAndProcessBlock({}, mining_script);
+
+    WalletContext& context{*loader->context()};
+    bilingual_str error;
+    std::vector<bilingual_str> warnings;
+    auto wallet{CWallet::Create(context, "coin-control", CreateMockableWalletDatabase(), WALLET_FLAG_DESCRIPTORS, error, warnings)};
+    QVERIFY2(wallet, error.original.c_str());
+    {
+        LOCK(wallet->cs_wallet);
+        FlatSigningProvider provider;
+        std::string parse_error;
+        auto descriptor{Parse("combo(" + EncodeSecret(test.coinbaseKey) + ")", provider, parse_error, false)};
+        QVERIFY2(descriptor, parse_error.c_str());
+        WalletDescriptor desc{std::move(descriptor), 0, 0, 1, 1};
+        QVERIFY(wallet->AddWalletDescriptor(desc, provider, "", false));
+    }
+    SyncUpWallet(wallet, m_node);
+
+    const auto pq_a{wallet->GetNewDestination(OutputType::P2MR, "")};
+    const auto pq_b{wallet->GetNewDestination(OutputType::P2MR, "")};
+    const auto classical{wallet->GetNewDestination(OutputType::LEGACY, "")};
+    QVERIFY(pq_a && pq_b && classical);
+    std::unique_ptr<const PlatformStyle> platform_style{PlatformStyle::instantiate("other")};
+    OptionsModel options{m_node};
+    QVERIFY2(options.Init(error), error.original.c_str());
+    ClientModel client{m_node, &options};
+    WalletModel model{interfaces::MakeWallet(context, wallet), client, platform_style.get()};
+
+    wallet::CCoinControl funding_control;
+    funding_control.m_feerate = CFeeRate{10000};
+    int change_pos{-1};
+    CAmount fee{0};
+    const auto funding{model.wallet().createTransaction(
+        {{*pq_a, 3 * COIN, false}, {*pq_b, 4 * COIN, false}, {*classical, 5 * COIN, false}},
+        funding_control, /*sign=*/true, change_pos, fee)};
+    QVERIFY2(funding, util::ErrorString(funding).original.c_str());
+    test.CreateAndProcessBlock({CMutableTransaction{**funding}}, mining_script);
+    SyncWithValidationInterfaceQueue();
+
+    const auto outpoint_for = [&](const auto& destination) {
+        const auto script{GetScriptForDestination(destination)};
+        for (size_t i{0}; i < (*funding)->vout.size(); ++i) {
+            if ((*funding)->vout[i].scriptPubKey == script) return COutPoint{(*funding)->GetHash(), static_cast<uint32_t>(i)};
+        }
+        return COutPoint{};
+    };
+    const COutPoint first{outpoint_for(*pq_a)}, second{outpoint_for(*pq_b)}, legacy{outpoint_for(*classical)};
+    QVERIFY(!first.IsNull() && !second.IsNull() && !legacy.IsNull());
+    const CTxDestination recipient{PKHash{}};
+    const std::vector<wallet::CRecipient> recipients{{recipient, COIN, false}};
+
+    for (const bool mixed : {false, true}) {
+        SendCoinsDialog send{platform_style.get()};
+        send.setModel(&model);
+        const auto& pq{mixed ? second : first};
+        auto* control{send.getCoinControl()};
+        CoinControlDialog picker{*control, &model, platform_style.get(), recipients};
+        auto* tree{picker.findChild<QTreeWidget*>("treeWidget")};
+        QVERIFY(tree);
+        picker.findChild<QRadioButton*>("radioListMode")->setChecked(true);
+        unsigned selected{0};
+        for (int row{0}; row < tree->topLevelItemCount(); ++row) {
+            auto* item{tree->topLevelItem(row)};
+            if (item->data(3, Qt::UserRole).toString().toStdString() != pq.hash.ToString()) continue;
+            const unsigned index{item->data(3, Qt::UserRole + 1).toUInt()};
+            if (index == pq.n || (mixed && index == legacy.n)) {
+                item->setCheckState(0, Qt::Checked);
+                ++selected;
+            }
+        }
+        QCOMPARE(selected, mixed ? 2U : 1U);
+        QVERIFY(control->IsSelected(pq));
+        QCOMPARE(control->IsSelected(legacy), mixed);
+        auto preview{model.wallet().estimateCoinControl(control->ListSelected(), recipients, *control)};
+        QVERIFY(preview);
+        QVERIFY(preview->vsize > 2000 && preview->fee > 0 && preview->change > 0);
+        QVERIFY(picker.findChild<QLabel*>("labelCoinControlFee")->text().startsWith(ASYMP_UTF8));
+
+        // Missing/unestimable selection must not throw or carry forward an old quote.
+        const COutPoint missing{pq.hash, static_cast<uint32_t>((*funding)->vout.size())};
+        control->Select(missing);
+        CoinControlDialog::updateLabels(*control, &model, &picker, recipients);
+        QCOMPARE(picker.findChild<QLabel*>("labelCoinControlFee")->text(), CoinControlDialog::tr("Unavailable"));
+        control->UnSelect(missing);
+        const CAmount selected_total{mixed ? 9 * COIN : 3 * COIN};
+        const std::vector<wallet::CRecipient> near_change{{recipient, selected_total - preview->fee - 1, false}};
+        QVERIFY(!model.wallet().estimateCoinControl(control->ListSelected(), near_change, *control));
+        const std::vector<wallet::CRecipient> sweep{{recipient, selected_total, true}};
+        const auto sweep_estimate{model.wallet().estimateCoinControl(control->ListSelected(), sweep, *control)};
+        QVERIFY(sweep_estimate);
+        QCOMPARE(sweep_estimate->change, CAmount{0});
+        QVERIFY(sweep_estimate->vsize < preview->vsize);
+
+        QString review;
+        const auto sent{SendCoins(*wallet, send, recipient, COIN, false, QMessageBox::Yes, &review)};
+        QVERIFY(!sent.IsNull());
+        const auto tx{model.wallet().getTx(sent)};
+        QVERIFY(tx);
+        QCOMPARE(tx->vin.size(), static_cast<size_t>(selected));
+        for (const auto& in : tx->vin) {
+            if (in.prevout == pq) {
+                QVERIFY(!in.scriptWitness.IsNull());
+            } else {
+                QVERIFY(mixed && in.prevout == legacy);
+                QVERIFY(!in.scriptSig.empty());
+            }
+        }
+        QCOMPARE(tx->vout.size(), size_t{2});
+        QVERIFY(std::any_of(tx->vout.begin(), tx->vout.end(), [&](const CTxOut& out) {
+            return out.nValue == COIN && out.scriptPubKey == GetScriptForDestination(recipient);
+        }));
+        const auto actual_fee{selected_total - tx->GetValueOut()};
+        QVERIFY(review.contains(SyscoinUnits::formatHtmlWithUnit(options.getDisplayUnit(), actual_fee)));
+        QVERIFY(actual_fee <= preview->fee);
+        QVERIFY(std::any_of(tx->vout.begin(), tx->vout.end(), [&](const CTxOut& out) {
+            LOCK(wallet->cs_wallet);
+            return p2mr::IsOutput(out.scriptPubKey) && wallet->IsPaymentP2MRScript(out.scriptPubKey);
+        }));
+        test.CreateAndProcessBlock({CMutableTransaction{*tx}}, mining_script);
+        SyncWithValidationInterfaceQueue();
+    }
 }

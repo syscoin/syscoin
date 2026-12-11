@@ -340,8 +340,9 @@ private:
     mutable std::map<slhdsa::PublicKey, OwnerKeyAssociation> m_owner_successors GUARDED_BY(cs_wallet);
     std::map<slhdsa::PublicKey, CKeyingMaterial> m_shrincs_owners GUARDED_BY(cs_wallet);
     std::map<slhdsa::PublicKey, std::vector<unsigned char>> m_crypted_shrincs_owners GUARDED_BY(cs_wallet);
-    // Restores and restarts never reconstruct the right to use a stateful leaf.
+    // Volatile fallback for legacy/non-journalled wallets only.
     mutable std::set<slhdsa::PublicKey> m_fresh_shrincs_owners GUARDED_BY(cs_wallet);
+    bool RetireShrincsCompact(const slhdsa::PublicKey& identifier) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     std::map<slhdsa::PublicKey, CKeyingMaterial> m_owner_keys GUARDED_BY(cs_wallet);
     std::map<slhdsa::PublicKey, std::vector<unsigned char>> m_crypted_owner_keys GUARDED_BY(cs_wallet);
     using PQPlainKeyMap = std::map<slhdsa::PublicKey, CKeyingMaterial>;
@@ -1061,6 +1062,7 @@ public:
     bool ValidatePQPaymentChain() const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     // SYSCOIN END: Deterministic payment key recovery.
     util::Result<CTxDestination> GeneratePaymentDestination(bool internal);
+    bool ResetShrincsCompactBinding();
     bool GenerateShrincsOwner(slhdsa::PublicKey& identifier, std::string& error);
     bool GenerateOwnerKey(slhdsa::PublicKey& public_key, std::string& error);
     bool HasOwnerKey(const slhdsa::PublicKey& public_key) const;

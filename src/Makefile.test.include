@@ -268,6 +268,7 @@ FUZZ_WALLET_SRC = \
  wallet/test/fuzz/parse_iso8601.cpp
 
 if USE_SQLITE
+SYSCOIN_TESTS += wallet/test/shrincs_slot_journal_tests.cpp
 FUZZ_WALLET_SRC += \
  wallet/test/fuzz/notifications.cpp
 endif # USE_SQLITE
@@ -282,7 +283,7 @@ endif # ENABLE_WALLET
 test_test_syscoin_SOURCES = $(SYSCOIN_TEST_SUITE) $(SYSCOIN_TESTS) $(JSON_TEST_FILES) $(RAW_TEST_FILES)
 
 test_test_syscoin_SOURCES += test/pq_hidden_slot_tests.cpp
-test_test_syscoin_CPPFLAGS = $(AM_CPPFLAGS) $(SYSCOIN_INCLUDES) $(TESTDEFS) $(BOOST_CPPFLAGS) $(EVENT_CFLAGS)
+test_test_syscoin_CPPFLAGS = $(AM_CPPFLAGS) $(SYSCOIN_INCLUDES) $(TESTDEFS) $(BOOST_CPPFLAGS) $(EVENT_CFLAGS) $(SQLITE_CFLAGS)
 test_test_syscoin_LDADD = $(LIBTEST_UTIL)
 if ENABLE_WALLET
 test_test_syscoin_LDADD += $(LIBSYSCOIN_WALLET)

@@ -9,8 +9,10 @@
 #include <interfaces/chain.h>
 #include <interfaces/handler.h>
 #include <policy/fees.h>
+#include <policy/policy.h>
 #include <primitives/transaction.h>
 #include <rpc/server.h>
+#include <script/p2mr.h>
 #include <support/allocators/secure.h>
 #include <sync.h>
 #include <uint256.h>
@@ -566,7 +568,7 @@ public:
         for (const auto& output : outputs) {
             result.emplace_back();
             auto it = m_wallet->mapWallet.find(output.hash);
-            if (it != m_wallet->mapWallet.end()) {
+            if (it != m_wallet->mapWallet.end() && output.n < it->second.tx->vout.size()) {
                 int depth = m_wallet->GetTxDepthInMainChain(it->second);
                 if (depth >= 0) {
                     result.back() = MakeWalletTxOut(*m_wallet, it->second, output.n, depth);
@@ -587,6 +589,105 @@ public:
         if (returned_target) *returned_target = fee_calc.returnedTarget;
         if (reason) *reason = fee_calc.reason;
         return result;
+    }
+    std::optional<interfaces::CoinControlEstimate> estimateCoinControl(const std::vector<COutPoint>& inputs,
+        const std::vector<CRecipient>& recipients, const CCoinControl& coin_control) override
+    {
+        LOCK(m_wallet->cs_wallet);
+        if (inputs.empty() || recipients.empty()) return {};
+        CMutableTransaction tx;
+        tx.nVersion = coin_control.m_version;
+        if (tx.nVersion < 1 || tx.nVersion > TX_MAX_STANDARD_VERSION) return {};
+
+        std::vector<CTxOut> prevouts;
+        std::vector<COutPoint> unconfirmed;
+        CAmount available{0};
+        bool pq_input{false};
+        for (const auto& input : inputs) {
+            const auto it{m_wallet->mapWallet.find(input.hash)};
+            if (it == m_wallet->mapWallet.end() || input.n >= it->second.tx->vout.size() ||
+                m_wallet->IsSpent(input) || m_wallet->IsLockedCoin(input)) return {};
+            const int depth{m_wallet->GetTxDepthInMainChain(it->second)};
+            if (depth < 0 || m_wallet->GetTxBlocksToMaturity(it->second) > 0) return {};
+            if (depth == 0) unconfirmed.push_back(input);
+            const CTxOut& prevout{it->second.tx->vout[input.n]};
+            if (!prevout.assetInfo.IsNull() || !MoneyRange(prevout.nValue) || !MoneyRange(available + prevout.nValue)) return {};
+            available += prevout.nValue;
+            pq_input |= p2mr::IsOutput(prevout.scriptPubKey);
+            tx.vin.emplace_back(input);
+            prevouts.push_back(prevout);
+        }
+
+        CAmount payment{0};
+        bool subtract_fee{false};
+        for (const auto& recipient : recipients) {
+            if (!MoneyRange(recipient.nAmount) || !MoneyRange(payment + recipient.nAmount)) return {};
+            payment += recipient.nAmount;
+            subtract_fee |= recipient.fSubtractFeeFromAmount;
+            tx.vout.emplace_back(recipient.nAmount, GetScriptForDestination(recipient.dest));
+        }
+
+        FeeCalculation fee_calc;
+        const CFeeRate rate{GetMinimumFeeRate(*m_wallet, coin_control, &fee_calc)};
+        if ((coin_control.m_feerate && rate > *coin_control.m_feerate) ||
+            (fee_calc.reason == FeeReason::FALLBACK && !m_wallet->m_allow_fallback_fee)) return {};
+        const auto bump_fee{unconfirmed.empty() ? std::optional<CAmount>{0} :
+            m_wallet->chain().CalculateCombinedBumpFee(unconfirmed, rate)};
+        if (!bump_fee) return {};
+
+        const auto estimate = [&] {
+            const auto size{CalculateMaximumSignedTxSize(CTransaction(tx), m_wallet.get(), prevouts, &coin_control)};
+            if (size.vsize <= 0 || size.weight > MAX_STANDARD_TX_WEIGHT) return interfaces::CoinControlEstimate{0, 0, 0};
+            const CAmount fee{rate.GetFee(size.vsize) + *bump_fee};
+            return interfaces::CoinControlEstimate{size.vsize, fee, available - payment - (subtract_fee ? 0 : fee)};
+        };
+
+        auto without_change{estimate()};
+        if (without_change.vsize == 0) return {};
+        if (without_change.change <= 0) return without_change;
+
+        const bool custom_change{!std::holds_alternative<CNoDestination>(coin_control.destChange)};
+        const auto forced_type{coin_control.m_change_type ? coin_control.m_change_type : m_wallet->m_default_change_type};
+        OutputType change_type{m_wallet->TransactionChangeType(forced_type, recipients)};
+        CScript change_script;
+        if (custom_change) {
+            change_script = GetScriptForDestination(coin_control.destChange);
+            if (pq_input && !m_wallet->IsPaymentP2MRScript(change_script)) return {};
+        } else {
+            if (pq_input && forced_type && *forced_type != OutputType::P2MR) return {};
+            if (pq_input) change_type = OutputType::P2MR;
+            // Size-only prototypes. No address is derived, reserved or exposed by a preview.
+            switch (change_type) {
+            case OutputType::LEGACY: change_script = GetScriptForDestination(PKHash{}); break;
+            case OutputType::P2SH_SEGWIT: change_script = GetScriptForDestination(ScriptHash{uint160{}}); break;
+            case OutputType::BECH32: change_script = GetScriptForDestination(WitnessV0KeyHash{}); break;
+            case OutputType::BECH32M: change_script = GetScriptForDestination(WitnessV1Taproot{}); break;
+            case OutputType::P2MR: change_script = GetScriptForDestination(WitnessUnknown{2, std::vector<unsigned char>(32)}); break;
+            case OutputType::UNKNOWN: return {};
+            }
+        }
+
+        tx.vout.emplace_back(0, change_script);
+        auto with_change{estimate()};
+        if (with_change.vsize == 0) return {};
+        const auto discard_rate{GetDiscardRate(*m_wallet)};
+        CAmount minimum_change{GetDustThreshold(tx.vout.back(), discard_rate)};
+        if (p2mr::IsOutput(change_script)) {
+            // The wallet's generated P2MR payment output uses the authority-size SLH opening.
+            const auto weight{custom_change ? m_wallet->PQInputWeight(change_script) : p2mr::AUTHORITY_INPUT_WEIGHT};
+            if (!weight) return {};
+            minimum_change = std::max(minimum_change, discard_rate.GetFee(GetVirtualTransactionSize(*weight, 0, 0)) + 1);
+        } else {
+            const int spend_size{CalculateMaximumSignedInputSize(tx.vout.back(), m_wallet.get(), nullptr)};
+            minimum_change = std::max(minimum_change, discard_rate.GetFee(spend_size < 0 ? DUMMY_NESTED_P2WPKH_INPUT_SIZE : spend_size) + 1);
+        }
+        if (with_change.change >= minimum_change) return with_change;
+
+        // Don't guess whether a small PQ remainder will be rejected or dropped by construction.
+        if (pq_input || change_type == OutputType::P2MR || p2mr::IsOutput(change_script)) return {};
+        if (!subtract_fee) without_change.fee += without_change.change;
+        without_change.change = 0;
+        return without_change;
     }
     unsigned int getConfirmTarget() override { return m_wallet->m_confirm_target; }
     bool hdEnabled() override { return m_wallet->IsHDEnabled(); }

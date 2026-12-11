@@ -313,9 +313,15 @@ payload uses suite byte `0xc6`. Spending the corresponding owner output opens
 a witness-v2 tree with an `OP_1` owner leaf at version `0xc4`.
 
 A new Core owner has one short-signature reservation, shared by provider
-authorization and spending. The generating process consumes it before signing.
-Exporting that master with `dumppqkey` discards the reservation. Restarts,
-restores, retries after consumption and derived successors sign statelessly.
+authorization and spending. SQLite wallets with normal sync consume it in a
+separate local journal before signing. Reopening the same wallet can use an
+unused reservation. `restorewallet` gives the restored wallet a different
+binding, and importing or exporting that master with `importpqkey` or
+`dumppqkey` discards its local reservation. Missing eligibility, retries after
+consumption, and automatically derived successors sign statelessly. Without
+SQLite or with unsafe wallet sync the reservation remains process-local. The
+journal is not part of wallet backups; rolling back or cloning the entire
+data directory, including the journal, is not supported.
 A `syspqkey2:` record contains the private owner master and its chain binding.
 Use `importpqkey` on the same network to recover the active successor from the
 chain. Keep the backup private and use an independently funded fee address.
