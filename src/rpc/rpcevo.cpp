@@ -98,7 +98,7 @@ static RPCHelpMan protx_capabilities()
             result.pushKV("requiredCollateralSatoshis", std::to_string(nMNCollateralRequired));
             result.pushKV("preparationHeight", preparation_height);
             result.pushKV("activationHeight", activation_height);
-            result.pushKV("shrincsOwnerActive", (p2mr::ExtraPaymentVerificationFlags(Params().GetConsensus(), next_height - 1) & SCRIPT_VERIFY_SHRINCS_OWNER) != 0);
+            result.pushKV("shrincsOwnerActive", (p2mr::ExtraPaymentVerificationFlags(params.GetConsensus(), tip->nHeight) & SCRIPT_VERIFY_SHRINCS_OWNER) != 0);
             result.pushKV("preparationActive", preparation_active);
             result.pushKV("boundCollateralRegistration", pq_active);
             result.pushKV("fundedRegistration", pq_active);
