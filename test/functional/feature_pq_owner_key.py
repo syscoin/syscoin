@@ -446,7 +446,7 @@ class PQOwnerKeyTest(PQOperatorLifecycleTest):
             assert_equal(registration["collateralKeyCommitment"], target["key_commitment"])
             assert node.testmempoolaccept([draft])[0]["allowed"]
         for source in [fee_wallet.getnewaddress(address_type="p2mr"), unbound["address"]]:
-            supplemental_fee = fee_wallet.getnewaddress()
+            supplemental_fee = fee_wallet.getnewaddress(address_type="p2mr")
             fee_wallet.sendmany("", {source: 100, supplemental_fee: Decimal("0.02")})
             self.generate(node, 1)
             coin = fee_wallet.listunspent(1, 1, [source])[0]
@@ -789,8 +789,10 @@ class PQOwnerKeyTest(PQOperatorLifecycleTest):
         assert history.signrawtransactionwithwallet(early_spend)["complete"]
         # 'send' finalizes the same owned v2 input through the PSBT wallet path.
         selected = [{"txid": early, "vout": earlier["n"]}]
-        sent = history.send({receiver: Decimal("0.4")}, options={
-            "inputs": selected, "add_inputs": False, "add_to_wallet": False, "change_address": receiver})
+        options = {"inputs": selected, "add_inputs": False, "add_to_wallet": False}
+        assert_raises_rpc_error(-4, "This transaction spends P2MR funds", history.send,
+                                {receiver: Decimal("0.4")}, options={**options, "change_address": receiver})
+        sent = history.send({receiver: earlier["value"]}, options={**options, "subtract_fee_from_outputs": [0]})
         assert sent["complete"] and node.testmempoolaccept([sent["hex"]])[0]["allowed"]
         partial = history.walletprocesspsbt(node.createpsbt(selected, {receiver: Decimal("0.4999")}),
                                            True, "DEFAULT", False, False)
