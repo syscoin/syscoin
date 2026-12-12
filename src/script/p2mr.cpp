@@ -54,14 +54,47 @@ uint256 SpendRoot(uint8_t leaf_version, Span<const unsigned char> leaf)
 
 } // namespace
 
+namespace {
+
+bool HasReleaseShrincsPaymentSchedule(const Consensus::Params& params)
+{
+    const int activation{params.nShrincsPaymentActivationHeight};
+    // An incomplete or inconsistent release profile must not turn on.
+    return activation > 0 && activation != std::numeric_limits<int>::max() &&
+           activation >= params.nPQPreparationHeight && activation >= params.SegwitHeight;
+}
+
+} // namespace
+
+bool HasShrincsPaymentSchedule(const Consensus::Params& params)
+{
+    return params.regtest_shrincs_payment || HasReleaseShrincsPaymentSchedule(params);
+}
+
+ShrincsPaymentProfile GetShrincsPaymentProfile(const Consensus::Params& params, int block_height)
+{
+    // A block cannot contain a witness before Segwit, even when P2MR
+    // preparation starts earlier. Use the effective boundary on every path.
+    if (block_height < 0 || block_height < params.SegwitHeight ||
+        !IsActive(params.nPQPreparationHeight, block_height)) return ShrincsPaymentProfile::Disabled;
+    // The experimental owner profile still only follows the regtest opt-in.
+    if (params.regtest_shrincs_payment) return ShrincsPaymentProfile::Regtest;
+    if (HasReleaseShrincsPaymentSchedule(params) && block_height >= params.nShrincsPaymentActivationHeight) return ShrincsPaymentProfile::Release;
+    return ShrincsPaymentProfile::Disabled;
+}
+
+unsigned PaymentVerificationFlagsAtHeight(const Consensus::Params& params, int block_height)
+{
+    const auto profile{GetShrincsPaymentProfile(params, block_height)};
+    if (profile == ShrincsPaymentProfile::Disabled) return 0;
+    const bool owner{profile == ShrincsPaymentProfile::Regtest && params.regtest_shrincs_owner};
+    return SCRIPT_VERIFY_SHRINCS_PAYMENT | (owner ? SCRIPT_VERIFY_REGTEST_SHRINCS_OWNER : 0U);
+}
+
 unsigned ExtraPaymentVerificationFlags(const Consensus::Params& params, int tip_height)
 {
-    if (!params.regtest_shrincs_payment || tip_height < 0 || tip_height == std::numeric_limits<int>::max()) return 0;
-    const int next_height{tip_height + 1};
-    if (IsActive(params.nPQPreparationHeight, next_height) && next_height >= params.SegwitHeight) {
-        return SCRIPT_VERIFY_REGTEST_SHRINCS_PAYMENT | (params.regtest_shrincs_owner ? SCRIPT_VERIFY_REGTEST_SHRINCS_OWNER : 0U);
-    }
-    return 0;
+    if (tip_height < 0 || tip_height == std::numeric_limits<int>::max()) return 0;
+    return PaymentVerificationFlagsAtHeight(params, tip_height + 1);
 }
 
 bool IsOutput(const CScript& script)
@@ -205,14 +238,14 @@ uint256 ShrincsPaymentRoot(const uint256& genesis, Span<const unsigned char> key
     auto writer{tag};
     writer << genesis;
     writer.write(AsBytes(key));
-    return SpendRoot(REGTEST_SHRINCS_PAYMENT_LEAF, SpendLeaf(genesis, writer.GetSHA256(), Role::PAYMENT));
+    return SpendRoot(SHRINCS_PAYMENT_LEAF, SpendLeaf(genesis, writer.GetSHA256(), Role::PAYMENT));
 }
 
-bool CheckRegtestShrincsPaymentLeaf(Span<const unsigned char> script, Span<const unsigned char> control,
+bool CheckShrincsPaymentLeaf(Span<const unsigned char> script, Span<const unsigned char> control,
                                   Span<const unsigned char> public_key)
 {
     if (public_key.size() != 48 || script.size() != 68 || script[0] != OP_3 ||
-        control.size() != 33 || control.front() != (REGTEST_SHRINCS_PAYMENT_LEAF | 1) ||
+        control.size() != 33 || control.front() != (SHRINCS_PAYMENT_LEAF | 1) ||
         !std::equal(Sibling().begin(), Sibling().end(), control.begin() + 1)) return false;
     const uint256 genesis{script.subspan(2,32)};
     static const HashWriter tag{TaggedHash("Syscoin/P2MR/SHRINCS/PaymentKey/dev")};

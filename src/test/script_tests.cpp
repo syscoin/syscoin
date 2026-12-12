@@ -2,6 +2,7 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#include <consensus/params.h>
 #include <node/psbt.h>
 #include <test/data/script_tests.json.h>
 #include <test/data/shrincs_payment_vectors.h>
@@ -2000,13 +2001,14 @@ BOOST_AUTO_TEST_CASE(p2mr_owner_and_voting_spends)
         BOOST_CHECK(!p2mr::SignSpend(genesis, *key, spend, 0, txdata, witness, p2mr::Role::COLLATERAL));
         BOOST_CHECK(!p2mr::SignSpend(genesis, *key, spend, 0, txdata, witness, other));
         BOOST_REQUIRE(p2mr::SignSpend(genesis, *key, spend, 0, txdata, witness, role));
-        const auto verify = [&] {
+        const auto verify = [&](unsigned flags = STANDARD_SCRIPT_VERIFY_FLAGS) {
             CTransaction tx{spend};
             const TransactionSignatureChecker checker{&tx, 0, coin.nValue, txdata, MissingDataBehavior::FAIL};
             return VerifyScript(tx.vin[0].scriptSig, coin.scriptPubKey, &tx.vin[0].scriptWitness,
-                                STANDARD_SCRIPT_VERIFY_FLAGS, checker);
+                                flags, checker);
         };
         BOOST_REQUIRE(verify());
+        BOOST_CHECK(verify(STANDARD_SCRIPT_VERIFY_FLAGS | SCRIPT_VERIFY_SHRINCS_PAYMENT));
         BOOST_CHECK_EQUAL(41 * 4 + GetSerializeSize(witness.stack, PROTOCOL_VERSION), p2mr::AUTHORITY_INPUT_WEIGHT);
         auto& leaf{witness.stack[2]};
         BOOST_REQUIRE_EQUAL(leaf.size(), 68U);
@@ -2019,10 +2021,11 @@ BOOST_AUTO_TEST_CASE(p2mr_owner_and_voting_spends)
         leaf.front() = marker;
         witness.stack[0].front() ^= 1;
         BOOST_CHECK(!verify());
+        BOOST_CHECK(!verify(STANDARD_SCRIPT_VERIFY_FLAGS | SCRIPT_VERIFY_SHRINCS_PAYMENT));
     }
 }
 
-BOOST_AUTO_TEST_CASE(p2mr_regtest_draft_shrincs_payment)
+BOOST_AUTO_TEST_CASE(p2mr_shrincs_payment_profiles)
 {
     namespace vectors = shrincs_payment_vectors;
     CMutableTransaction spend;
@@ -2063,10 +2066,19 @@ BOOST_AUTO_TEST_CASE(p2mr_regtest_draft_shrincs_payment)
         psbt.inputs[0].final_script_witness = witness;
         BOOST_CHECK_EQUAL(FinalizeAndExtractPSBT(psbt, copy, extra_flags), expected);
     };
-    const unsigned dev_flags{STANDARD_SCRIPT_VERIFY_FLAGS | SCRIPT_VERIFY_REGTEST_SHRINCS_PAYMENT};
+    Consensus::Params profile{};
+    profile.nPQPreparationHeight = 1;
+    profile.SegwitHeight = 1;
+    profile.regtest_shrincs_payment = true;
+    const unsigned regtest_flags{STANDARD_SCRIPT_VERIFY_FLAGS | p2mr::PaymentVerificationFlagsAtHeight(profile, 2)};
+    profile.regtest_shrincs_payment = false;
+    profile.nShrincsPaymentActivationHeight = 2;
+    const unsigned release_flags{STANDARD_SCRIPT_VERIFY_FLAGS | p2mr::PaymentVerificationFlagsAtHeight(profile, 2)};
+    BOOST_REQUIRE_EQUAL(regtest_flags, release_flags);
     for (const auto signature : {vectors::stateful, vectors::stateless}) {
         witness.stack = {ParseHex(signature), ParseHex(vectors::key), ParseHex(vectors::leaf), ParseHex(vectors::control)};
-        BOOST_REQUIRE(verify(dev_flags));
+        BOOST_REQUIRE(verify(regtest_flags));
+        BOOST_REQUIRE(verify(release_flags));
         check_signing(SCRIPT_VERIFY_REGTEST_SHRINCS_PAYMENT, true);
         check_signing(0, false);
 #if defined(HAVE_CONSENSUS_LIB)
@@ -2078,20 +2090,20 @@ BOOST_AUTO_TEST_CASE(p2mr_regtest_draft_shrincs_payment)
 #endif
         BOOST_CHECK(!verify(STANDARD_SCRIPT_VERIFY_FLAGS));
         spend.vout[0].nValue--;
-        BOOST_CHECK(!verify(dev_flags));
+        BOOST_CHECK(!verify(release_flags));
         spend.vout[0].nValue++;
         auto wrong_role{witness.stack[2]};
         wrong_role[0] = OP_1;
         BOOST_CHECK(!p2mr::CheckRegtestShrincsPaymentLeaf(wrong_role, witness.stack[3], witness.stack[1]));
         witness.stack[0].back() ^= 1;
         check_signing(SCRIPT_VERIFY_REGTEST_SHRINCS_PAYMENT, false);
-        BOOST_CHECK(!verify(dev_flags));
+        BOOST_CHECK(!verify(release_flags));
 #if defined(HAVE_CONSENSUS_LIB)
         BOOST_CHECK_EQUAL(lib_verify(lib_flags, err), 0);
         BOOST_CHECK_EQUAL(lib_verify(syscoinconsensus_SCRIPT_FLAGS_VERIFY_ALL, err), 1);
 #endif
         witness.stack[0].pop_back();
-        BOOST_CHECK(!verify(dev_flags));
+        BOOST_CHECK(!verify(release_flags));
         BOOST_CHECK(!p2mr::CheckSpendLeaf(witness.stack[2], witness.stack[3], witness.stack[1]));
         BOOST_CHECK(!p2mr::IsSupportedSignatureLeaf(p2mr::REGTEST_SHRINCS_PAYMENT_LEAF));
     }

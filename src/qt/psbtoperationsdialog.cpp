@@ -53,7 +53,7 @@ PSBTOperationsDialog::~PSBTOperationsDialog()
 unsigned PSBTOperationsDialog::extraPaymentVerificationFlags() const
 {
     const auto& params{Params().GetConsensus()};
-    return m_client_model && params.regtest_shrincs_payment ?
+    return m_client_model && p2mr::HasShrincsPaymentSchedule(params) ?
         p2mr::ExtraPaymentVerificationFlags(params, m_client_model->node().getNumBlocks()) : 0;
 }
 

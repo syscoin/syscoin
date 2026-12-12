@@ -1990,13 +1990,13 @@ static bool VerifyWitnessProgram(const CScriptWitness& witness, int witversion, 
                         return set_error(serror, SCRIPT_ERR_DISCOURAGE_UPGRADABLE_TAPROOT_VERSION);
                     return set_success(serror);
                 }
-                const bool dev_payment{leaf_version == p2mr::REGTEST_SHRINCS_PAYMENT_LEAF &&
-                                       (flags & SCRIPT_VERIFY_REGTEST_SHRINCS_PAYMENT)};
-                if (p2mr::IsSupportedSignatureLeaf(leaf_version) || dev_payment) {
+                const bool shrincs_payment{leaf_version == p2mr::SHRINCS_PAYMENT_LEAF &&
+                                           (flags & SCRIPT_VERIFY_SHRINCS_PAYMENT)};
+                if (p2mr::IsSupportedSignatureLeaf(leaf_version) || shrincs_payment) {
                     if (execdata.m_annex_present || stack.size() != 2) return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
-                    const bool owner_spend{dev_payment && (flags & SCRIPT_VERIFY_REGTEST_SHRINCS_OWNER) && !script.empty() && script[0] == OP_1};
-                    if (dev_payment) {
-                        if (!shrincs_dev::HasValidSignatureSize(stack.front()) || !(owner_spend ? p2mr::CheckRegtestShrincsOwnerLeaf(script, control, stack.back()) : p2mr::CheckRegtestShrincsPaymentLeaf(script, control, stack.back()))) return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
+                    const bool owner_spend{shrincs_payment && (flags & SCRIPT_VERIFY_REGTEST_SHRINCS_OWNER) && !script.empty() && script[0] == OP_1};
+                    if (shrincs_payment) {
+                        if (!shrincs_dev::HasValidSignatureSize(stack.front()) || !(owner_spend ? p2mr::CheckRegtestShrincsOwnerLeaf(script, control, stack.back()) : p2mr::CheckShrincsPaymentLeaf(script, control, stack.back()))) return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
                     } else if (stack.front().size() != slhdsa::SIGNATURE_SIZE || !p2mr::CheckSpendLeaf(script, control, stack.back())) {
                         return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
                     }
