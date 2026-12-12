@@ -102,7 +102,7 @@ have been pruned; historical finality coverage is the explicit alternative.
 
 ## Source precedents
 
-* [PoDA digest admission and auxiliary-data window](https://github.com/syscoin/syscoin/blob/6ee9380a14d495fe3638a35995c162d315ff3c90/src/validation.cpp#L5868-L5913).
+* [PoDA digest admission and auxiliary-data window](https://github.com/syscoin/syscoin/blob/6ee9380a14d495fe3638a35995c162d315ff3c90/src/validation.cpp#L6171-L6216).
 * [Core records branch-local BTCC preseal dependencies](https://github.com/syscoin/syscoin/blob/6ee9380a14d495fe3638a35995c162d315ff3c90/src/validation.cpp#L2407-L2438).
 * [Historical finality selection waits for base catch-up](https://github.com/syscoin/syscoin/blob/6ee9380a14d495fe3638a35995c162d315ff3c90/src/llmq/quorums_chainlocks.cpp#L9112-L9175).
 * [Separate BTC cursor delivery checks](https://github.com/syscoin/syscoin/blob/6ee9380a14d495fe3638a35995c162d315ff3c90/src/validation.cpp#L4628-L4652).
