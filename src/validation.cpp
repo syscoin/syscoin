@@ -6206,14 +6206,15 @@ public:
 };
 static CCheckQueue<CBlobCheck> blobcheckqueue(MAX_DATA_BLOBS);
 static ProcessNEVMDataResult ProcessNEVMDataHelper(const std::vector<CNEVMData>& vecNevmDataPayload,
-    int64_t nMedianTime, std::optional<int64_t> reference, PoDAMAPMemory& mapPoDA, const CBlockIndex* carrier = nullptr)
+    int64_t nMedianTime, std::optional<int64_t> reference, PoDAMAPMemory& mapPoDA, bool legacy = true)
 {
     const bool enforceHaveData = reference && nMedianTime >= *reference - NEVM_DATA_ENFORCE_TIME_HAVE_DATA;
     bool enforceNotHaveData{false};
-    if (reference && nMedianTime < *reference - NEVM_DATA_ENFORCE_TIME_NOT_HAVE_DATA && llmq::chainLocksHandler) {
+    // A later publication can keep the same digest available on an old
+    // carrier. After activation verify optional bytes at any age.
+    if (legacy && reference && nMedianTime < *reference - NEVM_DATA_ENFORCE_TIME_NOT_HAVE_DATA && llmq::chainLocksHandler) {
         const auto* lock = llmq::chainLocksHandler->GetBestChainLockIndex();
-        enforceNotHaveData = lock && (!carrier || lock->GetAncestor(carrier->nHeight) == carrier) &&
-            lock->GetMedianTimePast() >= *reference - NEVM_DATA_ENFORCE_TIME_HAVE_DATA;
+        enforceNotHaveData = lock && lock->GetMedianTimePast() >= *reference - NEVM_DATA_ENFORCE_TIME_HAVE_DATA;
     }
     CCheckQueueControl<CBlobCheck> control(&blobcheckqueue);
     std::vector<CBlobCheck> vChecks;
@@ -6308,7 +6309,7 @@ ProcessNEVMDataResult ProcessNEVMData(const ChainstateManager& chainman, const C
         }
         reference = best->GetMedianTimePast();
     }
-    return ProcessNEVMDataHelper(vecNevmDataPayload, mtp, reference, mapPoDA, &index);
+    return ProcessNEVMDataHelper(vecNevmDataPayload, mtp, reference, mapPoDA, /*legacy=*/false);
 }
 ProcessNEVMDataResult ProcessNEVMData(const BlockManager& blockman, const CTransaction& tx, const int64_t &nMedianTime, const int64_t& nTimeNow, PoDAMAPMemory &mapPoDA) {
     if(!tx.IsNEVMData()) {

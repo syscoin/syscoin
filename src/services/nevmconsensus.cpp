@@ -51,6 +51,29 @@ bool CNEVMDataDB::BlobExistsOnDisk(const std::vector<uint8_t>& key) const
     return pnevmdatablobdb->Exists(key);
 }
 
+bool CNEVMDataDB::SyncBlobStore() const
+{
+    return pnevmdatablobdb->Sync();
+}
+
+bool CNEVMDataDB::WriteBlobBatch(CDBBatch& batch)
+{
+    AssertLockHeld(cs_cache);
+    if (batch.SizeEstimate() == 0) return true;
+    m_unsynced_blobs = true;
+    return pnevmdatablobdb->WriteBatch(batch);
+}
+
+bool CNEVMDataDB::SyncBlobs()
+{
+    AssertLockHeld(cs_cache);
+    if (!m_unsynced_blobs) return true;
+    // A synchronous write alone cannot cover earlier rotated blob logs.
+    if (!SyncBlobStore()) return false;
+    m_unsynced_blobs = false;
+    return true;
+}
+
 void CNEVMDataDB::FlushDataToCache(const PoDAMAPMemory& mapPoDA, PoDAFlushSource source)
 {
     LOCK(cs_cache);
@@ -96,9 +119,7 @@ void CNEVMDataDB::FlushDataToCache(const PoDAMAPMemory& mapPoDA, PoDAFlushSource
             owner_updates.emplace(key, val.txid);
         }
     }
-    if (batchblob.SizeEstimate() > 0 && !pnevmdatablobdb->WriteBatch(batchblob)) {
-        throw dbwrapper_error("Failed to write NEVM blob data");
-    }
+    if (!WriteBlobBatch(batchblob)) throw dbwrapper_error("Failed to write NEVM blob data");
     for (const auto& [key, meta] : cache_updates) {
         const auto cached = mapCache.find(key);
         if (cached != mapCache.end()) cached->second = meta;
@@ -112,7 +133,7 @@ bool CNEVMDataDB::FlushCacheToDisk(const int64_t nMedianTime, bool fSync,
 {
     LOCK(cs_cache);
     const bool prune_on_flush{fTestNet && allow_legacy_testnet_expiry};
-    if (mapCache.empty() && !prune_on_flush) return true;
+    if (mapCache.empty() && !prune_on_flush) return SyncBlobs();
 
     CDBBatch batch(*this);
     CDBBatch batchblob(*pnevmdatablobdb);
@@ -134,8 +155,7 @@ bool CNEVMDataDB::FlushCacheToDisk(const int64_t nMedianTime, bool fSync,
     }
     // Keep metadata indexed until payload deletion succeeds, so interrupted
     // cleanup can be retried without an unindexed payload leak.
-    if (batchblob.SizeEstimate() > 0 && !pnevmdatablobdb->WriteBatch(batchblob, fSync)) return false;
-    if (!WriteBatch(batch, fSync)) return false;
+    if (!WriteBlobBatch(batchblob) || !SyncBlobs() || !WriteBatch(batch, fSync)) return false;
     mapCache.clear();
     for (const auto& key : pruned_keys) m_mempool_owners.erase(key);
     return true;
@@ -278,8 +298,8 @@ bool CNEVMDataDB::PruneStandalone(const int64_t nMedianTime, bool fSync)
     if (!PruneToBatch(batch, batchblob, nMedianTime, pruned_keys)) {
         return false;
     }
-    if (!pnevmdatablobdb->WriteBatch(batchblob, fSync)) return false;
-    if (!WriteBatch(batch, fSync)) return false;
+    if (pruned_keys.empty()) return true;
+    if (!WriteBlobBatch(batchblob) || !SyncBlobs() || !WriteBatch(batch, fSync)) return false;
     for (const auto& key : pruned_keys) {
         mapCache.erase(key);
         m_mempool_owners.erase(key);
