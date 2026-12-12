@@ -2060,7 +2060,8 @@ enum class ProcessNEVMDataResult {
     CONSENSUS_INVALID,
     AUX_DATA_INVALID,
 };
-ProcessNEVMDataResult ProcessNEVMData(const node::BlockManager& blockman, const CBlock &block, const int64_t &nMedianTime, const int64_t& nTimeNow, PoDAMAPMemory &mapPoDA, bool* missing_data = nullptr);
+ProcessNEVMDataResult ProcessNEVMData(const ChainstateManager& chainman, const CBlock& block, const CBlockIndex& index,
+                                      PoDAMAPMemory& mapPoDA, bool* missing_data = nullptr, bool disk_replay = false) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 ProcessNEVMDataResult ProcessNEVMData(const node::BlockManager& blockman, const CTransaction &tx, const int64_t &nMedianTime, const int64_t& nTimeNow, PoDAMAPMemory &mapPoDA);
 /**
  * Return true if hash can be found in chainActive at nBlockHeight height.

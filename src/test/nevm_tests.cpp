@@ -965,9 +965,10 @@ BOOST_AUTO_TEST_CASE(poda_readiness_tracks_the_latest_unchecked_block_on_each_br
     LOCK(cs_main);
     constexpr int start{1};
     std::array<CBlockIndex, 6> chain;
-    const auto set = [&](CBlockIndex& block, CBlockIndex* parent, uint32_t verdict) {
+    const auto set = [&](CBlockIndex& block, CBlockIndex* parent, uint32_t verdict) EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
         block.pprev = parent;
         block.nHeight = parent ? parent->nHeight + 1 : 0;
+        block.nTime = block.nHeight * (NEVM_DATA_ENFORCE_TIME_HAVE_DATA + 1);
         block.nStatus = BLOCK_VALID_SCRIPTS | verdict;
         block.BuildSkip();
         block.UpdatePoDAHistory(start);
@@ -985,7 +986,11 @@ BOOST_AUTO_TEST_CASE(poda_readiness_tracks_the_latest_unchecked_block_on_each_br
     BOOST_CHECK(chain[5].m_last_unchecked_poda == &chain[3]);
     BOOST_CHECK(chain[5].HasUncoveredPoDA(nullptr));
     BOOST_CHECK(chain[5].HasUncoveredPoDA(&chain[2]));
+    BOOST_CHECK(chain[3].HasUncoveredPoDA(&chain[3]));
     BOOST_CHECK(!chain[5].HasUncoveredPoDA(&chain[3]));
+    --chain[3].nTime;
+    BOOST_CHECK(chain[5].HasUncoveredPoDA(&chain[3]));
+    ++chain[3].nTime;
 
     CBlockIndex sibling;
     set(sibling, &chain[2], checked);
@@ -1102,8 +1107,9 @@ BOOST_FIXTURE_TEST_CASE(nevm_blob_sidecar_failures_are_auxiliary, RegTestingSetu
     CBlock too_many_blobs;
     too_many_blobs.vtx = txs;
     mapPoDA.clear();
+    LOCK(cs_main);
     BOOST_CHECK_EQUAL(
-        ProcessNEVMData(m_node.chainman->m_blockman, too_many_blobs, /*nMedianTime=*/100, /*nTimeNow=*/100, mapPoDA),
+        ProcessNEVMData(*m_node.chainman, too_many_blobs, *m_node.chainman->ActiveTip(), mapPoDA),
         ProcessNEVMDataResult::CONSENSUS_INVALID);
 }
 

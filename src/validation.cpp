@@ -1033,16 +1033,21 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws, NEVMMintTxSet& mint
     // SYSCOIN BEGIN: Validate PoDA sidecars before Bitcoin's missing-input checks.
     // Check sidecars after cheap policy checks, but before a missing-input
     // result can place an unusable representation in the identity-keyed orphanage.
-    const auto poda_result = ProcessNEVMData(
-        m_active_chainstate.m_blockman, tx,
-        m_active_chainstate.m_chain.Tip()->GetMedianTimePast(),
-        TicksSinceEpoch<std::chrono::seconds>(m_active_chainstate.m_chainman.m_options.adjusted_time_callback()),
-        ws.mapPoDA);
-    if (poda_result == ProcessNEVMDataResult::AUX_DATA_INVALID) {
-        return state.Invalid(TxValidationResult::TX_AUX_DATA_INVALID, "bad-txns-poda-invalid");
-    }
-    if (poda_result == ProcessNEVMDataResult::CONSENSUS_INVALID) {
-        return state.Invalid(TxValidationResult::TX_NOT_STANDARD, "bad-txns-poda-invalid");
+    // A mempool claim targets the next block, even after a long stall.
+    if (tx.IsNEVMData()) {
+        const auto& chainman = m_active_chainstate.m_chainman;
+        const auto tip_mtp = m_active_chainstate.m_chain.Tip()->GetMedianTimePast();
+        const auto poda_result = ProcessNEVMData(
+            m_active_chainstate.m_blockman, tx, tip_mtp,
+            m_active_chainstate.m_chain.Height() + 1 >= chainman.GetConsensus().nPQActivationHeight
+                ? tip_mtp : TicksSinceEpoch<std::chrono::seconds>(chainman.m_options.adjusted_time_callback()),
+            ws.mapPoDA);
+        if (poda_result == ProcessNEVMDataResult::AUX_DATA_INVALID) {
+            return state.Invalid(TxValidationResult::TX_AUX_DATA_INVALID, "bad-txns-poda-invalid");
+        }
+        if (poda_result == ProcessNEVMDataResult::CONSENSUS_INVALID) {
+            return state.Invalid(TxValidationResult::TX_NOT_STANDARD, "bad-txns-poda-invalid");
+        }
     }
     // SYSCOIN END: Validate PoDA sidecars before missing-input classification.
 
@@ -3341,6 +3346,20 @@ bool ChainstateManager::IsPQBlockProductionAllowed() const noexcept
 static int PoDAHistoryStart(const Consensus::Params& params)
 {
     return std::max(params.nPODAStartBlock, params.nPQActivationHeight);
+}
+
+// A historical omission can advance cold replay, but must stay pending
+// until checked locally or covered by finality on this branch.
+static bool CheckMissingPoDA(const ChainstateManager& chainman, const CBlockIndex& index,
+                             BlockValidationState& state, bool& unchecked) EXCLUSIVE_LOCKS_REQUIRED(cs_main)
+{
+    constexpr auto checked_mask{BLOCK_PODA_INDEXED | BLOCK_PODA_CARRIER | BLOCK_PODA_UNCHECKED};
+    unchecked = (index.nStatus & checked_mask) != (BLOCK_PODA_INDEXED | BLOCK_PODA_CARRIER);
+    if (unchecked && chainman.HasCompletedInitialBlockDownload() &&
+        !(llmq::chainLocksHandler && llmq::chainLocksHandler->IsBTCCPrefixAuthenticated(index))) {
+        return state.Invalid(BlockValidationResult::BLOCK_AUX_DATA_INVALID, "poda-uncovered-data-unavailable");
+    }
+    return true;
 }
 
 bool ChainstateManager::HasUnresolvedPoDAHistory() const
@@ -6186,32 +6205,29 @@ public:
     }
 };
 static CCheckQueue<CBlobCheck> blobcheckqueue(MAX_DATA_BLOBS);
-ProcessNEVMDataResult ProcessNEVMDataHelper(const BlockManager& blockman, const std::vector<CNEVMData> &vecNevmDataPayload, const int64_t &nMedianTime, const int64_t &nTimeNow, PoDAMAPMemory &mapPoDA) {
-    int64_t nMedianTimeCL = 0;
-    if(llmq::chainLocksHandler) {
-        const CBlockIndex* CLIndex = llmq::chainLocksHandler->GetBestChainLockIndex();
-        if (CLIndex) {
-            nMedianTimeCL = CLIndex->GetMedianTimePast();
-        }
+static ProcessNEVMDataResult ProcessNEVMDataHelper(const std::vector<CNEVMData>& vecNevmDataPayload,
+    int64_t nMedianTime, std::optional<int64_t> reference, PoDAMAPMemory& mapPoDA, const CBlockIndex* carrier = nullptr)
+{
+    const bool enforceHaveData = reference && nMedianTime >= *reference - NEVM_DATA_ENFORCE_TIME_HAVE_DATA;
+    bool enforceNotHaveData{false};
+    if (reference && nMedianTime < *reference - NEVM_DATA_ENFORCE_TIME_NOT_HAVE_DATA && llmq::chainLocksHandler) {
+        const auto* lock = llmq::chainLocksHandler->GetBestChainLockIndex();
+        enforceNotHaveData = lock && (!carrier || lock->GetAncestor(carrier->nHeight) == carrier) &&
+            lock->GetMedianTimePast() >= *reference - NEVM_DATA_ENFORCE_TIME_HAVE_DATA;
     }
-    // first sanity test times to ensure data should or shouldn't exist and save to another vector
     CCheckQueueControl<CBlobCheck> control(&blobcheckqueue);
     std::vector<CBlobCheck> vChecks;
     for (const auto &nevmDataPayload : vecNevmDataPayload) {
         if (nevmDataPayload.vchNEVMData && nevmDataPayload.vchNEVMData->size() > MAX_NEVM_DATA_BLOB) {
             return ProcessNEVMDataResult::AUX_DATA_INVALID;
         }
-        // if connecting block is over NEVM_DATA_ENFORCE_TIME_NOT_HAVE_DATA seconds old (median) and we have a chainlock less than NEVM_DATA_ENFORCE_TIME_HAVE_DATA seconds old (median)
-        const bool enforceNotHaveData = nMedianTimeCL > 0 && nMedianTime < (nTimeNow - NEVM_DATA_ENFORCE_TIME_NOT_HAVE_DATA) && nMedianTimeCL >= (nTimeNow - NEVM_DATA_ENFORCE_TIME_HAVE_DATA);
-        const bool enforceHaveData = nMedianTime >= (nTimeNow - NEVM_DATA_ENFORCE_TIME_HAVE_DATA);
-        if(enforceHaveData && (!nevmDataPayload.vchNEVMData || nevmDataPayload.vchNEVMData->empty())) {
-            LogPrint(BCLog::SYS, "ProcessNEVMDataHelper: Enforcing data but NEVM Data is empty nMedianTime %ld nTimeNow %ld NEVM_DATA_ENFORCE_TIME_HAVE_DATA %d\n", nMedianTime, nTimeNow, NEVM_DATA_ENFORCE_TIME_HAVE_DATA);
-            return ProcessNEVMDataResult::AUX_DATA_INVALID;
-        } else if(enforceNotHaveData && nevmDataPayload.vchNEVMData && !nevmDataPayload.vchNEVMData->empty()) {
-            LogPrint(BCLog::SYS, "ProcessNEVMDataHelper: Enforcing no data but NEVM Data is not empty nMedianTime %ld nTimeNow %ld NEVM_DATA_ENFORCE_TIME_NOT_HAVE_DATA %d\n", nMedianTime, nTimeNow, NEVM_DATA_ENFORCE_TIME_NOT_HAVE_DATA);
+        const bool have_data = nevmDataPayload.vchNEVMData && !nevmDataPayload.vchNEVMData->empty();
+        if ((enforceHaveData && !have_data) || (enforceNotHaveData && have_data)) {
+            LogPrint(BCLog::SYS, "PoDA presence mismatch: carrier MTP %d, reference %d, present %d\n",
+                     nMedianTime, *reference, have_data);
             return ProcessNEVMDataResult::AUX_DATA_INVALID;
         }
-        if(nevmDataPayload.vchNEVMData && !nevmDataPayload.vchNEVMData->empty()){
+        if (have_data) {
             vChecks.emplace_back(CBlobCheck(&nevmDataPayload));
         }
     }
@@ -6248,8 +6264,10 @@ static ProcessNEVMDataResult ExtractNEVMData(const CTransaction& tx, CNEVMData& 
     return ProcessNEVMDataResult::VALID;
 }
 
-// when we receive blocks/txs from peers we need to strip the OPRETURN NEVM DA payload and store separately
-ProcessNEVMDataResult ProcessNEVMData(const BlockManager& blockman, const CBlock &block, const int64_t &nMedianTime, const int64_t& nTimeNow, PoDAMAPMemory &mapPoDA, bool* missing_data) {
+ProcessNEVMDataResult ProcessNEVMData(const ChainstateManager& chainman, const CBlock& block, const CBlockIndex& index,
+                                      PoDAMAPMemory& mapPoDA, bool* missing_data, bool disk_replay)
+{
+    AssertLockHeld(cs_main);
     if (missing_data) *missing_data = false;
     std::vector<CNEVMData> vecNevmDataPayload;
     int nCountBlobs = 0;
@@ -6270,10 +6288,27 @@ ProcessNEVMDataResult ProcessNEVMData(const BlockManager& blockman, const CBlock
             vecNevmDataPayload.emplace_back(nevmDataPayload);
         }
     }
-    if(!vecNevmDataPayload.empty()) {
-        return ProcessNEVMDataHelper(blockman, vecNevmDataPayload, nMedianTime, nTimeNow, mapPoDA);
+    if (vecNevmDataPayload.empty()) return ProcessNEVMDataResult::VALID;
+    const auto mtp = index.GetMedianTimePast();
+    if (index.nHeight < PoDAHistoryStart(chainman.GetConsensus())) {
+        return ProcessNEVMDataHelper(vecNevmDataPayload, mtp,
+            TicksSinceEpoch<std::chrono::seconds>(chainman.m_options.adjusted_time_callback()), mapPoDA);
     }
-    return ProcessNEVMDataResult::VALID;
+
+    // Sequential disk replay can lack the later headers. Check supplied
+    // bytes here. Missing claims stay pending at connection, while crash
+    // rollforward preserves the previously validated block's verdict.
+    std::optional<int64_t> reference;
+    if (!disk_replay) {
+        // A stalled tip or a header on a competing fork cannot age out data.
+        const auto* best = chainman.m_best_header;
+        if (!best || !best->IsValid(BLOCK_VALID_TREE) || (best->nStatus & BLOCK_CONFLICT_CHAINLOCK) ||
+            best->nChainWork < chainman.MinimumChainWork() || best->GetAncestor(index.nHeight) != &index) {
+            best = chainman.ActiveChain().Contains(&index) ? chainman.ActiveTip() : &index;
+        }
+        reference = best->GetMedianTimePast();
+    }
+    return ProcessNEVMDataHelper(vecNevmDataPayload, mtp, reference, mapPoDA, &index);
 }
 ProcessNEVMDataResult ProcessNEVMData(const BlockManager& blockman, const CTransaction& tx, const int64_t &nMedianTime, const int64_t& nTimeNow, PoDAMAPMemory &mapPoDA) {
     if(!tx.IsNEVMData()) {
@@ -6283,7 +6318,7 @@ ProcessNEVMDataResult ProcessNEVMData(const BlockManager& blockman, const CTrans
     const auto result = ExtractNEVMData(tx, nevmDataPayload);
     if (result != ProcessNEVMDataResult::VALID) return result;
     std::vector<CNEVMData> vecPayload{nevmDataPayload};
-    return ProcessNEVMDataHelper(blockman, vecPayload, nMedianTime, nTimeNow, mapPoDA);
+    return ProcessNEVMDataHelper(vecPayload, nMedianTime, nTimeNow, mapPoDA);
 }
 /** Undo the effects of this block (with given index) on the UTXO set represented by coins.
  *  When FAILED is returned, view is left in an indeterminate state. */
@@ -6634,27 +6669,17 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
     // Reject replaceable data before those effects so retry starts cleanly.
     if (pindex->nHeight >= params.GetConsensus().nPODAStartBlock) {
         bool missing_data{false};
-        const auto poda_result = ProcessNEVMData(m_chainman.m_blockman, block, pindex->GetMedianTimePast(),
-            TicksSinceEpoch<std::chrono::seconds>(m_chainman.m_options.adjusted_time_callback()), mapPoDA, &missing_data);
+        const bool importing = !fJustCheck && m_chainman.m_blockman.LoadingBlocks() &&
+                               !m_chainman.HasCompletedInitialBlockDownload();
+        const auto poda_result = ProcessNEVMData(m_chainman, block, *pindex, mapPoDA, &missing_data, importing);
         if (poda_result == ProcessNEVMDataResult::CONSENSUS_INVALID) {
             return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "poda-validation-failed");
         }
         if (poda_result == ProcessNEVMDataResult::AUX_DATA_INVALID) {
             return state.Invalid(BlockValidationResult::BLOCK_AUX_DATA_INVALID, "poda-aux-data-invalid");
         }
-        if (track_poda && !mapPoDA.empty()) {
-            const bool checked_before = (pindex->nStatus & BLOCK_PODA_INDEXED) &&
-                                        (pindex->nStatus & BLOCK_PODA_CARRIER) &&
-                                        !(pindex->nStatus & BLOCK_PODA_UNCHECKED);
-            poda_unchecked = missing_data && !checked_before;
-            // Only cold historical replay can advance provisionally. An
-            // already-ready node does not connect missing, unlocked data.
-            if (poda_unchecked && m_chainman.HasCompletedInitialBlockDownload() &&
-                !(llmq::chainLocksHandler &&
-                  llmq::chainLocksHandler->IsBTCCPrefixAuthenticated(*pindex))) {
-                return state.Invalid(BlockValidationResult::BLOCK_AUX_DATA_INVALID,
-                                     "poda-uncovered-data-unavailable");
-            }
+        if (track_poda && missing_data && !CheckMissingPoDA(m_chainman, *pindex, state, poda_unchecked)) {
+            return false;
         }
     }
 
@@ -7205,7 +7230,10 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
         pindex->nStatus &= ~transient_poda_flags;
         pindex->nStatus |= BLOCK_PODA_INDEXED;
         if (!mapPoDA.empty()) pindex->nStatus |= BLOCK_PODA_CARRIER;
-        if (poda_unchecked) pindex->nStatus |= BLOCK_PODA_UNCHECKED;
+        if (poda_unchecked) {
+            pindex->nStatus |= BLOCK_PODA_UNCHECKED;
+            LogPrint(BCLog::SYS, "PoDA pending at height %d, block %s\n", pindex->nHeight, pindex->GetBlockHash().ToString());
+        }
         pindex->UpdatePoDAHistory(poda_history_start);
         m_blockman.m_dirty_blockindex.insert(pindex);
     }
@@ -11454,7 +11482,34 @@ bool ChainstateManager::AcceptBlock(const std::shared_ptr<const CBlock>& pblock,
 
     // TODO: deal better with return value and error conditions for duplicate
     // and unrequested blocks.
-    if (fAlreadyHave) return true;
+    if (fAlreadyHave) {
+        // A requested copy can repair a pending carrier. Never replace the
+        // stored block or cache a failure against it for a bad response.
+        if (!fRequested || dbp || !pnevmdatadb || !(pindex->nStatus & BLOCK_PODA_UNCHECKED) ||
+            !ActiveChain().Contains(pindex)) return true;
+        if (!CheckBlock(block, state, GetConsensus(), true, true) ||
+            !ContextualCheckBlock(block, state, *this, pindex->pprev)) return false;
+
+        PoDAMAPMemory mapPoDA;
+        bool missing_data{false};
+        const auto result = ProcessNEVMData(*this, block, *pindex, mapPoDA, &missing_data);
+        if (result != ProcessNEVMDataResult::VALID || missing_data || mapPoDA.empty()) {
+            return state.Invalid(BlockValidationResult::BLOCK_AUX_DATA_INVALID, "poda-aux-data-invalid");
+        }
+        try {
+            pnevmdatadb->FlushDataToCache(mapPoDA, PoDAFlushSource::Block);
+        } catch (const dbwrapper_error& e) {
+            return state.Error(e.what());
+        }
+        pindex->nStatus &= ~BLOCK_PODA_UNCHECKED;
+        m_blockman.m_dirty_blockindex.insert(pindex);
+        // Later pending carriers delimit the affected portion of this branch.
+        for (auto* cursor = pindex; cursor && cursor->m_last_unchecked_poda == pindex; cursor = ActiveChain().Next(cursor)) {
+            cursor->m_last_unchecked_poda = pindex->pprev ? pindex->pprev->m_last_unchecked_poda : nullptr;
+        }
+        return true;
+    }
+
     if (!fRequested) {  // If we didn't ask for it:
         if (pindex->nTx != 0) return true;    // This is a previously-processed block that was pruned
         if (!fHasMoreOrSameWork) return true; // Don't process less-work chains
@@ -11478,8 +11533,9 @@ bool ChainstateManager::AcceptBlock(const std::shared_ptr<const CBlock>& pblock,
     // SYSCOIN ProcessNEVMData/FlushDataToCache so we have the data from processing out-of-order blocks and it reads from disk (recreating PoDA data in block) prior to validation in ConnectTip()
     bool PODAContext = pindex->nHeight >= params.GetConsensus().nPODAStartBlock;
     PoDAMAPMemory mapPoDA;
+    bool missing_data{false};
     if(PODAContext) {
-        const auto poda_result = ProcessNEVMData(m_blockman, block, pindex->GetMedianTimePast(), TicksSinceEpoch<std::chrono::seconds>(this->m_options.adjusted_time_callback()), mapPoDA);
+        const auto poda_result = ProcessNEVMData(*this, block, *pindex, mapPoDA, &missing_data, /*disk_replay=*/dbp && fReindex);
         if(poda_result == ProcessNEVMDataResult::CONSENSUS_INVALID) {
             state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "poda-validation-failed");
             UpdateBlockFailureFlags(*pindex, BLOCK_FAILED_VALID);
@@ -11498,6 +11554,13 @@ bool ChainstateManager::AcceptBlock(const std::shared_ptr<const CBlock>& pblock,
         }
         return error("%s: %s", __func__, state.ToString());
     }
+    // Reject replaceable omissions before BLOCK_HAVE_DATA suppresses retries.
+    const bool ibd{IsInitialBlockDownload()};
+    bool unchecked{false};
+    if (missing_data && pindex->nHeight >= PoDAHistoryStart(params.GetConsensus()) &&
+        !CheckMissingPoDA(*this, *pindex, state, unchecked)) {
+        return false;
+    }
     // SYSCOIN: cache the contextually validated BTCPREV so ConnectBlock can reuse it
     // without reparsing the coinbase payload in the common accept->connect flow.
     {
@@ -11513,7 +11576,7 @@ bool ChainstateManager::AcceptBlock(const std::shared_ptr<const CBlock>& pblock,
 
     // Header is valid/has work, merkle tree and segwit merkle tree are good...RELAY NOW
     // (but if it does not build on our best tip, let the SendMessages loop relay it)
-    if (!IsInitialBlockDownload() && ActiveTip() == pindex->pprev)
+    if (!ibd && ActiveTip() == pindex->pprev)
         GetMainSignals().NewPoWValidBlock(pindex, pblock);
 
     // Write block to history file
@@ -12139,7 +12202,7 @@ bool Chainstate::RollforwardBlock(CBlockIndex* pindex, CCoinsViewCache& inputs, 
         return error("%s: ProcessSpecialTxsInBlock for block %s failed with %s", __func__,
             pindex->GetBlockHash().ToString(), state.ToString());
     }
-    if(ProcessNEVMData(m_chainman.m_blockman, block, pindex->GetMedianTimePast(), TicksSinceEpoch<std::chrono::seconds>(m_chainman.m_options.adjusted_time_callback()), mapPoDA) != ProcessNEVMDataResult::VALID) {
+    if (ProcessNEVMData(m_chainman, block, *pindex, mapPoDA, /*missing_data=*/nullptr, /*disk_replay=*/true) != ProcessNEVMDataResult::VALID) {
         return error("ReplayBlock(): poda-validation-failed");
     }
     for (const CTransactionRef& tx : block.vtx) {

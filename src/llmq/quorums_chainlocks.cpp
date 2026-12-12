@@ -21754,7 +21754,7 @@ bool CChainLocksHandler::IsNEVMReadyForLocalSigning(
     const auto ready = [&]() EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
         const CBlockIndex* target{m_chainman.ActiveChain()[target_height]};
         if (!target || target->GetBlockHash() != target_hash ||
-            m_chainman.HasPendingNEVMStartupPair()) return false;
+            m_chainman.HasPendingNEVMStartupPair() || m_chainman.HasUnresolvedPoDAHistory()) return false;
         // Match ConnectBlock's existing regtest-only NEVM-disabled profile.
         if (target_height < start || (fRegTest && !fNEVMConnection)) return true;
         // Reuse the active-branch replay, payload-repair and prefix-recovery

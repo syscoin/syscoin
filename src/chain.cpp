@@ -215,6 +215,12 @@ bool CBlockIndex::HasUncoveredPoDA(const CBlockIndex* finalized) const
 {
     AssertLockHeld(cs_main);
     if (!m_last_unchecked_poda) return false;
+    // After disk replay or a header reorg, a lock cannot stand in for
+    // mandatory recent bytes. Only connected history can end this wait.
+    if ((m_last_unchecked_poda->nStatus & BLOCK_PODA_UNCHECKED) &&
+        GetMedianTimePast() - m_last_unchecked_poda->GetMedianTimePast() <= NEVM_DATA_ENFORCE_TIME_HAVE_DATA) {
+        return true;
+    }
     return !finalized ||
            GetAncestor(finalized->nHeight) != finalized ||
            finalized->GetAncestor(m_last_unchecked_poda->nHeight) != m_last_unchecked_poda;
