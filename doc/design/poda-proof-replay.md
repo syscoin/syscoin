@@ -63,10 +63,29 @@ restart and reorg, recompute against the exact selected branch. Keep pruning
 and P2P retention driven by the existing durable finality policy and buffer,
 not by a volatile tip or a local pending marker.
 
+## Core IBD exit
+
+Keep base block catch-up and full IBD separate. A missing historical sidecar
+must not stop base and registry replay or disable the scheduler that requests
+covering certificates. In full IBD, add the resolved-through-active-tip
+condition alongside existing PQ history authentication. Before Core latches
+out of IBD, every required activated claim on the selected branch must have
+either a durable local check or exact authenticated historical coverage. A
+seal may cover the old prefix while Core validates the unfinalized tail from
+its actual bytes. No fresh ChainLock is required if Core checked all the
+inputs itself.
+
+Do not use the one-way IBD latch as the only authorization check. Receipt
+export and signing must also check current branch-bound coverage. If a live
+block lacks required sidecar bytes, do not connect it as verified; retry the
+auxiliary fetch normally. If restart or branch reconciliation invalidates
+the pending or checked view, do not export or sign against that view until
+it is reconciled. Keep existing startup and engine checks unchanged.
+
 Core must never expose a pending result as verified. Downstream consumers
 only get the checked or historically authenticated result; they neither
-verify the sidecar nor choose when Core resolves it. No blanket sync latch,
-new paired transport, or NEVM replay change is specified here.
+verify the sidecar nor choose when Core resolves it. No new NEVM sync latch,
+paired transport, or replay path is specified here.
 
 ## BTCC precedent and activation
 
@@ -87,12 +106,13 @@ have been pruned; historical finality coverage is the explicit alternative.
 
 1. Exact Core builds with empty datadirs, available and pruned sidecars, and
    no preloaded current ChainLock. Cover PoDA-only, proof-only, and mixed
-   blocks. Base and registry replay can progress, but Core does not promote
-   pending claims or sign across an unresolved boundary.
+   blocks. Base and registry replay can finish, but Core remains in full IBD,
+   does not promote pending claims, and does not sign across the boundary.
 2. Verify available bytes without waiting for finality. Verify that a genuine
    covering seal releases only its authenticated prefix. Check an older lock,
    sibling branch, later unresolved publication, and concurrent BTCC and
-   publication dependencies.
+   publication dependencies. Confirm IBD exits from direct verification even
+   with no ChainLock, and does not exit after a seal that leaves a gap.
 3. Check restart with pending records and after partially resolving them,
    canonical reorg, and persistence before pruning. Test that the durable
    coverage cannot roll backward or attach to a same-height sibling.
@@ -106,3 +126,4 @@ have been pruned; historical finality coverage is the explicit alternative.
 * [Core records branch-local BTCC preseal dependencies](https://github.com/syscoin/syscoin/blob/6ee9380a14d495fe3638a35995c162d315ff3c90/src/validation.cpp#L2407-L2438).
 * [Historical finality selection waits for base catch-up](https://github.com/syscoin/syscoin/blob/6ee9380a14d495fe3638a35995c162d315ff3c90/src/llmq/quorums_chainlocks.cpp#L9112-L9175).
 * [Separate BTC cursor delivery checks](https://github.com/syscoin/syscoin/blob/6ee9380a14d495fe3638a35995c162d315ff3c90/src/validation.cpp#L4628-L4652).
+* [Core's separate base and full IBD conditions](https://github.com/syscoin/syscoin/blob/6ee9380a14d495fe3638a35995c162d315ff3c90/src/validation.cpp#L3344-L3398).
