@@ -702,6 +702,17 @@ void PQPaymentBalanceTests::pqCoinControlSend()
         QCOMPARE(sweep_estimate->change, CAmount{0});
         QVERIFY(sweep_estimate->vsize < preview->vsize);
 
+        // Setting the address synchronously refreshes Coin Control before the amount is populated.
+        auto* entry{send.findChild<SendCoinsEntry*>()};
+        QVERIFY(entry && !entry->isHidden());
+        entry->setAmount(2 * COIN);
+        const SendCoinsRecipient request{QString::fromStdString(EncodeDestination(recipient)),
+                                         mixed ? QStringLiteral("Mixed") : QStringLiteral("Payment"), COIN, {}};
+        QVERIFY(send.handlePaymentRequest(request));
+        const auto payment{entry->getValue()};
+        QCOMPARE(payment.amount, request.amount);
+        QCOMPARE(payment.label, request.label);
+
         QString review;
         const auto sent{SendCoins(*wallet, send, recipient, COIN, false, QMessageBox::Yes, &review)};
         QVERIFY(!sent.IsNull());

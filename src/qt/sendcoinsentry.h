@@ -33,7 +33,7 @@ public:
 
     void setModel(WalletModel *model);
     bool validate(interfaces::Node& node);
-    SendCoinsRecipient getValue();
+    SendCoinsRecipient getValue() const;
 
     /** Return whether the entry is still empty and unedited */
     bool isClear();
