@@ -127,6 +127,7 @@ enum class ChainLockEnforcementProvenance : uint8_t {
 };
 // Reported under cs_main before any active block is disconnected.
 enum class ChainLockPreDisconnectFailure : uint8_t {
+    PODA_UNAVAILABLE,
     NEVM_PREFLIGHT_ERROR,
     NEVM_TRANSPORT_UNAVAILABLE,
     SHUTDOWN_REQUESTED,
@@ -1399,6 +1400,9 @@ private:
         EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 
     enum class NEVMPayloadRepairStage { VERIFY_STORED, DOWNLOAD, REPLAY };
+    struct PoDARepair { uint256 winner; uint256 carrier; };
+    std::optional<PoDARepair> m_poda_repair GUARDED_BY(::cs_main);
+    bool CheckWinnerPoDA(const CBlockIndex& winner) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
     std::optional<NEVMBlockReject> m_nevm_payload_repair GUARDED_BY(::cs_main);
     NEVMPayloadRepairStage m_nevm_payload_stage GUARDED_BY(::cs_main){NEVMPayloadRepairStage::VERIFY_STORED};
     uint64_t m_nevm_payload_generation GUARDED_BY(::cs_main){0};
@@ -1725,6 +1729,12 @@ public:
     /** Base-chain synchronization only. A verified winner retry may waive tip age. */
     bool IsBaseBlockSyncComplete(bool require_recent_tip = true) const
         EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+
+    /** Header progress can defer historical downloads but cannot authenticate them. */
+    bool IsHistoricalPoDA(const CBlockIndex& index) const EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+    /** A locally unchecked PoDA publication is not authenticated by age. */
+    bool HasUnresolvedPoDAHistory() const EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+    const CBlockIndex* GetPendingPoDARepair() const EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 
     /** A preseal can begin before readiness or continue while already pending. */
     bool CanBeginPQHistoryAuthentication() const
@@ -2057,7 +2067,8 @@ enum class ProcessNEVMDataResult {
     CONSENSUS_INVALID,
     AUX_DATA_INVALID,
 };
-ProcessNEVMDataResult ProcessNEVMData(const node::BlockManager& blockman, const CBlock &block, const int64_t &nMedianTime, const int64_t& nTimeNow, PoDAMAPMemory &mapPoDA);
+ProcessNEVMDataResult ProcessNEVMData(const ChainstateManager& chainman, const CBlock& block, const CBlockIndex& index,
+                                      PoDAMAPMemory& mapPoDA, bool* missing_data = nullptr, bool disk_replay = false) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 ProcessNEVMDataResult ProcessNEVMData(const node::BlockManager& blockman, const CTransaction &tx, const int64_t &nMedianTime, const int64_t& nTimeNow, PoDAMAPMemory &mapPoDA);
 /**
  * Return true if hash can be found in chainActive at nBlockHeight height.

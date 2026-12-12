@@ -33,6 +33,7 @@ from test_framework.messages import (
     msg_addr,
     msg_addrv2,
     msg_block,
+    msg_blocknopoda,
     MSG_BLOCK,
     msg_blocktxn,
     msg_cfcheckpt,
@@ -126,6 +127,7 @@ MESSAGEMAP = {
     b"addr": msg_addr,
     b"addrv2": msg_addrv2,
     b"block": msg_block,
+    b"blocknopoda": msg_blocknopoda,
     b"blocktxn": msg_blocktxn,
     b"cfcheckpt": msg_cfcheckpt,
     b"cfheaders": msg_cfheaders,
@@ -462,6 +464,7 @@ class P2PInterface(P2PConnection):
     def on_addr(self, message): pass
     def on_addrv2(self, message): pass
     def on_block(self, message): pass
+    def on_blocknopoda(self, message): pass
     def on_blocktxn(self, message): pass
     def on_cfcheckpt(self, message): pass
     def on_cfheaders(self, message): pass

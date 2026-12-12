@@ -16053,6 +16053,44 @@ BOOST_FIXTURE_TEST_CASE(nevm_prune_pre_activation_files_need_no_engine,
     CheckPrunePreNEVMFiles();
 }
 
+BOOST_FIXTURE_TEST_CASE(poda_unfinalized_carrier_survives_manual_and_automatic_pruning,
+                        PruningNEVMRootPublicationSetup)
+{
+    PreparePruningGap();
+    auto& chainman{*m_node.chainman};
+    auto& chainstate{chainman.ActiveChainstate()};
+    auto& blockman{chainman.m_blockman};
+    LOCK(::cs_main);
+    AddPrunePressure();
+
+    // The fixture mines real block and undo files. Mark its otherwise
+    // prunable file as a checked carrier without fabricating a ChainLock.
+    auto& activation{const_cast<Consensus::Params&>(chainman.GetConsensus()).nPQActivationHeight};
+    struct Restore {
+        int& height;
+        int original;
+        ~Restore() { height = original; }
+    } restore{activation, activation};
+    activation = victim->nHeight;
+    victim->nStatus |= BLOCK_PODA_INDEXED | BLOCK_PODA_CARRIER;
+    victim_status = victim->nStatus;
+    for (int h{activation}; h <= chainman.ActiveHeight(); ++h) {
+        chainman.ActiveChain()[h]->nStatus |= BLOCK_PODA_INDEXED;
+        chainman.ActiveChain()[h]->UpdatePoDAHistory(activation);
+    }
+
+    for (bool automatic : {false, true}) {
+        const auto eligible{node::test::BlockManagerPruningTestAccess::Select(
+            blockman, automatic, chainstate, chainman)};
+        BOOST_REQUIRE(eligible.count(victim_block_pos.nFile));
+        if (automatic) node::test::BlockManagerPruningTestAccess::Request(blockman);
+        BlockValidationState state;
+        BOOST_REQUIRE(chainstate.FlushStateToDisk(state, FlushStateMode::NONE,
+                                                  automatic ? 0 : chainman.ActiveHeight()));
+        CheckRetainedFiles(*victim);
+    }
+}
+
 BOOST_FIXTURE_TEST_CASE(nevm_prune_offline_retry_does_not_force_ordinary_flushes,
                         PruningNEVMRootPublicationSetup)
 {

@@ -163,20 +163,8 @@ static RPCHelpMan getnevmblobdata()
     if(!pnevmdatadb->GetBlobMetaData(vchVH, meta)) {
         throw JSONRPCError(RPC_INVALID_PARAMS, strprintf("Could not find blob information for versionhash %s", HexStr(vchVH)));
     }
-    int64_t active_tip_mtp{0};
-    {
-        LOCK(cs_main);
-        const CBlockIndex* active_tip{node.chainman->ActiveChain().Tip()};
-        if (active_tip != nullptr) {
-            active_tip_mtp = active_tip->GetMedianTimePast();
-        }
-    }
-    // SYSCOIN: expiry is an active-chain query property even when ChainLocks
-    // are temporarily unavailable. Keep the underlying bytes until a verified
-    // ChainLock permits irreversible pruning so a reorg can expose them again.
-    if (IsNEVMDataExpired(active_tip_mtp, meta.nMedianTime)) {
-        throw JSONRPCError(RPC_INVALID_PARAMS, strprintf("Could not find blob information for versionhash %s", HexStr(vchVH)));
-    }
+    // Serve retained data while ChainLocks are stalled. The advancing tip
+    // can still reorganize and must not expire data before the blob store prunes it.
     oNEVM.pushKVEnd("versionhash", HexStr(vchVH));
     oNEVM.pushKVEnd("mtp", meta.nMedianTime);
     oNEVM.pushKVEnd("datasize", meta.nSize);

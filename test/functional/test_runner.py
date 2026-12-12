@@ -103,6 +103,7 @@ BASE_SCRIPTS = [
     # SYSCOIN: start long chain-building fixtures before the shorter tests.
     'feature_pq_chainlocks.py --descriptors',
     'feature_nevm_data.py --descriptors',
+    'feature_poda_recovery.py --descriptors',
     'feature_governance_dynamic.py --descriptors',
     'feature_governance.py --descriptors',
     # vv Tests less than 5m vv

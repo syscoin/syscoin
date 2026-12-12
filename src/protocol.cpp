@@ -26,6 +26,7 @@ const char* GETHEADERS = "getheaders";
 const char* TX = "tx";
 const char* HEADERS = "headers";
 const char* BLOCK = "block";
+const char* BLOCKNOPODA = "blocknopoda";
 const char* GETADDR = "getaddr";
 const char* MEMPOOL = "mempool";
 const char* PING = "ping";
@@ -94,6 +95,7 @@ const static std::vector<std::string> g_all_net_message_types{
     NetMsgType::TX,
     NetMsgType::HEADERS,
     NetMsgType::BLOCK,
+    NetMsgType::BLOCKNOPODA,
     NetMsgType::GETADDR,
     NetMsgType::MEMPOOL,
     NetMsgType::PING,
@@ -265,6 +267,7 @@ std::string CInv::GetCommand() const
     std::string cmd;
     if (type & MSG_WITNESS_FLAG)
         cmd.append("witness-");
+    if (type == MSG_WITNESS_BLOCK_NO_PODA) return cmd.append(NetMsgType::BLOCKNOPODA);
     int masked = type & MSG_TYPE_MASK;
     switch (masked)
     {

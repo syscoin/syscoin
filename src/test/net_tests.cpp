@@ -5504,7 +5504,7 @@ BOOST_AUTO_TEST_CASE(paused_current_protocol_peer_retains_ping_timeout)
 
     LOCK(NetEventsInterface::g_msgproc_mutex);
     connman.Handshake(node, true, ServiceFlags(NODE_NETWORK | NODE_WITNESS),
-                      ServiceFlags(NODE_NETWORK | NODE_WITNESS), 70017, true);
+                      ServiceFlags(NODE_NETWORK | NODE_WITNESS), MIN_PEER_PROTO_VERSION, true);
     BOOST_REQUIRE(!node.fDisconnect);
     BOOST_REQUIRE(node.fSuccessfullyConnected);
     const auto peer{peerman.GetPeerRef(node.GetId())};
