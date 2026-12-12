@@ -131,7 +131,7 @@ class PingPongTest(SyscoinTestFramework):
     def test_protocol_floor(self):
         node = self.nodes[0]
         self.log.info('Reject obsolete protocol versions before completing the handshake')
-        for version in (31800, 60000, 70015, 70016):
+        for version in (31800, 60000, 70015, 70016, 70017):
             peer = node.add_p2p_connection(P2PInterface(), wait_for_verack=False, send_version=False)
             version_message = msg_version()
             version_message.nVersion = version
@@ -142,7 +142,7 @@ class PingPongTest(SyscoinTestFramework):
             node.disconnect_p2ps()
 
         self.log.info('Accept the minimum and future protocol versions with nonced ping timeouts')
-        for version in (70017, 70018):
+        for version in (70018, 70019):
             peer = node.add_p2p_connection(VersionedNodeNoPong(version))
             assert_equal(node.getpeerinfo()[0]['version'], version)
             peer.wait_until(lambda: 'ping' in peer.last_message)
