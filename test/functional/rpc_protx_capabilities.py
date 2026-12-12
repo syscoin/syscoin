@@ -42,46 +42,53 @@ class ProTxCapabilitiesTest(SyscoinTestFramework):
         self.check_capabilities(200)
         # A preparation-only profile deliberately has no activation height.
         # The disabled sentinel is not a scheduled activation date/height.
+        preparation_height = 5
         preparation_args = [
-            "-mncollateral=200", "-dip3params=1:1", "-pqpreparationheight=3",
+            "-mncollateral=200", "-dip3params=1:1", f"-pqpreparationheight={preparation_height}",
             "-pqchainlockepochorigin=1440", "-pqregistrationcutoffblocks=288",
             "-pqrostersnapshotlag=288", "-pqfuturehorizonepochs=8",
-            "-pqfinalitypreparation=1", "-regtestshrincspayment", "-reindex",
-            self.segwit,
+            "-pqfinalitypreparation=1", self.segwit,
         ]
-        self.restart_node(0, extra_args=preparation_args)
+        self.restart_node(0, extra_args=[*preparation_args, "-reindex"])
         node = self.nodes[0]
         self.wait_until(lambda: node.getblockcount() == 1)
-        before_preparation = node.protx_capabilities()
-        assert_equal(node.getblockchaininfo()["p2mr"]["shrincsPaymentActive"], False)
-        assert_equal(before_preparation["nextBlockHeight"], 2)
-        assert_equal(before_preparation["preparationHeight"], 3)
-        assert_equal(before_preparation["preparationActive"], False)
-        assert_equal(before_preparation["activationHeight"], None)
-        assert_equal(before_preparation["pqActive"], False)
+
+        def check_preparation(next_height, ready):
+            capabilities = node.protx_capabilities()
+            p2mr_profile = node.getblockchaininfo()["p2mr"]
+            for profile in (capabilities, p2mr_profile):
+                assert_equal(profile["nextBlockHeight"], next_height)
+                assert_equal(profile["preparationActive"], ready)
+                assert_equal(profile["shrincsOwnerActive"], ready)
+                assert_equal(profile["genesisHash"], node.getblockhash(0))
+            assert_equal(capabilities["preparationHeight"], preparation_height)
+            assert_equal(capabilities["activationHeight"], None)
+            assert_equal(capabilities["pqActive"], False)
+            assert_equal(p2mr_profile["shrincsPaymentActive"], ready)
+            assert_equal(p2mr_profile.get("paymentSignatureSuite"), "shrincs-sha256-v1" if ready else None)
+
+        self.generatetoaddress(node, preparation_height - 3, "mneYUmWYsuk7kySiURxCi3AGxrAqZxLgPZ")
+        check_preparation(preparation_height - 1, False)
         self.generatetoaddress(node, 1, "mneYUmWYsuk7kySiURxCi3AGxrAqZxLgPZ")
-        at_preparation = node.protx_capabilities()
-        assert_equal(at_preparation["nextBlockHeight"], 3)
-        assert_equal(at_preparation["preparationActive"], True)
-        assert_equal(at_preparation["activationHeight"], None)
-        assert_equal(at_preparation["pqActive"], False)
-        # Preparation can precede the first block allowed to contain a signed witness.
-        assert_equal(node.getblockchaininfo()["p2mr"]["shrincsPaymentActive"], False)
+        check_preparation(preparation_height, True)
         self.generatetoaddress(node, 1, "mneYUmWYsuk7kySiURxCi3AGxrAqZxLgPZ")
-        assert_equal(node.getblockchaininfo()["p2mr"]["shrincsPaymentActive"], False)
-        self.generatetoaddress(node, 1, "mneYUmWYsuk7kySiURxCi3AGxrAqZxLgPZ")
-        assert_equal(node.getblockchaininfo()["p2mr"]["nextBlockHeight"], 5)
-        p2mr_profile = node.getblockchaininfo()["p2mr"]
-        assert_equal(p2mr_profile["shrincsPaymentActive"], True)
-        assert "paymentSignatureSuite" not in p2mr_profile
-        disabled_args = [arg for arg in preparation_args if arg not in ("-regtestshrincspayment", "-reindex")]
+        self.restart_node(0, extra_args=preparation_args)
+        check_preparation(preparation_height + 1, True)
+
+        # Changing the effective preparation boundary is a DB migration,
+        # not a runtime profile switch.
+        changed_args = [arg.replace(f"-pqpreparationheight={preparation_height}", f"-pqpreparationheight={preparation_height + 1}")
+                        for arg in preparation_args]
+        disabled_args = ["-mncollateral=200", "-dip3params=1:1", self.segwit]
         self.stop_node(0)
-        node.assert_start_raises_init_error(disabled_args, "Regtest SHRINCS payment rules differ", match=ErrorMatch.PARTIAL_REGEX)
+        for args in (changed_args, disabled_args):
+            node.assert_start_raises_init_error(args, "SHRINCS schedule differs", match=ErrorMatch.PARTIAL_REGEX)
         self.start_node(0, extra_args=[*disabled_args, "-reindex"])
-        self.wait_until(lambda: node.getblockcount() == 4)
+        self.wait_until(lambda: node.getblockcount() == preparation_height)
         assert_equal(node.getblockchaininfo()["p2mr"]["shrincsPaymentActive"], False)
+        assert_equal(node.protx_capabilities()["shrincsOwnerActive"], False)
         self.stop_node(0)
-        node.assert_start_raises_init_error([*disabled_args, "-regtestshrincspayment"], "Regtest SHRINCS payment rules differ", match=ErrorMatch.PARTIAL_REGEX)
+        node.assert_start_raises_init_error(preparation_args, "SHRINCS schedule differs", match=ErrorMatch.PARTIAL_REGEX)
         self.start_node(0, extra_args=disabled_args)
 
 

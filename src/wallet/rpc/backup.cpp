@@ -413,7 +413,7 @@ RPCHelpMan importpqkey()
             EnsureWalletIsUnlocked(*wallet);
             std::string error;
             const auto& encoded{request.params[0].get_str()};
-            if (encoded.starts_with("syspqkey2:") && !(wallet->ExtraPaymentVerificationFlags() & SCRIPT_VERIFY_REGTEST_SHRINCS_OWNER))
+            if (encoded.starts_with("syspqkey2:") && !(wallet->ExtraPaymentVerificationFlags() & SCRIPT_VERIFY_SHRINCS_OWNER))
                 throw JSONRPCError(RPC_INVALID_PARAMETER, "SHRINCS owner profile is inactive");
             const auto key{DecodePQKey(encoded, error)};
             if (!key) throw JSONRPCError(RPC_INVALID_PARAMETER, error);

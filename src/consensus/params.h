@@ -107,11 +107,6 @@ struct Params {
     // height is replayed structurally. The height alone is not a block or
     // derived-state checkpoint; fresh replay may additionally be constrained
     // by the optional release-authenticated legacy predecessor below.
-    bool regtest_shrincs_payment{false};
-    bool regtest_shrincs_owner{false};
-    // Compiled release schedule for ordinary SHA-256 SHRINCS payment spends.
-    // INT_MAX disables it. No public network or runtime option sets it yet.
-    int nShrincsPaymentActivationHeight{std::numeric_limits<int>::max()};
     int nPQActivationHeight{std::numeric_limits<int>::max()};
     // Optional release-authenticated A-1 block for fresh BLS-free replay.
     // This local legacy-history trust anchor is deliberately excluded from
@@ -120,7 +115,8 @@ struct Params {
     // public datadirs quarantined. Never inferred from a received certificate.
     uint256 hashPQLegacyBootstrapBlock;
     // Preparation is the first height accepting key-registry transactions and
-    // must precede epoch zero's registration cutoff.
+    // must precede epoch zero's registration cutoff. The optional SHRINCS
+    // payment and Sentry-owner suites use this phase and existing prerequisites.
     // The epoch and BTCC origins are schedule anchors.
     int nPQPreparationHeight{std::numeric_limits<int>::max()};
     int nPQChainLockEpochOrigin{std::numeric_limits<int>::max()};

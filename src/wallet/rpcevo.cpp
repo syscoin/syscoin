@@ -2333,7 +2333,7 @@ static RPCHelpMan protx_generate_owner_key()
 {
     return RPCHelpMan{"protx_generate_owner_key",
         "\nGenerates an independent owner key in this wallet and returns its initial P2MR owner address. Back up the wallet after generation.\n",
-        {{"scheme", RPCArg::Type::STR, RPCArg::Default{"slh-shake-128s"}, "slh-shake-128s or opted-in regtest shrincs-sha256"}}, RPCResult{RPCResult::Type::STR, "", "P2MR owner address"},
+        {{"scheme", RPCArg::Type::STR, RPCArg::Default{"slh-shake-128s"}, "slh-shake-128s or active shrincs-sha256"}}, RPCResult{RPCResult::Type::STR, "", "P2MR owner address"},
         RPCExamples{HelpExampleCli("protx_generate_owner_key", "")},
         [](const RPCHelpMan&, const node::JSONRPCRequest& request) -> UniValue {
             auto wallet{GetWalletForJSONRPCRequest(request)};
@@ -2343,7 +2343,7 @@ static RPCHelpMan protx_generate_owner_key()
             std::string error;
             if (!request.params[0].isNull() && request.params[0].get_str() != "slh-shake-128s") {
                 auto& cm{*GetWalletNodeContext(*wallet).chainman};
-                const bool active{WITH_LOCK(cs_main, return (p2mr::ExtraPaymentVerificationFlags(Params().GetConsensus(), cm.ActiveHeight()) & SCRIPT_VERIFY_REGTEST_SHRINCS_OWNER) != 0)};
+                const bool active{WITH_LOCK(cs_main, return (p2mr::ExtraPaymentVerificationFlags(Params().GetConsensus(), cm.ActiveHeight()) & SCRIPT_VERIFY_SHRINCS_OWNER) != 0)};
                 if (request.params[0].get_str() != "shrincs-sha256" || !active) throw JSONRPCError(RPC_INVALID_PARAMETER, "Unsupported or inactive owner scheme");
                 if (!wallet->GenerateShrincsOwner(public_key, error)) throw JSONRPCError(RPC_WALLET_ERROR, error);
                 return EncodeP2MRAddress(public_key);

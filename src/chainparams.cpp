@@ -153,8 +153,6 @@ void ReadRegTestArgs(const ArgsManager& args, CChainParams::RegTestOptions& opti
     if (args.IsArgSet("-clreceiptstartheight")) {
         options.clreceiptstartblock = args.GetIntArg("-clreceiptstartheight", std::numeric_limits<int>::max());
     }
-    options.shrincs_owner = args.GetBoolArg("-regtestshrincsowner", false);
-    options.shrincs_payment = args.GetBoolArg("-regtestshrincspayment", false);
     // SYSCOIN BEGIN: Regtest PQ activation and receipt policy.
     if (args.IsArgSet(PQ_ACTIVATION_HEIGHT_ARG)) {
         const std::string height_value = GetSinglePQDeploymentArg(

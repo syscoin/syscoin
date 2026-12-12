@@ -13,6 +13,7 @@
 #include <node/blockstorage.h>
 #include <node/caches.h>
 #include <node/pq_legacy_migration.h> // SYSCOIN: preserve legacy provenance before paired replay.
+#include <script/p2mr.h>
 #include <sync.h>
 #include <threadsafety.h>
 #include <tinyformat.h>
@@ -102,21 +103,12 @@ static ChainstateLoadResult CompleteChainstateInitialization(
         .options = chainman.m_options.block_tree_db});
 
     if (options.reindex) pblocktree->WriteReindexing(true);
-    if (chainman.GetParams().GetChainType() == ChainType::REGTEST) {
-        const auto& params{chainman.GetConsensus()};
-        const int32_t height{params.regtest_shrincs_payment ? params.nPQPreparationHeight : std::numeric_limits<int32_t>::max()};
-        const int32_t owner_height{params.regtest_shrincs_owner && params.regtest_shrincs_payment
-            ? std::max(height, params.SegwitHeight) : std::numeric_limits<int32_t>::max()};
-        if (!pblocktree->BindRegtestPaymentProfile(owner_height, options.check_interrupt, true)) {
-            if (options.check_interrupt && options.check_interrupt()) return {ChainstateLoadStatus::INTERRUPTED, {}};
-            return {ChainstateLoadStatus::FAILURE_INCOMPATIBLE_DB,
-                    Untranslated("Regtest SHRINCS owner rules differ from the block index or cannot be pinned. Use -reindex or a fresh datadir.")};
-        }
-        if (!pblocktree->BindRegtestPaymentProfile(height, options.check_interrupt)) {
-            if (options.check_interrupt && options.check_interrupt()) return {ChainstateLoadStatus::INTERRUPTED, {}};
-            return {ChainstateLoadStatus::FAILURE_INCOMPATIBLE_DB,
-                    Untranslated("Regtest SHRINCS payment rules differ from the block index or cannot be pinned. Use -reindex or a fresh datadir.")};
-        }
+    const bool regtest{chainman.GetParams().GetChainType() == ChainType::REGTEST};
+    const auto& params{chainman.GetConsensus()};
+    if (!pblocktree->BindShrincsPreparation(p2mr::ShrincsPreparationStart(params), options.check_interrupt, regtest)) {
+        if (options.check_interrupt && options.check_interrupt()) return {ChainstateLoadStatus::INTERRUPTED, {}};
+        return {ChainstateLoadStatus::FAILURE_INCOMPATIBLE_DB,
+                Untranslated("SHRINCS schedule differs from the block index or cannot be pinned. Use -reindex or a fresh datadir.")};
     }
 
     if (options.reindex && options.prune) {

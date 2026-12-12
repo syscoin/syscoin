@@ -379,7 +379,7 @@ bool CheckProRegTx(const CTransaction& tx, const CBlockIndex* pindexPrev, TxVali
     if (!GetProviderPayload(tx, auth_era, ptx)) {
         return FormatSyscoinErrorMessage(state, "bad-protx-payload", fJustCheck);
     }
-    if (ptx.HasShrincsOwner() && (!pindexPrev || !(p2mr::ExtraPaymentVerificationFlags(Params().GetConsensus(), pindexPrev->nHeight) & SCRIPT_VERIFY_REGTEST_SHRINCS_OWNER))) {
+    if (ptx.HasShrincsOwner() && (!pindexPrev || !(p2mr::ExtraPaymentVerificationFlags(Params().GetConsensus(), pindexPrev->nHeight) & SCRIPT_VERIFY_SHRINCS_OWNER))) {
         return FormatSyscoinErrorMessage(state, "bad-protx-shrincs-owner-inactive", fJustCheck);
     }
     const bool basic_scheme = pindexPrev != nullptr &&
@@ -684,7 +684,7 @@ bool CheckProUpRegTx(const CTransaction& tx, const CBlockIndex* pindexPrev, TxVa
         return FormatSyscoinErrorMessage(state, "bad-protx-payload", fJustCheck);
     }
     if ((ptx.pqOwnerLeafVersion == shrincs_dev::OWNER_SUITE || ptx.NextOwnerSuite() == shrincs_dev::OWNER_SUITE) &&
-        (!pindexPrev || !(p2mr::ExtraPaymentVerificationFlags(Params().GetConsensus(), pindexPrev->nHeight) & SCRIPT_VERIFY_REGTEST_SHRINCS_OWNER))) {
+        (!pindexPrev || !(p2mr::ExtraPaymentVerificationFlags(Params().GetConsensus(), pindexPrev->nHeight) & SCRIPT_VERIFY_SHRINCS_OWNER))) {
         return FormatSyscoinErrorMessage(state, "bad-protx-shrincs-owner-inactive", fJustCheck);
     }
     // SYSCOIN: Preparation permits owner enrollment/rotation and initial
