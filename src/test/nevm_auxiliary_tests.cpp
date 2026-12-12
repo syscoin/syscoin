@@ -468,6 +468,18 @@ BOOST_FIXTURE_TEST_CASE(poda_header_clock_and_ready_node_retry, AuxiliaryRetrySe
     // The same headers cannot age the competing carrier at this height.
     BOOST_CHECK_EQUAL(ProcessNEVMData(chainman, *ReadCandidate(false), *index, blobs, &omitted),
                       ProcessNEVMDataResult::AUX_DATA_INVALID);
+
+    // Reusing a digest can cause a peer to refill even a very old carrier.
+    for (int i{0}; i < 6; ++i) {
+        header.hashPrevBlock = header.GetHash();
+        header.nTime = candidate->GetMedianTimePast() + NEVM_DATA_ENFORCE_TIME_NOT_HAVE_DATA + 1 + i;
+        chainman.m_blockman.AddToBlockIndex(header, chainman.m_best_header);
+    }
+    BOOST_REQUIRE_GT(chainman.m_best_header->GetMedianTimePast() - candidate->GetMedianTimePast(),
+                     NEVM_DATA_ENFORCE_TIME_NOT_HAVE_DATA);
+    BOOST_CHECK_EQUAL(ProcessNEVMData(chainman, *missing, *candidate, blobs, &omitted), ProcessNEVMDataResult::VALID);
+    BOOST_CHECK(omitted);
+    BOOST_CHECK_EQUAL(ProcessNEVMData(chainman, corrupt, *candidate, blobs), ProcessNEVMDataResult::AUX_DATA_INVALID);
     BlockValidationState retry;
     BOOST_REQUIRE_MESSAGE(chainman.AcceptBlock(complete, retry, &candidate, true, nullptr, nullptr, true), retry.ToString());
     BOOST_CHECK(candidate->nStatus & BLOCK_HAVE_DATA);

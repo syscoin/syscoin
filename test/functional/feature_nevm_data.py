@@ -5,6 +5,7 @@
 import secrets
 import random
 import time
+from contextlib import contextmanager
 from threading import Event, Thread
 from io import BytesIO
 from test_framework.authproxy import JSONRPCException
@@ -371,7 +372,8 @@ class NEVMDataTest(DashTestFramework):
                 sock = self._zmq_ctx.socket(zmq.REP)
                 sock.setsockopt(zmq.RCVTIMEO, 1000)
                 sock.setsockopt(zmq.SNDTIMEO, 1000)
-                sock.bind("tcp://127.0.0.1:29555")
+                sock.bind("tcp://127.0.0.1:*")
+                self._zmq_endpoint = sock.getsockopt_string(zmq.LAST_ENDPOINT)
                 self._zmq_ready.set()
                 while self._zmq_running:
                     try:
@@ -467,7 +469,8 @@ class NEVMDataTest(DashTestFramework):
         if self._zmq_error is not None:
             raise RuntimeError("NEVM ZMQ responder failed") from self._zmq_error
 
-    def run_test(self):
+    @contextmanager
+    def nevm_network(self):
         setup_height = self.nodes[0].getblockcount()
         for node in self.nodes:
             assert_equal(node.getblockcount(), setup_height)
@@ -479,7 +482,7 @@ class NEVMDataTest(DashTestFramework):
         try:
             # Enable ZMQ NEVM publisher only after responder is up to avoid
             # startup-time RPC stalls in framework setup_network mining.
-            self.extra_args[0].append("-zmqpubnevm=tcp://127.0.0.1:29555")
+            self.extra_args[0].append(f"-zmqpubnevm={self._zmq_endpoint}")
             self.extra_args[0].append("-debug=zmq")
             # Every validator and later reindex/restart must use the same
             # activation height, with no uncommitted setup carrier above it.
@@ -518,11 +521,15 @@ class NEVMDataTest(DashTestFramework):
             # Catch up so peer inventory timers created during startup are due
             # before this test starts measuring transaction relay.
             self.bump_mocktime(max(1, int(time.time()) - self.mocktime + 1))
+            yield
+        finally:
+            self._stop_nevm_zmq_responder()
+
+    def run_test(self):
+        with self.nevm_network():
             self.nevm_data_max_size_blob()
             self.nevm_data_block_max_blobs()
             self.basic_nevm_data()
-        finally:
-            self._stop_nevm_zmq_responder()
 
 
 if __name__ == '__main__':

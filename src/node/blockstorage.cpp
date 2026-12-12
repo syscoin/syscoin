@@ -33,6 +33,7 @@
 #include <walletinitinterface.h>
 #include <primitives/block.h>
 #include <node/context.h>
+#include <services/nevmconsensus.h>
 #include <masternode/activemasternode.h>
 #include <algorithm>
 #include <map>
@@ -84,6 +85,10 @@ bool BlockTreeDB::WriteBatchSync(const std::vector<std::pair<int, const CBlockFi
     for (const CBlockIndex* bi : blockinfo) {
         batch.Write(std::make_pair(DB_BLOCK_INDEX, bi->GetBlockHash()), CDiskBlockIndex{bi});
     }
+    // Both normal flushes and payload replacements can publish checked
+    // carriers here, independently of the PoDA metadata flush.
+    if (!blockinfo.empty() && pnevmdatadb &&
+        !WITH_LOCK(pnevmdatadb->cs_cache, return pnevmdatadb->SyncBlobs())) return false;
     return WriteBatch(batch, true);
 }
 

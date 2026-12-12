@@ -3,6 +3,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <dbwrapper.h>
+#include <node/blockstorage.h>
 #include <primitives/transaction.h>
 #include <services/nevmconsensus.h>
 #include <streams.h>
@@ -93,6 +94,64 @@ struct PoDAOwnershipSetup : BasicTestingSetup
 } // namespace
 
 BOOST_FIXTURE_TEST_SUITE(nevm_ownership_tests, PoDAOwnershipSetup)
+
+BOOST_AUTO_TEST_CASE(blob_sync_precedes_metadata_and_checked_carriers)
+{
+    struct SyncProbe final : CNEVMDataDB {
+        using CNEVMDataDB::CNEVMDataDB;
+        mutable unsigned attempts{0};
+        bool fail{false};
+        bool SyncBlobStore() const override
+        {
+            ++attempts;
+            return !fail && CNEVMDataDB::SyncBlobStore();
+        }
+    };
+    auto probe = std::make_unique<SyncProbe>(DBParams{
+        .path = m_path_root / "sync_metadata", .cache_bytes = 1 << 20, .memory_only = true});
+    auto& db = *probe;
+    pnevmdatadb = std::move(probe);
+    kernel::BlockTreeDB tree{DBParams{
+        .path = m_path_root / "sync_blocks", .cache_bytes = 1 << 20, .memory_only = true}};
+    const uint256 hash{uint256S("01")};
+    const std::vector<uint8_t> key(32, 1);
+
+    LOCK(cs_main);
+    CBlockIndex carrier;
+    carrier.phashBlock = &hash;
+    carrier.nStatus = BLOCK_PODA_INDEXED | BLOCK_PODA_CARRIER | BLOCK_PODA_UNCHECKED;
+    BOOST_REQUIRE(tree.WriteBatchSync({}, 0, {&carrier}));
+    Store(key, hash, 1000, PoDAFlushSource::Mempool);
+    Store(key, hash, 1000, PoDAFlushSource::Block);
+    Store(std::vector<uint8_t>(32, 2), hash, 1000, PoDAFlushSource::Block);
+    BOOST_CHECK_EQUAL(db.attempts, 0U);
+
+    carrier.nStatus &= ~BLOCK_PODA_UNCHECKED;
+    db.fail = true;
+    BOOST_CHECK(!tree.WriteBatchSync({}, 0, {&carrier}));
+    CDiskBlockIndex disk;
+    const auto record = std::make_pair(uint8_t{'b'}, hash);
+    BOOST_REQUIRE(tree.Read(record, disk));
+    BOOST_CHECK(disk.nStatus & BLOCK_PODA_UNCHECKED);
+    db.fail = false;
+    BOOST_REQUIRE(tree.WriteBatchSync({}, 0, {&carrier}));
+    BOOST_REQUIRE(tree.Read(record, disk));
+    BOOST_CHECK(!(disk.nStatus & BLOCK_PODA_UNCHECKED));
+    BOOST_REQUIRE(db.FlushCacheToDisk(1000));
+    BOOST_CHECK_EQUAL(db.attempts, 2U);
+
+    const std::vector<uint8_t> next(32, 3);
+    Store(next, hash, 2000, PoDAFlushSource::Block);
+    db.fail = true;
+    BOOST_CHECK(!db.FlushCacheToDisk(2000, /*fSync=*/false));
+    BOOST_CHECK(!db.Exists(next));
+    CheckMetadata(next, hash, 2000);
+    db.fail = false;
+    BOOST_REQUIRE(db.FlushCacheToDisk(2000, /*fSync=*/false));
+    BOOST_CHECK(db.Exists(next));
+    BOOST_REQUIRE(tree.WriteBatchSync({}, 0, {&carrier}));
+    BOOST_CHECK_EQUAL(db.attempts, 4U);
+}
 
 BOOST_AUTO_TEST_CASE(block_promotion_retains_same_and_different_transaction_owners)
 {
