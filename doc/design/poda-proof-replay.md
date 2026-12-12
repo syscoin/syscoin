@@ -39,12 +39,13 @@ does not assert that a downstream contract has accepted or executed a batch.
 ## Historical path
 
 Track unresolved claims in Core when old bytes are not present during cold
-replay. Record the earliest unresolved publication block and resolve the
-precise claims from retained block data, or use an equivalent bounded,
-branch-bound journal. Distinguish locally checked claims from claims covered
-by authenticated finality. A node's clock may select whether auxiliary bytes
-are expected on the wire; it does not convert an unresolved entry into a
-verified one.
+replay. The IBD gate needs the height and hash of the **newest unresolved
+publication block** across both types. Derive that marker from retained
+block data and durable validation state; do not just clear it if its last
+publication is resolved or reorganized away. Distinguish locally checked
+claims from claims covered by authenticated finality. A node's clock may
+select whether auxiliary bytes are expected on the wire; it does not convert
+an unresolved entry into a verified one.
 
 Base blocks and the Sentry registry can advance during catch-up so Core can
 authenticate covering finality. That is safe only while unresolved
@@ -59,9 +60,31 @@ authorization rules and for the exact active ancestry it authenticates.
 An older lock can cover only its actual prefix; an unrelated, unverified, or
 stale lock cannot regress existing durable coverage or clear later entries.
 Persist the checked or covered state before retiring pending records. On
-restart and reorg, recompute against the exact selected branch. Keep pruning
-and P2P retention driven by the existing durable finality policy and buffer,
-not by a volatile tip or a local pending marker.
+restart and reorg, recompute against the exact selected branch.
+
+## Keep block bodies while they are needed to serve sidecars
+
+Current block serving needs the carrier block body even when the sidecar
+payload remains in the separate PoDA database. The existing Geth-durability
+fence protects execution replay; it does not express the PoDA serving
+obligation. With that transport unchanged, protect carrier block files
+until every applicable sidecar for that publication is eligible for
+pruning under the durable ChainLock coverage and retention buffer, and
+until Core no longer needs the body to resolve or rebuild its pending
+history. Local verification alone does not end the duty to serve the bytes.
+The two-hour mandatory-data window is not the prune deadline.
+
+Use a Core block-file prune lock from the **oldest** protected carrier
+and apply it to automatic and manual pruning. This is separate from the
+**newest** unresolved marker used for IBD. Restore the lock at startup before
+file selection; update it on active-chain changes and only advance it on
+durable evidence that the old floor is no longer needed. Keep existing
+engine and index locks independent. A lagging sidecar garbage-collection
+pass or republication of the same digest does not by itself extend the
+original publication's retention deadline. A long finality stall can
+exceed the configured prune budget; report the limiting lock instead of
+deleting required data. Supporting independent sidecar retrieval could
+later relax the P2P body requirement, but is outside this proposal.
 
 ## Core IBD exit
 
@@ -115,7 +138,11 @@ have been pruned; historical finality coverage is the explicit alternative.
    with no ChainLock, and does not exit after a seal that leaves a gap.
 3. Check restart with pending records and after partially resolving them,
    canonical reorg, and persistence before pruning. Test that the durable
-   coverage cannot roll backward or attach to a same-height sibling.
+   coverage cannot roll backward or attach to a same-height sibling. During
+   a finality stall, pressure both manual and automatic block-file pruning
+   past a locally verified but still-servable publication. The carrier and
+   blob must both remain retrievable, including after restart. Advance the
+   coverage past the retention buffer and confirm pruning can resume.
 4. Verify exact native verdict agreement on independently generated fixtures;
    exercise size limits, supported profiles, and retryable auxiliary-data
    errors. Measure bounded verification work on target Core hardware.
@@ -127,3 +154,6 @@ have been pruned; historical finality coverage is the explicit alternative.
 * [Historical finality selection waits for base catch-up](https://github.com/syscoin/syscoin/blob/6ee9380a14d495fe3638a35995c162d315ff3c90/src/llmq/quorums_chainlocks.cpp#L9112-L9175).
 * [Separate BTC cursor delivery checks](https://github.com/syscoin/syscoin/blob/6ee9380a14d495fe3638a35995c162d315ff3c90/src/validation.cpp#L4628-L4652).
 * [Core's separate base and full IBD conditions](https://github.com/syscoin/syscoin/blob/6ee9380a14d495fe3638a35995c162d315ff3c90/src/validation.cpp#L3344-L3398).
+* [P2P block serving requires the body](https://github.com/syscoin/syscoin/blob/6ee9380a14d495fe3638a35995c162d315ff3c90/src/net_processing.cpp#L5789-L5821).
+* [Both block-prune paths honor Core's prune locks](https://github.com/syscoin/syscoin/blob/6ee9380a14d495fe3638a35995c162d315ff3c90/src/validation.cpp#L7316-L7344).
+* [BTCC's separate block-file retention precedent](https://github.com/syscoin/syscoin/blob/6ee9380a14d495fe3638a35995c162d315ff3c90/src/llmq/quorums_chainlocks.cpp#L7132-L7159).
