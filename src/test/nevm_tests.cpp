@@ -960,6 +960,92 @@ BOOST_AUTO_TEST_SUITE_END()
 
 BOOST_AUTO_TEST_SUITE(nevm_poda_validation_tests)
 
+BOOST_AUTO_TEST_CASE(poda_readiness_tracks_the_latest_unchecked_block_on_each_branch)
+{
+    LOCK(cs_main);
+    constexpr int start{1};
+    std::array<CBlockIndex, 6> chain;
+    const auto set = [&](CBlockIndex& block, CBlockIndex* parent, uint32_t verdict) {
+        block.pprev = parent;
+        block.nHeight = parent ? parent->nHeight + 1 : 0;
+        block.nStatus = BLOCK_VALID_SCRIPTS | verdict;
+        block.BuildSkip();
+        block.UpdatePoDAHistory(start);
+    };
+    constexpr uint32_t indexed{BLOCK_PODA_INDEXED};
+    constexpr uint32_t checked{indexed | BLOCK_PODA_CARRIER};
+    constexpr uint32_t unchecked{checked | BLOCK_PODA_UNCHECKED};
+    set(chain[0], nullptr, 0);
+    set(chain[1], &chain[0], unchecked);
+    set(chain[2], &chain[1], checked);
+    set(chain[3], &chain[2], unchecked);
+    set(chain[4], &chain[3], indexed);
+    set(chain[5], &chain[4], checked);
+
+    BOOST_CHECK(chain[5].m_last_unchecked_poda == &chain[3]);
+    BOOST_CHECK(chain[5].HasUncoveredPoDA(nullptr));
+    BOOST_CHECK(chain[5].HasUncoveredPoDA(&chain[2]));
+    BOOST_CHECK(!chain[5].HasUncoveredPoDA(&chain[3]));
+
+    CBlockIndex sibling;
+    set(sibling, &chain[2], checked);
+    BOOST_CHECK(chain[5].HasUncoveredPoDA(&sibling));
+    BOOST_CHECK(sibling.m_last_unchecked_poda == &chain[1]);
+    BOOST_CHECK(!sibling.HasUncoveredPoDA(&chain[1]));
+
+    // Restore summaries from status bits only, like block-index reload.
+    for (auto& block : chain) {
+        block.m_last_unchecked_poda = nullptr;
+        block.m_last_poda_carrier = nullptr;
+    }
+    for (auto& block : chain) block.UpdatePoDAHistory(start);
+    BOOST_CHECK(chain[5].m_last_unchecked_poda == &chain[3]);
+    BOOST_CHECK(chain[5].m_last_poda_carrier == &chain[5]);
+
+    // An already-connected index written by an old client fails closed.
+    CBlockIndex legacy;
+    set(legacy, &chain[5], 0);
+    BOOST_CHECK(legacy.HasUncoveredPoDA(&chain[5]));
+    BOOST_CHECK(!legacy.HasUncoveredPoDA(&legacy));
+}
+
+BOOST_AUTO_TEST_CASE(poda_carrier_retention_survives_tip_growth_without_finality)
+{
+    LOCK(cs_main);
+    constexpr int first{1};
+    constexpr int carrier{10};
+    constexpr int locked{20};
+    std::array<CBlockIndex, 33> chain;
+    for (int height{0}; height < static_cast<int>(chain.size()); ++height) {
+        auto& b = chain[height];
+        b.pprev = height == 0 ? nullptr : &chain[height - 1];
+        b.nHeight = height;
+        // Set the locked block's MTP exactly one retention interval after
+        // the carrier's MTP, not merely its header timestamp.
+        b.nTime = 1'000 + uint32_t{600} * static_cast<uint32_t>(height) +
+            (height > carrier ? static_cast<uint32_t>(NEVM_DATA_EXPIRE_TIME - 600 * (locked - carrier)) : 0U);
+        b.nStatus = BLOCK_VALID_SCRIPTS | BLOCK_PODA_INDEXED;
+        if (height == carrier) b.nStatus |= BLOCK_PODA_CARRIER;
+        b.BuildSkip();
+        b.UpdatePoDAHistory(first);
+    }
+    const auto& tip = chain.back();
+    BOOST_CHECK_EQUAL(tip.LimitPoDACarrierPruning(nullptr, first, 30), carrier - 1);
+    BOOST_CHECK_EQUAL(tip.LimitPoDACarrierPruning(&chain[carrier - 1], first, 30), carrier - 1);
+    BOOST_CHECK_EQUAL(chain[locked].GetMedianTimePast(),
+                      chain[carrier].GetMedianTimePast() + NEVM_DATA_EXPIRE_TIME);
+    BOOST_CHECK_EQUAL(tip.LimitPoDACarrierPruning(&chain[locked], first, 30), carrier - 1);
+    BOOST_CHECK_EQUAL(tip.LimitPoDACarrierPruning(&chain[locked + 1], first, 30), 30);
+
+    CBlockIndex sibling;
+    sibling.pprev = &chain[locked - 1];
+    sibling.nHeight = locked;
+    sibling.nTime = chain[locked].nTime + 1;
+    sibling.BuildSkip();
+    BOOST_CHECK_EQUAL(tip.LimitPoDACarrierPruning(&sibling, first, 30), carrier - 1);
+    BOOST_CHECK_EQUAL(chain[carrier - 1].LimitPoDACarrierPruning(nullptr, first, 7), 7);
+}
+
 BOOST_AUTO_TEST_CASE(nevm_blob_expiry_uses_active_tip_mtp)
 {
     constexpr int64_t BLOB_MTP{1'000};

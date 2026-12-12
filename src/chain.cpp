@@ -192,3 +192,64 @@ const CBlockIndex* LastCommonAncestor(const CBlockIndex* pa, const CBlockIndex* 
     assert(pa == pb);
     return pa;
 }
+
+void CBlockIndex::UpdatePoDAHistory(int first_height)
+{
+    AssertLockHeld(cs_main);
+    m_last_poda_carrier = nullptr;
+    m_last_unchecked_poda = nullptr;
+    if (nHeight < first_height) return;
+
+    // Older indexes and assumed-valid snapshot rows have no local PoDA
+    // verdict. Conservatively keep them pending until exact finality covers
+    // them or the block is connected with the new provenance.
+    const bool unknown = !(nStatus & BLOCK_PODA_INDEXED) &&
+                         (IsValid(BLOCK_VALID_SCRIPTS) || IsAssumedValid());
+    m_last_poda_carrier = (unknown || (nStatus & BLOCK_PODA_CARRIER))
+        ? this : (pprev ? pprev->m_last_poda_carrier : nullptr);
+    m_last_unchecked_poda = (unknown || (nStatus & BLOCK_PODA_UNCHECKED))
+        ? this : (pprev ? pprev->m_last_unchecked_poda : nullptr);
+}
+
+bool CBlockIndex::HasUncoveredPoDA(const CBlockIndex* finalized) const
+{
+    AssertLockHeld(cs_main);
+    if (!m_last_unchecked_poda) return false;
+    return !finalized ||
+           GetAncestor(finalized->nHeight) != finalized ||
+           finalized->GetAncestor(m_last_unchecked_poda->nHeight) != m_last_unchecked_poda;
+}
+
+int CBlockIndex::LimitPoDACarrierPruning(const CBlockIndex* finalized, int first_height,
+                                       int last_prune) const
+{
+    AssertLockHeld(cs_main);
+    const auto* carrier{m_last_poda_carrier};
+    if (!carrier || last_prune < first_height) return last_prune;
+    const bool has_finality{finalized && GetAncestor(finalized->nHeight) == finalized};
+    // Same strict boundary as PoDA's IsNEVMDataExpired(). Header timestamps
+    // are uint32, so subtracting the retention interval cannot overflow.
+    const int64_t keep_from_mtp{has_finality
+        ? finalized->GetMedianTimePast() - NEVM_DATA_EXPIRE_TIME : 0};
+    const auto expired = [&](const CBlockIndex& block) {
+        return has_finality && block.nHeight <= finalized->nHeight &&
+            block.GetMedianTimePast() < keep_from_mtp;
+    };
+    if (expired(*carrier)) return last_prune;
+
+    // Each prefix summarizes its newest carrier. Since MTP is monotone
+    // on a validated branch, the first prefix whose newest carrier is
+    // still protected ends at the oldest protected carrier.
+    int lo{first_height};
+    int hi{carrier->nHeight};
+    while (lo < hi) {
+        const int mid{lo + (hi - lo) / 2};
+        const auto* last_carrier = GetAncestor(mid)->m_last_poda_carrier;
+        if (!last_carrier || expired(*last_carrier)) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return std::min(last_prune, lo - 1);
+}

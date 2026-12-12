@@ -20773,7 +20773,10 @@ bool CChainLocksHandler::ProcessNewChainLockInternal(
     RefreshPQHistoryAuthState();
     if (pnevmdatadb) {
         const CBlockIndex* accepted_index{GetBestChainLockIndex()};
+        // A durably accepted lock can still be waiting for Core to select
+        // its branch. Do not expire bytes needed by a different active tip.
         if (accepted_index != nullptr &&
+            WITH_LOCK(cs_main, return m_chainman.ActiveChain().Contains(accepted_index)) &&
             !pnevmdatadb->PruneStandalone(accepted_index->GetMedianTimePast())) {
             LogPrintf("CChainLocksHandler::%s -- CNEVMDataDB::Prune failed\n",
                       __func__);
@@ -21803,8 +21806,8 @@ void CChainLocksHandler::MaybeCreateAndSignChainLock()
         LOCK(cs_main);
         // Authentication closes the pre-seal. Local signing additionally waits
         // for execution at the target-specific gate below.
-        if (IsBTCCPresealActive() ||
-            IsPaymentAuditPresealActive()) return;
+        if (IsBTCCPresealActive() || IsPaymentAuditPresealActive() ||
+            m_chainman.HasUnresolvedPoDAHistory()) return;
     }
     TRY_LOCK(m_share_signing_mutex, signing_lock);
     if (!signing_lock) return;

@@ -3336,6 +3336,23 @@ bool ChainstateManager::IsPQBlockProductionAllowed() const noexcept
 }
 // SYSCOIN END: Local BLS-to-PQ activation handoff persistence.
 
+// SYSCOIN: Apply the new historical-data rule with the configured PQ upgrade.
+// Do not treat the disabled PQ sentinel as an active schedule.
+static int PoDAHistoryStart(const Consensus::Params& params)
+{
+    return std::max(params.nPODAStartBlock, params.nPQActivationHeight);
+}
+
+bool ChainstateManager::HasUnresolvedPoDAHistory() const
+{
+    AssertLockHeld(cs_main);
+    const auto* tip = ActiveTip();
+    if (!tip || !tip->m_last_unchecked_poda) return false;
+    const auto* finalized = llmq::chainLocksHandler
+        ? llmq::chainLocksHandler->GetBestChainLockIndex() : nullptr;
+    return tip->HasUncoveredPoDA(finalized);
+}
+
 // Note that though this is marked const, we may end up modifying `m_cached_finished_ibd`, which
 // is a performance-related implementation detail. This function must be marked
 // `const` so that `CValidationInterface` clients (which are given a `const Chainstate*`)
@@ -3366,7 +3383,8 @@ bool ChainstateManager::IsInitialBlockDownload() const
             return true;
         }
         // SYSCOIN END: Public PQ activation participation gate.
-        if (m_pq_history_auth_state != PQHistoryAuthState::READY) {
+        if (m_pq_history_auth_state != PQHistoryAuthState::READY ||
+            HasUnresolvedPoDAHistory()) {
             return true;
         }
         if (llmq::MakePQChainLockFinalityStoreConfig(GetConsensus()) &&
@@ -6231,7 +6249,8 @@ static ProcessNEVMDataResult ExtractNEVMData(const CTransaction& tx, CNEVMData& 
 }
 
 // when we receive blocks/txs from peers we need to strip the OPRETURN NEVM DA payload and store separately
-ProcessNEVMDataResult ProcessNEVMData(const BlockManager& blockman, const CBlock &block, const int64_t &nMedianTime, const int64_t& nTimeNow, PoDAMAPMemory &mapPoDA) {
+ProcessNEVMDataResult ProcessNEVMData(const BlockManager& blockman, const CBlock &block, const int64_t &nMedianTime, const int64_t& nTimeNow, PoDAMAPMemory &mapPoDA, bool* missing_data) {
+    if (missing_data) *missing_data = false;
     std::vector<CNEVMData> vecNevmDataPayload;
     int nCountBlobs = 0;
     for (auto &tx : block.vtx) {
@@ -6244,6 +6263,10 @@ ProcessNEVMDataResult ProcessNEVMData(const BlockManager& blockman, const CBlock
             CNEVMData nevmDataPayload;
             const auto result = ExtractNEVMData(*tx, nevmDataPayload);
             if (result != ProcessNEVMDataResult::VALID) return result;
+            // Count the actual claims, not the digest-deduplicated cache.
+            if (missing_data && (!nevmDataPayload.vchNEVMData || nevmDataPayload.vchNEVMData->empty())) {
+                *missing_data = true;
+            }
             vecNevmDataPayload.emplace_back(nevmDataPayload);
         }
     }
@@ -6604,16 +6627,34 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
         return true;
     }
 
+    const int poda_history_start{PoDAHistoryStart(params.GetConsensus())};
+    const bool track_poda{pindex->nHeight >= poda_history_start};
+    bool poda_unchecked{false};
     // Special-transaction processing mutates quorum and masternode caches.
     // Reject replaceable data before those effects so retry starts cleanly.
     if (pindex->nHeight >= params.GetConsensus().nPODAStartBlock) {
+        bool missing_data{false};
         const auto poda_result = ProcessNEVMData(m_chainman.m_blockman, block, pindex->GetMedianTimePast(),
-            TicksSinceEpoch<std::chrono::seconds>(m_chainman.m_options.adjusted_time_callback()), mapPoDA);
+            TicksSinceEpoch<std::chrono::seconds>(m_chainman.m_options.adjusted_time_callback()), mapPoDA, &missing_data);
         if (poda_result == ProcessNEVMDataResult::CONSENSUS_INVALID) {
             return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "poda-validation-failed");
         }
         if (poda_result == ProcessNEVMDataResult::AUX_DATA_INVALID) {
             return state.Invalid(BlockValidationResult::BLOCK_AUX_DATA_INVALID, "poda-aux-data-invalid");
+        }
+        if (track_poda && !mapPoDA.empty()) {
+            const bool checked_before = (pindex->nStatus & BLOCK_PODA_INDEXED) &&
+                                        (pindex->nStatus & BLOCK_PODA_CARRIER) &&
+                                        !(pindex->nStatus & BLOCK_PODA_UNCHECKED);
+            poda_unchecked = missing_data && !checked_before;
+            // Only cold historical replay can advance provisionally. An
+            // already-ready node does not connect missing, unlocked data.
+            if (poda_unchecked && m_chainman.HasCompletedInitialBlockDownload() &&
+                !(llmq::chainLocksHandler &&
+                  llmq::chainLocksHandler->IsBTCCPrefixAuthenticated(*pindex))) {
+                return state.Invalid(BlockValidationResult::BLOCK_AUX_DATA_INVALID,
+                                     "poda-uncovered-data-unavailable");
+            }
         }
     }
 
@@ -7157,6 +7198,18 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
         m_blockman.m_dirty_blockindex.insert(pindex);
     }
 
+    // Persist the local PoDA verdict only at the successful ConnectBlock
+    // tail, never for an admitted side branch or a template check.
+    if (track_poda) {
+        constexpr uint32_t transient_poda_flags{BLOCK_PODA_CARRIER | BLOCK_PODA_UNCHECKED};
+        pindex->nStatus &= ~transient_poda_flags;
+        pindex->nStatus |= BLOCK_PODA_INDEXED;
+        if (!mapPoDA.empty()) pindex->nStatus |= BLOCK_PODA_CARRIER;
+        if (poda_unchecked) pindex->nStatus |= BLOCK_PODA_UNCHECKED;
+        pindex->UpdatePoDAHistory(poda_history_start);
+        m_blockman.m_dirty_blockindex.insert(pindex);
+    }
+
     // add this block to the view's block chain
     view.SetBestBlock(pindex->GetBlockHash());
     const auto time_6{SteadyClock::now()};
@@ -7328,6 +7381,18 @@ bool Chainstate::FlushStateToDisk(
                 }
             }
 
+            // Block relay reads the carrier before it can fetch the sidecar
+            // from the separate DB. Keep this fence independent of Geth's.
+            if (const auto* tip = m_chain.Tip(); tip && tip->m_last_poda_carrier) {
+                const auto* finalized = llmq::chainLocksHandler
+                    ? llmq::chainLocksHandler->GetBestChainLockIndex() : nullptr;
+                const int poda_limit{tip->LimitPoDACarrierPruning(
+                    finalized, PoDAHistoryStart(m_chainman.GetConsensus()), last_prune)};
+                if (poda_limit < last_prune) {
+                    last_prune = poda_limit;
+                    limiting_lock = "poda-carrier-retention";
+                }
+            }
             if (limiting_lock) {
                 LogPrint(BCLog::PRUNE, "%s limited pruning to height %d\n", limiting_lock.value(), last_prune);
             }
@@ -7473,7 +7538,10 @@ bool Chainstate::FlushStateToDisk(
             // SYSCOIN
             const bool sys_sync_flush = mode == FlushStateMode::ALWAYS;
             if (pnevmdatadb &&
-                !pnevmdatadb->FlushCacheToDisk(m_chain.Tip()->GetMedianTimePast(), sys_sync_flush)) {
+                !pnevmdatadb->FlushCacheToDisk(
+                    m_chain.Tip()->GetMedianTimePast(), sys_sync_flush,
+                    /*allow_legacy_testnet_expiry=*/m_chain.Height() <
+                        PoDAHistoryStart(m_chainman.GetConsensus()))) {
                 return FatalError(m_chainman.GetNotifications(), state, "Failed to commit PoDA");
             }
             if (pblockindexdb &&
@@ -12453,8 +12521,10 @@ bool ChainstateManager::LoadBlockIndex()
         std::sort(vSortedByHeight.begin(), vSortedByHeight.end(),
                   CBlockIndexHeightOnlyComparator());
 
+        const int poda_history_start{PoDAHistoryStart(GetConsensus())};
         for (CBlockIndex* pindex : vSortedByHeight) {
             if (m_interrupt) return false;
+            pindex->UpdatePoDAHistory(poda_history_start);
             // If we have an assumeutxo-based chainstate, then the snapshot
             // block will be a candidate for the tip, but it may not be
             // VALID_TRANSACTIONS (eg if we haven't yet downloaded the block),
@@ -13761,6 +13831,7 @@ bool ChainstateManager::PopulateAndValidateSnapshot(
             index->nStatus |= BLOCK_OPT_WITNESS;
         }
 
+        index->UpdatePoDAHistory(PoDAHistoryStart(GetConsensus()));
         m_blockman.m_dirty_blockindex.insert(index);
         // Changes to the block index will be flushed to disk after this call
         // returns in `ActivateSnapshot()`, when `MaybeRebalanceCaches()` is
@@ -13917,6 +13988,13 @@ SnapshotCompletionResult ChainstateManager::MaybeCompleteSnapshotValidation()
     LogPrintf("[snapshot] snapshot beginning at %s has been fully validated\n",
         snapshot_blockhash.ToString());
 
+    // Background validation replaced assumed provenance below the snapshot
+    // base. Refresh the already-connected snapshot descendants in order.
+    const int poda_history_start{PoDAHistoryStart(GetConsensus())};
+    for (int height{std::max(snapshot_base_height + 1, poda_history_start)};
+         height <= ActiveHeight(); ++height) {
+        ActiveChain()[height]->UpdatePoDAHistory(poda_history_start);
+    }
     m_ibd_chainstate->m_disabled = true;
     this->MaybeRebalanceCaches();
 

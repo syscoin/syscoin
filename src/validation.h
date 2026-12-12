@@ -1726,6 +1726,9 @@ public:
     bool IsBaseBlockSyncComplete(bool require_recent_tip = true) const
         EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 
+    /** A locally unchecked PoDA publication is not authenticated by age. */
+    bool HasUnresolvedPoDAHistory() const EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+
     /** A preseal can begin before readiness or continue while already pending. */
     bool CanBeginPQHistoryAuthentication() const
         EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
@@ -2057,7 +2060,7 @@ enum class ProcessNEVMDataResult {
     CONSENSUS_INVALID,
     AUX_DATA_INVALID,
 };
-ProcessNEVMDataResult ProcessNEVMData(const node::BlockManager& blockman, const CBlock &block, const int64_t &nMedianTime, const int64_t& nTimeNow, PoDAMAPMemory &mapPoDA);
+ProcessNEVMDataResult ProcessNEVMData(const node::BlockManager& blockman, const CBlock &block, const int64_t &nMedianTime, const int64_t& nTimeNow, PoDAMAPMemory &mapPoDA, bool* missing_data = nullptr);
 ProcessNEVMDataResult ProcessNEVMData(const node::BlockManager& blockman, const CTransaction &tx, const int64_t &nMedianTime, const int64_t& nTimeNow, PoDAMAPMemory &mapPoDA);
 /**
  * Return true if hash can be found in chainActive at nBlockHeight height.
