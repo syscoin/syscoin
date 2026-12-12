@@ -2985,9 +2985,10 @@ build, and a partially populated public profile must never start. The future
 preparation release must identify its no-finality profile explicitly rather
 than weakening that partial-profile check.
 
-Old peers may remain ordinary block-relay peers if otherwise compatible, but
-they cannot authenticate as quorum peers or contribute to ChainLocks after
-activation. There is no downgrade path back to BLS.
+The activation release requires protocol 70018 at the VERSION handshake,
+including during initial sync. Upgrade all block peers at the handoff. Replace
+any development build that advertised 70018 before supporting `blocknopoda`.
+Quorum peers must also authenticate. There is no downgrade path back to BLS.
 
 ## 13. Failure behavior and safety invariants
 
