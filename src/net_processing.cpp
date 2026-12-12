@@ -2863,6 +2863,7 @@ struct CNodeState {
     // BLOCK has no request nonce. Drain a retired repair response before
     // assigning another repair generation to this connection.
     std::optional<uint256> m_stale_nevm_payload_request;
+    bool m_sent_expired_poda{false};
     uint256 m_last_poda_request;
     std::chrono::microseconds m_poda_retry_after{0us};
     // SYSCOIN END: Track retired NEVM payload responses per connection.
@@ -5731,6 +5732,40 @@ void PeerManagerImpl::RelayAddress(NodeId originator,
     }
 }
 
+bool OmitHistoricalPoDA(const CBlockIndex& carrier, const CBlockIndex& best, const CBlockIndex* finalized)
+{
+    // A clock advance, a competing header or a stalled lock alone never suffices.
+    const auto mtp = carrier.GetMedianTimePast();
+    return finalized && best.GetMedianTimePast() - mtp > NEVM_DATA_ENFORCE_TIME_NOT_HAVE_DATA &&
+        IsNEVMDataExpired(finalized->GetMedianTimePast(), mtp) &&
+        best.GetAncestor(finalized->nHeight) == finalized && finalized->GetAncestor(carrier.nHeight) == &carrier;
+}
+
+static bool OmitHistoricalPoDA(const ChainstateManager& chainman, const CBlockIndex& carrier)
+    EXCLUSIVE_LOCKS_REQUIRED(cs_main)
+{
+    const auto& params = chainman.GetConsensus();
+    const auto* best = chainman.m_best_header;
+    if (carrier.nHeight < std::max(params.nPODAStartBlock, params.nPQActivationHeight) ||
+        !best || !best->IsValid(BLOCK_VALID_TREE) || (best->nStatus & BLOCK_CONFLICT_CHAINLOCK) ||
+        best->nChainWork < chainman.MinimumChainWork() || !llmq::chainLocksHandler) return false;
+    return OmitHistoricalPoDA(carrier, *best, llmq::chainLocksHandler->GetBestChainLockIndex());
+}
+
+bool RepeatedHistoricalPoDA(CBlock& block, bool& received)
+{
+    bool stripped{false};
+    for (auto& tx : block.vtx) {
+        if (!tx->IsNEVMData() || std::none_of(tx->vout.begin(), tx->vout.end(),
+                [](const CTxOut& out) { return !out.vchNEVMData.empty(); })) continue;
+        CMutableTransaction clean{*tx};
+        for (auto& out : clean.vout) out.vchNEVMData = std::vector<uint8_t>{};
+        tx = MakeTransactionRef(std::move(clean));
+        stripped = true;
+    }
+    return stripped && std::exchange(received, true);
+}
+
 // Restrict the pruning exception to the full witness request used by
 // getblockfrompeer. Eligibility follows the retention rule, never disk presence.
 static bool IsRetainedPoDARequest(const CInv& inv, const CChain& active, const CBlockIndex& index)
@@ -5809,26 +5844,16 @@ void PeerManagerImpl::ProcessGetBlockData(CNode& pfrom, Peer& peer, const CInv& 
         return;
     }
     std::shared_ptr<const CBlock> pblock;
-    // SYSCOIN
-    bool bRecent = false;
-    if (a_recent_block && a_recent_block->GetHash() == pindex->GetBlockHash()) {
+    const bool omit_poda{(pindex->nStatus & BLOCK_PODA_CARRIER) && OmitHistoricalPoDA(m_chainman, *pindex)};
+    const bool bRecent{!omit_poda && a_recent_block && a_recent_block->GetHash() == pindex->GetBlockHash()};
+    if (bRecent) {
         pblock = a_recent_block;
-        bRecent = true;
-    } else if (inv.IsMsgWitnessBlk()) {
-        // SYSCOIN
-        // Send block from disk
-        std::shared_ptr<CBlock> pblockRead = std::make_shared<CBlock>();
-        if (!m_chainman.m_blockman.ReadBlockFromDisk(*pblockRead, *pindex)) {
-            assert(!"cannot load block from disk");
-        }
-        pblock = pblockRead;
     } else {
-        // Send block from disk
-        std::shared_ptr<CBlock> pblockRead = std::make_shared<CBlock>();
-        if (!m_chainman.m_blockman.ReadBlockFromDisk(*pblockRead, *pindex)) {
+        auto read = std::make_shared<CBlock>();
+        if (!m_chainman.m_blockman.ReadBlockFromDisk(*read, *pindex, /*load_auxiliary_data=*/!omit_poda)) {
             assert(!"cannot load block from disk");
         }
-        pblock = pblockRead;
+        pblock = read;
     }
     if (pblock) {
         if (inv.IsMsgBlk()) {
@@ -8811,6 +8836,15 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
                 // need it even when it's not a candidate for a new best tip.
                 forceProcessing = IsBlockRequested(hash);
                 RemoveBlockRequest(hash, pfrom.GetId());
+                // An in-flight repair may arrive after the covering lock. Allow one
+                // differing view of finality, then drop the connection, never the block.
+                const auto* carrier = m_chainman.m_blockman.LookupBlockIndex(hash);
+                if (carrier && node_state && !(forceProcessing && node_state->m_last_poda_request == hash) &&
+                    OmitHistoricalPoDA(m_chainman, *carrier) && RepeatedHistoricalPoDA(*pblock, node_state->m_sent_expired_poda) &&
+                    !pfrom.HasPermission(NetPermissionFlags::NoBan)) {
+                    LogPrint(BCLog::NET, "Disconnecting for repeated expired PoDA block=%s peer=%d\n", hash.ToString(), pfrom.GetId());
+                    pfrom.fDisconnect = true;
+                }
                 // mapBlockSource is only used for punishing peers and setting
                 // which peers send us compact blocks, so the race between here and
                 // cs_main in ProcessNewBlock is fine.
@@ -11253,16 +11287,20 @@ bool PeerManagerImpl::SendMessages(CNode* pto)
         // Limited peers also retain active, unresolved carriers beyond 288
         // blocks. Back off on omissions without delaying a distinct carrier.
         const auto* tip = m_chainman.ActiveTip();
-        const auto* pending = tip ? tip->m_last_unchecked_poda : nullptr;
-        if (pending && (pending->nStatus & BLOCK_PODA_UNCHECKED) && (pending->nStatus & BLOCK_HAVE_DATA) &&
-            !m_chainman.HasCompletedInitialBlockDownload() && !m_chainman.m_blockman.LoadingBlocks() &&
-            !m_nevm_payload_request && sync_blocks_and_headers_from_peer && pto->CanRelay() &&
+        const auto* winner_repair = m_chainman.GetPendingPoDARepair();
+        const auto* pending = winner_repair ? winner_repair : (tip ? tip->m_last_unchecked_poda : nullptr);
+        if (pending && (winner_repair || ((pending->nStatus & BLOCK_HAVE_DATA) &&
+            (pending->nStatus & BLOCK_PODA_UNCHECKED) && !m_chainman.HasCompletedInitialBlockDownload())) &&
+            !m_chainman.m_blockman.LoadingBlocks() &&
+            (!m_nevm_payload_request || m_nevm_payload_request->rejection.syscoin_hash != pending->GetBlockHash()) &&
+            state.m_stale_nevm_payload_request != pending->GetBlockHash() &&
+            sync_blocks_and_headers_from_peer && pto->CanRelay() &&
             CanServeBlocks(*peer) && CanServeWitnesses(*peer) && !pto->IsAddrFetchConn() &&
             state.vBlocksInFlight.size() < MAX_BLOCKS_IN_TRANSIT_PER_PEER) {
             const auto& hash = pending->GetBlockHash();
             if ((m_last_poda_request != hash || current_time >= m_poda_retry_after) &&
                 (state.m_last_poda_request != hash || current_time >= state.m_poda_retry_after) &&
-                !IsBlockRequested(hash) && m_chainman.HasUnresolvedPoDAHistory() &&
+                !IsBlockRequested(hash) && (winner_repair || m_chainman.HasUnresolvedPoDAHistory()) &&
                 BlockRequested(pto->GetId(), *pending)) {
                 m_last_poda_request = state.m_last_poda_request = hash;
                 m_poda_retry_after = current_time + NEVM_PAYLOAD_RETRY_DELAY;

@@ -3362,6 +3362,79 @@ static bool CheckMissingPoDA(const ChainstateManager& chainman, const CBlockInde
     return true;
 }
 
+const CBlockIndex* ChainstateManager::GetPendingPoDARepair() const
+{
+    AssertLockHeld(cs_main);
+    if (!m_poda_repair) return nullptr;
+    const auto* winner = m_blockman.LookupBlockIndex(m_poda_repair->winner);
+    const auto* carrier = m_blockman.LookupBlockIndex(m_poda_repair->carrier);
+    const auto* current = llmq::chainLocksHandler ? llmq::chainLocksHandler->GetBestChainLockIndex() : nullptr;
+    if (!winner || !carrier || (current && current != winner) || (winner->nStatus & BLOCK_FAILED_MASK) ||
+        winner->GetAncestor(carrier->nHeight) != carrier || ActiveChain().Contains(carrier)) return nullptr;
+    return carrier;
+}
+
+static int64_t PoDAReferenceMTP(const ChainstateManager& chainman, const CBlockIndex& index)
+    EXCLUSIVE_LOCKS_REQUIRED(cs_main)
+{
+    const auto* best = chainman.m_best_header;
+    if (!best || !best->IsValid(BLOCK_VALID_TREE) || (best->nStatus & BLOCK_CONFLICT_CHAINLOCK) ||
+        best->nChainWork < chainman.MinimumChainWork() || best->GetAncestor(index.nHeight) != &index) {
+        best = chainman.ActiveChain().Contains(&index) ? chainman.ActiveTip() : &index;
+    }
+    return best->GetMedianTimePast();
+}
+
+// Script validity attests a previous connection, not continued availability
+// of the bytes. Only a descendant of the winner can advance its clock.
+bool ChainstateManager::CheckWinnerPoDA(const CBlockIndex& winner)
+{
+    AssertLockHeld(cs_main);
+    const auto* pending = GetPendingPoDARepair();
+    m_poda_repair.reset();
+    const int start = PoDAHistoryStart(GetConsensus());
+    if (winner.nHeight < start || ActiveChain().Contains(&winner)) return true;
+    if (m_blockman.m_have_pruned) {
+        // Script-valid inactive ancestors can have lost their bodies.
+        // No peer response can reconstruct a pruned active undo record.
+        const auto* fork = ActiveChain().FindFork(&winner);
+        if (!fork) return false;
+        for (const auto* walk = ActiveTip(); walk != fork; walk = walk->pprev) {
+            if (!(walk->nStatus & BLOCK_HAVE_UNDO)) return false;
+        }
+        for (const auto* walk = &winner; walk != fork; walk = walk->pprev) {
+            if (!(walk->nStatus & BLOCK_HAVE_DATA)) {
+                m_poda_repair = PoDARepair{winner.GetBlockHash(), walk->GetBlockHash()};
+                return false;
+            }
+        }
+    }
+    const auto cutoff = PoDAReferenceMTP(*this, winner) - NEVM_DATA_ENFORCE_TIME_HAVE_DATA;
+    const auto ready = [&](const CBlockIndex& carrier) EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
+        CBlock block;
+        if (!(carrier.nStatus & BLOCK_HAVE_DATA) || !m_blockman.ReadBlockFromDisk(block, carrier)) return false;
+        PoDAMAPMemory blobs;
+        bool missing{false};
+        const auto result = ProcessNEVMData(*this, block, carrier, blobs, &missing);
+        if (result == ProcessNEVMDataResult::VALID && !missing) return true;
+        if (result != ProcessNEVMDataResult::CONSENSUS_INVALID) {
+            m_poda_repair = PoDARepair{winner.GetBlockHash(), carrier.GetBlockHash()};
+        }
+        return false;
+    };
+    // Retry the known gap first. A new header or another publication of
+    // the same digest can clear it without a direct peer response.
+    if (pending && pending->GetMedianTimePast() >= cutoff &&
+        winner.GetAncestor(pending->nHeight) == pending && !ready(*pending)) return false;
+    for (const auto* carrier = winner.m_last_poda_carrier;
+         carrier && carrier->nHeight >= start && !ActiveChain().Contains(carrier);
+         carrier = carrier->pprev ? carrier->pprev->m_last_poda_carrier : nullptr) {
+        if (carrier->GetMedianTimePast() < cutoff) break;
+        if (carrier != pending && !ready(*carrier)) return false;
+    }
+    return true;
+}
+
 bool ChainstateManager::HasUnresolvedPoDAHistory() const
 {
     AssertLockHeld(cs_main);
@@ -6302,12 +6375,7 @@ ProcessNEVMDataResult ProcessNEVMData(const ChainstateManager& chainman, const C
     std::optional<int64_t> reference;
     if (!disk_replay) {
         // A stalled tip or a header on a competing fork cannot age out data.
-        const auto* best = chainman.m_best_header;
-        if (!best || !best->IsValid(BLOCK_VALID_TREE) || (best->nStatus & BLOCK_CONFLICT_CHAINLOCK) ||
-            best->nChainWork < chainman.MinimumChainWork() || best->GetAncestor(index.nHeight) != &index) {
-            best = chainman.ActiveChain().Contains(&index) ? chainman.ActiveTip() : &index;
-        }
-        reference = best->GetMedianTimePast();
+        reference = PoDAReferenceMTP(chainman, index);
     }
     return ProcessNEVMDataHelper(vecNevmDataPayload, mtp, reference, mapPoDA, /*legacy=*/false);
 }
@@ -9227,6 +9295,17 @@ bool Chainstate::ActivateBestChainStep(BlockValidationState& state, CBlockIndex*
                 return state.Error(
                     "provisional durable finality permits only forward activation");
             }
+            // Leave the tip intact until the normal ChainLock retry can
+            // resolve the gap. Import must finish to allow peer downloads.
+            const auto* carrier = durable_target->m_last_poda_carrier;
+            if (this == &m_chainman.ActiveChainstate() && pindexOldTip != pindexFork &&
+                carrier && carrier->nHeight >= PoDAHistoryStart(m_chainman.GetConsensus()) && !m_chain.Contains(carrier)) {
+                if (!m_chainman.CheckWinnerPoDA(*durable_target)) return true;
+                // A competing header can give ConnectBlock a different
+                // clock until explicit enforcement retires the losing fork.
+                const auto* best = m_chainman.m_best_header;
+                if (!best || best->GetAncestor(durable_target->nHeight) != durable_target) return true;
+            }
         }
     }
     // SYSCOIN END: Preflight durable finality before best-chain disconnect.
@@ -10007,6 +10086,11 @@ bool Chainstate::EnforceBlock(
         }
         pindex_walk = pindex_walk->pprev;
     }
+    if (!already_active && !m_chainman.CheckWinnerPoDA(*pindex)) {
+        if (on_pre_disconnect_failure) on_pre_disconnect_failure(ChainLockPreDisconnectFailure::PODA_UNAVAILABLE);
+        return state.Error("chainlock-poda-unavailable");
+    }
+
     // Establish any unapplied suffix before conflict publication or undo.
     // Failure here is retryable; no partial finality unwind has begun.
     std::optional<NEVMDisconnectPrefix> nevm_prefix;
@@ -11486,8 +11570,9 @@ bool ChainstateManager::AcceptBlock(const std::shared_ptr<const CBlock>& pblock,
     if (fAlreadyHave) {
         // A requested copy can repair a pending carrier. Never replace the
         // stored block or cache a failure against it for a bad response.
-        if (!fRequested || dbp || !pnevmdatadb || !(pindex->nStatus & BLOCK_PODA_UNCHECKED) ||
-            !ActiveChain().Contains(pindex)) return true;
+        if (!fRequested || dbp || !pnevmdatadb) return true;
+        const bool winner_repair{GetPendingPoDARepair() == pindex};
+        if (!winner_repair && (!(pindex->nStatus & BLOCK_PODA_UNCHECKED) || !ActiveChain().Contains(pindex))) return true;
         if (!CheckBlock(block, state, GetConsensus(), true, true) ||
             !ContextualCheckBlock(block, state, *this, pindex->pprev)) return false;
 
@@ -11498,9 +11583,14 @@ bool ChainstateManager::AcceptBlock(const std::shared_ptr<const CBlock>& pblock,
             return state.Invalid(BlockValidationResult::BLOCK_AUX_DATA_INVALID, "poda-aux-data-invalid");
         }
         try {
-            pnevmdatadb->FlushDataToCache(mapPoDA, PoDAFlushSource::Block);
+            pnevmdatadb->FlushDataToCache(mapPoDA, PoDAFlushSource::VerifiedRepair);
         } catch (const dbwrapper_error& e) {
             return state.Error(e.what());
+        }
+        if (winner_repair) {
+            // Only reconnecting the block may publish active-chain provenance.
+            m_poda_repair.reset();
+            return true;
         }
         pindex->nStatus &= ~BLOCK_PODA_UNCHECKED;
         m_blockman.m_dirty_blockindex.insert(pindex);
@@ -15886,6 +15976,7 @@ void ChainstateManager::ResetChainstates()
     m_ibd_chainstate.reset();
     m_snapshot_chainstate.reset();
     m_active_chainstate = nullptr;
+    m_poda_repair.reset();
     // SYSCOIN: The reopened block-tree owns any surviving recovery record.
     m_nevm_pending_connect_record.reset();
     m_nevm_pending_connect_durable = false;

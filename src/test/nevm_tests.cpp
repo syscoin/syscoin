@@ -20,6 +20,7 @@
 #include <test/util/nevm_mint.h>
 #include <script/p2mr.h>
 #include <validation.h>
+#include <net_processing.h>
 #include <consensus/validation.h>
 #include <primitives/transaction.h>
 #include <services/assetconsensus.h>
@@ -1014,6 +1015,26 @@ BOOST_AUTO_TEST_CASE(poda_readiness_tracks_the_latest_unchecked_block_on_each_br
     BOOST_CHECK(!legacy.HasUncoveredPoDA(&legacy));
 }
 
+BOOST_AUTO_TEST_CASE(poda_expired_network_copy_keeps_the_committed_block)
+{
+    CMutableTransaction tx;
+    tx.nVersion = SYSCOIN_TX_VERSION_NEVM_DATA_SHA3;
+    tx.vout.emplace_back(0, CScript{} << OP_RETURN, std::vector<uint8_t>{1,2,3});
+    const auto original = MakeTransactionRef(tx);
+    CBlock block;
+    block.vtx.push_back(original);
+    bool received{false};
+    BOOST_CHECK(!RepeatedHistoricalPoDA(block, received));
+    BOOST_CHECK(received);
+    BOOST_CHECK(!RepeatedHistoricalPoDA(block, received));
+    block.vtx.front() = original;
+    BOOST_CHECK(RepeatedHistoricalPoDA(block, received));
+    BOOST_CHECK(block.vtx.front()->vout.front().vchNEVMData.empty());
+    BOOST_CHECK(!original->vout.front().vchNEVMData.empty());
+    BOOST_CHECK_EQUAL(original->GetHash(), block.vtx.front()->GetHash());
+    BOOST_CHECK_EQUAL(original->GetWitnessHash(), block.vtx.front()->GetWitnessHash());
+}
+
 BOOST_AUTO_TEST_CASE(poda_carrier_retention_survives_tip_growth_without_finality)
 {
     LOCK(cs_main);
@@ -1035,6 +1056,12 @@ BOOST_AUTO_TEST_CASE(poda_carrier_retention_survives_tip_growth_without_finality
         b.UpdatePoDAHistory(first);
     }
     const auto& tip = chain.back();
+    BOOST_REQUIRE_EQUAL(tip.GetMedianTimePast() - chain[carrier].GetMedianTimePast(), NEVM_DATA_ENFORCE_TIME_NOT_HAVE_DATA);
+    BOOST_CHECK(!OmitHistoricalPoDA(chain[carrier], tip, &chain[locked + 1]));
+    ++chain[27].nTime;
+    BOOST_CHECK(!OmitHistoricalPoDA(chain[carrier], tip, nullptr));
+    BOOST_CHECK(!OmitHistoricalPoDA(chain[carrier], tip, &chain[locked]));
+    BOOST_CHECK(OmitHistoricalPoDA(chain[carrier], tip, &chain[locked + 1]));
     BOOST_CHECK_EQUAL(tip.LimitPoDACarrierPruning(nullptr, first, 30), carrier - 1);
     BOOST_CHECK_EQUAL(tip.LimitPoDACarrierPruning(&chain[carrier - 1], first, 30), carrier - 1);
     BOOST_CHECK_EQUAL(chain[locked].GetMedianTimePast(),
@@ -1047,6 +1074,8 @@ BOOST_AUTO_TEST_CASE(poda_carrier_retention_survives_tip_growth_without_finality
     sibling.nHeight = locked;
     sibling.nTime = chain[locked].nTime + 1;
     sibling.BuildSkip();
+    BOOST_CHECK(!OmitHistoricalPoDA(chain[carrier], tip, &sibling));
+    BOOST_CHECK(!OmitHistoricalPoDA(sibling, tip, &chain[locked + 1]));
     BOOST_CHECK_EQUAL(tip.LimitPoDACarrierPruning(&sibling, first, 30), carrier - 1);
     BOOST_CHECK_EQUAL(chain[carrier - 1].LimitPoDACarrierPruning(nullptr, first, 7), 7);
 }
