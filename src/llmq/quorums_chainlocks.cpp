@@ -22519,7 +22519,8 @@ void CChainLocksHandler::EnforceBestChainLock()
             pre_disconnect_failed = true;
             // Keep the exact winner pending after its admission owner clears
             // the installation marker. Both readiness callers observe this verdict.
-            const bool retryable{failure == ChainLockPreDisconnectFailure::NEVM_TRANSPORT_UNAVAILABLE ||
+            const bool retryable{failure == ChainLockPreDisconnectFailure::PODA_UNAVAILABLE ||
+                                 failure == ChainLockPreDisconnectFailure::NEVM_TRANSPORT_UNAVAILABLE ||
                                  failure == ChainLockPreDisconnectFailure::SHUTDOWN_REQUESTED};
             record_failure(retryable, /*create_blocker=*/true);
         })};

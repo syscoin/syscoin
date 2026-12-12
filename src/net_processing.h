@@ -27,6 +27,10 @@
 
 namespace llmq::pq { class ChainLockRelaySnapshot; class PartialChainLockPlan; } // SYSCOIN: Pinned ChainLock download inputs.
 
+// Network policy only. A retained or reattached local payload is still valid.
+bool OmitHistoricalPoDA(const CBlockIndex& carrier, const CBlockIndex& best, const CBlockIndex* finalized);
+bool RepeatedHistoricalPoDA(CBlock& block, bool& received);
+
 // SYSCOIN: begin ChainLock descriptor request and download tracking.
 struct ChainLockDescriptorRequest {
     static constexpr std::size_t WIRE_SIZE{uint256::size() + llmq::pq::BITMAP_SIZE};

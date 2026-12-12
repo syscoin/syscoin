@@ -100,7 +100,14 @@ BOOST_AUTO_TEST_CASE(blob_sync_precedes_metadata_and_checked_carriers)
     struct SyncProbe final : CNEVMDataDB {
         using CNEVMDataDB::CNEVMDataDB;
         mutable unsigned attempts{0};
+        unsigned metadata_attempts{0};
         bool fail{false};
+        bool fail_metadata{false};
+        bool SyncMetadataStore() override
+        {
+            ++metadata_attempts;
+            return !fail_metadata && CNEVMDataDB::SyncMetadataStore();
+        }
         bool SyncBlobStore() const override
         {
             ++attempts;
@@ -124,7 +131,9 @@ BOOST_AUTO_TEST_CASE(blob_sync_precedes_metadata_and_checked_carriers)
     Store(key, hash, 1000, PoDAFlushSource::Mempool);
     Store(key, hash, 1000, PoDAFlushSource::Block);
     Store(std::vector<uint8_t>(32, 2), hash, 1000, PoDAFlushSource::Block);
+    BOOST_REQUIRE(tree.WriteBatchSync({}, 0, {&carrier}));
     BOOST_CHECK_EQUAL(db.attempts, 0U);
+    BOOST_CHECK_EQUAL(db.metadata_attempts, 0U);
 
     carrier.nStatus &= ~BLOCK_PODA_UNCHECKED;
     db.fail = true;
@@ -133,12 +142,20 @@ BOOST_AUTO_TEST_CASE(blob_sync_precedes_metadata_and_checked_carriers)
     const auto record = std::make_pair(uint8_t{'b'}, hash);
     BOOST_REQUIRE(tree.Read(record, disk));
     BOOST_CHECK(disk.nStatus & BLOCK_PODA_UNCHECKED);
+    BOOST_CHECK_EQUAL(db.metadata_attempts, 0U);
     db.fail = false;
+    db.fail_metadata = true;
+    BOOST_CHECK(!tree.WriteBatchSync({}, 0, {&carrier}));
+    BOOST_REQUIRE(tree.Read(record, disk));
+    BOOST_CHECK(disk.nStatus & BLOCK_PODA_UNCHECKED);
+    BOOST_CHECK_EQUAL(db.metadata_attempts, 1U);
+    db.fail_metadata = false;
     BOOST_REQUIRE(tree.WriteBatchSync({}, 0, {&carrier}));
     BOOST_REQUIRE(tree.Read(record, disk));
     BOOST_CHECK(!(disk.nStatus & BLOCK_PODA_UNCHECKED));
     BOOST_REQUIRE(db.FlushCacheToDisk(1000));
     BOOST_CHECK_EQUAL(db.attempts, 2U);
+    BOOST_CHECK_EQUAL(db.metadata_attempts, 2U);
 
     const std::vector<uint8_t> next(32, 3);
     Store(next, hash, 2000, PoDAFlushSource::Block);
@@ -149,8 +166,46 @@ BOOST_AUTO_TEST_CASE(blob_sync_precedes_metadata_and_checked_carriers)
     db.fail = false;
     BOOST_REQUIRE(db.FlushCacheToDisk(2000, /*fSync=*/false));
     BOOST_CHECK(db.Exists(next));
+    // The cache is empty, but a periodic async write still needs a WAL barrier.
+    BOOST_CHECK_EQUAL(db.metadata_attempts, 2U);
+    db.fail_metadata = true;
+    BOOST_CHECK(!tree.WriteBatchSync({}, 0, {&carrier}));
+    db.fail_metadata = false;
+    BOOST_REQUIRE(tree.WriteBatchSync({}, 0, {&carrier}));
     BOOST_REQUIRE(tree.WriteBatchSync({}, 0, {&carrier}));
     BOOST_CHECK_EQUAL(db.attempts, 4U);
+    BOOST_CHECK_EQUAL(db.metadata_attempts, 4U);
+}
+
+BOOST_AUTO_TEST_CASE(checked_carrier_metadata_survives_reopen_before_periodic_flush)
+{
+    Open(/*memory_only=*/false, /*wipe_data=*/true);
+    const uint256 hash{uint256S("01")};
+    const std::vector<uint8_t> key(32, 1);
+    const std::vector<uint8_t> promoted(32, 2);
+    Store(promoted, hash, 1000, PoDAFlushSource::Mempool);
+    BOOST_REQUIRE(pnevmdatadb->FlushCacheToDisk(1000, /*fSync=*/false));
+    StoreMetadataOnly(promoted, uint256S("02"), 2000, PoDAFlushSource::Block);
+    Store(key, hash, 2000, PoDAFlushSource::Block);
+    const DBParams params{.path = m_path_root / "sync_blocks", .cache_bytes = 1 << 20};
+    LOCK(cs_main);
+    {
+        CBlockIndex carrier;
+        carrier.phashBlock = &hash;
+        carrier.nStatus = BLOCK_PODA_INDEXED | BLOCK_PODA_CARRIER;
+        kernel::BlockTreeDB tree{params};
+        BOOST_REQUIRE(tree.WriteBatchSync({}, 0, {&carrier}));
+    }
+
+    // Drop the in-memory overlay immediately after the direct index write.
+    Open(/*memory_only=*/false, /*wipe_data=*/false);
+    kernel::BlockTreeDB tree{params};
+    CDiskBlockIndex disk;
+    BOOST_REQUIRE(tree.Read(std::make_pair(uint8_t{'b'}, hash), disk));
+    BOOST_REQUIRE(disk.nStatus & BLOCK_PODA_CARRIER);
+    BOOST_REQUIRE(!(disk.nStatus & BLOCK_PODA_UNCHECKED));
+    CheckMetadata(key, hash, 2000);
+    CheckMetadata(promoted, uint256S("02"), 2000);
 }
 
 BOOST_AUTO_TEST_CASE(block_promotion_retains_same_and_different_transaction_owners)

@@ -660,6 +660,7 @@ static RPCHelpMan getblockfrompeer()
     }
 
     const bool block_has_data = WITH_LOCK(::cs_main, return (index->nStatus & BLOCK_HAVE_DATA) &&
+        chainman.GetPendingPoDARepair() != index &&
         (!(index->nStatus & BLOCK_PODA_UNCHECKED) || !chainman.ActiveChain().Contains(index)));
     if (block_has_data) {
         throw JSONRPCError(RPC_MISC_ERROR, "Block already downloaded");

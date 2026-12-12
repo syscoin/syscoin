@@ -77,18 +77,23 @@ bool BlockTreeDB::ReadLastBlockFile(int& nFile)
 
 bool BlockTreeDB::WriteBatchSync(const std::vector<std::pair<int, const CBlockFileInfo*>>& fileInfo, int nLastFile, const std::vector<const CBlockIndex*>& blockinfo)
 {
+    AssertLockHeld(::cs_main);
     CDBBatch batch(*this);
     for (const auto& [file, info] : fileInfo) {
         batch.Write(std::make_pair(DB_BLOCK_FILES, file), *info);
     }
     batch.Write(DB_LAST_BLOCK, nLastFile);
+    bool publish_poda{false};
     for (const CBlockIndex* bi : blockinfo) {
         batch.Write(std::make_pair(DB_BLOCK_INDEX, bi->GetBlockHash()), CDiskBlockIndex{bi});
+        if ((bi->nStatus & (BLOCK_PODA_CARRIER | BLOCK_PODA_UNCHECKED)) == BLOCK_PODA_CARRIER) publish_poda = true;
     }
-    // Both normal flushes and payload replacements can publish checked
-    // carriers here, independently of the PoDA metadata flush.
-    if (!blockinfo.empty() && pnevmdatadb &&
-        !WITH_LOCK(pnevmdatadb->cs_cache, return pnevmdatadb->SyncBlobs())) return false;
+    // A checked carrier can survive a crash as soon as this batch commits,
+    // including direct payload replacements. Persist bytes and their metadata
+    // first without advancing the normal pruning clock.
+    if (publish_poda && pnevmdatadb &&
+        !pnevmdatadb->FlushCacheToDisk(/*nMedianTime=*/0, /*fSync=*/true,
+                                      /*allow_legacy_testnet_expiry=*/false)) return false;
     return WriteBatch(batch, true);
 }
 
