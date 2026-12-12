@@ -33,6 +33,18 @@ public:
 
 private Q_SLOTS:
     void livePQPaymentBalance();
+
+private:
+    interfaces::Node& m_node;
+};
+
+class PQCoinControlTests : public QObject
+{
+    Q_OBJECT
+public:
+    explicit PQCoinControlTests(interfaces::Node& node) : m_node(node) {}
+
+private Q_SLOTS:
     void pqCoinControlSend();
 
 private:

@@ -597,7 +597,7 @@ void PQPaymentBalanceTests::livePQPaymentBalance()
 }
 
 // Exercise the checkbox callback, fee/change preview, and the normal signed Send.
-void PQPaymentBalanceTests::pqCoinControlSend()
+void PQCoinControlTests::pqCoinControlSend()
 {
 #ifdef Q_OS_MACOS
     if (QApplication::platformName() == "minimal") QSKIP("Qt wallet dialogs require the Cocoa platform on macOS.");
