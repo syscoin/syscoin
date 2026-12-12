@@ -80,6 +80,9 @@
 #include <wallet/types.h>
 #include <wallet/walletdb.h>
 #include <wallet/walletutil.h>
+#ifdef USE_SQLITE
+#include <wallet/shrincs_slot_journal.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -764,6 +767,55 @@ bool CWallet::GenerateVotingKey(slhdsa::PublicKey& public_key, std::string& erro
     return GeneratePQKey(PQKeyRole::VOTING, public_key, error);
 }
 
+#ifdef USE_SQLITE
+static fs::path ShrincsJournalPath()
+{
+    return gArgs.GetDataDirNet() / "shrincs-compact-slots-v1.sqlite";
+}
+
+static bool UseShrincsJournal(const CWallet& wallet)
+{
+    // SQLite wallet storage keeps SQLite's global runtime alive. Do not enable
+    // durable grants while running with wallet database sync disabled.
+    return wallet.GetDatabase().Format() == "sqlite" && !gArgs.GetBoolArg("-unsafesqlitesync", false);
+}
+#endif
+
+bool CWallet::ResetShrincsCompactBinding()
+{
+    LOCK(cs_wallet);
+    m_fresh_shrincs_owners.clear();
+#ifdef USE_SQLITE
+    if (GetDatabase().Format() == "sqlite") {
+        WalletBatch batch(GetDatabase());
+        uint256 previous;
+        if (batch.ReadShrincsCompactBinding(previous)) {
+            return batch.WriteShrincsCompactBinding(GetRandHash());
+        }
+    }
+#endif
+    return true;
+}
+
+bool CWallet::RetireShrincsCompact(const slhdsa::PublicKey& identifier) const
+{
+    AssertLockHeld(cs_wallet);
+    m_fresh_shrincs_owners.erase(identifier);
+#ifdef USE_SQLITE
+    if (GetDatabase().Format() == "sqlite") {
+        WalletBatch batch(GetDatabase());
+        uint256 binding;
+        if (!batch.ReadShrincsCompactBinding(binding)) return true;
+        std::error_code ec;
+        const auto path = ShrincsJournalPath();
+        const bool exists = std::filesystem::exists(path, ec);
+        if (ec) return false;
+        if (exists) return UpdateShrincsSlot(fs::PathToString(path), identifier, {}, ShrincsSlotOp::Retire);
+    }
+#endif
+    return true;
+}
+
 bool CWallet::SignShrincsOwner(const PreparedOwnerKey& signer, const uint256& digest, bool spend,
                              std::vector<unsigned char>& signature, std::string& error) const
 {
@@ -772,8 +824,17 @@ bool CWallet::SignShrincsOwner(const PreparedOwnerKey& signer, const uint256& di
     if (!ReadPQKey(PQKeyRole::SHRINCS_OWNER, signer.master_public_key, master, error)) return false;
     const auto& path{signer.current_derivation};
     const uint256* anchor{path.nonce.IsNull() ? nullptr : &path.pro_tx_hash};
-    // Restarts never reconstruct this right. Consume it before computing any signature.
-    const bool short_sig{!anchor && m_fresh_shrincs_owners.erase(signer.master_public_key) != 0};
+    bool short_sig{!anchor && m_fresh_shrincs_owners.erase(signer.master_public_key) != 0};
+#ifdef USE_SQLITE
+    if (!short_sig && !anchor && UseShrincsJournal(*this)) {
+        uint256 binding;
+        WalletBatch batch(GetDatabase());
+        if (batch.ReadShrincsCompactBinding(binding)) {
+            short_sig = UpdateShrincsSlot(fs::PathToString(ShrincsJournalPath()), signer.master_public_key,
+                {binding.begin(), binding.size()}, ShrincsSlotOp::Consume);
+        }
+    }
+#endif
     const auto op{spend ? (short_sig ? ShrincsOwnerOperation::SPEND_SHORT : ShrincsOwnerOperation::SPEND)
                         : (short_sig ? ShrincsOwnerOperation::DETACHED_SHORT : ShrincsOwnerOperation::DETACHED)};
     shrincs_dev::PublicKey key{};
@@ -800,6 +861,19 @@ bool CWallet::GenerateShrincsOwner(slhdsa::PublicKey& identifier, std::string& e
     LOCK(cs_wallet);
     if (HasPQKey(PQKeyRole::SHRINCS_OWNER, identifier) ||
         !ImportPQKeys({}, {}, error, {}, {}, {}, {}, {}, {}, {{identifier, master}})) return false;
+#ifdef USE_SQLITE
+    if (UseShrincsJournal(*this)) {
+        WalletBatch batch(GetDatabase());
+        uint256 binding;
+        if (!batch.ReadShrincsCompactBinding(binding)) {
+            binding = GetRandHash();
+            if (!batch.WriteShrincsCompactBinding(binding)) return true; // Safely usable stateless.
+        }
+        UpdateShrincsSlot(fs::PathToString(ShrincsJournalPath()), identifier,
+            {binding.begin(), binding.size()}, ShrincsSlotOp::Enroll);
+        return true;
+    }
+#endif
     m_fresh_shrincs_owners.insert(identifier);
     return true;
 }
@@ -1294,7 +1368,10 @@ bool CWallet::ExportPQKey(const slhdsa::PublicKey& public_key, PQKeyExport& key,
     exported.public_key = requested_key;
     for (const auto role : PQ_KEY_ROLES) {
         if (!HasPQKey(role, requested_key)) continue;
-        if (role == PQKeyRole::SHRINCS_OWNER) m_fresh_shrincs_owners.erase(requested_key);
+        if (role == PQKeyRole::SHRINCS_OWNER && !RetireShrincsCompact(requested_key)) {
+            error = "Unable to retire local SHRINCS compact eligibility before key export";
+            return false;
+        }
         CKeyingMaterial secret;
         if (!ReadPQKey(role, requested_key, secret, error)) return false;
         if (!PQKeyMatchesPublic(role, secret, requested_key)) {
@@ -1396,7 +1473,10 @@ bool CWallet::ImportPQKey(const PQKeyExport& key, std::string& error)
     if (key.roles & static_cast<uint8_t>(PQKeyRole::COLLATERAL)) collateral.emplace(key.public_key, key.secret);
     PQPlainKeyMap shrincs;
     if (key.roles == static_cast<uint8_t>(PQKeyRole::SHRINCS_OWNER)) {
-        m_fresh_shrincs_owners.erase(key.public_key);
+        if (!RetireShrincsCompact(key.public_key)) {
+            error = "Unable to retire local SHRINCS compact eligibility before key import";
+            return false;
+        }
         shrincs.emplace(key.public_key, key.secret);
     }
     if (key.roles & static_cast<uint8_t>(PQKeyRole::VOTING)) voters.emplace(key.public_key, key.secret);
@@ -1868,6 +1948,12 @@ std::shared_ptr<CWallet> LoadWalletInternal(WalletContext& context, const std::s
             return nullptr;
         }
 
+        if (options.reset_shrincs_compact_binding && !wallet->ResetShrincsCompactBinding()) {
+            error = Untranslated("Unable to reset local SHRINCS compact eligibility for the restored wallet.");
+            status = DatabaseStatus::FAILED_LOAD;
+            return nullptr;
+        }
+
         // Legacy wallets are being deprecated, warn if the loaded wallet is legacy
         if (!wallet->IsWalletFlagSet(WALLET_FLAG_DESCRIPTORS)) {
             warnings.push_back(_("Wallet loaded successfully. The legacy wallet type is being deprecated and support for creating and opening legacy wallets will be removed in the future. Legacy wallets can be migrated to a descriptor wallet with migratewallet."));
@@ -2106,6 +2192,7 @@ std::shared_ptr<CWallet> RestoreWallet(WalletContext& context, const fs::path& b
     DatabaseOptions options;
     ReadDatabaseArgs(*context.args, options);
     options.require_existing = true;
+    options.reset_shrincs_compact_binding = true;
 
     const fs::path wallet_path = fsbridge::AbsPathJoin(GetWalletDir(), fs::u8path(wallet_name));
     auto wallet_file = wallet_path / "wallet.dat";
@@ -4057,7 +4144,7 @@ TransactionError CWallet::FillPSBT(PartiallySignedTransaction& psbtx, bool& comp
         const bool found{psbtx.GetInputUTXO(utxo, i)};
         const bool owned{found && m_pq_scripts.contains(utxo.scriptPubKey)};
         if (input.HasP2MRPartialWitness() && found && p2mr::IsOutput(utxo.scriptPubKey)) {
-            if (!SignPSBTInput(DUMMY_SIGNING_PROVIDER, psbtx, i, &txdata, sighash_type, nullptr, finalize)) return TransactionError::INVALID_PSBT;
+            if (!SignPSBTInput(DUMMY_SIGNING_PROVIDER, psbtx, i, &txdata, sighash_type, nullptr, finalize, ExtraPaymentVerificationFlags())) return TransactionError::INVALID_PSBT;
             continue;
         }
         if (!owned && (input.witness_utxo.IsNull() || !m_pq_scripts.contains(input.witness_utxo.scriptPubKey))) continue;

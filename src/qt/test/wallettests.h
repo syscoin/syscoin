@@ -33,6 +33,7 @@ public:
 
 private Q_SLOTS:
     void livePQPaymentBalance();
+    void pqCoinControlSend();
 
 private:
     interfaces::Node& m_node;

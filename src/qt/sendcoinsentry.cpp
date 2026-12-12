@@ -69,6 +69,7 @@ void SendCoinsEntry::on_addressBookButton_clicked()
 void SendCoinsEntry::on_payTo_textChanged(const QString &address)
 {
     updateLabel(address);
+    Q_EMIT payToChanged();
 }
 
 void SendCoinsEntry::setModel(WalletModel *_model)
@@ -148,15 +149,16 @@ bool SendCoinsEntry::validate(interfaces::Node& node)
     return retval;
 }
 
-SendCoinsRecipient SendCoinsEntry::getValue()
+SendCoinsRecipient SendCoinsEntry::getValue() const
 {
-    recipient.address = ui->payTo->text();
-    recipient.label = ui->addAsLabel->text();
-    recipient.amount = ui->payAmount->value();
-    recipient.message = ui->messageTextLabel->text();
-    recipient.fSubtractFeeFromAmount = (ui->checkboxSubtractFeeFromAmount->checkState() == Qt::Checked);
+    auto result{recipient};
+    result.address = ui->payTo->text();
+    result.label = ui->addAsLabel->text();
+    result.amount = ui->payAmount->value();
+    result.message = ui->messageTextLabel->text();
+    result.fSubtractFeeFromAmount = (ui->checkboxSubtractFeeFromAmount->checkState() == Qt::Checked);
 
-    return recipient;
+    return result;
 }
 
 QWidget *SendCoinsEntry::setupTabChain(QWidget *prev)

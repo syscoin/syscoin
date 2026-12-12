@@ -33,7 +33,7 @@ public:
 
     void setModel(WalletModel *model);
     bool validate(interfaces::Node& node);
-    SendCoinsRecipient getValue();
+    SendCoinsRecipient getValue() const;
 
     /** Return whether the entry is still empty and unedited */
     bool isClear();
@@ -56,6 +56,7 @@ public Q_SLOTS:
 Q_SIGNALS:
     void removeEntry(SendCoinsEntry *entry);
     void useAvailableBalance(SendCoinsEntry* entry);
+    void payToChanged();
     void payAmountChanged();
     void subtractFeeFromAmountChanged();
 

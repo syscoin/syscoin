@@ -199,6 +199,17 @@ bool WalletBatch::WriteBoundCollateral(const slhdsa::PublicKey& cold_key, const 
     return WriteIC(std::make_pair(DBKeys::PQ_BOUND_COLLATERAL, cold_key), bootstrap_owner, true);
 }
 
+// This is a wallet-instance identifier, not a grant to use a compact slot.
+bool WalletBatch::ReadShrincsCompactBinding(uint256& binding)
+{
+    return m_batch->Read(std::string{"shrincscompactbinding"}, binding) && !binding.IsNull();
+}
+
+bool WalletBatch::WriteShrincsCompactBinding(const uint256& binding)
+{
+    return WriteIC(std::string{"shrincscompactbinding"}, binding);
+}
+
 bool WalletBatch::WriteOwnerSuccessor(const slhdsa::PublicKey& commitment, const slhdsa::PublicKey& master_public_key, bool opened, const OwnerKeyDerivation& derivation)
 {
     return WriteIC(std::make_pair(DBKeys::PQ_OWNER_SUCCESSOR, commitment), std::make_pair(master_public_key, std::make_pair(opened, derivation)), true);

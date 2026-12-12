@@ -1,0 +1,47 @@
+name: SHRINCS owner journal
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/shrincs-owner-journal.yml'
+      - 'contrib/devtools/shrincs-owner-wallet/**'
+      - 'src/wallet/shrincs_slot_journal.h'
+      - 'src/wallet/test/shrincs_slot_journal_tests.cpp'
+      - 'test/functional/feature_shrincs_owner.py'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: shrincs-owner-journal-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  restart-and-restore:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install native dependencies
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/google-chrome*.list /etc/apt/sources.list.d/google-chrome*.sources
+          sudo apt-get update
+          sudo apt-get install --yes build-essential autoconf automake libtool pkg-config bsdmainutils libevent-dev libboost-dev libsqlite3-dev python3
+      - name: Build the pinned native SHRINCS owner signer
+        run: |
+          rustup toolchain install 1.97.1 --profile minimal
+          RUSTUP_TOOLCHAIN=1.97.1 contrib/devtools/shrincs-owner-wallet/build.sh "$RUNNER_TEMP/shrincs"
+      - name: Build Core with the owner signer enabled
+        run: |
+          ./autogen.sh
+          ./configure --enable-c++20 --without-gui --without-bdb --with-sqlite=yes \
+            --disable-bench --with-shrincs-owner-wallet="$RUNNER_TEMP/shrincs/wrapper/target/release/libsyscoin_shrincs_owner_wallet.a"
+          grep -qx ENABLE_SHRINCS_OWNER_WALLET=true test/config.ini
+          grep -qx USE_SQLITE=true test/config.ini
+          make -j "$(nproc)" -C src syscoind syscoin-cli test/test_syscoin
+      - name: Verify journal concurrency and wallet restart/restore
+        run: |
+          src/test/test_syscoin --run_test=shrincs_slot_journal_tests
+          python3 test/functional/feature_shrincs_owner.py --descriptors --configfile=test/config.ini

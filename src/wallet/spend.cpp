@@ -1181,7 +1181,41 @@ static util::Result<CreatedTransactionResult> CreateTransactionInternal(
     const SelectionResult& result = *select_coins_res;
     TRACE5(coin_selection, selected_coins, wallet.GetName().c_str(), GetAlgorithmName(result.GetAlgo()).c_str(), result.GetTarget(), result.GetWaste(), result.GetSelectedValue());
 
-    const CAmount change_amount = result.GetChange(coin_selection_params.min_viable_change, coin_selection_params.m_change_fee);
+    CAmount change_amount = result.GetChange(coin_selection_params.min_viable_change, coin_selection_params.m_change_fee);
+    std::optional<ReserveDestination> protected_change;
+    // SYSCOIN: An ordinary spend must not move the wallet's remainder from a
+    // native P2MR input to classical change. Inspect the actual selected inputs,
+    // not the recipient type or the wallet's default receive format.
+    const bool custom_change{!std::get_if<CNoDestination>(&coin_control.destChange)};
+    if (change_amount > 0 && txNew.nVersion >= 1 && txNew.nVersion <= TX_MAX_STANDARD_VERSION &&
+        (custom_change || change_type != OutputType::P2MR) &&
+        !wallet.IsPaymentP2MRScript(scriptChange) &&
+        std::any_of(result.GetInputSet().begin(), result.GetInputSet().end(), [](const auto& coin) {
+            return p2mr::IsOutput(coin->txout.scriptPubKey);
+        })) {
+        if (custom_change || coin_control.m_change_type || wallet.m_default_change_type) {
+            return util::Error{_("This transaction spends P2MR funds. Use automatic change or a P2MR payment address owned by this wallet for change.")};
+        }
+        protected_change.emplace(&wallet, OutputType::P2MR);
+        const auto dest{protected_change->GetReservedDestination(/*internal=*/true)};
+        if (!dest) {
+            return util::Error{_("Could not create P2MR change.") + Untranslated(" ") + util::ErrorString(dest)};
+        }
+        scriptChange = GetScriptForDestination(*dest);
+        const CTxOut pq_change_prototype(0, scriptChange);
+        const int spend_size{CalculateMaximumSignedInputSize(pq_change_prototype, &wallet, /*coin_control=*/nullptr)};
+        if (spend_size < 0) return util::Error{_("Could not estimate the cost of P2MR change")};
+        const CAmount pq_change_fee{coin_selection_params.m_effective_feerate.GetFee(GetSerializeSize(pq_change_prototype))};
+        const CAmount pq_min_change{std::max(coin_selection_params.m_discard_feerate.GetFee(spend_size) + 1,
+                                                GetDustThreshold(pq_change_prototype, coin_selection_params.m_discard_feerate))};
+        // Keep exactly the selected inputs and recalculate change before the
+        // unsigned or signed transaction is returned for review. Do not turn
+        // change that was economical with the original script into extra fees.
+        change_amount = result.GetChange(pq_min_change, pq_change_fee);
+        if (change_amount <= 0) {
+            return util::Error{_("The remaining amount cannot cover P2MR change. Adjust the amount or send the full balance.")};
+        }
+    }
     if (change_amount > 0) {
         // SYSCOIN: Coin control can supply a P2MR change address independently of the payees.
         if (IsPrematureP2MROutput(wallet, scriptChange)) {
@@ -1319,7 +1353,8 @@ static util::Result<CreatedTransactionResult> CreateTransactionInternal(
 
     // Before we return success, we assume any change key will be used to prevent
     // accidental re-use.
-    reservedest.KeepDestination();
+    if (protected_change) protected_change->KeepDestination();
+    else reservedest.KeepDestination();
 
     wallet.WalletLogPrintf("Fee Calculation: Fee:%d Bytes:%u Tgt:%d (requested %d) Reason:\"%s\" Decay %.5f: Estimation: (%g - %g) %.2f%% %.1f/(%.1f %d mem %.1f out) Fail: (%g - %g) %.2f%% %.1f/(%.1f %d mem %.1f out)\n",
               current_fee, nBytes, feeCalc.returnedTarget, feeCalc.desiredTarget, StringForFeeReason(feeCalc.reason), feeCalc.est.decay,
