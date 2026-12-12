@@ -77,6 +77,7 @@ MSG_GOVERNANCE_OBJECT = 12
 MSG_GOVERNANCE_OBJECT_VOTE = 13
 MSG_CLSIG = 20
 MSG_PQPOSECERT = 22
+MSG_WITNESS_BLOCK_NO_PODA = 23 | MSG_WITNESS_FLAG
 PQ_MNAUTH_PROTO_VERSION = 70018
 VERSION_NEVM = (1 << 7)
 # Constants for the auxpow block version.
@@ -624,6 +625,7 @@ class CInv:
         MSG_GOVERNANCE_OBJECT_VOTE: "govobjvote",
         MSG_CLSIG: "clsig",
         MSG_PQPOSECERT: "pqposecert",
+        MSG_WITNESS_BLOCK_NO_PODA: "WitnessBlockNoPoDA",
     }
 
     def __init__(self, t=0, h=0):
@@ -1827,6 +1829,10 @@ class msg_block:
 
     def __repr__(self):
         return "msg_block(block=%s)" % (repr(self.block))
+
+
+class msg_blocknopoda(msg_block):
+    msgtype = b"blocknopoda"
 
 
 # for cases where a user needs tighter control over what is sent over the wire

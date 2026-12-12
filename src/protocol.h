@@ -130,6 +130,7 @@ extern const char* HEADERS;
  * The block message transmits a single serialized block.
  */
 extern const char* BLOCK;
+extern const char* BLOCKNOPODA;
 /**
  * The getaddr message requests an addr message from the receiving node,
  * preferably one with lots of IP addresses of other receiving nodes.
@@ -516,6 +517,8 @@ enum GetDataMsg : uint32_t {
     MSG_CLSIG = 20,
     // Value 21 is reserved by the retired standalone BTCC protocol.
     MSG_PQPOSECERT = 22,
+    // GETDATA only. The reply retains all witnesses and the NEVM block payload.
+    MSG_WITNESS_BLOCK_NO_PODA = 23 | MSG_WITNESS_FLAG,
     MSG_WITNESS_BLOCK = MSG_BLOCK | MSG_WITNESS_FLAG, //!< Defined in BIP144
     MSG_WITNESS_TX = MSG_TX | MSG_WITNESS_FLAG,       //!< Defined in BIP144
     // MSG_FILTERED_WITNESS_BLOCK is defined in BIP144 as reserved for future
@@ -560,7 +563,8 @@ public:
     }
     bool IsGenBlkMsg() const
     {
-        return type == MSG_BLOCK || type == MSG_FILTERED_BLOCK || type == MSG_CMPCT_BLOCK || type == MSG_WITNESS_BLOCK;
+        return type == MSG_BLOCK || type == MSG_FILTERED_BLOCK || type == MSG_CMPCT_BLOCK ||
+               type == MSG_WITNESS_BLOCK || type == MSG_WITNESS_BLOCK_NO_PODA;
     }
 
     uint32_t type;

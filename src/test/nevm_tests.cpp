@@ -21,6 +21,7 @@
 #include <script/p2mr.h>
 #include <validation.h>
 #include <net_processing.h>
+#include <blockencodings.h>
 #include <consensus/validation.h>
 #include <primitives/transaction.h>
 #include <services/assetconsensus.h>
@@ -1019,6 +1020,8 @@ BOOST_AUTO_TEST_CASE(poda_expired_network_copy_keeps_the_committed_block)
 {
     CMutableTransaction tx;
     tx.nVersion = SYSCOIN_TX_VERSION_NEVM_DATA_SHA3;
+    tx.vin.resize(1);
+    tx.vin[0].scriptWitness.stack.push_back({4, 5, 6});
     tx.vout.emplace_back(0, CScript{} << OP_RETURN, std::vector<uint8_t>{1,2,3});
     const auto original = MakeTransactionRef(tx);
     CBlock block;
@@ -1033,6 +1036,18 @@ BOOST_AUTO_TEST_CASE(poda_expired_network_copy_keeps_the_committed_block)
     BOOST_CHECK(!original->vout.front().vchNEVMData.empty());
     BOOST_CHECK_EQUAL(original->GetHash(), block.vtx.front()->GetHash());
     BOOST_CHECK_EQUAL(original->GetWitnessHash(), block.vtx.front()->GetWitnessHash());
+
+    // Empty auxiliary vectors must retain network framing and the real witness.
+    BlockTransactions reply;
+    reply.txn = block.vtx;
+    CDataStream wire{SER_NETWORK, PROTOCOL_VERSION};
+    wire << reply;
+    BlockTransactions parsed;
+    wire >> parsed;
+    BOOST_CHECK(wire.empty());
+    BOOST_REQUIRE_EQUAL(parsed.txn.size(), 1U);
+    BOOST_CHECK(parsed.txn.front()->vout.front().vchNEVMData.empty());
+    BOOST_CHECK_EQUAL(parsed.txn.front()->GetWitnessHash(), original->GetWitnessHash());
 }
 
 BOOST_AUTO_TEST_CASE(poda_carrier_retention_survives_tip_growth_without_finality)

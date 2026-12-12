@@ -3435,6 +3435,17 @@ bool ChainstateManager::CheckWinnerPoDA(const CBlockIndex& winner)
     return true;
 }
 
+bool ChainstateManager::IsHistoricalPoDA(const CBlockIndex& index) const
+{
+    AssertLockHeld(cs_main);
+    const auto* best = m_best_header;
+    return best && best->nHeight >= PoDAHistoryStart(GetConsensus()) &&
+        best->IsValid(BLOCK_VALID_TREE) && !(best->nStatus & BLOCK_CONFLICT_CHAINLOCK) &&
+        best->nChainWork >= MinimumChainWork() &&
+        best->GetMedianTimePast() - index.GetMedianTimePast() > NEVM_DATA_ENFORCE_TIME_NOT_HAVE_DATA &&
+        best->GetAncestor(index.nHeight) == &index;
+}
+
 bool ChainstateManager::HasUnresolvedPoDAHistory() const
 {
     AssertLockHeld(cs_main);
@@ -3475,8 +3486,10 @@ bool ChainstateManager::IsInitialBlockDownload() const
             return true;
         }
         // SYSCOIN END: Public PQ activation participation gate.
+        // A provisional child can already be on disk before its parent
+        // connects. Do not latch readiness while those downloads are possible.
         if (m_pq_history_auth_state != PQHistoryAuthState::READY ||
-            HasUnresolvedPoDAHistory()) {
+            IsHistoricalPoDA(*ActiveTip()) || HasUnresolvedPoDAHistory()) {
             return true;
         }
         if (llmq::MakePQChainLockFinalityStoreConfig(GetConsensus()) &&
