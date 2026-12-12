@@ -1730,6 +1730,8 @@ public:
     bool IsBaseBlockSyncComplete(bool require_recent_tip = true) const
         EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 
+    /** Header progress can defer historical downloads but cannot authenticate them. */
+    bool IsHistoricalPoDA(const CBlockIndex& index) const EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
     /** A locally unchecked PoDA publication is not authenticated by age. */
     bool HasUnresolvedPoDAHistory() const EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
     const CBlockIndex* GetPendingPoDARepair() const EXCLUSIVE_LOCKS_REQUIRED(::cs_main);

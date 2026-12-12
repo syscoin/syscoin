@@ -478,12 +478,38 @@ BOOST_FIXTURE_TEST_CASE(poda_header_clock_and_ready_node_retry, AuxiliaryRetrySe
     }
     BOOST_REQUIRE_GT(chainman.m_best_header->GetMedianTimePast() - candidate->GetMedianTimePast(),
                      NEVM_DATA_ENFORCE_TIME_NOT_HAVE_DATA);
+    BOOST_CHECK(chainman.IsHistoricalPoDA(*candidate));
+    BOOST_CHECK(!chainman.IsHistoricalPoDA(*index));
     BOOST_CHECK_EQUAL(ProcessNEVMData(chainman, *missing, *candidate, blobs, &omitted), ProcessNEVMDataResult::VALID);
     BOOST_CHECK(omitted);
     BOOST_CHECK_EQUAL(ProcessNEVMData(chainman, corrupt, *candidate, blobs), ProcessNEVMDataResult::AUX_DATA_INVALID);
     BlockValidationState retry;
     BOOST_REQUIRE_MESSAGE(chainman.AcceptBlock(complete, retry, &candidate, true, nullptr, nullptr, true), retry.ToString());
     BOOST_CHECK(candidate->nStatus & BLOCK_HAVE_DATA);
+}
+
+BOOST_FIXTURE_TEST_CASE(poda_cold_download_outlives_base_sync, AuxiliaryRetrySetup)
+{
+    LOCK(cs_main);
+    auto& chainman = static_cast<TestChainstateManager&>(*m_node.chainman);
+    const PoDAParams restore{chainman, index->nHeight};
+    const auto* tip = chainman.ActiveTip();
+    const auto deadline = tip->GetMedianTimePast() + NEVM_DATA_ENFORCE_TIME_NOT_HAVE_DATA;
+    SetMockTime(deadline + 10);
+    CBlockHeader header{ReadCandidate()->GetBlockHeader()};
+    for (int i{0}; i < 7; ++i) {
+        header.hashPrevBlock = header.GetHash();
+        header.nTime = deadline + i;
+        chainman.m_blockman.AddToBlockIndex(header, chainman.m_best_header);
+        if (i == 5) BOOST_CHECK(!chainman.IsHistoricalPoDA(*tip));
+    }
+    BOOST_REQUIRE(chainman.IsBaseBlockSyncComplete());
+    chainman.ResetIbd(PQHistoryAuthState::READY);
+    BOOST_CHECK(!chainman.HasUnresolvedPoDAHistory());
+    BOOST_CHECK(chainman.IsHistoricalPoDA(*tip));
+    BOOST_CHECK(chainman.IsInitialBlockDownload());
+    chainman.m_best_header = index;
+    BOOST_CHECK(!chainman.IsInitialBlockDownload());
 }
 
 BOOST_FIXTURE_TEST_CASE(requested_sidecar_rechecks_only_the_pending_active_carrier, AuxiliaryRetrySetup)
