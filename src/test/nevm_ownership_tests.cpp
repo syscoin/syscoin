@@ -580,6 +580,30 @@ BOOST_AUTO_TEST_CASE(testnet_flush_prunes_cached_and_flushed_session_owners)
     }
 }
 
+BOOST_AUTO_TEST_CASE(pq_testnet_flush_retains_unlocked_sidecars)
+{
+    fTestNet = true;
+    const uint256 txid{uint256S("01")};
+    const std::vector<uint8_t> persisted(32, 1);
+    const std::vector<uint8_t> cached(32, 2);
+    Store(persisted, txid, 1000, PoDAFlushSource::Block);
+    BOOST_REQUIRE(pnevmdatadb->FlushCacheToDisk(1000));
+    Store(cached, txid, 1000, PoDAFlushSource::Block);
+
+    const int64_t expired_tip{1001 + NEVM_DATA_EXPIRE_TIME};
+    BOOST_REQUIRE(pnevmdatadb->FlushCacheToDisk(
+        expired_tip, /*fSync=*/true, /*allow_legacy_testnet_expiry=*/false));
+    CheckMetadata(persisted, txid, 1000);
+    CheckMetadata(cached, txid, 1000);
+
+    // The canonical-finality path can still expire both copies later.
+    BOOST_REQUIRE(pnevmdatadb->PruneStandalone(expired_tip));
+    for (const auto& key : {persisted, cached}) {
+        BOOST_CHECK(!pnevmdatadb->BlobExists(key));
+        BOOST_CHECK(!pnevmdatablobdb->Exists(key));
+    }
+}
+
 BOOST_AUTO_TEST_CASE(prune_retry_completes_indexed_missing_payload_cleanup)
 {
     const uint256 txid{uint256S("01")};

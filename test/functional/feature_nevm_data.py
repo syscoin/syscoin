@@ -69,6 +69,16 @@ class NEVMDataTest(DashTestFramework):
                 node.getnevmblobdata(versionhash).get('chainlock', False),
                 False)
 
+    def assert_retained_unlocked_blobs(self, nodes, blobs):
+        for node in nodes:
+            for blob_id, expected_data in blobs:
+                meta = node.getnevmblobdata(blob_id)
+                result = node.getnevmblobdata(blob_id, True)
+                assert_equal(result['data'], expected_data)
+                assert_equal(result['versionhash'], meta['versionhash'])
+                assert_equal(result['mtp'], meta['mtp'])
+                assert_equal(result.get('chainlock', False), False)
+
     def assert_blob_block_membership(self, block_hash, expected_count):
         node = self.nodes[1]
         blob_txids = {
@@ -289,7 +299,7 @@ class NEVMDataTest(DashTestFramework):
         self.generate_helper(self.nodes[0], 5)
         self.sync_without_finality()
         self.assert_blob_is_not_chainlocked(vh)
-        print('Test blob expiry...')
+        print('Test retention past six hours without ChainLocks...')
         expiry_timestamp = (mtp + NEVM_DATA_EXPIRE_TIME)
         bump_to_expiry = expiry_timestamp - self.mocktime
         self.bump_mocktime(bump_to_expiry-1) # right before expiry
@@ -306,14 +316,11 @@ class NEVMDataTest(DashTestFramework):
         self.generate(self.nodes[0], 10)
         self.sync_without_finality()
         self.bump_until_mtp_exceeds(expiry_timestamp)
-        assert_raises_rpc_error(-32602, 'Could not find blob information for versionhash', self.nodes[0].getnevmblobdata, txid)
-        assert_raises_rpc_error(-32602, 'Could not find blob information for versionhash', self.nodes[0].getnevmblobdata, txid1)
-        assert_raises_rpc_error(-32602, 'Could not find blob information for versionhash', self.nodes[4].getnevmblobdata, txid)
-        assert_raises_rpc_error(-32602, 'Could not find blob information for versionhash', self.nodes[2].getnevmblobdata, txid1)
-        assert_raises_rpc_error(-32602, 'Could not find blob information for versionhash', self.nodes[1].getnevmblobdata, txid1)
-        # vh got recreated so its MTP was updated to a later time
-        assert_equal(self.nodes[2].getnevmblobdata(vh, True)['data'], vhData)
-        assert_equal(self.nodes[3].getnevmblobdata(vh, True)['data'], vhData)
+        blobs = [(txid, txidData), (txid1, txid1Data), (vh, vhData)]
+        # An unlocked tip cannot hide still-retained blobs by advancing MTP.
+        self.assert_retained_unlocked_blobs(self.nodes, blobs)
+        assert_raises_rpc_error(-32602, 'Could not find blob information for versionhash',
+                                self.nodes[0].getnevmblobdata, secrets.token_hex(32), True)
         nowblockhash = self.nodes[0].getbestblockhash()
         print('Checking NEVM data reorg without fabricated PQ finality')
         print('Invalidating back to the original blockhash {}'.format(startblockhash))
@@ -327,10 +334,7 @@ class NEVMDataTest(DashTestFramework):
         print('Reconsidering block')
         self.nodes[0].reconsiderblock(startblockhash)
         assert_equal(self.nodes[0].getbestblockhash(), nowblockhash)
-        assert_equal(self.nodes[2].getnevmblobdata(vh, True)['data'], vhData)
-        assert_equal(self.nodes[3].getnevmblobdata(vh, True)['data'], vhData)
-        assert_raises_rpc_error(-32602, 'Could not find blob information for versionhash', self.nodes[0].getnevmblobdata, txid)
-        assert_raises_rpc_error(-32602, 'Could not find blob information for versionhash', self.nodes[0].getnevmblobdata, txid1)
+        self.assert_retained_unlocked_blobs(self.nodes, blobs)
         # Reconsideration restores Core's tip before the execution scheduler
         # has verified the restored pair and reopened mining.
         def mining_ready():
@@ -346,12 +350,10 @@ class NEVMDataTest(DashTestFramework):
         self.wait_until(mining_ready)
         self.generate_helper(self.nodes[0], 5)
         self.sync_without_finality()
-        assert_raises_rpc_error(-32602, 'Could not find blob information for versionhash', self.nodes[0].getnevmblobdata, txid)
-        assert_equal(self.nodes[0].getnevmblobdata(vh, True)['data'], vhData)
-        assert_raises_rpc_error(-32602, 'Could not find blob information for versionhash', self.nodes[0].getnevmblobdata, txid1)
+        self.assert_retained_unlocked_blobs(self.nodes, blobs)
         print('Checking for invalid versionhash...')
         assert_raises_rpc_error(-32602, "Invalid version hash length", self.nodes[3].syscoincreaterawnevmblob, secrets.token_hex(55), secrets.token_hex(55))
-        print('Expire updated blob...')
+        print('Check the renewed blob after its own six-hour boundary...')
         mtp = self.nodes[0].getnevmblobdata(vh)['mtp']
         expiry_timestamp = (mtp + NEVM_DATA_EXPIRE_TIME)
         self.bump_until_mtp_exceeds(expiry_timestamp)
@@ -359,9 +361,7 @@ class NEVMDataTest(DashTestFramework):
             force_finish_mnsync(self.nodes[i])
         self.generate(self.nodes[0], 5)
         self.sync_without_finality()
-        assert_raises_rpc_error(-32602, 'Could not find blob information for versionhash', self.nodes[0].getnevmblobdata, vh)
-        assert_raises_rpc_error(-32602, 'Could not find blob information for versionhash', self.nodes[0].getnevmblobdata, txid)
-        assert_raises_rpc_error(-32602, 'Could not find blob information for versionhash', self.nodes[0].getnevmblobdata, txid1)
+        self.assert_retained_unlocked_blobs(self.nodes, blobs)
 
     def _start_nevm_zmq_responder(self):
         import zmq

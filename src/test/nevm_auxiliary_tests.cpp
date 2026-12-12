@@ -12,10 +12,12 @@
 #include <script/script.h>
 #include <script/sign.h>
 #include <script/signingprovider.h>
+#include <services/nevmconsensus.h>
 #include <streams.h>
 #include <sync.h>
 #include <test/util/coins.h>
 #include <test/util/setup_common.h>
+#include <test/util/validation.h>
 #include <util/time.h>
 #include <validation.h>
 
@@ -183,6 +185,27 @@ struct AuxiliaryRetrySetup : TestChain100Setup {
         BOOST_CHECK(m_node.chainman->ActiveTip() == index->pprev);
     }
 };
+
+// Exercise PoDA activation before the fixture needs a PQ payment roster.
+struct PoDAParams {
+    Consensus::Params& params;
+    const int activation{params.nPQActivationHeight};
+    const int superblocks{params.nSuperblockStartBlock};
+    const bool reindex{node::fReindex.load()};
+
+    PoDAParams(ChainstateManager& chainman, int height)
+        : params{const_cast<Consensus::Params&>(chainman.GetConsensus())}
+    {
+        params.nPQActivationHeight = height;
+        params.nSuperblockStartBlock = height + 2;
+    }
+    ~PoDAParams()
+    {
+        params.nPQActivationHeight = activation;
+        params.nSuperblockStartBlock = superblocks;
+        node::fReindex = reindex;
+    }
+};
 } // namespace
 
 BOOST_FIXTURE_TEST_SUITE(nevm_auxiliary_tests, RegTestingSetup)
@@ -213,7 +236,8 @@ BOOST_AUTO_TEST_CASE(commitments_and_auxiliary_limits_are_independent)
 
         CBlock block;
         block.vtx = {MakeTransactionRef(bounded)};
-        BOOST_CHECK_EQUAL(ProcessNEVMData(m_node.chainman->m_blockman, block, 100, 100, metadata),
+        LOCK(cs_main);
+        BOOST_CHECK_EQUAL(ProcessNEVMData(*m_node.chainman, block, *m_node.chainman->ActiveTip(), metadata),
                           ProcessNEVMDataResult::AUX_DATA_INVALID);
         BOOST_CHECK(metadata.empty());
 
@@ -384,6 +408,120 @@ BOOST_AUTO_TEST_CASE(committed_disk_reads_preserve_ordinary_blocks)
     }
     BlockValidationState state;
     BOOST_CHECK(CheckBlock(committed, state, Params().GetConsensus()));
+}
+
+BOOST_FIXTURE_TEST_CASE(poda_header_clock_and_ready_node_retry, AuxiliaryRetrySetup)
+{
+    auto& chainman = static_cast<TestChainstateManager&>(*m_node.chainman);
+    const auto tx = WITH_LOCK(cs_main, return CMutableTransaction(*ReadCandidate()->vtx.back()));
+    const auto complete = std::make_shared<CBlock>(CreateBlock({tx}, CScript{} << OP_2, chainman.ActiveChainstate()));
+    auto missing = std::make_shared<CBlock>(*complete);
+    CMutableTransaction stripped{tx};
+    stripped.vout.front().vchNEVMData.clear();
+    missing->vtx.back() = MakeTransactionRef(std::move(stripped));
+    SetMockTime(index->GetMedianTimePast() + NEVM_DATA_ENFORCE_TIME_HAVE_DATA + 1);
+
+    LOCK(cs_main);
+    BOOST_REQUIRE(pnevmdatadb->FlushErase({CNEVMData(*complete->vtx.back()).vchVersionHash}));
+    chainman.ResetIbd(PQHistoryAuthState::READY);
+    BOOST_REQUIRE(!chainman.IsInitialBlockDownload());
+    const PoDAParams restore{chainman, index->nHeight};
+    CBlockIndex* candidate{nullptr};
+    const auto reject_missing = [&](const char* reason) EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
+        BlockValidationState state;
+        BOOST_CHECK(!chainman.AcceptBlock(missing, state, &candidate, true, nullptr, nullptr, true));
+        BOOST_CHECK_EQUAL(state.GetRejectReason(), reason);
+        BOOST_REQUIRE(candidate);
+        BOOST_CHECK_EQUAL(candidate->nStatus & (BLOCK_HAVE_DATA | BLOCK_FAILED_MASK), 0U);
+    };
+    reject_missing("poda-aux-data-invalid");
+    SetMockTime(index->GetMedianTimePast() + 24 * 60 * 60);
+    reject_missing("poda-aux-data-invalid");
+
+    PoDAMAPMemory blobs;
+    bool omitted{false};
+    BOOST_CHECK_EQUAL(ProcessNEVMData(chainman, *missing, *candidate, blobs, &omitted, /*disk_replay=*/true),
+                      ProcessNEVMDataResult::VALID);
+    BOOST_CHECK(omitted);
+    CBlock corrupt{*complete};
+    CMutableTransaction wrong{tx};
+    wrong.vout.front().vchNEVMData.front() ^= 1;
+    corrupt.vtx.back() = MakeTransactionRef(std::move(wrong));
+    BOOST_CHECK_EQUAL(ProcessNEVMData(chainman, corrupt, *candidate, blobs, &omitted, /*disk_replay=*/true),
+                      ProcessNEVMDataResult::AUX_DATA_INVALID);
+
+    // Six of eleven timestamps move MTP to the exact two-hour boundary.
+    CBlockHeader header{complete->GetBlockHeader()};
+    const auto deadline = candidate->GetMedianTimePast() + NEVM_DATA_ENFORCE_TIME_HAVE_DATA;
+    for (int i{0}; i < 7; ++i) {
+        header.hashPrevBlock = header.GetHash();
+        header.nTime = deadline + i;
+        chainman.m_blockman.AddToBlockIndex(header, chainman.m_best_header);
+        if (i == 5) {
+            BOOST_REQUIRE_EQUAL(chainman.m_best_header->GetMedianTimePast(), deadline);
+            reject_missing("poda-aux-data-invalid");
+        }
+    }
+    BOOST_REQUIRE_EQUAL(chainman.m_best_header->GetMedianTimePast(), deadline + 1);
+    SetMockTime(candidate->GetMedianTimePast());
+    reject_missing("poda-uncovered-data-unavailable");
+    // The same headers cannot age the competing carrier at this height.
+    BOOST_CHECK_EQUAL(ProcessNEVMData(chainman, *ReadCandidate(false), *index, blobs, &omitted),
+                      ProcessNEVMDataResult::AUX_DATA_INVALID);
+    BlockValidationState retry;
+    BOOST_REQUIRE_MESSAGE(chainman.AcceptBlock(complete, retry, &candidate, true, nullptr, nullptr, true), retry.ToString());
+    BOOST_CHECK(candidate->nStatus & BLOCK_HAVE_DATA);
+}
+
+BOOST_FIXTURE_TEST_CASE(requested_sidecar_rechecks_only_the_pending_active_carrier, AuxiliaryRetrySetup)
+{
+    auto& chainman = static_cast<TestChainstateManager&>(*m_node.chainman);
+    const auto complete = WITH_LOCK(cs_main, return ReadCandidate());
+    const auto key = CNEVMData(*complete->vtx.back()).vchVersionHash;
+    const auto pos = WITH_LOCK(cs_main, return index->GetBlockPos());
+    BOOST_REQUIRE(pnevmdatadb->FlushErase({key}));
+    const PoDAParams restore{chainman, index->nHeight};
+    node::fReindex = true;
+    chainman.ResetIbd(PQHistoryAuthState::READY);
+    BlockValidationState state;
+    BOOST_REQUIRE_MESSAGE(chainman.ActiveChainstate().ActivateBestChain(state), state.ToString());
+    node::fReindex = false;
+    {
+        LOCK(cs_main);
+        BOOST_REQUIRE(chainman.ActiveTip() == index);
+        BOOST_REQUIRE(index->nStatus & BLOCK_PODA_UNCHECKED);
+        BOOST_CHECK(index->HasUncoveredPoDA(index));
+    }
+    CreateAndProcessBlock({}, CScript{} << OP_TRUE);
+    BOOST_REQUIRE(WITH_LOCK(cs_main, return chainman.ActiveTip()->pprev == index));
+    BOOST_REQUIRE(chainman.IsInitialBlockDownload());
+    const auto missing = WITH_LOCK(cs_main, return ReadCandidate(false));
+    const auto deliver = [&](const std::shared_ptr<const CBlock>& block, bool requested) {
+        bool fresh{false};
+        const bool accepted = chainman.ProcessNewBlock(block, requested, true, &fresh);
+        BOOST_CHECK(!fresh);
+        return accepted;
+    };
+    BOOST_CHECK(!deliver(missing, true));
+    BOOST_CHECK(deliver(complete, false));
+    BOOST_CHECK(chainman.IsInitialBlockDownload());
+    BOOST_CHECK(!pnevmdatadb->BlobExists(key));
+    auto wrong = std::make_shared<CBlock>(*complete);
+    CMutableTransaction tx{*wrong->vtx.back()};
+    tx.vout.front().vchNEVMData.front() ^= 1;
+    wrong->vtx.back() = MakeTransactionRef(std::move(tx));
+    BOOST_CHECK(!deliver(wrong, true));
+    BOOST_CHECK(chainman.IsInitialBlockDownload());
+    BOOST_CHECK(!pnevmdatadb->BlobExists(key));
+    BOOST_REQUIRE(deliver(complete, true));
+    LOCK(cs_main);
+    BOOST_CHECK(!chainman.HasUnresolvedPoDAHistory());
+    BOOST_CHECK(!chainman.IsInitialBlockDownload());
+    BOOST_CHECK(index->GetBlockPos() == pos);
+    BOOST_CHECK_EQUAL(index->nStatus & (BLOCK_FAILED_MASK | BLOCK_PODA_UNCHECKED), 0U);
+    BOOST_REQUIRE(pnevmdatadb->BlobExists(key));
+    BOOST_CHECK(ReadCandidate()->vtx.back()->vout.front().vchNEVMData ==
+                complete->vtx.back()->vout.front().vchNEVMData);
 }
 
 BOOST_FIXTURE_TEST_CASE(disk_auxiliary_retry_reconnects_with_fresh_state, AuxiliaryRetrySetup)

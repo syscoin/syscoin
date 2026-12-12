@@ -107,23 +107,26 @@ void CNEVMDataDB::FlushDataToCache(const PoDAMAPMemory& mapPoDA, PoDAFlushSource
     mapCache.merge(cache_updates);
     m_mempool_owners.merge(owner_updates);
 }
-bool CNEVMDataDB::FlushCacheToDisk(const int64_t nMedianTime, bool fSync)
+bool CNEVMDataDB::FlushCacheToDisk(const int64_t nMedianTime, bool fSync,
+                                  bool allow_legacy_testnet_expiry)
 {
     LOCK(cs_cache);
-    if (mapCache.empty() && !fTestNet) return true;
+    const bool prune_on_flush{fTestNet && allow_legacy_testnet_expiry};
+    if (mapCache.empty() && !prune_on_flush) return true;
 
     CDBBatch batch(*this);
     CDBBatch batchblob(*pnevmdatablobdb);
     NEVMDataVec pruned_keys;
-    // only prune on testnet flush, mainnet relies only on CL
-    if (fTestNet) {
+    // Only pre-upgrade testnet used the tip clock on an ordinary flush.
+    // PQ release data is pruned against canonical finality instead.
+    if (prune_on_flush) {
         if (!PruneToBatch(batch, batchblob, nMedianTime, pruned_keys)) {
             LogPrint(BCLog::SYS, "Error: Could not prune nevm blobs\n");
             return false;
         }
     }
     for (const auto& [key, val] : mapCache) {
-        if (fTestNet && IsNEVMDataExpired(nMedianTime, val.nMedianTime)) continue;
+        if (prune_on_flush && IsNEVMDataExpired(nMedianTime, val.nMedianTime)) continue;
         batch.Write(key, val);
     }
     if (!mapCache.empty()) {

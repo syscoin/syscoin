@@ -167,6 +167,12 @@ enum BlockStatus : uint32_t {
      * stronger BLOCK_PQ_BTCC_INDEX_VALIDATED provenance above.
      */
     BLOCK_PQ_RECEIPT_INDEX_VALIDATED = 4096,
+
+    // SYSCOIN: Persist PoDA provenance separately from script validity. An
+    // absent provenance bit on an already connected block is not a check.
+    BLOCK_PODA_INDEXED       = 8192,
+    BLOCK_PODA_CARRIER       = 16384,
+    BLOCK_PODA_UNCHECKED     = 32768,
 };
 
 /** The block chain is a tree shaped structure starting with the
@@ -225,6 +231,16 @@ public:
     //! @sa NeedsRedownload
     //! @sa ActivateSnapshot
     uint32_t nStatus GUARDED_BY(::cs_main){0};
+
+    // Memory-only branch summaries, reconstructed from nStatus and parents.
+    const CBlockIndex* m_last_poda_carrier GUARDED_BY(::cs_main){nullptr};
+    const CBlockIndex* m_last_unchecked_poda GUARDED_BY(::cs_main){nullptr};
+
+    void UpdatePoDAHistory(int first_height) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+    bool HasUncoveredPoDA(const CBlockIndex* finalized) const
+        EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+    int LimitPoDACarrierPruning(const CBlockIndex* finalized, int first_height,
+                                int last_prune) const EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 
     //! block header
     int32_t nVersion{0};
