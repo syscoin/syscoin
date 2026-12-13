@@ -272,4 +272,10 @@ bool VerifyColdCollateralSpend(Bytes key, Bytes digest, Bytes signature)
 {
     return HasStatelessSignatureEncoding(signature) && Verify("SYS_P2MR_SHRINCS_COLD_COLLATERAL_V1", key, digest, signature);
 }
+bool VerifyScheduledShare(Bytes key, Bytes digest, Bytes signature, uint16_t expected_slot)
+{
+    if (expected_slot >= SCHEDULED_SHARE_SLOTS || signature.size() != SCHEDULED_SHARE_BYTES ||
+        signature[0] != SCHEDULED_SHARE_LEAF_HEIGHT || signature[17] != expected_slot) return false;
+    return Verify("SYS_SENTRY_SHRINCS_SCHEDULED_V1", key, digest, signature);
+}
 } // namespace shrincs_dev
