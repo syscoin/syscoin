@@ -299,6 +299,10 @@ for host in $HOSTS; do
     make -C "${PWD}/depends" -j"$JOBS" download-"$(host_to_commonname "$host")" ${V:+V=1} ${SOURCES_PATH:+SOURCES_PATH="$SOURCES_PATH"}
 done
 
+source contrib/guix/libexec/native.bash
+# shellcheck disable=SC2086
+native_fetch $HOSTS
+
 # SYSCOIN: Prepare and authenticate the pinned Bitcoin source before entering
 # the network-isolated build. Every official Linux and macOS package carries
 # the managed headers-only backend; Windows remains explicitly unsupported.

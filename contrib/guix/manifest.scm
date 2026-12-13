@@ -7,6 +7,7 @@
              (gnu packages commencement)
              (gnu packages compression)
              (gnu packages cross-base)
+             ((gnu packages elf) #:select (patchelf))
              (gnu packages file)
              (gnu packages gawk)
              (gnu packages gcc)
@@ -516,6 +517,7 @@ inspecting signatures in Mach-O binaries.")
         findutils
         ;; File transformation
         patch
+        patchelf
         gawk
         sed
         moreutils

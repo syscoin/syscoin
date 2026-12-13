@@ -245,10 +245,14 @@ esac
 export PATH="${BASEPREFIX}/${HOST}/native/bin:${PATH}"
 mkdir -p "$DISTSRC"
 (
+    export SOURCES_PATH="${SOURCES_PATH:-$PWD/depends/sources}"
     cd "$DISTSRC"
 
     # Extract the source tarball
     tar --strip-components=1 -xf "${GIT_ARCHIVE}"
+
+    source contrib/guix/libexec/native.bash
+    native_install
 
     ./autogen.sh
 
