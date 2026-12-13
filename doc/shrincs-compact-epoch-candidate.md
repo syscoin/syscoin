@@ -41,8 +41,13 @@ Do not advance/reclaim the journal according to wall clock or height rollback.
   epoch. A receiver without that data needs the complete opening.
 - The exact-slot path cache from #643 required the full proof for that same
   slot first. In a local pass over all 235 distinct slots, initial hits were
-  0/235 and same-proof replays were 235/235. Reconstructing the inner path
-  adds state for a case already covered by duplicate suppression.
+  0/235 and same-proof replays were 235/235. These are synthetic counts.
+  A peer that saw a share could save 130 bytes on that same slot in a later
+  certificate, but a peer missing the path would need the full proof.
+  The current collector skips pending and accepted duplicates. Its verifier
+  can reuse a successful check between a share and a certificate when the
+  full proof and authority transcript match. Preserve that behavior when
+  switching to SHRINCS, independently of any transport optimization.
 - The balanced key exposes a common verification seed/root once first opened;
   the current design hides slot material independently. A 16-byte inner
   construction under an outer full-width commitment is not interchangeable

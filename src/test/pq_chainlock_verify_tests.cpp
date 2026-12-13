@@ -1161,14 +1161,11 @@ BOOST_AUTO_TEST_CASE(success_cache_is_exact_bounded_and_failure_preserving)
         BOOST_CHECK(!verifier.VerifyChecks(std::move(bad_batch)));
         BOOST_CHECK(bad_batch.empty());
 
-        // Irrespective of where randomized preflight finds the bad member,
-        // every successful check already performed is retained. Completing
-        // the original valid set therefore performs each success exactly once
-        // across both calls, plus the one failed mutation.
+        // Individual shares and certificates share the same success cache.
+        // Regardless of where preflight stopped, each valid proof should be
+        // checked once across both paths, plus the one failed mutation.
         for (std::size_t i{0}; i < CHECK_COUNT; ++i) {
-            std::vector<ScheduledWOTSCheck> check;
-            check.push_back(make_check(i));
-            BOOST_CHECK(verifier.VerifyChecks(std::move(check)));
+            BOOST_CHECK(verifier.VerifyShare(make_check(i)));
         }
         BOOST_CHECK_EQUAL(
             verifier.GetSuccessCacheMissCountForTesting() - before,
