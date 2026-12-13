@@ -8,6 +8,7 @@
 #include <crypto/legacy_bls.h>
 #include <consensus/validation.h>
 #include <evo/provider_revoke_payload.h>
+#include <evo/pq_role_types.h>
 #include <evo/pq_owner_key.h>
 #include <evo/pq_voting_key.h>
 #include <llmq/pq_chainlock_types.h>
@@ -66,11 +67,11 @@ public:
     CKeyID keyIDOwner;
     CLegacyBLSPublicKey pubKeyOperator;
     CKeyID keyIDVoting;
-    llmq::pq::GlobalPublicKey pqVotingCommitment{};
-    llmq::pq::GlobalPublicKey pqOwnerCommitment{};
+    llmq::pq::RoleCommitment pqVotingCommitment{};
+    llmq::pq::RoleCommitment pqOwnerCommitment{};
     // SYSCOIN: both P2MR modes disclose the cold policy commitment. External bound collateral also opens its bootstrap owner.
     uint256 collateralKeyCommitment;
-    llmq::pq::GlobalPublicKey bootstrapOwnerOpening{};
+    llmq::pq::LegacyRoleOpening bootstrapOwnerOpening{};
     shrincs_dev::PublicKey shrincsBootstrapOpening{};
     uint256 bootstrapOwnerNonce;
     uint16_t nOperatorReward{0};
@@ -278,13 +279,13 @@ public:
     }
     CLegacyBLSPublicKey pubKeyOperator;
     CKeyID keyIDVoting;
-    llmq::pq::GlobalPublicKey pqVotingCommitment{};
+    llmq::pq::RoleCommitment pqVotingCommitment{};
     /** Opens the incumbent owner only when authorizing an update. */
     uint8_t pqOwnerLeafVersion{0};
-    llmq::pq::GlobalPublicKey pqOwnerOpening{};
+    llmq::pq::LegacyRoleOpening pqOwnerOpening{};
     shrincs_dev::PublicKey shrincsOwnerOpening{};
     /** An enrolled owner authorizes a fresh successor commitment. */
-    llmq::pq::GlobalPublicKey pqOwnerCommitment{};
+    llmq::pq::RoleCommitment pqOwnerCommitment{};
     uint32_t ownerKeyVersion{0};
     uint256 pqOwnerDerivationNonce;
     CScript scriptPayout;

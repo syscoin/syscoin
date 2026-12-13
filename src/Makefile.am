@@ -154,6 +154,7 @@ SYSCOIN_CORE_H = \
   evo/pq_registry.h \
   evo/pq_voting_key.h \
   evo/pq_owner_key.h \
+  evo/pq_role_types.h \
   evo/specialtx_payload.h \
   evo/specialtx.h \
   masternode/activemasternode.h \
@@ -570,6 +571,10 @@ libsyscoin_node_a_SOURCES = \
   llmq/pq_chainlock_verify.h \
   llmq/pq_global_auth.cpp \
   llmq/pq_global_auth.h \
+  llmq/pq_operator_shrincs.cpp \
+  llmq/pq_operator_shrincs.h \
+  evo/pq_operator_provider_v3.cpp \
+  evo/pq_operator_provider_v3.h \
   llmq/pq_mnauth.cpp \
   llmq/pq_mnauth.h \
   llmq/pq_operator_key_state.cpp \

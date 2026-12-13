@@ -791,7 +791,7 @@ bool CheckProUpRegTx(const CTransaction& tx, const CBlockIndex* pindexPrev, TxVa
                 replacement.scriptPubKey != p2mr::CollateralScript(consensus.hashGenesisBlock, ptx.collateralKeyCommitment)) {
                 return FormatSyscoinErrorMessage(state, "bad-protx-collateral-output", fJustCheck);
             }
-            const auto reuses_key = [&](const llmq::pq::GlobalPublicKey& key) {
+            const auto reuses_key = [&](const llmq::pq::LegacyRoleOpening& key) {
                 return !llmq::pq::IsNullOwnerPublicKey(key) &&
                     p2mr::KeyCommitment(consensus.hashGenesisBlock, key) == ptx.collateralKeyCommitment;
             };
@@ -808,7 +808,7 @@ bool CheckProUpRegTx(const CTransaction& tx, const CBlockIndex* pindexPrev, TxVa
         if (p2mr::IsActive(Params().GetConsensus().nPQPreparationHeight, pindexPrev->nHeight + 1) &&
             p2mr::IsOutput(coin.out.scriptPubKey)) {
             const auto& genesis = Params().GetConsensus().hashGenesisBlock;
-            const auto names_cold_key = [&](const llmq::pq::GlobalPublicKey& key) {
+            const auto names_cold_key = [&](const llmq::pq::LegacyRoleOpening& key) {
                 return llmq::pq::OpensCollateral(genesis, coin.out.scriptPubKey, dmn->pdmnState->boundCollateralKeyCommitment, key);
             };
             if (p2mr::MatchesAuthority(coin.out.scriptPubKey, ptx.pqOwnerCommitment, ptx.pqVotingCommitment) ||

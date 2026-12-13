@@ -5,6 +5,7 @@
 #ifndef SYSCOIN_LLMQ_PQ_GLOBAL_AUTH_H
 #define SYSCOIN_LLMQ_PQ_GLOBAL_AUTH_H
 
+#include <evo/pq_role_types.h>
 #include <llmq/pq_chainlock_types.h>
 
 #include <uint256.h>
@@ -122,8 +123,11 @@ struct GovernanceAuthorization {
     uint256 pro_tx_hash;
     uint32_t global_key_version{0};
     uint8_t voting_leaf_version{0};
-    GlobalPublicKey voting_public_key{};
-    GlobalSignature signature{};
+    LegacyRoleOpening voting_public_key{};
+    // The v1 envelope encodes a fixed 7856-byte field for BOTH the operator
+    // and the legacy funding voter. Keep that wire size independent of future
+    // operator profiles; v2 must decode each role's own length explicitly.
+    LegacyRoleProof signature{};
 
     SERIALIZE_METHODS(GovernanceAuthorization, obj)
     {

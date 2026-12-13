@@ -5,7 +5,7 @@
 #ifndef SYSCOIN_EVO_PQ_OWNER_KEY_H
 #define SYSCOIN_EVO_PQ_OWNER_KEY_H
 
-#include <llmq/pq_chainlock_types.h>
+#include <evo/pq_role_types.h>
 #include <crypto/shrincs_dev.h>
 #include <script/p2mr.h>
 #include <span.h>
@@ -21,14 +21,14 @@ namespace llmq::pq {
 inline constexpr std::string_view PQ_OWNER_UPDATE_CONTEXT{"SYS_PQ_OWNER_UPDATE_V1"};
 inline constexpr std::string_view PQ_GLOBAL_OWNER_REGISTER_CONTEXT{"SYS_PQ_GLOBAL_P2MR_OWNER_REGISTER_V1"};
 
-[[nodiscard]] inline bool IsNullOwnerPublicKey(const GlobalPublicKey& public_key) noexcept
+[[nodiscard]] inline bool IsNullOwnerPublicKey(const RoleCommitment& public_key) noexcept
 {
     return std::all_of(public_key.begin(), public_key.end(), [](uint8_t byte) { return byte == 0; });
 }
 
 /** Only the incumbent key opens on chain. Its successor stays private in the owner's wallet. */
-[[nodiscard]] inline GlobalPublicKey OwnerAuthorityCommitment(const uint256& genesis,
-                                                               const GlobalPublicKey& public_key,
+[[nodiscard]] inline RoleCommitment OwnerAuthorityCommitment(const uint256& genesis,
+                                                               const LegacyRoleOpening& public_key,
                                                                uint8_t leaf_version = p2mr::SLH_LEAF_VERSION)
 {
     return p2mr::OpenAuthority(genesis, public_key, p2mr::Role::OWNER, leaf_version);
@@ -39,24 +39,24 @@ inline bool IsOwnerSuite(uint8_t suite)
     return suite == p2mr::SLH_LEAF_VERSION || suite == shrincs_dev::OWNER_SUITE;
 }
 
-inline GlobalPublicKey OwnerOpeningCommitment(const uint256& genesis, uint8_t suite,
-                                               const GlobalPublicKey& slh, const shrincs_dev::PublicKey& shrincs)
+inline RoleCommitment OwnerOpeningCommitment(const uint256& genesis, uint8_t suite,
+                                               const LegacyRoleOpening& slh, const shrincs_dev::PublicKey& shrincs)
 {
     if (suite != shrincs_dev::OWNER_SUITE) return OwnerAuthorityCommitment(genesis, slh, suite);
     const uint256 root{p2mr::ShrincsOwnerRoot(genesis, shrincs)};
-    GlobalPublicKey out{};
+    RoleCommitment out{};
     std::copy(root.begin(), root.end(), out.begin());
     return out;
 }
 
-inline CScript OwnerOpeningPaymentScript(const uint256& genesis, uint8_t suite, const GlobalPublicKey& slh,
+inline CScript OwnerOpeningPaymentScript(const uint256& genesis, uint8_t suite, const LegacyRoleOpening& slh,
                                         const shrincs_dev::PublicKey& shrincs)
 {
     if (suite == shrincs_dev::OWNER_SUITE) return CScript{} << OP_2 << ToByteVector(p2mr::ShrincsPaymentRoot(genesis, shrincs));
     return p2mr::AuthorityScript(genesis, p2mr::KeyCommitment(genesis, slh, p2mr::Role::PAYMENT), p2mr::Role::PAYMENT);
 }
 
-inline bool VerifyOwnerOpening(uint8_t suite, const GlobalPublicKey& slh, const shrincs_dev::PublicKey& shrincs,
+inline bool VerifyOwnerOpening(uint8_t suite, const LegacyRoleOpening& slh, const shrincs_dev::PublicKey& shrincs,
                                const uint256& digest, std::string_view slh_context, Span<const unsigned char> signature)
 {
     if (suite == shrincs_dev::OWNER_SUITE) return shrincs_dev::VerifyOwner(shrincs, {digest.begin(), digest.size()}, signature);
@@ -65,7 +65,7 @@ inline bool VerifyOwnerOpening(uint8_t suite, const GlobalPublicKey& slh, const 
 }
 
 struct OwnerKeyRecord {
-    GlobalPublicKey commitment{};
+    RoleCommitment commitment{};
     uint32_t key_version{0};
     int32_t activated_height{-1};
     // First PQ enrollment on this branch, retained when the owner rotates.
@@ -90,7 +90,7 @@ struct OwnerKeyRecord {
     {
         return HasActiveKey() && enrolled_height <= height;
     }
-    [[nodiscard]] bool UpdateCommitment(const GlobalPublicKey& next, int32_t height, const uint256& nonce = {}, uint8_t next_suite = p2mr::SLH_LEAF_VERSION) noexcept
+    [[nodiscard]] bool UpdateCommitment(const RoleCommitment& next, int32_t height, const uint256& nonce = {}, uint8_t next_suite = p2mr::SLH_LEAF_VERSION) noexcept
     {
         if (!IsOwnerSuite(next_suite) || !IsStructurallyValid() || height < 0 || height < activated_height || IsNullOwnerPublicKey(next) ||
             commitment == next || (key_version == 0 && !nonce.IsNull()) || key_version == std::numeric_limits<uint32_t>::max()) return false;
@@ -102,7 +102,7 @@ struct OwnerKeyRecord {
         activated_height = height;
         return true;
     }
-    [[nodiscard]] bool EnrollBoundOwner(const GlobalPublicKey& next, int32_t height, const uint256& nonce, uint8_t next_suite = p2mr::SLH_LEAF_VERSION) noexcept
+    [[nodiscard]] bool EnrollBoundOwner(const RoleCommitment& next, int32_t height, const uint256& nonce, uint8_t next_suite = p2mr::SLH_LEAF_VERSION) noexcept
     {
         if (key_version != 0 || nonce.IsNull() || !UpdateCommitment(next, height, {}, next_suite)) return false;
         derivation_nonce = nonce;

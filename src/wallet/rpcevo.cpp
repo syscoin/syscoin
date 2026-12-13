@@ -435,7 +435,7 @@ static CTxDestination RegistrationFundingDestination(const CTxDestination& payou
     return destination;
 }
 
-static llmq::pq::GlobalPublicKey ParseAuthorityAddress(const std::string& address,
+static llmq::pq::RoleCommitment ParseAuthorityAddress(const std::string& address,
                                                        bool allow_voting_revocation = false)
 {
     if (allow_voting_revocation && (address == "revoke" || address == std::string(64, '0'))) return {};
@@ -443,7 +443,7 @@ static llmq::pq::GlobalPublicKey ParseAuthorityAddress(const std::string& addres
     if (!root || root->IsNull()) {
         throw JSONRPCError(RPC_INVALID_PARAMETER, "Expected a nonzero P2MR address for this network");
     }
-    llmq::pq::GlobalPublicKey commitment{};
+    llmq::pq::RoleCommitment commitment{};
     std::copy(root->begin(), root->end(), commitment.begin());
     return commitment;
 }
@@ -848,9 +848,9 @@ static llmq::pq::OperatorKeyState GetActivePQOperator(
     return GetActivePQOperator(tip, dmn, public_key);
 }
 
-static llmq::pq::GlobalPublicKey OwnerRequestPlaceholder()
+static llmq::pq::RoleCommitment OwnerRequestPlaceholder()
 {
-    llmq::pq::GlobalPublicKey placeholder{};
+    llmq::pq::RoleCommitment placeholder{};
     placeholder.front() = 1;
     return placeholder;
 }
@@ -870,7 +870,7 @@ static void CheckWalletGlobalCollateral(CWallet& wallet, const CDeterministicMN&
 
 static void SignHiddenGlobalOwner(CWallet& wallet, const CDeterministicMN& dmn,
                                   llmq::pq::GlobalKeyTxPayload& payload, bool prepare_only,
-                                  const llmq::pq::GlobalPublicKey& explicit_successor = {}, uint8_t explicit_suite = p2mr::SLH_LEAF_VERSION)
+                                  const llmq::pq::RoleCommitment& explicit_successor = {}, uint8_t explicit_suite = p2mr::SLH_LEAF_VERSION)
 {
     const auto& state{*dmn.pdmnState};
     payload.owner_type = llmq::pq::GlobalKeyOwner::P2MR;
@@ -2053,7 +2053,7 @@ static RPCHelpMan protx_register_operator_sign()
             auto registration{CheckOperatorRegistrationRequest(GetWalletNodeContext(*wallet), request.params[0].get_str())};
             const auto& state{*registration.dmn->pdmnState};
             if (state.pqOwnerKey.HasActiveKey()) {
-                llmq::pq::GlobalPublicKey successor{};
+                llmq::pq::RoleCommitment successor{};
                 uint8_t next_suite{p2mr::SLH_LEAF_VERSION};
                 if (!request.params[1].isNull() && !request.params[1].get_str().empty()) {
                     std::string address{request.params[1].get_str()};
@@ -2122,7 +2122,7 @@ static RPCHelpMan protx_register_operator_submit()
             const bool pq{registration.dmn->pdmnState->pqOwnerKey.HasActiveKey()};
             const size_t expected{pq ? sizeof(uint8_t) + slhdsa::SIGNATURE_SIZE + 2 * slhdsa::PUBLIC_KEY_SIZE + uint256::size() : llmq::pq::COMPACT_ECDSA_SIGNATURE_SIZE};
             const bool shrincs_incumbent{pq && registration.dmn->pdmnState->pqOwnerKey.suite == shrincs_dev::OWNER_SUITE};
-            const size_t header{2 + shrincs_dev::PublicKey{}.size() + llmq::pq::GlobalPublicKey{}.size() + uint256::size()};
+            const size_t header{2 + shrincs_dev::PublicKey{}.size() + llmq::pq::ROLE_COMMITMENT_SIZE + uint256::size()};
             const bool valid_size{shrincs_incumbent ? (encoded.size() > 2 * header && encoded.size() <= 2 * (header + 5777)) :
                 (encoded.size() == expected * 2 || (pq && encoded.size() == (expected + 1) * 2))};
             if (!valid_size || !IsHex(encoded)) {
