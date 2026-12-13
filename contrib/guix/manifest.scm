@@ -526,6 +526,7 @@ inspecting signatures in Mach-O binaries.")
         bzip2
         gzip
         xz
+        zlib
         ;; Build tools
         gcc-toolchain-12
         cmake-minimal

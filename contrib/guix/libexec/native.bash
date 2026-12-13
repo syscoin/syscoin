@@ -83,9 +83,17 @@ native_install() {
     native_inputs install "$HOST"
     # Guix has no FHS loader. Use the native libc even when cross compiling.
     loader=$(patchelf --print-interpreter "$(command -v patchelf)")
-    for tool in cargo rustc; do
-        patchelf --set-interpreter "$loader" --force-rpath --set-rpath "$native_prefix/lib:$NATIVE_GCC/lib" "$native_prefix/bin/$tool"
+    # The driver and LLVM ship their own RUNPATH, which masks rustc's
+    # inherited RPATH for libgcc_s and zlib on a system without /usr/lib.
+    for tool in "$native_prefix/lib"/librustc_driver-*.so "$native_prefix/lib"/libLLVM.so.*; do
+        patchelf --remove-rpath "$tool"
     done
+    # Host build scripts use the bundled LLD, including for cross builds.
+    for tool in "$native_prefix/bin"/{cargo,rustc} "$native_prefix/lib/rustlib/$native_build/bin"/{rust-lld,gcc-ld/ld.lld}; do
+        patchelf --set-interpreter "$loader" --force-rpath \
+            --set-rpath "$native_prefix/lib:$NATIVE_GCC/lib:$GUIX_ENVIRONMENT/lib" "$tool"
+    done
+    "$native_prefix/bin/rustc" -vV
     export RUSTFLAGS="--remap-path-prefix=$native_cache/vendor=/vendor"
     export PATH="$native_prefix/bin:$PATH"
     export CARGO_HOME="$native_prefix/cargo" CARGO_NET_OFFLINE=true
