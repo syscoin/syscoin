@@ -6,8 +6,7 @@
 
 export LC_ALL=C.UTF-8
 
-# Core test containers have no Docker daemon. Guix tests the paired engine separately.
-SYSCOIN_CONFIG_ALL="--enable-suppress-external-warnings --disable-dependency-tracking --without-sysgeth"
+SYSCOIN_CONFIG_ALL="--enable-suppress-external-warnings --disable-dependency-tracking"
 if [ -z "$NO_DEPENDS" ]; then
   SYSCOIN_CONFIG_ALL="${SYSCOIN_CONFIG_ALL} CONFIG_SITE=$DEPENDS_DIR/$HOST/share/config.site"
 fi
