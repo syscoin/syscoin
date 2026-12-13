@@ -1,20 +1,10 @@
-use full_statement_verifier::{
-    native140::verify_unified_circuit_recursion_layer, native_count::Count,
-    verifier_common::errors::DebugErrorCreator,
-};
+use full_statement_verifier::{native_count::Count, native_sidecar};
 use std::{panic::catch_unwind, slice, thread};
 
 fn verify(proof: &[u8]) -> Option<[u8; 64]> {
-    let mut words = proof
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .copied()
-        .map(u32::from_le_bytes);
-    let (output, raw) =
-        verify_unified_circuit_recursion_layer::<_, DebugErrorCreator, false>(&mut words).ok()?;
+    let (output, raw) = native_sidecar::verify(proof)?;
     let (state, _) = Count::decode(raw);
-    if words.len() != 0 || !matches!(state, [0, rounds, 0, 3] if rounds > 0) {
+    if !matches!(state, [0, rounds, 0, 3] if rounds > 0) {
         return None;
     }
     // Commit to the verified recursion identity followed by the application statement.
@@ -33,7 +23,7 @@ fn verify(proof: &[u8]) -> Option<[u8; 64]> {
 /// The caller keeps len immutable bytes alive and provides 64 disjoint writable bytes.
 #[no_mangle]
 pub unsafe extern "C" fn sysnat_verify(data: *const u8, len: usize, out: *mut u8) -> bool {
-    if data.is_null() || out.is_null() || len == 0 || len > 2 << 20 || !len.is_multiple_of(4) {
+    if data.is_null() || out.is_null() || len == 0 || len > 2 << 20 {
         return false;
     }
     // SAFETY: the borrowed sidecar remains alive until the scoped verifier joins.

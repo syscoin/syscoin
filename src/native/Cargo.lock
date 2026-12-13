@@ -5,7 +5,7 @@ version = 4
 [[package]]
 name = "blake2s_u32"
 version = "0.1.0"
-source = "git+https://github.com/syscoin/zksync-airbender.git?rev=812b3e10c2ed66792c2cbd168829ea5a34c35c97#812b3e10c2ed66792c2cbd168829ea5a34c35c97"
+source = "git+https://github.com/syscoin/zksync-airbender.git?rev=68f70c22d5f40e0587495657cf95b04fca48db18#68f70c22d5f40e0587495657cf95b04fca48db18"
 dependencies = [
  "common_constants",
  "unroll",
@@ -20,7 +20,7 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 [[package]]
 name = "common_constants"
 version = "0.1.0"
-source = "git+https://github.com/syscoin/zksync-airbender.git?rev=812b3e10c2ed66792c2cbd168829ea5a34c35c97#812b3e10c2ed66792c2cbd168829ea5a34c35c97"
+source = "git+https://github.com/syscoin/zksync-airbender.git?rev=68f70c22d5f40e0587495657cf95b04fca48db18#68f70c22d5f40e0587495657cf95b04fca48db18"
 dependencies = [
  "seq-macro",
  "serde",
@@ -47,7 +47,7 @@ dependencies = [
 [[package]]
 name = "cs"
 version = "0.1.0"
-source = "git+https://github.com/syscoin/zksync-airbender.git?rev=812b3e10c2ed66792c2cbd168829ea5a34c35c97#812b3e10c2ed66792c2cbd168829ea5a34c35c97"
+source = "git+https://github.com/syscoin/zksync-airbender.git?rev=68f70c22d5f40e0587495657cf95b04fca48db18#68f70c22d5f40e0587495657cf95b04fca48db18"
 dependencies = [
  "common_constants",
  "field",
@@ -66,7 +66,7 @@ dependencies = [
 [[package]]
 name = "field"
 version = "0.1.0"
-source = "git+https://github.com/syscoin/zksync-airbender.git?rev=812b3e10c2ed66792c2cbd168829ea5a34c35c97#812b3e10c2ed66792c2cbd168829ea5a34c35c97"
+source = "git+https://github.com/syscoin/zksync-airbender.git?rev=68f70c22d5f40e0587495657cf95b04fca48db18#68f70c22d5f40e0587495657cf95b04fca48db18"
 dependencies = [
  "common_constants",
  "rand",
@@ -76,7 +76,7 @@ dependencies = [
 [[package]]
 name = "full_statement_verifier"
 version = "0.1.0"
-source = "git+https://github.com/syscoin/zksync-airbender.git?rev=812b3e10c2ed66792c2cbd168829ea5a34c35c97#812b3e10c2ed66792c2cbd168829ea5a34c35c97"
+source = "git+https://github.com/syscoin/zksync-airbender.git?rev=68f70c22d5f40e0587495657cf95b04fca48db18#68f70c22d5f40e0587495657cf95b04fca48db18"
 dependencies = [
  "common_constants",
  "serde",
@@ -111,7 +111,7 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 [[package]]
 name = "non_determinism_source"
 version = "0.1.0"
-source = "git+https://github.com/syscoin/zksync-airbender.git?rev=812b3e10c2ed66792c2cbd168829ea5a34c35c97#812b3e10c2ed66792c2cbd168829ea5a34c35c97"
+source = "git+https://github.com/syscoin/zksync-airbender.git?rev=68f70c22d5f40e0587495657cf95b04fca48db18#68f70c22d5f40e0587495657cf95b04fca48db18"
 dependencies = [
  "common_constants",
  "field",
@@ -129,7 +129,7 @@ dependencies = [
 [[package]]
 name = "prover"
 version = "0.1.0"
-source = "git+https://github.com/syscoin/zksync-airbender.git?rev=812b3e10c2ed66792c2cbd168829ea5a34c35c97#812b3e10c2ed66792c2cbd168829ea5a34c35c97"
+source = "git+https://github.com/syscoin/zksync-airbender.git?rev=68f70c22d5f40e0587495657cf95b04fca48db18#68f70c22d5f40e0587495657cf95b04fca48db18"
 dependencies = [
  "blake2s_u32",
  "common_constants",
@@ -260,7 +260,7 @@ dependencies = [
 [[package]]
 name = "transcript"
 version = "0.1.0"
-source = "git+https://github.com/syscoin/zksync-airbender.git?rev=812b3e10c2ed66792c2cbd168829ea5a34c35c97#812b3e10c2ed66792c2cbd168829ea5a34c35c97"
+source = "git+https://github.com/syscoin/zksync-airbender.git?rev=68f70c22d5f40e0587495657cf95b04fca48db18#68f70c22d5f40e0587495657cf95b04fca48db18"
 dependencies = [
  "blake2s_u32",
  "field",
@@ -293,7 +293,7 @@ dependencies = [
 [[package]]
 name = "verifier_common"
 version = "0.1.0"
-source = "git+https://github.com/syscoin/zksync-airbender.git?rev=812b3e10c2ed66792c2cbd168829ea5a34c35c97#812b3e10c2ed66792c2cbd168829ea5a34c35c97"
+source = "git+https://github.com/syscoin/zksync-airbender.git?rev=68f70c22d5f40e0587495657cf95b04fca48db18#68f70c22d5f40e0587495657cf95b04fca48db18"
 dependencies = [
  "blake2s_u32",
  "cs",
