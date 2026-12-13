@@ -6,7 +6,7 @@ native_date=$(sed -n 's/^channel = "nightly-\([0-9-]*\)"$/\1/p' src/native/rust-
 native_sums="$PWD/contrib/guix/libexec/rustdist.sha256"
 native_cache="$native_cache/$native_date"
 # A verifier update can change the vendored Git sources without changing Rust.
-native_vendor_sha256=4cb59730b7fb0ddc663448e64ad90d2475f85c49e5a1bdc8f22ab16989033a0b
+native_vendor_sha256=8d77ba8cad8e42ba44ca0e0805aaf59da531496b6b1dce4d73e8b5edc2a8a75a
 native_sources="$native_cache/$native_vendor_sha256"
 
 native_component() {
