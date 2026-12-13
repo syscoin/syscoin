@@ -104,7 +104,8 @@ if [ "$DOWNLOAD_PREVIOUS_RELEASES" = "true" ]; then
   test/get_previous_releases.py -b -t "$PREVIOUS_RELEASES_DIR"
 fi
 
-SYSCOIN_CONFIG_ALL="--disable-dependency-tracking"
+# The test container has no Docker daemon. Guix stages the paired engine separately.
+SYSCOIN_CONFIG_ALL="--disable-dependency-tracking --without-sysgeth"
 if [ -z "$NO_DEPENDS" ]; then
   SYSCOIN_CONFIG_ALL="${SYSCOIN_CONFIG_ALL} CONFIG_SITE=$DEPENDS_DIR/$HOST/share/config.site"
 fi
