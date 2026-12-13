@@ -11,4 +11,6 @@ git -C "$out/implementation" checkout -q --detach "$ref"
 git -C "$out/implementation" apply "$here/grind-padding.patch"
 mkdir "$out/wrapper"
 cp "$here"/{Cargo.toml,Cargo.lock,signer.rs} "$out/wrapper/"
+# Both static libraries link into Core and must use the same Rust runtime.
+cd "$here/../../../src/native"
 cargo build --locked --release --manifest-path "$out/wrapper/Cargo.toml"

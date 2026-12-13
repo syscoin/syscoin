@@ -7,6 +7,7 @@ on:
     paths:
       - '.github/workflows/shrincs-owner-journal.yml'
       - 'contrib/devtools/shrincs-owner-wallet/**'
+      - 'src/native/**'
       - 'src/wallet/shrincs_slot_journal.h'
       - 'src/wallet/test/shrincs_slot_journal_tests.cpp'
       - 'test/functional/feature_shrincs_owner.py'
@@ -32,9 +33,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install --yes build-essential autoconf automake libtool pkg-config bsdmainutils libevent-dev libboost-dev libsqlite3-dev python3
       - name: Build the pinned native SHRINCS owner signer
-        run: |
-          rustup toolchain install 1.97.1 --profile minimal
-          RUSTUP_TOOLCHAIN=1.97.1 contrib/devtools/shrincs-owner-wallet/build.sh "$RUNNER_TEMP/shrincs"
+        run: contrib/devtools/shrincs-owner-wallet/build.sh "$RUNNER_TEMP/shrincs"
       - name: Build Core with the owner signer enabled
         run: |
           ./autogen.sh
@@ -46,4 +45,5 @@ jobs:
       - name: Verify journal concurrency and wallet restart/restore
         run: |
           src/test/test_syscoin --run_test=shrincs_slot_journal_tests
+          src/test/test_syscoin --run_test=wallet_tests/shrincs_owner_conformance
           python3 test/functional/feature_shrincs_owner.py --descriptors --configfile=test/config.ini
