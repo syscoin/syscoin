@@ -1528,7 +1528,9 @@ AM_CONDITIONAL([TARGET_AARCH64], [test "$TARGET_ARCH" = "aarch64"])
 AM_CONDITIONAL([TARGET_ARM64], [test "$TARGET_ARCH" = "arm64"])
 AM_CONDITIONAL([TARGET_ARM], [test "$TARGET_ARCH" = "arm"])
 
-AM_CONDITIONAL([TARGET_X86_64_LINUX], [test "$TARGET_ARCH-$TARGET_OS" = "x86_64-linux"])
+AC_ARG_WITH([sysgeth],
+  [AS_HELP_STRING([--without-sysgeth], [omit the managed Sysgeth engine from Linux x86-64 installs])])
+AM_CONDITIONAL([INSTALL_SYSGETH], [test "$TARGET_ARCH-$TARGET_OS" = "x86_64-linux" && test "x$with_sysgeth" != xno])
 AM_CONDITIONAL([TARGET_ARM_LINUX], [test "$TARGET_ARCH-$TARGET_OS" = "arm-linux"])
 AM_CONDITIONAL([TARGET_AARCH64_LINUX], [test "$TARGET_ARCH-$TARGET_OS" = "aarch64-linux"])
 AM_CONDITIONAL([TARGET_X86_64_DARWIN], [test "$TARGET_ARCH-$TARGET_OS" = "x86_64-darwin"])

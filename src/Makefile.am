@@ -1211,7 +1211,7 @@ endif
 
 # SYSCOIN: Only Linux x86-64 installs the managed engine. Keep ordinary
 # compilation independent of the separate, checksum-pinned static build.
-if TARGET_X86_64_LINUX
+if INSTALL_SYSGETH
 install-exec-local:
 	$(AM_V_at)$(MKDIR_P) "$(DESTDIR)$(bindir)"
 	$(AM_V_at)"$(top_srcdir)/contrib/sysgeth.sh" "$(DESTDIR)$(bindir)/sysgeth"
