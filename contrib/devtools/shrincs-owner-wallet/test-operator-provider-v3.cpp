@@ -96,6 +96,31 @@ int main() {
     auto admitted = apply(parent, registration, 9);
     assert(admitted && admitted->global.activated_height == 9 && admitted->owner.key_version == 2);
     assert(!v2::GetProviderOwnerDigest(H(0xff), parent, registration));
+    auto distinct = parent;
+    distinct.bound_collateral_owner_root = H(0x46);
+    const auto set_voter = [&](const v2::PublicKey& key) {
+        const auto vote = p2mr::MakeShrincsVotingOpening(genesis, key);
+        assert(vote);
+        distinct.voting_root = Bytes(vote->root);
+    };
+    const auto set_cold = [&](const v2::PublicKey& key) {
+        const auto cold = p2mr::MakeShrincsBoundCollateralOpening(genesis, distinct.bound_collateral_owner_root, key);
+        assert(cold);
+        distinct.collateral_script = CScript{} << OP_2 << ToByteVector(cold->root);
+    };
+    const auto voter = owner_key(seed(0x47));
+    const auto cold = owner_key(seed(0x48));
+    set_voter(voter);
+    set_cold(cold);
+    assert(apply(distinct, registration, 9));
+    for (const auto& disclosed : {registration.owner_opening, registration.transition.candidate.public_key}) {
+        set_voter(disclosed);
+        assert(!apply(distinct, registration, 9));
+        set_voter(voter);
+        set_cold(disclosed);
+        assert(!apply(distinct, registration, 9));
+        set_cold(cold);
+    }
     auto altered = registration;
     altered.owner_proof[150] ^= 1;
     assert(!apply(parent, altered, 9));

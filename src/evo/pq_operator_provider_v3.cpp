@@ -11,8 +11,18 @@ bool MatchesPayment(const ProviderParentState& parent, const RoleCommitment& roo
            p2mr::MatchesRoot(parent.collateral_script, root);
 }
 
-bool DisclosesPayment(const uint256& genesis, const ProviderParentState& parent, const PublicKey& key)
+bool DisclosesOtherRole(const uint256& genesis, const ProviderParentState& parent, const PublicKey& key)
 {
+    // Owner, vote and cold collateral commit to the same key under different domains.
+    if (!IsNullOwnerPublicKey(parent.voting_root)) {
+        const auto vote{p2mr::MakeShrincsVotingOpening(genesis, key)};
+        if (!vote || vote->root == uint256{Span{parent.voting_root}}) return true;
+    }
+    if (!parent.bound_collateral_owner_root.IsNull() && p2mr::IsOutput(parent.collateral_script)) {
+        const auto cold{p2mr::ShrincsColdCollateralKeyCommitment(genesis, key)};
+        const auto bound{p2mr::ShrincsBoundCollateralRoot(genesis, cold, parent.bound_collateral_owner_root)};
+        if (bound == uint256{Span{parent.collateral_script}.subspan(2)}) return true;
+    }
     const uint256 root{p2mr::ShrincsPaymentRoot(genesis, key)};
     const CScript output{CScript{} << OP_2 << ToByteVector(root)};
     return output == parent.payout || output == parent.operator_payout || output == parent.collateral_script;
@@ -106,12 +116,12 @@ std::optional<uint256> GetProviderOwnerDigest(const uint256& genesis,
     const auto& successor{payload.successor_owner_root};
     if (incumbent_root != parent.owner.commitment || payload.owner_opening == t.candidate.public_key ||
         incumbent_root == successor || successor == parent.voting_root ||
-        operator_root == successor || operator_root == parent.voting_root ||
+        operator_root == successor ||
         uint256{Span{successor}} == parent.bound_collateral_owner_root ||
         uint256{Span{operator_root}} == parent.bound_collateral_owner_root ||
         MatchesPayment(parent, successor) || MatchesPayment(parent, operator_root) ||
-        DisclosesPayment(genesis, parent, payload.owner_opening) ||
-        DisclosesPayment(genesis, parent, t.candidate.public_key)) return std::nullopt;
+        DisclosesOtherRole(genesis, parent, payload.owner_opening) ||
+        DisclosesOtherRole(genesis, parent, t.candidate.public_key)) return std::nullopt;
     if (parent.current_operator &&
         (payload.owner_opening == parent.current_operator->public_key ||
          successor == OwnerOpeningCommitment(genesis, payload.owner_suite, {}, parent.current_operator->public_key))) {
