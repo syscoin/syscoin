@@ -110,6 +110,15 @@ jobs:
           restore-keys: |
             depends-sources-
 
+      # The offline Guix container has neither a network nor a Docker daemon.
+      - uses: docker/setup-qemu-action@v3
+        if: matrix.build_target == 'x86_64-linux-gnu'
+        with:
+          platforms: amd64
+      - name: Stage matched Sysgeth
+        if: matrix.build_target == 'x86_64-linux-gnu'
+        run: syscoin/contrib/sysgeth.sh
+
       - name: Cache Guix and depends
         if: ${{ inputs.clean_build != true }}
         id: guix-cache-restore

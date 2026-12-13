@@ -41,25 +41,6 @@ SYSCOIN_WALLET_BIN=$(top_builddir)/src/$(SYSCOIN_WALLET_TOOL_NAME)$(EXEEXT)
 SYSCOIN_NODE_BIN=$(top_builddir)/src/$(SYSCOIN_MP_NODE_NAME)$(EXEEXT)
 SYSCOIN_GUI_BIN=$(top_builddir)/src/$(SYSCOIN_MP_GUI_NAME)$(EXEEXT)
 SYSCOIN_WIN_INSTALLER=$(PACKAGE)-$(PACKAGE_VERSION)-win64-setup$(EXEEXT)
-if TARGET_WINDOWS
-SYSCOIN_GETH_BIN=
-endif
-if TARGET_X86_64_DARWIN
-SYSCOIN_GETH_BIN=
-endif
-if TARGET_ARM64_DARWIN
-SYSCOIN_GETH_BIN=
-endif
-if TARGET_X86_64_LINUX
-SYSCOIN_GETH_BIN=$(top_builddir)/src/bin/linux/x86_64/$(SYSCOIN_GETH)$(EXEEXT)
-endif
-# if TARGET_ARM_LINUX
-# SYSCOIN_GETH_BIN=$(top_builddir)/src/bin/linux/arm/$(SYSCOIN_GETH)$(EXEEXT)
-# endif
-# if TARGET_AARCH64_LINUX
-# SYSCOIN_GETH_BIN=$(top_builddir)/src/bin/linux/aarch64/$(SYSCOIN_GETH)$(EXEEXT)
-# endif
-
 empty :=
 space := $(empty) $(empty)
 
@@ -308,7 +289,7 @@ cov: test_syscoin.coverage/.dirstamp total.coverage/.dirstamp
 
 endif
 
-dist_noinst_SCRIPTS = autogen.sh $(BTCHEADERNODE_BUILD_SCRIPT) $(BTCHEADERNODE_PATCH_SCRIPT)
+dist_noinst_SCRIPTS = autogen.sh contrib/sysgeth.sh $(BTCHEADERNODE_BUILD_SCRIPT) $(BTCHEADERNODE_PATCH_SCRIPT)
 
 EXTRA_DIST = $(DIST_SHARE) $(DIST_CONTRIB) $(WINDOWS_PACKAGING) $(OSX_PACKAGING) $(BIN_CHECKS)
 # SYSCOIN: Ship the pinned source provenance, patch, and black-box contract
