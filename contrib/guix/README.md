@@ -57,12 +57,13 @@ and examples](#common-guix-build-invocation-patterns-and-examples) section below
 before starting a build. For a full list of customization options, see the
 [recognized environment variables][env-vars-list] section.*
 
-On an x86_64 or aarch64 Linux builder, install Python 3 and Cargo from
-the nightly in `src/native/rust-toolchain.toml` for the first source fetch.
+On an x86_64 or aarch64 Linux builder, install Python 3 for the first source
+fetch. The script stages Cargo from the pinned Rust nightly.
 The build caches the locked verifier sources and Rust distribution components
 in `$SOURCES_PATH/native` (default `depends/sources/native`). The offline phase
 rechecks the hashes and uses the pinned compiler inside the container. When
-updating the verifier, refresh the vendor checksum in `libexec/native.bash`.
+updating the verifier, refresh `native_vendor_sha256` in `libexec/native.bash`.
+That digest selects a new source directory while reusing the Rust downloads.
 Check Rust component hashes against the dated Rust distribution manifest.
 
 Linux x86-64 packages include the managed Sysgeth client. Run

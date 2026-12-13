@@ -5,6 +5,9 @@ native_build="$(uname -m)-unknown-linux-gnu"
 native_date=$(sed -n 's/^channel = "nightly-\([0-9-]*\)"$/\1/p' src/native/rust-toolchain.toml)
 native_sums="$PWD/contrib/guix/libexec/rustdist.sha256"
 native_cache="$native_cache/$native_date"
+# A verifier update can change the vendored Git sources without changing Rust.
+native_vendor_sha256=4cb59730b7fb0ddc663448e64ad90d2475f85c49e5a1bdc8f22ab16989033a0b
+native_sources="$native_cache/$native_vendor_sha256"
 
 native_component() {
     local file="$1-nightly-$2.tar.xz" sum
@@ -33,13 +36,13 @@ native_inputs() {
         if [[ "$target" != "$native_build" ]]; then native_component rust-std "$target" "$mode"; fi
     done
     (
-        cd "$native_cache"
+        cd "$native_sources"
         # Include the source replacement config and the vendored Git dependency.
         test -z "$(find vendor -type l -print -quit)"
         local digest
         digest=$(find config.toml vendor -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum)
-        if [[ ${digest%% *} != d28a146422bfc02a147fa275a6f5cd400e12c75d499cb854d56127dde543558a ]]; then
-            echo "Native verifier vendor checksum mismatch in $native_cache (got ${digest%% *})" >&2
+        if [[ ${digest%% *} != "$native_vendor_sha256" ]]; then
+            echo "Native verifier vendor checksum mismatch in $native_sources (got ${digest%% *})" >&2
             return 1
         fi
     )
@@ -47,8 +50,8 @@ native_inputs() {
 
 native_fetch() {
     local manifest="$PWD/src/native/Cargo.toml"
-    mkdir -p "$native_cache"
-    if [[ ! -f "$native_cache/config.toml" ]]; then
+    mkdir -p "$native_sources"
+    if [[ ! -f "$native_sources/config.toml" ]]; then
         (
             # The networked build container has no host Rust. Vendor with
             # the same checksum-pinned tools used by the offline build.
@@ -59,7 +62,7 @@ native_fetch() {
             native_component rustc "$native_build" stage
             native_component rust-std "$native_build" stage
             export PATH="$native_prefix/bin:$PATH"
-            cd "$native_cache"
+            cd "$native_sources"
             cargo vendor --locked --versioned-dirs --manifest-path "$manifest" vendor > config.tmp
             # Airbender imports generated modules from a sibling of the Cargo package.
             local checkout sibling
@@ -94,9 +97,9 @@ native_install() {
             --set-rpath "$native_prefix/lib:$NATIVE_GCC/lib:$GUIX_ENVIRONMENT/lib" "$tool"
     done
     "$native_prefix/bin/rustc" -vV
-    export RUSTFLAGS="--remap-path-prefix=$native_cache/vendor=/vendor"
+    export RUSTFLAGS="--remap-path-prefix=$native_sources/vendor=/vendor"
     export PATH="$native_prefix/bin:$PATH"
     export CARGO_HOME="$native_prefix/cargo" CARGO_NET_OFFLINE=true
     mkdir -p "$CARGO_HOME"
-    sed "s|^directory = .*|directory = \"$native_cache/vendor\"|" "$native_cache/config.toml" > "$CARGO_HOME/config.toml"
+    sed "s|^directory = .*|directory = \"$native_sources/vendor\"|" "$native_sources/config.toml" > "$CARGO_HOME/config.toml"
 }
