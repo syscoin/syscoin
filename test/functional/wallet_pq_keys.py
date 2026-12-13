@@ -771,9 +771,13 @@ class WalletPQKeysTest(SyscoinTestFramework):
         assert all(out["scriptPubKey"]["address"] == explicit_change_address for out in outputs)
         assert_equal(sorted(out["value"] for out in outputs), [Decimal("0.40"), Decimal("0.60") - replacement["fee"]])
 
+        # Sanitized runs can outlast the source wallet's unlock across these independent restores.
+        source.walletpassphrase(passphrase, 60 * 60)
         self.test_early_payment_backup(source, ordinary_address, known_payment_record)
         for encrypted_catchup in (False, True):
+            source.walletpassphrase(passphrase, 60 * 60)
             self.test_payment_catchup(source, ordinary_address, encrypted_catchup)
+        source.walletpassphrase(passphrase, 60 * 60)
         self.test_payment_seed_rotation(source, ordinary_address)
 
         if not self.options.descriptors:
