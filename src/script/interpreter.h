@@ -146,6 +146,8 @@ enum : uint32_t {
     SCRIPT_VERIFY_SHRINCS_PAYMENT = (1U << 22),
     SCRIPT_VERIFY_REGTEST_SHRINCS_PAYMENT = SCRIPT_VERIFY_SHRINCS_PAYMENT,
     SCRIPT_VERIFY_SHRINCS_OWNER = (1U << 23),
+    // Staged only: no consensus, policy, wallet or RPC caller sets this.
+    SCRIPT_VERIFY_P2MR_TYPED_SENTRY = (1U << 24),
 
     // Constants to point to the highest flag in use. Add new flags above this line.
     //
@@ -382,7 +384,7 @@ uint256 ComputeTaprootMerkleRoot(Span<const unsigned char> control, const uint25
 
 bool EvalScript(std::vector<std::vector<unsigned char> >& stack, const CScript& script, unsigned int flags, const BaseSignatureChecker& checker, SigVersion sigversion, ScriptExecutionData& execdata, ScriptError* error = nullptr);
 bool EvalScript(std::vector<std::vector<unsigned char> >& stack, const CScript& script, unsigned int flags, const BaseSignatureChecker& checker, SigVersion sigversion, ScriptError* error = nullptr);
-bool VerifyScript(const CScript& scriptSig, const CScript& scriptPubKey, const CScriptWitness* witness, unsigned int flags, const BaseSignatureChecker& checker, ScriptError* serror = nullptr);
+bool VerifyScript(const CScript& scriptSig, const CScript& scriptPubKey, const CScriptWitness* witness, unsigned int flags, const BaseSignatureChecker& checker, ScriptError* serror = nullptr, const uint256* p2mr_genesis = nullptr);
 
 size_t CountWitnessSigOps(const CScript& scriptSig, const CScript& scriptPubKey, const CScriptWitness* witness, unsigned int flags);
 

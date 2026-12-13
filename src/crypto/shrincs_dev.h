@@ -10,6 +10,8 @@ using PublicKey = std::array<unsigned char, 48>;
 inline constexpr uint8_t OWNER_SUITE{0xc6};
 bool VerifyOwner(Span<const unsigned char> key, Span<const unsigned char> digest, Span<const unsigned char> signature);
 bool VerifyOwnerSpend(Span<const unsigned char> key, Span<const unsigned char> digest, Span<const unsigned char> signature);
+bool VerifyColdCollateralSpend(Span<const unsigned char> key, Span<const unsigned char> digest, Span<const unsigned char> signature);
+bool HasStatelessSignatureEncoding(Span<const unsigned char> signature);
 /** SHRINCS implementation pinned to SHRINCS/shrincs-bip 0dc3bf328c2e20527e726a8b09f76b4613740c7e. */
 bool HasValidSignatureSize(Span<const unsigned char> signature);
 bool VerifyPayment(Span<const unsigned char> key, Span<const unsigned char> digest, Span<const unsigned char> signature);

@@ -5,12 +5,15 @@
 #ifndef SYSCOIN_SCRIPT_P2MR_H
 #define SYSCOIN_SCRIPT_P2MR_H
 
+#include <consensus/amount.h>
 #include <crypto/slhdsa/slhdsa.h>
 #include <script/script.h>
 #include <uint256.h>
 
 #include <limits>
+#include <optional>
 #include <span>
+#include <vector>
 
 namespace Consensus { struct Params; }
 struct CMutableTransaction;
@@ -23,6 +26,8 @@ namespace p2mr {
 // BIP 360 native witness v2, with a Syscoin-specific SLH-DSA leaf version.
 // A cache discriminator for the owner-spend signature context. The wire leaf remains 0xc4.
 inline constexpr uint8_t SHRINCS_OWNER_SPEND_SIGNATURE{0x01};
+// This is a cache/signature discriminator, not a wire leaf version.
+inline constexpr uint8_t SHRINCS_COLD_SPEND_SIGNATURE{0x02};
 uint256 ShrincsPaymentRoot(const uint256& genesis, Span<const unsigned char> public_key);
 uint256 ShrincsOwnerRoot(const uint256& genesis, Span<const unsigned char> public_key);
 bool CheckShrincsOwnerLeaf(Span<const unsigned char> script, Span<const unsigned char> control,
@@ -31,6 +36,57 @@ bool CheckShrincsOwnerLeaf(Span<const unsigned char> script, Span<const unsigned
 inline constexpr uint8_t SHRINCS_PAYMENT_LEAF{0xc4};
 bool CheckShrincsPaymentLeaf(Span<const unsigned char> script, Span<const unsigned char> control,
                              Span<const unsigned char> public_key);
+
+// Candidate 0xc4 Sentry openings. Not admitted by any interpreter or
+// registration path until the corresponding consensus rollout is wired.
+struct ShrincsSentryOpening {
+    uint256 root;
+    CScript leaf;
+    std::vector<unsigned char> control;
+};
+
+uint256 ShrincsColdCollateralKeyCommitment(const uint256& genesis, Span<const unsigned char> public_key);
+/** Build the public commitment without disclosing the cold public key. This
+ * cannot prove key separation; the opening check enforces it. */
+uint256 ShrincsBoundCollateralRoot(const uint256& genesis, const uint256& cold_commitment,
+                                  const uint256& bootstrap_owner_root);
+std::optional<ShrincsSentryOpening> MakeShrincsVotingOpening(const uint256& genesis, Span<const unsigned char> public_key);
+std::optional<ShrincsSentryOpening> MakeShrincsBoundCollateralOpening(const uint256& genesis,
+                                                                     const uint256& bootstrap_owner_root,
+                                                                     Span<const unsigned char> cold_public_key);
+
+/** Authenticate a depth-one opening against caller-supplied chain and trusted
+ * root/registration; these helpers do not verify signatures. */
+bool CheckShrincsVotingOpening(const uint256& genesis, const uint256& voting_root,
+                               Span<const unsigned char> script, Span<const unsigned char> control,
+                               Span<const unsigned char> public_key);
+bool CheckShrincsBoundCollateralOpening(const uint256& genesis, const CScript& collateral_output,
+                                        const uint256& bootstrap_owner_root,
+                                        Span<const unsigned char> script, Span<const unsigned char> control,
+                                        Span<const unsigned char> cold_public_key);
+
+/** Candidate funded-collateral output; still unavailable from any RPC or
+ * provider admission path. The chain and collateral amount are selected by
+ * the trusted caller, not read from the witness or a provider request. */
+struct ShrincsFundedCollateral {
+    uint256 cold_commitment;
+    uint256 bootstrap_owner_root;
+    CScript output;
+};
+
+/** Local-only builder with actual public openings so it can reject key reuse.
+ * Never put the cold opening in the funded provider transaction. Commitments
+ * under different role tags alone cannot prove that their keys are distinct. */
+std::optional<ShrincsFundedCollateral> PrepareShrincsFundedCollateral(
+    const uint256& genesis, Span<const unsigned char> cold_key, Span<const unsigned char> bootstrap_owner_key,
+    Span<const unsigned char> enrolled_owner_key, Span<const unsigned char> voting_key);
+
+/** Check exactly the designated output, without searching for an equal-value
+ * change payment. This authenticates the output, not provider authorization
+ * or key separation; registration must establish the trusted bootstrap root. */
+bool CheckShrincsFundedCollateralOutput(const uint256& genesis, CAmount required_amount,
+                                       const std::vector<CTxOut>& outputs, uint32_t output_index,
+                                       const uint256& cold_commitment, const uint256& bootstrap_owner_root);
 
 inline constexpr uint8_t SLH_LEAF_VERSION{0xc2};
 [[nodiscard]] constexpr bool IsSupportedSignatureLeaf(uint8_t leaf_version) noexcept

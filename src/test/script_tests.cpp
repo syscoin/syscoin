@@ -5,6 +5,7 @@
 #include <consensus/params.h>
 #include <node/psbt.h>
 #include <test/data/script_tests.json.h>
+#include <test/data/shrincs_cold_collateral_vector.h>
 #include <test/data/shrincs_payment_vectors.h>
 #include <test/data/shrincs_operator_vector.h>
 #include <test/data/bip341_wallet_vectors.json.h>
@@ -2128,6 +2129,81 @@ BOOST_AUTO_TEST_CASE(p2mr_shrincs_payment_profiles)
     }
 }
 
+BOOST_AUTO_TEST_CASE(p2mr_shrincs_sentry_role_openings)
+{
+    // Independently generated tagged SHA-256 fixtures, in raw wire byte order.
+    const uint256 genesis{ParseHex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")};
+    const auto cold{ParseHex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f")};
+    const auto owner{ParseHex("303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f")};
+    const auto voter{ParseHex("606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f")};
+    const uint256 owner_root{ParseHex("652d3800eb8d2d0deac588d661578868b7ba258427931f6279f245bc15d7f908")};
+    const uint256 voting_root{ParseHex("6a755ce4f09a0e1b4dff8e97f75af9c3064943fb274cd71923e6d2cb5ef242be")};
+    const uint256 cold_root{ParseHex("09b930326b03c3069f8dc218e10eb11c372bb707b83ad6e16bc10079a3850c1b")};
+    const uint256 cold_commitment{ParseHex("df923ebf43de6c080734dca42922520ff49b7fa52bc71a8a3edb85fb03a43db4")};
+    const auto expected_control{ParseHex("c546c7eccffefd2d573ec014130e508f0c9963ccebd7830409f7b1b1301725e9fa")};
+    const auto expected_voting_leaf{ParseHex(
+        "5220000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+        "209021182aeceee96065638c8a21a947d0ce2affb8a9329bb636c0b3b18dd41bcbac")};
+    const auto expected_cold_leaf{ParseHex(
+        "5420000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+        "20df923ebf43de6c080734dca42922520ff49b7fa52bc71a8a3edb85fb03a43db4"
+        "20652d3800eb8d2d0deac588d661578868b7ba258427931f6279f245bc15d7f908ac")};
+
+    const auto vote{p2mr::MakeShrincsVotingOpening(genesis, voter)};
+    const auto collateral{p2mr::MakeShrincsBoundCollateralOpening(genesis, owner_root, cold)};
+    BOOST_REQUIRE(vote && collateral);
+    BOOST_CHECK(p2mr::ShrincsOwnerRoot(genesis, owner) == owner_root);
+    BOOST_CHECK(p2mr::ShrincsColdCollateralKeyCommitment(genesis, cold) == cold_commitment);
+    BOOST_CHECK(p2mr::ShrincsBoundCollateralRoot(genesis, cold_commitment, owner_root) == cold_root);
+    BOOST_CHECK(vote->root == voting_root);
+    BOOST_CHECK(collateral->root == cold_root);
+    BOOST_CHECK(std::equal(vote->leaf.begin(), vote->leaf.end(), expected_voting_leaf.begin(), expected_voting_leaf.end()));
+    BOOST_CHECK(std::equal(collateral->leaf.begin(), collateral->leaf.end(), expected_cold_leaf.begin(), expected_cold_leaf.end()));
+    BOOST_CHECK(vote->control == expected_control);
+    BOOST_CHECK(collateral->control == expected_control);
+
+    const CScript output{CScript{} << OP_2 << ToByteVector(cold_root)};
+    BOOST_CHECK(p2mr::CheckShrincsVotingOpening(genesis, voting_root, vote->leaf, vote->control, voter));
+    BOOST_CHECK(p2mr::CheckShrincsBoundCollateralOpening(genesis, output, owner_root, collateral->leaf, collateral->control, cold));
+
+    BOOST_CHECK(!p2mr::CheckShrincsVotingOpening(uint256::ONEV, voting_root, vote->leaf, vote->control, voter));
+    BOOST_CHECK(!p2mr::CheckShrincsVotingOpening(genesis, cold_root, vote->leaf, vote->control, voter));
+    BOOST_CHECK(!p2mr::CheckShrincsVotingOpening(genesis, voting_root, vote->leaf, vote->control, owner));
+    BOOST_CHECK(!p2mr::CheckShrincsVotingOpening(genesis, voting_root, collateral->leaf, collateral->control, cold));
+    BOOST_CHECK(!p2mr::CheckShrincsBoundCollateralOpening(uint256::ONEV, output, owner_root, collateral->leaf, collateral->control, cold));
+    BOOST_CHECK(!p2mr::CheckShrincsBoundCollateralOpening(genesis, output, voting_root, collateral->leaf, collateral->control, cold));
+    BOOST_CHECK(!p2mr::CheckShrincsBoundCollateralOpening(genesis, output, owner_root, collateral->leaf, collateral->control, owner));
+    const CScript wrong_output{CScript{} << OP_2 << ToByteVector(voting_root)};
+    BOOST_CHECK(!p2mr::CheckShrincsBoundCollateralOpening(genesis, wrong_output, owner_root, collateral->leaf, collateral->control, cold));
+    BOOST_CHECK(!p2mr::MakeShrincsBoundCollateralOpening(genesis, p2mr::ShrincsOwnerRoot(genesis, cold), cold));
+    BOOST_CHECK(!p2mr::MakeShrincsBoundCollateralOpening(genesis, uint256{}, cold));
+    BOOST_CHECK(!p2mr::MakeShrincsVotingOpening(genesis, Span{voter}.first(32)));
+    BOOST_CHECK(!p2mr::MakeShrincsVotingOpening(genesis, std::vector<unsigned char>(48)));
+    BOOST_CHECK(!p2mr::MakeShrincsVotingOpening(uint256{}, voter));
+
+    for (const unsigned char version : {0xc3, 0xc4}) {
+        auto control{expected_control};
+        control[0] = version;
+        BOOST_CHECK(!p2mr::CheckShrincsVotingOpening(genesis, voting_root, vote->leaf, control, voter));
+        BOOST_CHECK(!p2mr::CheckShrincsBoundCollateralOpening(genesis, output, owner_root, collateral->leaf, control, cold));
+    }
+    auto control{expected_control};
+    control.back() ^= 1;
+    BOOST_CHECK(!p2mr::CheckShrincsVotingOpening(genesis, voting_root, vote->leaf, control, voter));
+    control = expected_control;
+    control.insert(control.end(), 32, 0);
+    BOOST_CHECK(!p2mr::CheckShrincsBoundCollateralOpening(genesis, output, owner_root, collateral->leaf, control, cold));
+    control.resize(1);
+    BOOST_CHECK(!p2mr::CheckShrincsVotingOpening(genesis, voting_root, vote->leaf, control, voter));
+
+    auto wrong_role{vote->leaf};
+    wrong_role[0] = OP_1;
+    BOOST_CHECK(!p2mr::CheckShrincsVotingOpening(genesis, voting_root, wrong_role, vote->control, voter));
+    wrong_role = collateral->leaf;
+    wrong_role[0] = OP_3;
+    BOOST_CHECK(!p2mr::CheckShrincsBoundCollateralOpening(genesis, output, owner_root, wrong_role, collateral->control, cold));
+}
+
 BOOST_AUTO_TEST_CASE(p2mr_bound_collateral_spend)
 {
     const uint256 genesis{uint256::ONEV};
@@ -2175,6 +2251,186 @@ BOOST_AUTO_TEST_CASE(p2mr_bound_collateral_spend)
     BOOST_CHECK(!finalize(witness));
 }
 
+BOOST_AUTO_TEST_CASE(p2mr_typed_sentry_dispatch_dormant)
+{
+    struct SelectiveChecker final : BaseSignatureChecker {
+        mutable unsigned calls{0};
+        bool CheckP2MRSignature(uint8_t discriminator, Span<const unsigned char> signature,
+                                Span<const unsigned char> public_key, ScriptExecutionData& execdata) const override
+        {
+            ++calls;
+            return discriminator == p2mr::SHRINCS_COLD_SPEND_SIGNATURE &&
+                   signature.size() == 5777 && public_key.size() == 48 &&
+                   execdata.m_tapleaf_hash_init && execdata.m_codeseparator_pos_init &&
+                   execdata.m_codeseparator_pos == std::numeric_limits<uint32_t>::max() &&
+                   execdata.m_annex_init && !execdata.m_annex_present;
+        }
+    } checker;
+    constexpr unsigned BASE{SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_WITNESS | SCRIPT_VERIFY_P2MR};
+    constexpr unsigned STRICT{BASE | SCRIPT_VERIFY_SHRINCS_PAYMENT | SCRIPT_VERIFY_SHRINCS_OWNER | SCRIPT_VERIFY_P2MR_TYPED_SENTRY};
+    const uint256 genesis{uint256::ONEV};
+    const uint256 other_genesis{uint256S("02")};
+    const std::vector<unsigned char> cold(48, 7);
+    const std::vector<unsigned char> owner(48, 9);
+    const auto opening{p2mr::MakeShrincsBoundCollateralOpening(genesis, p2mr::ShrincsOwnerRoot(genesis, owner), cold)};
+    BOOST_REQUIRE(opening);
+    const CScript output{CScript{} << OP_2 << ToByteVector(opening->root)};
+    CScriptWitness witness;
+    witness.stack = {std::vector<unsigned char>(5777, 255), cold,
+                     ToByteVector(opening->leaf), opening->control};
+    const auto verify = [&](const CScript& out, const CScriptWitness& item, unsigned flags,
+                            const uint256* expected_genesis = nullptr) {
+        return VerifyScript({}, out, &item, flags, checker, nullptr, expected_genesis);
+    };
+    // Prove old interpreter behavior and the staged entry point are distinct.
+    BOOST_CHECK(verify(output, witness, BASE));
+    BOOST_CHECK_EQUAL(checker.calls, 0U);
+    BOOST_CHECK(!verify(output, witness, STRICT));
+    BOOST_CHECK(!verify(output, witness, STRICT, &other_genesis));
+    CScriptWitness changed{witness};
+    changed.stack.front() = std::vector<unsigned char>(547, 254);
+    BOOST_CHECK(!verify(output, changed, STRICT, &genesis));
+    changed = witness;
+    changed.stack.front().pop_back();
+    BOOST_CHECK(!verify(output, changed, STRICT, &genesis));
+    changed = witness;
+    changed.stack.push_back({0x50});
+    BOOST_CHECK(!verify(output, changed, STRICT, &genesis));
+    changed = witness;
+    changed.stack[1] = owner;
+    BOOST_CHECK(!verify(output, changed, STRICT, &genesis));
+    BOOST_CHECK_EQUAL(checker.calls, 0U);
+    // A stub proves only that canonical inputs reach the distinct verifier.
+    BOOST_CHECK(verify(output, witness, STRICT, &genesis));
+    BOOST_CHECK_EQUAL(checker.calls, 1U);
+    BOOST_CHECK(!VerifyScript({}, output, &witness, STRICT, BaseSignatureChecker{}, nullptr, &genesis));
+
+    const auto voting{p2mr::MakeShrincsVotingOpening(genesis, cold)};
+    BOOST_REQUIRE(voting);
+    const CScript voting_out{CScript{} << OP_2 << ToByteVector(voting->root)};
+    CScriptWitness voting_witness;
+    voting_witness.stack = {witness.stack[0], cold, ToByteVector(voting->leaf), voting->control};
+    BOOST_CHECK(!verify(voting_out, voting_witness, STRICT, &genesis));
+
+    // The strict c2 rejection precedes the generic depth-zero future path.
+    const CScript leaf{CScript{} << OP_RETURN};
+    for (const uint8_t version : {p2mr::SLH_LEAF_VERSION, uint8_t{0xc6}}) {
+        const CScript out{CScript{} << OP_2 << ToByteVector(ComputeTapleafHash(version, leaf))};
+        CScriptWitness depth_zero;
+        depth_zero.stack = {ToByteVector(leaf), {static_cast<unsigned char>(version | 1)}};
+        BOOST_CHECK(verify(out, depth_zero, BASE));
+        BOOST_CHECK_EQUAL(verify(out, depth_zero, STRICT, &genesis), version != p2mr::SLH_LEAF_VERSION);
+    }
+    BOOST_CHECK_EQUAL(checker.calls, 1U);
+}
+
+BOOST_AUTO_TEST_CASE(p2mr_candidate_funded_shrincs_collateral_output)
+{
+    constexpr CAmount AMOUNT{100000 * COIN};
+    const uint256 genesis{uint256::ONEV};
+    const uint256 other_genesis{uint256S("02")};
+    const std::array keys{std::vector<unsigned char>(48, 1), std::vector<unsigned char>(48, 2),
+                          std::vector<unsigned char>(48, 3), std::vector<unsigned char>(48, 4)};
+    const auto prepare = [&](const uint256& chain, const auto& openings) {
+        return p2mr::PrepareShrincsFundedCollateral(chain, openings[0], openings[1], openings[2], openings[3]);
+    };
+    const auto policy{prepare(genesis, keys)};
+    BOOST_REQUIRE(policy);
+    BOOST_CHECK_EQUAL(policy->bootstrap_owner_root, p2mr::ShrincsOwnerRoot(genesis, keys[1]));
+    const auto spend{p2mr::MakeShrincsBoundCollateralOpening(genesis, policy->bootstrap_owner_root, keys[0])};
+    BOOST_REQUIRE(spend);
+    BOOST_CHECK(p2mr::CheckShrincsBoundCollateralOpening(
+        genesis, policy->output, policy->bootstrap_owner_root, spend->leaf, spend->control, keys[0]));
+
+    for (size_t i = 0; i < keys.size(); ++i) {
+        for (size_t j = 0; j < i; ++j) {
+            auto reused{keys};
+            reused[i] = reused[j];
+            BOOST_CHECK(!prepare(genesis, reused));
+            reused = keys;
+            std::copy_n(reused[j].begin(), 16, reused[i].begin());
+            BOOST_CHECK(reused[i] != reused[j]);
+            BOOST_CHECK(!prepare(genesis, reused));
+        }
+        auto invalid{keys};
+        invalid[i].pop_back();
+        BOOST_CHECK(!prepare(genesis, invalid));
+        invalid[i].assign(48, 0);
+        BOOST_CHECK(!prepare(genesis, invalid));
+    }
+    BOOST_CHECK(!prepare(uint256{}, keys));
+    const auto other_policy{prepare(other_genesis, keys)};
+    BOOST_REQUIRE(other_policy);
+    BOOST_CHECK(other_policy->output != policy->output);
+
+    const CScript change{CScript{} << OP_2 << ToByteVector(p2mr::ShrincsPaymentRoot(genesis, keys[2]))};
+    const CScript legacy_c2{p2mr::BoundCollateralScript(genesis, policy->cold_commitment, policy->bootstrap_owner_root)};
+    std::vector<CTxOut> outputs{{AMOUNT, change}, {AMOUNT, policy->output}, {AMOUNT, legacy_c2}};
+    const auto check = [&](uint32_t index, CAmount amount) {
+        return p2mr::CheckShrincsFundedCollateralOutput(
+            genesis, amount, outputs, index, policy->cold_commitment, policy->bootstrap_owner_root);
+    };
+    BOOST_CHECK(check(1, AMOUNT));
+    BOOST_CHECK(!check(0, AMOUNT)); // equal-value change must never become the collateral
+    BOOST_CHECK(!check(2, AMOUNT)); // independently encoded retired c2 template
+    BOOST_CHECK(!check(3, AMOUNT));
+    BOOST_CHECK(!check(std::numeric_limits<uint32_t>::max(), AMOUNT));
+    BOOST_CHECK(!check(1, -1));
+    BOOST_CHECK(!check(1, 0));
+    BOOST_CHECK(!check(1, AMOUNT - 1));
+    BOOST_CHECK(!p2mr::CheckShrincsFundedCollateralOutput(other_genesis, AMOUNT, outputs, 1,
+        policy->cold_commitment, policy->bootstrap_owner_root));
+    BOOST_CHECK(!p2mr::CheckShrincsFundedCollateralOutput(genesis, AMOUNT, outputs, 1,
+        policy->cold_commitment, p2mr::ShrincsOwnerRoot(genesis, keys[2])));
+    BOOST_CHECK(!p2mr::CheckShrincsFundedCollateralOutput(genesis, AMOUNT, outputs, 1,
+        uint256{}, policy->bootstrap_owner_root));
+    outputs[1].nValue++;
+    BOOST_CHECK(!check(1, AMOUNT));
+}
+
+BOOST_AUTO_TEST_CASE(p2mr_typed_sentry_cold_signed_transaction)
+{
+    using namespace shrincs_cold_collateral_vector;
+    constexpr unsigned STRICT{SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_WITNESS | SCRIPT_VERIFY_P2MR |
+                              SCRIPT_VERIFY_SHRINCS_PAYMENT | SCRIPT_VERIFY_SHRINCS_OWNER | SCRIPT_VERIFY_P2MR_TYPED_SENTRY};
+    const uint256 genesis{uint256::ONEV};
+    const auto cold{ParseHex(key)};
+    const auto proof{ParseHex(signature)};
+    const auto opening{p2mr::MakeShrincsBoundCollateralOpening(
+        genesis, uint256S("5555555555555555555555555555555555555555555555555555555555555555"), cold)};
+    BOOST_REQUIRE(opening);
+    const CTxOut prevout{120000, CScript{} << OP_2 << ToByteVector(opening->root)};
+    BOOST_CHECK(p2mr::CheckShrincsFundedCollateralOutput(genesis, prevout.nValue, {prevout}, 0,
+        p2mr::ShrincsColdCollateralKeyCommitment(genesis, cold),
+        uint256S("5555555555555555555555555555555555555555555555555555555555555555")));
+    CMutableTransaction spend;
+    spend.nVersion = 2;
+    spend.vin.emplace_back(uint256::ONEV, 1);
+    spend.vin[0].scriptWitness.stack = {proof, cold, ToByteVector(opening->leaf), opening->control};
+    spend.vout.emplace_back(110000, CScript{} << OP_TRUE);
+    const auto validate = [&](const CMutableTransaction& candidate, const CTxOut& source) {
+        const CTransaction tx{candidate};
+        PrecomputedTransactionData data;
+        data.Init(tx, {source}, true);
+        const TransactionSignatureChecker checker{&tx, 0, source.nValue, data, MissingDataBehavior::FAIL};
+        return VerifyScript(tx.vin[0].scriptSig, source.scriptPubKey, &tx.vin[0].scriptWitness,
+                            STRICT, checker, nullptr, &genesis);
+    };
+    BOOST_CHECK(shrincs_dev::VerifyColdCollateralSpend(cold, ParseHex(digest), proof));
+    BOOST_CHECK(!shrincs_dev::VerifyOwnerSpend(cold, ParseHex(digest), proof));
+    BOOST_CHECK(!shrincs_dev::VerifyPayment(cold, ParseHex(digest), proof));
+    BOOST_REQUIRE(validate(spend, prevout));
+    CMutableTransaction changed{spend};
+    changed.vout[0].nValue++;
+    BOOST_CHECK(!validate(changed, prevout));
+    changed = spend;
+    changed.vin[0].scriptWitness.stack[0].back() ^= 1;
+    BOOST_CHECK(!validate(changed, prevout));
+    CTxOut changed_prevout{prevout};
+    changed_prevout.nValue++;
+    BOOST_CHECK(!validate(spend, changed_prevout));
+}
+
 BOOST_AUTO_TEST_CASE(p2mr_slh_spend)
 {
     const uint256 genesis{uint256::ONEV};
@@ -2204,6 +2460,7 @@ BOOST_AUTO_TEST_CASE(p2mr_slh_spend)
         return VerifyScript(tx.vin[0].scriptSig, collateral.scriptPubKey, &tx.vin[0].scriptWitness, flags, checker);
     };
     BOOST_REQUIRE(verify(spend, fee_coin));
+    BOOST_CHECK(!verify(spend, fee_coin, STANDARD_SCRIPT_VERIFY_FLAGS | SCRIPT_VERIFY_P2MR_TYPED_SENTRY));
     Consensus::Params prepared{};
     prepared.nPQPreparationHeight = 2;
     prepared.SegwitHeight = 1;

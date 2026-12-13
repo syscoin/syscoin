@@ -1730,6 +1730,7 @@ template <class T>
 bool GenericTransactionSignatureChecker<T>::VerifyP2MRSignature(uint8_t leaf_version, Span<const unsigned char> sig,
                                                                Span<const unsigned char> pubkey, const uint256& digest) const
 {
+    if (leaf_version == p2mr::SHRINCS_COLD_SPEND_SIGNATURE) return shrincs_dev::VerifyColdCollateralSpend(pubkey, {digest.begin(), digest.size()}, sig);
     if (leaf_version == p2mr::SHRINCS_OWNER_SPEND_SIGNATURE) return shrincs_dev::VerifyOwnerSpend(pubkey, {digest.begin(), digest.size()}, sig);
     if (leaf_version == p2mr::SHRINCS_PAYMENT_LEAF) {
         return shrincs_dev::VerifyPayment(pubkey, {digest.begin(), digest.size()}, sig);
@@ -1911,7 +1912,7 @@ static bool VerifyTaprootCommitment(const std::vector<unsigned char>& control, c
     return q.CheckTapTweak(p, merkle_root, control[0] & 1);
 }
 
-static bool VerifyWitnessProgram(const CScriptWitness& witness, int witversion, const std::vector<unsigned char>& program, unsigned int flags, const BaseSignatureChecker& checker, ScriptError* serror, bool is_p2sh)
+static bool VerifyWitnessProgram(const CScriptWitness& witness, int witversion, const std::vector<unsigned char>& program, unsigned int flags, const BaseSignatureChecker& checker, ScriptError* serror, bool is_p2sh, const uint256* p2mr_genesis)
 {
     CScript exec_script; //!< Actually executed script (last stack item in P2WSH; implied P2PKH script in P2WPKH; leaf script in P2TR)
     Span stack{witness.stack};
@@ -1983,6 +1984,43 @@ static bool VerifyWitnessProgram(const CScriptWitness& witness, int witversion, 
                     root = ComputeTapbranchHash(root, Span{control}.subspan(offset, TAPROOT_CONTROL_NODE_SIZE));
                 }
                 if (root != uint256{program}) return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
+                const bool typed_sentry{(flags & SCRIPT_VERIFY_P2MR_TYPED_SENTRY) != 0};
+                if (typed_sentry && leaf_version == p2mr::SLH_LEAF_VERSION) {
+                    // A retired leaf must not inherit forward-compatible success.
+                    return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
+                }
+                if (typed_sentry && leaf_version == p2mr::SHRINCS_PAYMENT_LEAF &&
+                    !script.empty() && script[0] == OP_4) {
+                    if (!p2mr_genesis || p2mr_genesis->IsNull() || execdata.m_annex_present || stack.size() != 2 ||
+                        script.size() != p2mr::BOUND_COLLATERAL_LEAF_SIZE ||
+                        !shrincs_dev::HasStatelessSignatureEncoding(stack.front())) {
+                        return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
+                    }
+                    // The bootstrap owner is committed by this leaf. The funded
+                    // registration path separately binds it to the registration;
+                    // recovery/spend does not depend on current registry state.
+                    const uint256 bootstrap_owner_root{Span{script}.subspan(68, 32)};
+                    const CScript output{CScript{} << OP_2 << program};
+                    if (!p2mr::CheckShrincsBoundCollateralOpening(*p2mr_genesis, output, bootstrap_owner_root,
+                                                                 script, control, stack.back())) {
+                        return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
+                    }
+                    execdata.m_codeseparator_pos = std::numeric_limits<uint32_t>::max();
+                    execdata.m_codeseparator_pos_init = true;
+                    if (!checker.CheckP2MRSignature(p2mr::SHRINCS_COLD_SPEND_SIGNATURE, stack.front(), stack.back(), execdata)) {
+                        return set_error(serror, SCRIPT_ERR_EVAL_FALSE);
+                    }
+                    return set_success(serror);
+                }
+                if (typed_sentry && leaf_version == p2mr::SHRINCS_PAYMENT_LEAF) {
+                    // In the typed suite only explicit spend roles are spendable.
+                    // A voting authorization opening is not a UTXO signature.
+                    if (script.empty() || control.size() == base_size ||
+                        !(flags & SCRIPT_VERIFY_SHRINCS_PAYMENT) ||
+                        (script[0] != OP_3 && (script[0] != OP_1 || !(flags & SCRIPT_VERIFY_SHRINCS_OWNER)))) {
+                        return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
+                    }
+                }
                 // BIP360 reserves depth zero for future rules. The collateral
                 // constructor and registrar enforce depth one at funding.
                 if (control.size() == base_size) {
@@ -2030,7 +2068,7 @@ static bool VerifyWitnessProgram(const CScriptWitness& witness, int witversion, 
     // There is intentionally no return statement here, to be able to use "control reaches end of non-void function" warnings to detect gaps in the logic above.
 }
 
-bool VerifyScript(const CScript& scriptSig, const CScript& scriptPubKey, const CScriptWitness* witness, unsigned int flags, const BaseSignatureChecker& checker, ScriptError* serror)
+bool VerifyScript(const CScript& scriptSig, const CScript& scriptPubKey, const CScriptWitness* witness, unsigned int flags, const BaseSignatureChecker& checker, ScriptError* serror, const uint256* p2mr_genesis)
 {
     static const CScriptWitness emptyWitness;
     if (witness == nullptr) {
@@ -2070,7 +2108,7 @@ bool VerifyScript(const CScript& scriptSig, const CScript& scriptPubKey, const C
                 // The scriptSig must be _exactly_ CScript(), otherwise we reintroduce malleability.
                 return set_error(serror, SCRIPT_ERR_WITNESS_MALLEATED);
             }
-            if (!VerifyWitnessProgram(*witness, witnessversion, witnessprogram, flags, checker, serror, /*is_p2sh=*/false)) {
+            if (!VerifyWitnessProgram(*witness, witnessversion, witnessprogram, flags, checker, serror, /*is_p2sh=*/false, p2mr_genesis)) {
                 return false;
             }
             // Bypass the cleanstack check at the end. The actual stack is obviously not clean
@@ -2115,7 +2153,7 @@ bool VerifyScript(const CScript& scriptSig, const CScript& scriptPubKey, const C
                     // reintroduce malleability.
                     return set_error(serror, SCRIPT_ERR_WITNESS_MALLEATED_P2SH);
                 }
-                if (!VerifyWitnessProgram(*witness, witnessversion, witnessprogram, flags, checker, serror, /*is_p2sh=*/true)) {
+                if (!VerifyWitnessProgram(*witness, witnessversion, witnessprogram, flags, checker, serror, /*is_p2sh=*/true, p2mr_genesis)) {
                     return false;
                 }
                 // Bypass the cleanstack check at the end. The actual stack is obviously not clean

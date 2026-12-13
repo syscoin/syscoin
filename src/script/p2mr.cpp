@@ -10,8 +10,10 @@
 #include <script/interpreter.h>
 
 #include <algorithm>
+#include <array>
 #include <limits>
 #include <optional>
+#include <utility>
 
 namespace p2mr {
 namespace {
@@ -231,6 +233,121 @@ bool CheckShrincsPaymentLeaf(Span<const unsigned char> script, Span<const unsign
     hasher.write(AsBytes(public_key));
     const auto expected{SpendLeaf(genesis, hasher.GetSHA256(), Role::PAYMENT)};
     return std::equal(script.begin(), script.end(), expected.begin(), expected.end());
+}
+
+namespace {
+bool IsShrincsSentryOpeningKey(const uint256& genesis, Span<const unsigned char> key)
+{
+    return !genesis.IsNull() && key.size() == 48 &&
+           std::any_of(key.begin(), key.end(), [](unsigned char byte) { return byte != 0; });
+}
+
+uint256 ShrincsSentryKeyCommitment(const HashWriter& tag, const uint256& genesis, Span<const unsigned char> key)
+{
+    auto writer{tag};
+    writer << genesis; // Raw serialized uint256, not RPC display order.
+    writer.write(AsBytes(key));
+    return writer.GetSHA256();
+}
+
+ShrincsSentryOpening MakeShrincsSentryOpening(CScript leaf)
+{
+    const uint256 root{SpendRoot(SHRINCS_PAYMENT_LEAF, leaf)};
+    std::vector<unsigned char> control{SHRINCS_PAYMENT_LEAF | 1};
+    control.insert(control.end(), Sibling().begin(), Sibling().end());
+    return {root, std::move(leaf), std::move(control)};
+}
+
+bool MatchesShrincsSentryOpening(const std::optional<ShrincsSentryOpening>& expected, const uint256& root,
+                                 Span<const unsigned char> script, Span<const unsigned char> control)
+{
+    return expected && !root.IsNull() && expected->root == root &&
+           std::equal(script.begin(), script.end(), expected->leaf.begin(), expected->leaf.end()) &&
+           std::equal(control.begin(), control.end(), expected->control.begin(), expected->control.end());
+}
+} // namespace
+
+uint256 ShrincsColdCollateralKeyCommitment(const uint256& genesis, Span<const unsigned char> key)
+{
+    if (!IsShrincsSentryOpeningKey(genesis, key)) return {};
+    static const HashWriter tag{TaggedHash("Syscoin/P2MR/SHRINCS/ColdCollateralKey/v1")};
+    return ShrincsSentryKeyCommitment(tag, genesis, key);
+}
+
+uint256 ShrincsBoundCollateralRoot(const uint256& genesis, const uint256& cold_commitment,
+                                  const uint256& bootstrap_owner_root)
+{
+    const CScript leaf{BoundCollateralLeaf(genesis, cold_commitment, bootstrap_owner_root)};
+    return leaf.empty() ? uint256{} : SpendRoot(SHRINCS_PAYMENT_LEAF, leaf);
+}
+
+std::optional<ShrincsSentryOpening> MakeShrincsVotingOpening(const uint256& genesis, Span<const unsigned char> public_key)
+{
+    if (!IsShrincsSentryOpeningKey(genesis, public_key)) return std::nullopt;
+    static const HashWriter tag{TaggedHash("Syscoin/SHRINCS/VotingAuthority/v1")};
+    const uint256 commitment{ShrincsSentryKeyCommitment(tag, genesis, public_key)};
+    return MakeShrincsSentryOpening(SpendLeaf(genesis, commitment, Role::VOTING));
+}
+
+std::optional<ShrincsSentryOpening> MakeShrincsBoundCollateralOpening(const uint256& genesis,
+                                                                     const uint256& bootstrap_owner_root,
+                                                                     Span<const unsigned char> cold_public_key)
+{
+    const uint256 cold_commitment{ShrincsColdCollateralKeyCommitment(genesis, cold_public_key)};
+    if (cold_commitment.IsNull() || bootstrap_owner_root.IsNull() ||
+        ShrincsOwnerRoot(genesis, cold_public_key) == bootstrap_owner_root) return std::nullopt;
+    return MakeShrincsSentryOpening(BoundCollateralLeaf(genesis, cold_commitment, bootstrap_owner_root));
+}
+
+bool CheckShrincsVotingOpening(const uint256& genesis, const uint256& voting_root,
+                               Span<const unsigned char> script, Span<const unsigned char> control,
+                               Span<const unsigned char> public_key)
+{
+    if (script.size() != 68 || control.size() != CONTROL_BASE_SIZE + uint256::size()) return false;
+    return MatchesShrincsSentryOpening(MakeShrincsVotingOpening(genesis, public_key), voting_root, script, control);
+}
+
+bool CheckShrincsBoundCollateralOpening(const uint256& genesis, const CScript& collateral_output,
+                                        const uint256& bootstrap_owner_root,
+                                        Span<const unsigned char> script, Span<const unsigned char> control,
+                                        Span<const unsigned char> cold_public_key)
+{
+    if (!IsOutput(collateral_output) || script.size() != BOUND_COLLATERAL_LEAF_SIZE ||
+        control.size() != CONTROL_BASE_SIZE + uint256::size()) return false;
+    const uint256 root{Span{collateral_output}.subspan(2)};
+    return MatchesShrincsSentryOpening(MakeShrincsBoundCollateralOpening(genesis, bootstrap_owner_root, cold_public_key),
+                                      root, script, control);
+}
+
+std::optional<ShrincsFundedCollateral> PrepareShrincsFundedCollateral(
+    const uint256& genesis, Span<const unsigned char> cold_key, Span<const unsigned char> bootstrap_owner_key,
+    Span<const unsigned char> enrolled_owner_key, Span<const unsigned char> voting_key)
+{
+    const std::array keys{cold_key, bootstrap_owner_key, enrolled_owner_key, voting_key};
+    for (size_t i = 0; i < keys.size(); ++i) {
+        if (!IsShrincsSentryOpeningKey(genesis, keys[i])) return std::nullopt;
+        for (size_t j = 0; j < i; ++j) {
+            // Refuse a shared 16-byte public seed even if the stateful tree
+            // was built with a different shape. Fresh role seeds are required.
+            if (std::equal(keys[i].begin(), keys[i].begin() + 16, keys[j].begin())) return std::nullopt;
+        }
+    }
+    const uint256 bootstrap_root{ShrincsOwnerRoot(genesis, bootstrap_owner_key)};
+    const auto opening{MakeShrincsBoundCollateralOpening(genesis, bootstrap_root, cold_key)};
+    if (!opening) return std::nullopt;
+    return ShrincsFundedCollateral{ShrincsColdCollateralKeyCommitment(genesis, cold_key), bootstrap_root,
+                                  CScript{} << OP_2 << ToByteVector(opening->root)};
+}
+
+bool CheckShrincsFundedCollateralOutput(const uint256& genesis, CAmount required_amount,
+                                       const std::vector<CTxOut>& outputs, uint32_t output_index,
+                                       const uint256& cold_commitment, const uint256& bootstrap_owner_root)
+{
+    if (!MoneyRange(required_amount) || required_amount == 0 || output_index >= outputs.size()) return false;
+    const uint256 root{ShrincsBoundCollateralRoot(genesis, cold_commitment, bootstrap_owner_root)};
+    if (root.IsNull()) return false;
+    const auto& selected{outputs[output_index]};
+    return selected.nValue == required_amount && selected.scriptPubKey == (CScript{} << OP_2 << ToByteVector(root));
 }
 
 bool CheckSpendLeaf(Span<const unsigned char> script, Span<const unsigned char> control,
