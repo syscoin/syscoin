@@ -102,6 +102,22 @@ mod tests {
     use std::ptr::null;
 
     #[test]
+    fn prepared_chain_matches_each_reference_hash() {
+        use shrincs::{adrs::Adrs, hash::{HashSuite, Sha256}};
+        let mut adrs = Adrs::new();
+        let mut node = [0x53; 16];
+        for seed in [[0x36; 16], [0x72; 16]] {
+            let step = Sha256::chain_step(&seed);
+            for index in 0..15 {
+                adrs.set_payload2(index);
+                let next = step(&adrs, &node);
+                assert_eq!(next, Sha256::f(&seed, &adrs, &node));
+                node = next;
+            }
+        }
+    }
+
+    #[test]
     fn operator_signs_distinct_digests_without_short_mode() {
         let seed = [0x56; 48];
         let genesis = [0x44; 32];

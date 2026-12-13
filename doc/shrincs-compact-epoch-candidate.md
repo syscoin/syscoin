@@ -63,3 +63,18 @@ Rust path took about 60 ms to provision a hybrid balanced epoch key and 19 ms
 to sign with uncached authentication nodes, sampled on the same CPU. Do not
 compare those implementation timings alone to #638's accelerated C++ tree
 provisioning as if they were a lower bound on the scheme.
+
+## Provisioning cost
+
+Only a Sentry preparing a new schedule would generate these keys. Ordinary
+full nodes verify openings. For one synthetic depth-16 schedule on macOS
+arm64 with 12 workers, generating 65,536 independent balanced-depth-8 public
+keys took 794.3 seconds with the previous Rust build and 91.0 seconds with
+hardware SHA-256 and the prepared seed block. The 3 MiB public-key table,
+outer root, all 235 signatures for a sample epoch and six openings across
+the schedule matched byte for byte. Outer tree assembly took 15 ms.
+
+The signer prepares the padded public seed once per Winternitz chain. Each
+step hashes the full address and current node. No path, signature or
+verification result survives the call. These measurements cover a candidate
+key schedule and exclude persistence, registration and node sync.

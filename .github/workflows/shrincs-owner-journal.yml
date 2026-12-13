@@ -33,7 +33,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install --yes build-essential autoconf automake libtool pkg-config bsdmainutils libevent-dev libboost-dev libsqlite3-dev python3
       - name: Build the pinned native SHRINCS owner signer
-        run: contrib/devtools/shrincs-owner-wallet/build.sh "$RUNNER_TEMP/shrincs"
+        run: |
+          contrib/devtools/shrincs-owner-wallet/build.sh "$RUNNER_TEMP/shrincs"
+          cd src/native
+          cargo test --release --locked --manifest-path "$RUNNER_TEMP/shrincs/wrapper/Cargo.toml"
       - name: Build Core with the owner signer enabled
         run: |
           ./autogen.sh

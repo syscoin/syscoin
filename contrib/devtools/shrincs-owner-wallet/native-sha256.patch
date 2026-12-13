@@ -1,0 +1,66 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -3,5 +3,5 @@
+ version = "0.1.0"
+ edition = "2021"
+-rust-version = "1.73"
++rust-version = "1.88"
+ description = "SHRINCS: a semi-stateful hash-based signature scheme. Reference implementation of the draft BIP."
+ license = "CC0-1.0"
+@@ -11,5 +11,5 @@
+
+ [dependencies]
+-sha2 = { version = "0.10", default-features = false }
++sha2 = { version = "0.11.3", default-features = false }
+ blake3 = { version = "1", optional = true, default-features = false }
+
+@@ -17,8 +17,4 @@
+ default = []
+ # BLAKE3 as an alternative suite. Not SHRINCS; see hash::Blake3.
+-#
+-# Raises the minimum Rust version above the one declared here: blake3 pulls
+-# cpufeatures 0.3, which is edition 2024 and needs 1.85 or later. rust-version
+-# above describes the default build.
+ blake3 = ["dep:blake3"]
+
+--- a/src/hash.rs
++++ b/src/hash.rs
+@@ -71,4 +71,9 @@
+     fn f(pk_seed: &[u8], adrs: &Adrs, m: &[u8]) -> Hash {
+         Self::t(pk_seed, adrs, &[m])
++    }
++
++    /// Prepare a single Winternitz chain for the public seed.
++    fn chain_step(pk_seed: &[u8]) -> impl Fn(&Adrs, &Hash) -> Hash + '_ {
++        move |adrs, node| Self::f(pk_seed, adrs, node)
+     }
+
+@@ -186,4 +191,15 @@
+     }
+
++    // Each step hashes the same public seed block. Its state lives only
++    // for this chain. Every step still hashes its own address and node.
++    fn chain_step(pk_seed: &[u8]) -> impl Fn(&Adrs, &Hash) -> Hash + '_ {
++        use sha2::{Digest, Sha256 as S};
++        let seed = S::new().chain_update(pk_seed).chain_update([0; Self::SEED_PAD]);
++        move |adrs, node| {
++            let h = seed.clone().chain_update(adrs.as_bytes()).chain_update(node);
++            truncate(h.finalize().into())
++        }
++    }
++
+     /// HMAC-SHA256, as the draft writes it out.
+     fn mac(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
+--- a/src/wots.rs
++++ b/src/wots.rs
+@@ -30,8 +30,9 @@
+ ) -> Hash {
+     adrs.set_type(ty);
++    let step = S::chain_step(pk_seed);
+     let mut node = node;
+     for j in start..start + steps {
+         adrs.set_payload2(j);
+-        node = S::f(pk_seed, adrs, &node);
++        node = step(adrs, &node);
+     }
+     node
