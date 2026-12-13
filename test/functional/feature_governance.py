@@ -91,17 +91,22 @@ class SyscoinGovernanceTest (DashTestFramework):
             assert payment_value <= self.budget * Decimal("1.05")
         assert_equal(payments_found, 1 + p1p2_found)
 
-    def have_trigger_for_height(self, sb_block_height):
-        count = 0
+    def have_trigger_for_height(self, sb_block_height, *, objects_only=False):
+        expected = None
         for node in self.nodes:
-            valid_triggers = node.gobject_list("valid", "triggers")
-            for trigger in list(valid_triggers.values()):
-                if json.loads(trigger["DataString"])["event_block_height"] != sb_block_height:
-                    continue
-                if trigger['AbsoluteYesCount'] > 0:
-                    count = count + 1
-                    break
-        return count == len(self.nodes)
+            votes = {
+                key: (trigger["YesCount"], trigger["NoCount"], trigger["AbstainCount"])
+                for key, trigger in node.gobject_list("valid", "triggers").items()
+                if json.loads(trigger["DataString"])["event_block_height"] == sb_block_height
+            }
+            # A delayed NO can cancel an apparent local winner before the other YES votes arrive.
+            if not votes or (not objects_only and any(sum(v) != self.mn_count for v in votes.values())):
+                return False
+            snapshot = votes.keys() if objects_only else votes
+            if expected is not None and snapshot != expected:
+                return False
+            expected = snapshot
+        return bool(expected) and (objects_only or any(yes > no for yes, no, _ in expected.values()))
 
     def wait_for_trigger(
             self, sb_block_height,
@@ -119,7 +124,14 @@ class SyscoinGovernanceTest (DashTestFramework):
                 if self.mocktime < last_safe_mocktime:
                     self._throttled_bump_mocktime(
                         "feature_governance_trigger_wait", step=1)
-                return self.have_trigger_for_height(sb_block_height)
+                if self.have_trigger_for_height(sb_block_height):
+                    return True
+                # A trigger learned after the maturity tip's callback needs one
+                # more block to solicit votes. Then keep the tip stable for relay.
+                if (block_count == maturity_height and block_count + 1 < sb_block_height and
+                        self.have_trigger_for_height(sb_block_height, objects_only=True)):
+                    self.generate_synced_blocks(1)
+                return False
             self.bump_mocktime(6)
             self.sync_blocks()
             time.sleep(2)
@@ -561,6 +573,7 @@ class SyscoinGovernanceTest (DashTestFramework):
             lambda: sync_gobject_list3(
                 self.nodes[0], isolated_trigger_hash, self.mn_count - 1),
             timeout=GOVERNANCE_PROPAGATION_TIMEOUT)
+        self.wait_for_trigger(first_superblock_height)
 
         block_count = self.nodes[0].getblockcount()
         n = sb_cycle - block_count % sb_cycle
