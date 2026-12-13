@@ -2287,7 +2287,7 @@ BOOST_AUTO_TEST_CASE(p2mr_typed_sentry_dispatch_dormant)
         }
     } checker;
     constexpr unsigned BASE{SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_WITNESS | SCRIPT_VERIFY_P2MR};
-    constexpr unsigned STRICT{BASE | SCRIPT_VERIFY_SHRINCS_PAYMENT | SCRIPT_VERIFY_SHRINCS_OWNER | SCRIPT_VERIFY_P2MR_TYPED_SENTRY};
+    constexpr unsigned STRICT_FLAGS{BASE | SCRIPT_VERIFY_SHRINCS_PAYMENT | SCRIPT_VERIFY_SHRINCS_OWNER | SCRIPT_VERIFY_P2MR_TYPED_SENTRY};
     const uint256 genesis{uint256::ONEV};
     const uint256 other_genesis{uint256S("02")};
     const std::vector<unsigned char> cold(48, 7);
@@ -2305,32 +2305,32 @@ BOOST_AUTO_TEST_CASE(p2mr_typed_sentry_dispatch_dormant)
     // Prove old interpreter behavior and the staged entry point are distinct.
     BOOST_CHECK(verify(output, witness, BASE));
     BOOST_CHECK_EQUAL(checker.calls, 0U);
-    BOOST_CHECK(!verify(output, witness, STRICT));
-    BOOST_CHECK(!verify(output, witness, STRICT, &other_genesis));
+    BOOST_CHECK(!verify(output, witness, STRICT_FLAGS));
+    BOOST_CHECK(!verify(output, witness, STRICT_FLAGS, &other_genesis));
     CScriptWitness changed{witness};
     changed.stack.front() = std::vector<unsigned char>(547, 254);
-    BOOST_CHECK(!verify(output, changed, STRICT, &genesis));
+    BOOST_CHECK(!verify(output, changed, STRICT_FLAGS, &genesis));
     changed = witness;
     changed.stack.front().pop_back();
-    BOOST_CHECK(!verify(output, changed, STRICT, &genesis));
+    BOOST_CHECK(!verify(output, changed, STRICT_FLAGS, &genesis));
     changed = witness;
     changed.stack.push_back({0x50});
-    BOOST_CHECK(!verify(output, changed, STRICT, &genesis));
+    BOOST_CHECK(!verify(output, changed, STRICT_FLAGS, &genesis));
     changed = witness;
     changed.stack[1] = owner;
-    BOOST_CHECK(!verify(output, changed, STRICT, &genesis));
+    BOOST_CHECK(!verify(output, changed, STRICT_FLAGS, &genesis));
     BOOST_CHECK_EQUAL(checker.calls, 0U);
     // A stub proves only that canonical inputs reach the distinct verifier.
-    BOOST_CHECK(verify(output, witness, STRICT, &genesis));
+    BOOST_CHECK(verify(output, witness, STRICT_FLAGS, &genesis));
     BOOST_CHECK_EQUAL(checker.calls, 1U);
-    BOOST_CHECK(!VerifyScript({}, output, &witness, STRICT, BaseSignatureChecker{}, nullptr, &genesis));
+    BOOST_CHECK(!VerifyScript({}, output, &witness, STRICT_FLAGS, BaseSignatureChecker{}, nullptr, &genesis));
 
     const auto voting{p2mr::MakeShrincsVotingOpening(genesis, cold)};
     BOOST_REQUIRE(voting);
     const CScript voting_out{CScript{} << OP_2 << ToByteVector(voting->root)};
     CScriptWitness voting_witness;
     voting_witness.stack = {witness.stack[0], cold, ToByteVector(voting->leaf), voting->control};
-    BOOST_CHECK(!verify(voting_out, voting_witness, STRICT, &genesis));
+    BOOST_CHECK(!verify(voting_out, voting_witness, STRICT_FLAGS, &genesis));
 
     // The strict c2 rejection precedes the generic depth-zero future path.
     const CScript leaf{CScript{} << OP_RETURN};
@@ -2339,7 +2339,7 @@ BOOST_AUTO_TEST_CASE(p2mr_typed_sentry_dispatch_dormant)
         CScriptWitness depth_zero;
         depth_zero.stack = {ToByteVector(leaf), {static_cast<unsigned char>(version | 1)}};
         BOOST_CHECK(verify(out, depth_zero, BASE));
-        BOOST_CHECK_EQUAL(verify(out, depth_zero, STRICT, &genesis), version != p2mr::SLH_LEAF_VERSION);
+        BOOST_CHECK_EQUAL(verify(out, depth_zero, STRICT_FLAGS, &genesis), version != p2mr::SLH_LEAF_VERSION);
     }
     BOOST_CHECK_EQUAL(checker.calls, 1U);
 }
@@ -2411,8 +2411,8 @@ BOOST_AUTO_TEST_CASE(p2mr_candidate_funded_shrincs_collateral_output)
 BOOST_AUTO_TEST_CASE(p2mr_typed_sentry_cold_signed_transaction)
 {
     using namespace shrincs_cold_collateral_vector;
-    constexpr unsigned STRICT{SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_WITNESS | SCRIPT_VERIFY_P2MR |
-                              SCRIPT_VERIFY_SHRINCS_PAYMENT | SCRIPT_VERIFY_SHRINCS_OWNER | SCRIPT_VERIFY_P2MR_TYPED_SENTRY};
+    constexpr unsigned STRICT_FLAGS{SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_WITNESS | SCRIPT_VERIFY_P2MR |
+                                    SCRIPT_VERIFY_SHRINCS_PAYMENT | SCRIPT_VERIFY_SHRINCS_OWNER | SCRIPT_VERIFY_P2MR_TYPED_SENTRY};
     const uint256 genesis{uint256::ONEV};
     const auto cold{ParseHex(key)};
     const auto proof{ParseHex(signature)};
@@ -2434,7 +2434,7 @@ BOOST_AUTO_TEST_CASE(p2mr_typed_sentry_cold_signed_transaction)
         data.Init(tx, {source}, true);
         const TransactionSignatureChecker checker{&tx, 0, source.nValue, data, MissingDataBehavior::FAIL};
         return VerifyScript(tx.vin[0].scriptSig, source.scriptPubKey, &tx.vin[0].scriptWitness,
-                            STRICT, checker, nullptr, &genesis);
+                            STRICT_FLAGS, checker, nullptr, &genesis);
     };
     BOOST_CHECK(shrincs_dev::VerifyColdCollateralSpend(cold, ParseHex(digest), proof));
     BOOST_CHECK(!shrincs_dev::VerifyOwnerSpend(cold, ParseHex(digest), proof));
