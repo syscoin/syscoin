@@ -265,6 +265,28 @@ BOOST_AUTO_TEST_CASE(auxiliary_output_placement_is_checked)
     BOOST_CHECK(metadata.empty());
 }
 
+BOOST_AUTO_TEST_CASE(native_receipts_require_activation_and_a_verified_sidecar)
+{
+    CNEVMData payload;
+    payload.nVersionHashType = NEVM_DATA_NATIVE_PROOF_VERSION_BYTE;
+    payload.vchVersionHash.assign(NEVM_DATA_VERSIONED_HASH_SIZE, 0);
+    payload.vchVersionHash.front() = payload.nVersionHashType;
+    std::vector<uint8_t> commitment;
+    payload.SerializeData(commitment);
+    CMutableTransaction tx;
+    tx.nVersion = SYSCOIN_TX_VERSION_NEVM_DATA_SHA3;
+    tx.vout.emplace_back(0, CScript() << OP_RETURN << commitment);
+    PoDAMAPMemory metadata;
+    const auto check = [&](bool legacy) {
+        return ProcessNEVMData(m_node.chainman->m_blockman, CTransaction{tx}, 100, 100, metadata, legacy);
+    };
+    BOOST_CHECK_EQUAL(check(true), ProcessNEVMDataResult::CONSENSUS_INVALID);
+    BOOST_CHECK_EQUAL(check(false), ProcessNEVMDataResult::AUX_DATA_INVALID);
+    tx.vout.back().vchNEVMData = {'a', 'b', 'c'};
+    BOOST_CHECK_EQUAL(check(false), ProcessNEVMDataResult::AUX_DATA_INVALID);
+    BOOST_CHECK(metadata.empty());
+}
+
 BOOST_AUTO_TEST_CASE(committed_format_and_embedded_payload_checks_remain)
 {
     CMutableTransaction tx = MakeAuxiliaryTransaction(NEVM_DATA_LEGACY_VERSION_BYTE, {'o', 'k'});

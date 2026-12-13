@@ -32,7 +32,11 @@ SYSCOIN_INCLUDES=-I$(builddir) -I$(srcdir)/$(MINISKETCH_INCLUDE_DIR_INT) -I$(src
 SYSCOIN_INCLUDES+=-I$(srcdir)/immer
 
 
-LIBSYSCOIN_NODE=libsyscoin_node.a
+LIBSYSCOIN_NODE=libsyscoin_node.a native/libsyscoin_native.a
+NATIVE_INPUTS = native/Cargo.toml native/Cargo.lock native/rust-toolchain.toml native/src/lib.rs native/build.sh
+native/libsyscoin_native.a: $(NATIVE_INPUTS)
+	$(AM_V_at)$(MKDIR_P) native
+	$(AM_V_at)CC="$(CC)" AR="$(AR)" $(SHELL) $(srcdir)/native/build.sh "$(abs_builddir)/native" "$(host)"
 LIBSYSCOIN_COMMON=libsyscoin_common.a
 LIBSYSCOIN_CONSENSUS=libsyscoin_consensus.a
 LIBSYSCOIN_CLI=libsyscoin_cli.a
@@ -82,7 +86,7 @@ EXTRA_LIBRARIES += \
   $(LIBSYSCOIN_UTIL) \
   $(LIBSYSCOIN_COMMON) \
   $(LIBSYSCOIN_CONSENSUS) \
-  $(LIBSYSCOIN_NODE) \
+  libsyscoin_node.a \
   $(LIBSYSCOIN_CLI) \
   $(LIBSYSCOIN_IPC) \
   $(LIBSYSCOIN_WALLET) \
@@ -1261,7 +1265,7 @@ PQ_CRYPTO_DIST = \
 slhdsadocdir = $(docdir)/pq-crypto/slhdsa
 dist_slhdsadoc_DATA = crypto/slhdsa/LICENSE.upstream
 
-CLEANFILES = $(EXTRA_LIBRARIES)
+CLEANFILES = $(EXTRA_LIBRARIES) native/libsyscoin_native.a
 if ENABLE_BTCHEADERNODE_BUILD
 CLEANFILES += bin/btcheadernode/.build-stamp
 endif
@@ -1287,7 +1291,7 @@ CLEANFILES += obj/build.h
 
 
 IMMER_DIST = immer/immer immer/LICENSE immer/README.syscoin
-EXTRA_DIST = \
+EXTRA_DIST = $(NATIVE_INPUTS) native/proof.h \
   $(CTAES_DIST)   \
   $(IMMER_DIST)   \
   $(PQ_CRYPTO_DIST)

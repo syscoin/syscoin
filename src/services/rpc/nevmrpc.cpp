@@ -105,7 +105,7 @@ static RPCHelpMan getnevmblobdata()
     return RPCHelpMan{"getnevmblobdata",
         "\nReturn NEVM blob information and status from a version hash.\n",
         {
-            {"versionhash_or_txid", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The 32-byte version hash digest or txid of the NEVM blob"},
+            {"versionhash_or_txid", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The blob digest, typed proof receipt, or transaction ID"},
             {"getdata", RPCArg::Type::BOOL, RPCArg::Optional::OMITTED, "Optional, retrieve the blob data"}
         },
         RPCResult{RPCResult::Type::ANY, "", ""},
@@ -122,11 +122,11 @@ static RPCHelpMan getnevmblobdata()
     node::NodeContext& node = EnsureAnyNodeContext(request.context);
     CBlockIndex* pblockindex = nullptr;
     uint256 hashBlock;
-    uint256 txhash = ParseHashV(request.params[0], "parameter 1");
-    std::vector<uint8_t> vchVH;
+    auto vchVH = ParseHexV(request.params[0], "versionhash_or_txid");
     CNEVMData nevmData;
     CTransactionRef tx;
-    {
+    if (vchVH.size() != NEVM_DATA_VERSIONED_HASH_SIZE || vchVH.front() != NEVM_DATA_NATIVE_PROOF_VERSION_BYTE) {
+        const auto txhash = ParseHashV(request.params[0], "parameter 1");
         LOCK(cs_main);
         const Coin& coin = AccessByTxid(node.chainman->ActiveChainstate().CoinsTip(), txhash);
         if (!coin.IsSpent()) {
@@ -142,13 +142,7 @@ static RPCHelpMan getnevmblobdata()
         if(pblockindex != nullptr) {
             tx = GetTransaction(pblockindex, nullptr, txhash, hashBlock, node.chainman->m_blockman);
         }
-        if(!tx || hashBlock.IsNull()) {
-            vchVH = ParseHex(request.params[0].get_str());
-            if(vchVH.size() != NEVM_DATA_LEGACY_VERSIONHASH_SIZE) {
-                throw JSONRPCError(RPC_INVALID_PARAMS, "Invalid version hash length");
-            }
-        }
-        else {
+        if (tx && !hashBlock.IsNull()) {
             nevmData = CNEVMData(*tx);
             if(nevmData.IsNull()){
                 throw JSONRPCError(RPC_INVALID_PARAMS, "Could not parse blob data from transaction");

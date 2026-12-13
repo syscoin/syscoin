@@ -1,0 +1,14 @@
+[package]
+name = "syscoin-native"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+full_statement_verifier = { git = "https://github.com/syscoin/zksync-airbender.git", rev = "812b3e10c2ed66792c2cbd168829ea5a34c35c97", default-features = false, features = ["unified_verifier_only"] }
+
+[profile.release]
+panic = "unwind"

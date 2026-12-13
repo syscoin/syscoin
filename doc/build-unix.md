@@ -7,6 +7,10 @@ Some notes on how to build Syscoin Core in Unix.
 To Build
 ---------------------
 
+Install [rustup](https://rustup.rs/) before building the node. The native PoDA
+verifier uses the pinned nightly in `src/native/rust-toolchain.toml` and links
+into the node. To prefetch dependencies, run `(cd src/native && cargo fetch --locked)`.
+
 ```bash
 ./autogen.sh
 ./configure

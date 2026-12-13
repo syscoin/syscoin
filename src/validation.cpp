@@ -102,6 +102,7 @@
 #include <cachemultimap.h>
 #include <nevm/rlp.h> // SYSCOIN: authenticate committed ancestry after a failed retry.
 #include <nevm/sha3.h>
+#include <native/proof.h>
 #include <core_io.h>
 #ifndef WIN32
 #include <sys/wait.h>
@@ -1037,11 +1038,11 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws, NEVMMintTxSet& mint
     if (tx.IsNEVMData()) {
         const auto& chainman = m_active_chainstate.m_chainman;
         const auto tip_mtp = m_active_chainstate.m_chain.Tip()->GetMedianTimePast();
+        const bool legacy = m_active_chainstate.m_chain.Height() + 1 < chainman.GetConsensus().nPQActivationHeight;
         const auto poda_result = ProcessNEVMData(
             m_active_chainstate.m_blockman, tx, tip_mtp,
-            m_active_chainstate.m_chain.Height() + 1 >= chainman.GetConsensus().nPQActivationHeight
-                ? tip_mtp : TicksSinceEpoch<std::chrono::seconds>(chainman.m_options.adjusted_time_callback()),
-            ws.mapPoDA);
+            legacy ? TicksSinceEpoch<std::chrono::seconds>(chainman.m_options.adjusted_time_callback()) : tip_mtp,
+            ws.mapPoDA, legacy);
         if (poda_result == ProcessNEVMDataResult::AUX_DATA_INVALID) {
             return state.Invalid(TxValidationResult::TX_AUX_DATA_INVALID, "bad-txns-poda-invalid");
         }
@@ -6277,6 +6278,9 @@ public:
         if (!nevmData->vchNEVMData) {
             return false;
         }
+        if (nevmData->nVersionHashType == NEVM_DATA_NATIVE_PROOF_VERSION_BYTE) {
+            return CheckNativeReceipt(*nevmData->vchNEVMData, nevmData->vchVersionHash);
+        }
         if (nevmData->vchVersionHash.size() != NEVM_DATA_LEGACY_VERSIONHASH_SIZE) {
             return false;
         }
@@ -6305,6 +6309,9 @@ static ProcessNEVMDataResult ProcessNEVMDataHelper(const std::vector<CNEVMData>&
     CCheckQueueControl<CBlobCheck> control(&blobcheckqueue);
     std::vector<CBlobCheck> vChecks;
     for (const auto &nevmDataPayload : vecNevmDataPayload) {
+        if (legacy && nevmDataPayload.nVersionHashType == NEVM_DATA_NATIVE_PROOF_VERSION_BYTE) {
+            return ProcessNEVMDataResult::CONSENSUS_INVALID;
+        }
         if (nevmDataPayload.vchNEVMData && nevmDataPayload.vchNEVMData->size() > MAX_NEVM_DATA_BLOB) {
             return ProcessNEVMDataResult::AUX_DATA_INVALID;
         }
@@ -6392,7 +6399,7 @@ ProcessNEVMDataResult ProcessNEVMData(const ChainstateManager& chainman, const C
     }
     return ProcessNEVMDataHelper(vecNevmDataPayload, mtp, reference, mapPoDA, /*legacy=*/false);
 }
-ProcessNEVMDataResult ProcessNEVMData(const BlockManager& blockman, const CTransaction& tx, const int64_t &nMedianTime, const int64_t& nTimeNow, PoDAMAPMemory &mapPoDA) {
+ProcessNEVMDataResult ProcessNEVMData(const BlockManager& blockman, const CTransaction& tx, const int64_t &nMedianTime, const int64_t& nTimeNow, PoDAMAPMemory &mapPoDA, bool legacy) {
     if(!tx.IsNEVMData()) {
         return ProcessNEVMDataResult::VALID;
     }
@@ -6400,7 +6407,7 @@ ProcessNEVMDataResult ProcessNEVMData(const BlockManager& blockman, const CTrans
     const auto result = ExtractNEVMData(tx, nevmDataPayload);
     if (result != ProcessNEVMDataResult::VALID) return result;
     std::vector<CNEVMData> vecPayload{nevmDataPayload};
-    return ProcessNEVMDataHelper(vecPayload, nMedianTime, nTimeNow, mapPoDA);
+    return ProcessNEVMDataHelper(vecPayload, nMedianTime, nTimeNow, mapPoDA, legacy);
 }
 /** Undo the effects of this block (with given index) on the UTXO set represented by coins.
  *  When FAILED is returned, view is left in an indeterminate state. */

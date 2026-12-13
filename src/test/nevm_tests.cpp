@@ -920,7 +920,7 @@ BOOST_AUTO_TEST_CASE(nevm_blob_versionhash_formats_and_hashes)
     BOOST_CHECK(IsValidNEVMVersionHash(versioned_blake));
 
     auto invalid_versioned = versioned_blake;
-    invalid_versioned[0] = 0x02;
+    invalid_versioned[0] = 0x03;
     BOOST_CHECK(!IsValidNEVMVersionHash(invalid_versioned));
 
     std::vector<uint8_t> invalid_short(31, 0);
@@ -938,6 +938,14 @@ BOOST_AUTO_TEST_CASE(nevm_blob_versionhash_formats_and_hashes)
 
     BOOST_CHECK(EncodeNEVMVersionHash(keccak, NEVM_DATA_LEGACY_VERSION_BYTE) == keccak);
     BOOST_CHECK(EncodeNEVMVersionHash(blake, NEVM_DATA_BLAKE2S_VERSION_BYTE) == versioned_blake);
+
+    auto receipt = versioned_blake;
+    receipt.front() = NEVM_DATA_NATIVE_PROOF_VERSION_BYTE;
+    BOOST_REQUIRE(DecodeNEVMVersionHash(receipt, hash_type, digest));
+    BOOST_CHECK_EQUAL(hash_type, NEVM_DATA_NATIVE_PROOF_VERSION_BYTE);
+    BOOST_CHECK(digest == receipt);
+    BOOST_CHECK(EncodeNEVMVersionHash(digest, hash_type) == receipt);
+    BOOST_CHECK(EncodeNEVMVersionHash(blake, hash_type).empty());
 }
 
 BOOST_AUTO_TEST_CASE(blake2s_rfc7693_block_boundaries)

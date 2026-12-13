@@ -19,6 +19,7 @@
 #include <rpc/server.h>
 #include <wallet/coincontrol.h>
 #include <nevm/sha3.h>
+#include <native/proof.h>
 #include <util/strencodings.h>
 #include <util/string.h>
 
@@ -40,7 +41,8 @@ static std::vector<uint8_t> PublicationData(const UniValue& value)
 static CScript PublicationScript(const std::vector<uint8_t>& digest)
 {
     CNEVMData blob;
-    blob.nVersionHashType = NEVM_DATA_BLAKE2S_VERSION_BYTE;
+    blob.nVersionHashType = digest.size() == NEVM_DATA_VERSIONED_HASH_SIZE
+        ? NEVM_DATA_NATIVE_PROOF_VERSION_BYTE : NEVM_DATA_BLAKE2S_VERSION_BYTE;
     blob.vchVersionHash = digest;
     std::vector<unsigned char> encoded;
     blob.SerializeData(encoded);
@@ -50,13 +52,14 @@ static CScript PublicationScript(const std::vector<uint8_t>& digest)
 static RPCHelpMan syscoinpreparenevmblob()
 {
     return RPCHelpMan{"syscoinpreparenevmblob",
-        "Prepare a signed BLAKE2s blob transaction without committing or broadcasting it.",
+        "Prepare a signed BLAKE2s blob or native proof transaction without committing or broadcasting it.",
         {
             {"data", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Blob bytes"},
             {"recover_only", RPCArg::Type::BOOL, RPCArg::Optional::NO, "Only return an existing wallet publication"},
+            {"native_receipt", RPCArg::Type::STR_HEX, RPCArg::Optional::OMITTED, "Expected 02-prefixed native proof receipt"},
         },
         RPCResult{RPCResult::Type::OBJ, "", "", {
-            {RPCResult::Type::STR_HEX, "versionhash", "BLAKE2s digest"},
+            {RPCResult::Type::STR_HEX, "versionhash", "BLAKE2s digest or typed proof receipt"},
             {RPCResult::Type::STR_HEX, "txid", "Transaction ID"},
             {RPCResult::Type::STR_HEX, "hex", "Signed transaction without the sidecar"},
         }},
@@ -66,7 +69,12 @@ static RPCHelpMan syscoinpreparenevmblob()
             if (!wallet) return NullUniValue;
             wallet->BlockUntilSyncedToCurrentChain();
             const auto data = PublicationData(request.params[0]);
-            const auto digest = dev::blake2s(dev::bytesConstRef(&data)).asBytes();
+            const bool native = !request.params[2].isNull();
+            const auto digest = native ? ParseHexV(request.params[2], "native_receipt")
+                                       : dev::blake2s(dev::bytesConstRef(&data)).asBytes();
+            if (native && !CheckNativeReceipt(data, digest)) {
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Native proof does not match receipt");
+            }
             const auto script = PublicationScript(digest);
             CTransactionRef tx;
             LOCK(wallet->cs_wallet);
@@ -163,9 +171,14 @@ static RPCHelpMan syscoinrelaynevmblob()
                 || tx.GetHash() != ParseHashV(request.params[1], "txid")) {
                 throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid prepared PoDA transaction identity");
             }
-            const auto digest = dev::blake2s(dev::bytesConstRef(&data)).asBytes();
             const int index = GetSyscoinDataOutput(tx);
-            if (index < 0 || tx.vout[index].scriptPubKey != PublicationScript(digest) || tx.vout[index].nValue != 0) {
+            if (index < 0) throw JSONRPCError(RPC_INVALID_PARAMETER, "Missing PoDA commitment");
+            const auto& output = tx.vout[index];
+            const CNEVMData claim(output.scriptPubKey);
+            const bool native = claim.nVersionHashType == NEVM_DATA_NATIVE_PROOF_VERSION_BYTE;
+            const auto digest = native ? claim.vchVersionHash : dev::blake2s(dev::bytesConstRef(&data)).asBytes();
+            if (output.nValue != 0 || output.scriptPubKey != PublicationScript(digest) ||
+                (native && !CheckNativeReceipt(data, digest))) {
                 throw JSONRPCError(RPC_INVALID_PARAMETER, "Signed PoDA output does not commit to the supplied bytes");
             }
             // SYSCOIN: RPC hex excludes out-of-band PoDA bytes. Reattach only after checking
@@ -243,6 +256,9 @@ static RPCHelpMan syscoincreaterawnevmblob()
              (hashType == "keccak" && nevmData.nVersionHashType != NEVM_DATA_LEGACY_VERSION_BYTE))) {
             throw JSONRPCError(RPC_INVALID_PARAMS, "hash_type does not match versioned hash prefix");
         }
+    }
+    if (decodedType == NEVM_DATA_NATIVE_PROOF_VERSION_BYTE && !CheckNativeReceipt(vchData, decodedDigest)) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Native proof does not match receipt");
     }
     nevmData.vchVersionHash = decodedDigest;
     std::vector<unsigned char> data;
