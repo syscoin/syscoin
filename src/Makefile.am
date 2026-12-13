@@ -33,6 +33,8 @@ SYSCOIN_INCLUDES+=-I$(srcdir)/immer
 
 
 LIBSYSCOIN_NODE=libsyscoin_node.a native/libsyscoin_native.a
+# Automake would otherwise infer a C source for this Cargo-built archive.
+native_libsyscoin_native_a_SOURCES =
 NATIVE_INPUTS = native/Cargo.toml native/Cargo.lock native/rust-toolchain.toml native/src/lib.rs native/build.sh
 native/libsyscoin_native.a: $(NATIVE_INPUTS)
 	$(AM_V_at)$(MKDIR_P) native
@@ -86,7 +88,7 @@ EXTRA_LIBRARIES += \
   $(LIBSYSCOIN_UTIL) \
   $(LIBSYSCOIN_COMMON) \
   $(LIBSYSCOIN_CONSENSUS) \
-  libsyscoin_node.a \
+  $(LIBSYSCOIN_NODE) \
   $(LIBSYSCOIN_CLI) \
   $(LIBSYSCOIN_IPC) \
   $(LIBSYSCOIN_WALLET) \
@@ -1265,7 +1267,7 @@ PQ_CRYPTO_DIST = \
 slhdsadocdir = $(docdir)/pq-crypto/slhdsa
 dist_slhdsadoc_DATA = crypto/slhdsa/LICENSE.upstream
 
-CLEANFILES = $(EXTRA_LIBRARIES) native/libsyscoin_native.a
+CLEANFILES = $(EXTRA_LIBRARIES)
 if ENABLE_BTCHEADERNODE_BUILD
 CLEANFILES += bin/btcheadernode/.build-stamp
 endif
