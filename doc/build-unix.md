@@ -18,6 +18,10 @@ make # use "-j N" for N parallel jobs
 make install # optional
 ```
 
+On Linux x86-64, `make install` includes the paired Sysgeth engine. Run
+`contrib/sysgeth.sh` as a regular user before installation to cache the static
+build with Docker. The installer checks the pinned SHA-256 and reuses it.
+
 See below for instructions on how to [install the dependencies on popular Linux
 distributions](#linux-distribution-specific-instructions), or the
 [dependencies](#dependencies) section for a complete overview.

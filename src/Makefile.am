@@ -1209,16 +1209,21 @@ libsyscoinconsensus_la_CXXFLAGS = $(AM_CXXFLAGS) $(PIE_FLAGS)
 
 endif
 
-#
-# syscoin pre-built binaries #
-dist_bin_SCRIPTS =
+# SYSCOIN: Only Linux x86-64 installs the managed engine. Keep ordinary
+# compilation independent of the separate, checksum-pinned static build.
+if TARGET_X86_64_LINUX
+install-exec-local:
+	$(AM_V_at)$(MKDIR_P) "$(DESTDIR)$(bindir)"
+	$(AM_V_at)"$(top_srcdir)/contrib/sysgeth.sh" "$(DESTDIR)$(bindir)/sysgeth"
+
+uninstall-local:
+	$(AM_V_at)rm -f "$(DESTDIR)$(bindir)/sysgeth"
+endif
+
 nodist_bin_SCRIPTS =
 # SYSCOIN: Package the managed Bitcoin-header helper and its license.
 btcheadernodedocdir = $(docdir)/btcheadernode
 nodist_btcheadernodedoc_DATA =
-if TARGET_X86_64_LINUX
-dist_bin_SCRIPTS += bin/linux/x86_64/sysgeth
-endif
 # SYSCOIN: release builds enable this helper on every supported Linux/macOS
 # architecture. Developer builds retain an explicit configure opt-out.
 if ENABLE_BTCHEADERNODE_BUILD
@@ -1245,13 +1250,6 @@ bin/btcheadernode/bin/bitcoin-cli: $(BTCHEADERNODE_BIN_STAMP)
 bin/btcheadernode/COPYING.bitcoin-core: $(BTCHEADERNODE_BIN_STAMP)
 	@test -f "$@"
 endif
-# if TARGET_ARM_LINUX
-# dist_bin_SCRIPTS += bin/linux/arm/sysgeth
-# endif
-# if TARGET_AARCH64_LINUX
-# dist_bin_SCRIPTS += bin/linux/aarch64/sysgeth
-# endif
-
 
 CTAES_DIST =  crypto/ctaes/bench.c
 CTAES_DIST += crypto/ctaes/ctaes.c
