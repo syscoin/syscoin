@@ -1,9 +1,9 @@
-# Compact SHRINCS for scheduled Sentry shares (comparison candidate)
+# Compact SHRINCS for scheduled Sentry shares (integration target)
 
-This draft does not register a new ChainLock profile or change signer/relay/chain
-behavior. It isolates an exact-slot verifier for evaluation against the current
-SHAKE hidden-slot construction and the SHA-256 hidden-slot candidate (#638).
-The long-lived operator verifier (#637) remains stateless-only and separate.
+Use SHA-256 SHRINCS with a full compact signature for scheduled shares. The
+operator credential remains separate and stateless-only. This integration
+branch tests the verifier before changing the registered ChainLock profile,
+wire format or daemon signing path.
 
 ## Exact verification contract
 
@@ -35,10 +35,14 @@ Do not advance/reclaim the journal according to wall clock or height rollback.
   16-byte inner siblings). If the cold proof sends an explicit 48-byte epoch
   key plus the same depth-16 outer path, the estimate is 1,220 bytes, down
   112,140 bytes across 801 signers, before any framing changes.
-- A warm signature as encoded is 660 bytes, 68 more than the old body. A
-  lossless reconstruction from cached exact authenticated path nodes and
-  fixed height/index could reduce the relayed portion to 530 bytes, excluding
-  framing or missing nodes. A key-only cache cannot reconstruct these bytes.
+- After authenticating the member's epoch key and outer proof, a receiver
+  can check later signatures with that same public key. Keep every signature
+  complete. Key the authenticated data by the exact frozen authority and
+  epoch. A receiver without that data needs the complete opening.
+- The exact-slot path cache from #643 required the full proof for that same
+  slot first. In a local pass over all 235 distinct slots, initial hits were
+  0/235 and same-proof replays were 235/235. Reconstructing the inner path
+  adds state for a case already covered by duplicate suppression.
 - The balanced key exposes a common verification seed/root once first opened;
   the current design hides slot material independently. A 16-byte inner
   construction under an outer full-width commitment is not interchangeable
@@ -54,36 +58,3 @@ Rust path took about 60 ms to provision a hybrid balanced epoch key and 19 ms
 to sign with uncached authentication nodes, sampled on the same CPU. Do not
 compare those implementation timings alone to #638's accelerated C++ tree
 provisioning as if they were a lower bound on the scheme.
-
-## Receiver warm-cache comparison
-
-The test-only implementation omits the one-byte height, one-byte index and
-eight 16-byte inner siblings to form an exact 530-byte body. It restores
-canonical per-profile header bytes and authenticates the complete proof using
-the same exact-slot crypto verification. The cache does not store verdicts,
-secret material, writable pointers, or authoritative epoch keys. Only a valid
-full proof can insert a path. A cache miss does not create state; a bad hit is
-invalid, not a miss. It does not promote entries until successful verification.
-An otherwise valid full proof which cannot use a cache entry stays full-only,
-not invalid. Entry count is capped at 4,096 per receiver cache (not per peer).
-
-Lookup identity includes authenticated genesis, profile, registration, tree
-ID and generation, outer root, epoch, complete epoch key and slot. Return to
-the current frozen view before final admission, even when the cache helper
-returns a verified proof. Clear/eviction is not a registry revocation and
-cannot cancel a check already in flight. Across reorg or restart, use only
-the independently selected valid scope; losing the cache loses compression,
-not the ability to verify cold shares. No signer/journal state is read,
-modified, rolled back or freed. Same-slot warm transport still requires
-capability and inventory negotiation, exact cold repair without re-signing,
-a rate-limited miss queue, canonical whole-share ID checks, and handling of
-warm-miss versus full-repair without suppressing valid signer participation.
-No such wire integration is part of this draft.
-
-Standalone tests link the actual cache and SHRINCS verifier with Boost and
-exercise exact cold to warm byte identity; all tuple fields; all single-byte
-mutations of a known full proof and compressed body; changed digest, bad
-lengths, reserved slots; LRU promotion, clamping, eviction, clear, disabled
-cache and concurrent reader/clear/reinsert. ASan and UBSan passed on scalar
-and paired SHA-NI verification. LeakSanitizer was disabled after the sandbox
-refused its process check; full daemon and TSAN qualification did not run.
