@@ -16,6 +16,8 @@ Building with Visual Studio is an alternative to the Linux based [cross-compiler
 
 Prerequisites
 ---------------------
+Install [rustup](https://rustup.rs/) for x64 MSVC. Building the node uses the Rust toolchain pinned in `src/native/rust-toolchain.toml` and the locked verifier dependencies.
+
 To build [dependencies](../doc/dependencies.md) (except for [Qt](#qt)),
 the default approach is to use the [vcpkg](https://vcpkg.io) package manager from Microsoft:
 

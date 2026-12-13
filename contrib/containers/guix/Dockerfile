@@ -15,6 +15,7 @@ RUN apt-get update && \
     git \
     locales \
     netbase \
+    python3 \
     sudo \
     wget \
     xz-utils && \

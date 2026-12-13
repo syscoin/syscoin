@@ -10,12 +10,12 @@ native_component() {
     local file="$1-nightly-$2.tar.xz" sum
     sum=$(awk -v file="$file" '$2 == file {print $1}' "$native_sums")
     if [[ -z "$sum" ]]; then echo "Missing Rust pin for $file" >&2; return 1; fi
-    if [[ "$3" == fetch && ! -f "$native_cache/$file" ]]; then
+    if [[ "$3" != install && ! -f "$native_cache/$file" ]]; then
         curl -fsSL --retry 3 "https://static.rust-lang.org/dist/$native_date/$file" -o "$native_cache/$file.part"
         mv "$native_cache/$file.part" "$native_cache/$file"
     fi
     (cd "$native_cache" && echo "$sum  $file" | sha256sum -c -)
-    if [[ "$3" == install ]]; then
+    if [[ "$3" != fetch ]]; then
         # Extract just the component, without executing the installer.
         tar -xJf "$native_cache/$file" -C "$native_prefix" --strip-components=2 \
             "${file%.tar.xz}/${1/rust-std/rust-std-$2}"
@@ -50,6 +50,15 @@ native_fetch() {
     mkdir -p "$native_cache"
     if [[ ! -f "$native_cache/config.toml" ]]; then
         (
+            # The networked build container has no host Rust. Vendor with
+            # the same checksum-pinned tools used by the offline build.
+            local native_prefix
+            native_prefix=$(mktemp -d)
+            trap 'rm -rf -- "$native_prefix"' EXIT
+            native_component cargo "$native_build" stage
+            native_component rustc "$native_build" stage
+            native_component rust-std "$native_build" stage
+            export PATH="$native_prefix/bin:$PATH"
             cd "$native_cache"
             cargo vendor --locked --versioned-dirs --manifest-path "$manifest" vendor > config.tmp
             # Airbender imports generated modules from a sibling of the Cargo package.
