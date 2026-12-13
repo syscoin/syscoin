@@ -376,7 +376,7 @@ bool ChildKeyTree::Save(const fs::path& path) const noexcept
     }
     fs::path temporary;
     try {
-        if (!path.parent_path().empty()) fs::create_directories(path.parent_path());
+        if (!path.parent_path().empty()) TryCreateDirectories(path.parent_path());
         // Registration RPCs and the signing daemon may publish the same tree concurrently.
         temporary = fs::path{path.parent_path()} / fs::u8path(GetRandHash().ToString() + ".new");
         CAutoFile file{fsbridge::fopen(temporary, "wbx"), CLIENT_VERSION};
@@ -400,7 +400,9 @@ bool ChildKeyTree::Save(const fs::path& path) const noexcept
         if (!RenameOver(temporary, path)) {
             std::error_code ignored;
             fs::remove(temporary, ignored);
-            return false;
+            // Windows can deny replacement while the other publisher has the cache open.
+            const auto published{Load(path, m_config, m_nodes.front())};
+            if (!published || published->m_nodes != m_nodes) return false;
         }
         DirectoryCommit(path.parent_path().empty() ? fs::path{"."} : path.parent_path());
         return true;
