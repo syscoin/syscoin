@@ -27,6 +27,9 @@ class Masternode(object):
 def receive_thread_nevm(test_framework, idx, subscriber):
     while test_framework.running:
         try:
+            # Poll briefly so the receiver can observe test shutdown even on an idle socket.
+            if not subscriber.socket.poll(200, zmq.POLLIN):
+                continue
             data = subscriber.receive()
             if data[0] == b"nevmcomms":
                 command = deser_string(BytesIO(data[1]))
@@ -279,11 +282,12 @@ class ZMQTest(AuxPoWMiningMixin, SyscoinTestFramework):
             self.test_nevm_edge_cases(nevmsub)
         finally:
             self.running = False
-            self.log.debug("Destroying ZMQ context")
-            self.ctx.destroy(linger=None)
-            self.ctxpub.destroy(linger=None)
+            # Context.destroy closes sockets. Wait until the receiver threads are done using them.
             for t in self.threads:
                 t.join()
+            self.log.debug("Destroying ZMQ context")
+            self.ctx.destroy(linger=0)
+            self.ctxpub.destroy(linger=0)
 
     def configure_pq_preparation(self):
         # SYSCOIN: Start registry preparation immediately before NEVM
