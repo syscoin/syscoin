@@ -4,6 +4,7 @@
 # file COPYING or http://www.opensource.org/licenses/mit-license.php.
 import time
 
+from test_framework.messages import hash256
 from test_framework.test_framework import DashTestFramework
 from test_framework.util import (
     assert_equal,
@@ -316,6 +317,62 @@ class RPCMasternodeTest(DashTestFramework):
             assert after["verify_completed"] >= before["verify_completed"] + 1
             assert after["sign_completed"] >= before["sign_completed"] + 1
 
+    def test_operator_rotation(self):
+        controller = self.nodes[0]
+        observer, operator = self.mninfo[:2]
+        registration = operator.proTxHash
+
+        def verified_peer_id(record):
+            peer = self.authenticated_peer(observer.node, registration, False)
+            assert peer is not None
+            assert_equal(peer["verified_global_key_version"], record["keyVersion"])
+            assert_equal(peer["verified_global_pubkey_hash"],
+                         hash256(bytes.fromhex(record["publicKey"]))[::-1].hex())
+            return peer["id"]
+
+        def mine_and_retire(txid, old_id):
+            # The stale identity must leave while its process is still running.
+            self.generate(controller, 1)
+            assert txid in controller.getblock(controller.getbestblockhash())["tx"]
+            self.wait_until(lambda: all(p["id"] != old_id for p in observer.node.getpeerinfo()))
+            assert self.authenticated_peer(observer.node, registration, False) is None
+
+        self.log.info("rotate the connected operator after activation")
+        current = controller.protx_operator_key_info(registration)
+        peer_id = verified_peer_id(current)
+        # The outputs test may have consumed this operator's original fee change.
+        controller.sendtoaddress(operator.collateral_address, 0.01)
+        self.generate(controller, 1)
+        new_key = controller.protx_generate_operator_keypair()["operatorKey"]
+        rotation = controller.protx_rotate_operator_key(
+            registration, operator.operatorKey, new_key, operator.collateral_address)
+        mine_and_retire(rotation, peer_id)
+        replacement = controller.protx_operator_key_info(registration)
+        assert_equal(replacement["keyVersion"], current["keyVersion"] + 1)
+        assert replacement["publicKey"] != current["publicKey"]
+        assert_equal(replacement["childKeyCommitment"], current["childKeyCommitment"])
+
+        # Exercise first activation of the new credential and an ordinary restart.
+        idx = operator.nodeIdx
+        self.extra_args[idx] = [arg for arg in self.extra_args[idx]
+                                if not arg.startswith("-masternodeoperatorseed=")]
+        operator.operatorKey = new_key
+        for _ in range(2):
+            self.stop_node(idx)
+            self.start_masternode(operator)
+            self.connect_nodes(0, idx)
+            self.sync_blocks()
+            self.test_wire_pq_mnauth()
+            new_id = verified_peer_id(replacement)
+            assert new_id != peer_id
+            peer_id = new_id
+
+        self.log.info("revoke the connected replacement operator")
+        revoke = controller.protx_revoke(registration, new_key, 0, operator.collateral_address)
+        mine_and_retire(revoke, peer_id)
+        assert_raises_rpc_error(-8, "no active global key",
+                                observer.node.protx_operator_key_info, registration)
+
     def run_test(self):
         self.test_wire_pq_mnauth()
         self.test_ordinary_manual_connection_does_not_mnauth()
@@ -397,6 +454,7 @@ class RPCMasternodeTest(DashTestFramework):
         self.generate(self.nodes[0], 1)
         # we have 3 masternodes that are running already and 2 new outputs we just created
         assert_equal(len(self.nodes[0].masternode_outputs()), 5)
+        self.test_operator_rotation()
 
 if __name__ == '__main__':
     RPCMasternodeTest().main()
