@@ -2343,6 +2343,25 @@ static bool IsBTCCReceiptCoveredByAssumption(
            anchor_index->GetAncestor(carrier.nHeight) == &carrier;
 }
 
+static auto CheckBTCCReceiptAuthorization(
+    const ChainstateManager& chainman, const CBlockIndex& carrier,
+    const llmq::pq::BTCCReceipt& receipt,
+    const llmq::pq::ChainLockFinalityStoreConfig& config)
+    EXCLUSIVE_LOCKS_REQUIRED(cs_main)
+{
+    using Status = llmq::CChainLocksHandler::BTCCReceiptCertificateStatus;
+    const auto* handler{llmq::chainLocksHandler};
+    const auto status{handler ? handler->CheckBTCCReceiptCertificate(receipt, carrier)
+                              : Status::MISSING};
+    // A covering winner can replace a missing certificate, never an invalid one.
+    if (status != Status::MISSING) return status;
+    if (IsBTCCReceiptCoveredByAssumption(chainman, carrier, config) ||
+        (handler && handler->IsBTCCPrefixAuthenticated(carrier))) {
+        return Status::VERIFIED;
+    }
+    return Status::MISSING;
+}
+
 // SYSCOIN: Connect every carrier through one deterministic accumulator path;
 // historical preseal changes availability, never the committed transition.
 static bool ConnectBTCCReceiptState(ChainstateManager& chainman,
@@ -2400,11 +2419,8 @@ static bool ConnectBTCCReceiptState(ChainstateManager& chainman,
         next = *applied;
 
         if (!receipt.IsNull()) {
-            const auto certificate_status{
-                llmq::chainLocksHandler == nullptr
-                    ? llmq::CChainLocksHandler::BTCCReceiptCertificateStatus::MISSING
-                    : llmq::chainLocksHandler->CheckBTCCReceiptCertificate(
-                          receipt, index)};
+            const auto certificate_status{CheckBTCCReceiptAuthorization(
+                chainman, index, receipt, *finality_config)};
             if (certificate_status ==
                 llmq::CChainLocksHandler::BTCCReceiptCertificateStatus::INVALID) {
                 return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS,
@@ -2412,14 +2428,7 @@ static bool ConnectBTCCReceiptState(ChainstateManager& chainman,
             }
             if (certificate_status ==
                 llmq::CChainLocksHandler::BTCCReceiptCertificateStatus::MISSING) {
-                if (IsBTCCReceiptCoveredByAssumption(
-                        chainman, index, *finality_config)) {
-                    index.m_pq_btcc_receipt_live_verified = true;
-                } else if (llmq::chainLocksHandler != nullptr &&
-                           llmq::chainLocksHandler
-                               ->IsBTCCPrefixAuthenticated(index)) {
-                    index.m_pq_btcc_receipt_live_verified = true;
-                } else if (require_live_certificate) {
+                if (require_live_certificate) {
                     if (llmq::chainLocksHandler == nullptr) {
                         return state.Error(
                             "pq-btcc-chainlock-handler-unavailable");
@@ -4770,6 +4779,17 @@ bool Chainstate::ConnectNEVMCommitment(BlockValidationState& state, NEVMTxRootMa
             !btcc_prefix_authenticated && pindex != nullptr &&
             llmq::chainLocksHandler != nullptr &&
             llmq::chainLocksHandler->ShouldDeferBTCCNEVM(*pindex);
+        // A restarted engine may need already-connected blocks after Core
+        // lost its in-memory receipt checks. Re-establish authorization only
+        // for the accepted prefix, without marking the block live-verified.
+        if (notification_context == NEVMNotificationContext::EXTERNAL_REPLAY &&
+            nonnull_receipt && !receipt_live_verified && !defer_btcc_nevm &&
+            !btcc_prefix_authenticated) {
+            const auto config{llmq::MakePQChainLockFinalityStoreConfig(m_chainman.GetConsensus())};
+            receipt_live_verified = config && CheckBTCCReceiptAuthorization(
+                m_chainman, *pindex, receipt, *config) ==
+                llmq::CChainLocksHandler::BTCCReceiptCertificateStatus::VERIFIED;
+        }
     }
     // Rollforward has already reconstructed the local receipt accumulator.
     // Its live forwarding authorization is required only for external delivery.
@@ -5032,8 +5052,12 @@ static bool ReadNEVMReplayInputs(
     int64_t median_time_past;
     {
         LOCK(cs_main);
+        // The header alone cannot authenticate the coinbase cursor or the PoDA IDs
+        // that will be sent to the engine, even on an already-finalized branch.
+        bool mutated{false};
         if (index.pprev == nullptr ||
-            !blockman.ReadBlockFromDisk(block, index)) {
+            !blockman.ReadBlockFromDisk(block, index) || block.vtx.empty() ||
+            BlockMerkleRoot(block, &mutated) != index.hashMerkleRoot || mutated) {
             error = strprintf("%s-block-unavailable:%d", error_prefix, index.nHeight);
             return false;
         }
@@ -6054,15 +6078,9 @@ bool Chainstate::ReplayDeferredBTCCNEVMLocked(
                     error = "deferred-nevm-failed-prefix-pair-mismatch";
                     return false;
                 }
-                // Disk reads bind the block header, but the coinbase commitment
-                // also needs its transaction Merkle proof before it can establish
-                // an immutable fault in this already-connected Core ancestor.
-                bool mutated{false};
                 BlockValidationState commitment_state;
                 CNEVMHeader commitment;
-                if (!block.vtx.empty() &&
-                    BlockMerkleRoot(block, &mutated) == index->hashMerkleRoot &&
-                    !mutated && GetNEVMData(commitment_state, block, commitment) &&
+                if (GetNEVMData(commitment_state, block, commitment) &&
                     HasCommittedNEVMContinuityMismatch(
                         m_blockman, block, *index, commitment, nevm_start)) {
                     rejection = NEVMBlockReject{commitment.nBlockHash, block_hash};

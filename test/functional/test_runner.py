@@ -103,6 +103,7 @@ BASE_SCRIPTS = [
     # Longest test should go first, to favor running tests in parallel
     # SYSCOIN: start long chain-building fixtures before the shorter tests.
     'feature_pq_chainlocks.py --descriptors',
+    'feature_pq_nevm_replay.py --descriptors',
     'feature_nevm_data.py --descriptors',
     'feature_poda_recovery.py --descriptors',
     'feature_nevm_publication_restart.py --descriptors',

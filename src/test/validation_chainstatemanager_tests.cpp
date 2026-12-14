@@ -17653,12 +17653,11 @@ BOOST_FIXTURE_TEST_CASE(deferred_nevm_continuity_requires_authenticated_child_co
         // cannot establish an immutable commitment without the Merkle proof.
         BOOST_CHECK(!ReplayDeferred());
     }
-    BOOST_CHECK_EQUAL(replay_error, "deferred-nevm-connect:104:nevm-connect-response-invalid-data");
-    BOOST_CHECK_EQUAL(nevm->flush_requests, 2U);
-    BOOST_CHECK_EQUAL(nevm->block_info_queries, 2U);
+    BOOST_CHECK_EQUAL(replay_error, "deferred-nevm-block-unavailable:104");
+    BOOST_CHECK_EQUAL(nevm->flush_requests, 1U);
+    BOOST_CHECK_EQUAL(nevm->block_info_queries, 1U);
     CheckUnclassified();
-    BOOST_REQUIRE(!nevm->connected_blocks.empty());
-    BOOST_CHECK(nevm->connected_blocks.back() == candidate->GetHash());
+    BOOST_CHECK(nevm->connected_blocks == (std::vector<uint256>{prefix[1]->GetHash(), prefix[2]->GetHash()}));
     BOOST_CHECK(!ReplayDeferred());
     CheckRejected();
 }

@@ -9,6 +9,7 @@
 #include <interfaces/chain.h>
 #include <interfaces/node.h>
 #include <key_io.h>
+#include <policy/policy.h>
 #include <qt/askpassphrasedialog.h> // SYSCOIN: distinguish authentication and payment recovery errors.
 #include <qt/syscoinamountfield.h>
 #include <qt/syscoinunits.h>
@@ -603,7 +604,7 @@ void PQCoinControlTests::pqCoinControlSend()
     if (QApplication::platformName() == "minimal") QSKIP("Qt wallet dialogs require the Cocoa platform on macOS.");
 #endif
     TestChain100Setup test{ChainType::REGTEST,
-        {"-pqpreparationheight=103", "-pqchainlockepochorigin=1440", "-pqregistrationcutoffblocks=288",
+        {"-pqpreparationheight=103", "-dip3params=103:103", "-pqchainlockepochorigin=1440", "-pqregistrationcutoffblocks=288",
          "-pqfuturehorizonepochs=8", "-fallbackfee=0.0001"}};
     auto loader{interfaces::MakeWalletLoader(*test.m_node.chain, *test.m_node.args)};
     test.m_node.wallet_loader = loader.get();
@@ -684,7 +685,8 @@ void PQCoinControlTests::pqCoinControlSend()
         QCOMPARE(control->IsSelected(legacy), mixed);
         auto preview{model.wallet().estimateCoinControl(control->ListSelected(), recipients, *control)};
         QVERIFY(preview);
-        QVERIFY(preview->vsize > 2000 && preview->fee > 0 && preview->change > 0);
+        QVERIFY(preview->fee > 0);
+        QVERIFY(preview->change > 0);
         QVERIFY(picker.findChild<QLabel*>("labelCoinControlFee")->text().startsWith(ASYMP_UTF8));
 
         // Missing/unestimable selection must not throw or carry forward an old quote.
@@ -718,6 +720,13 @@ void PQCoinControlTests::pqCoinControlSend()
         QVERIFY(!sent.IsNull());
         const auto tx{model.wallet().getTx(sent)};
         QVERIFY(tx);
+        // SHRINCS has a fixed witness here. The legacy input can sign shorter than its estimate.
+        const auto signed_vsize{GetVirtualTransactionSize(*tx)};
+        if (mixed) {
+            QVERIFY(preview->vsize >= signed_vsize);
+        } else {
+            QCOMPARE(preview->vsize, signed_vsize);
+        }
         QCOMPARE(tx->vin.size(), static_cast<size_t>(selected));
         for (const auto& in : tx->vin) {
             if (in.prevout == pq) {
