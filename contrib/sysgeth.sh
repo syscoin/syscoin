@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Build and verify the Core-paired Linux x86-64 engine before offline installation.
 set -euo pipefail
-revision=514063893253033329d32223643c770a57c1b4e5
-checksum=eac0fb441c16c0f07cf9260d4277db50887485afbe1c34dada410c5e48b6d056
+revision=16c37270a30a52d301dacd906f4ce78f54dfb862
+checksum=b4533cd93745f3cd9fcead02542e4f157804d03586e97e16aa965e11af575bd9
 sources=${SOURCES_PATH:-$(cd "$(dirname "$0")/.." && pwd)/depends/sources}
 binary="$sources/sysgeth-$revision"
 
