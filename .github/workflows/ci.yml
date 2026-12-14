@@ -62,7 +62,7 @@ jobs:
             ./autogen.sh
             CC=gcc-13 CXX=g++-13 ./configure
             make clean
-            make -j $(nproc) check
+            make -j $(nproc) check VERBOSE=1
           done < "$RUNNER_TEMP/test-each-commits"
           # SYSCOIN: Full-depth PQ setup makes six concurrent historical
           # functional matrices oversubscribe the runner, while old snapshots
@@ -73,7 +73,7 @@ jobs:
           ./autogen.sh
           CC=gcc-13 CXX=g++-13 ./configure
           make clean
-          make -j $(nproc) check
+          make -j $(nproc) check VERBOSE=1
           ./test/functional/test_runner.py -j $(nproc)
 
   # SYSCOIN: The managed Bitcoin view is security-critical for BTCC signers.
