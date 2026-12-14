@@ -296,6 +296,7 @@ CompactChainLockShare ValidCompactChainLockShare()
     CompactChainLockShare share;
     share.statement_logical_id = NonNullHash(400);
     share.signer_position = 0;
+    share.authenticated_signature = llmq::pq::test::PlaceholderShare();
 
     return share;
 }
