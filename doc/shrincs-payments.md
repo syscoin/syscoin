@@ -1,29 +1,43 @@
 # Native SHA-256 SHRINCS payment schedule
 
-Core has a disabled-by-default compiled release profile for ordinary native
-P2MR payment spends. No public chain sets an activation height in this change.
-A later reviewed network-parameter change must set a positive height no earlier
-than both P2MR preparation and Segwit. The experimental regtest switch remains
-separate and cannot enable this release profile.
+Mainnet and testnet have no scheduled PQ preparation or activation height in
+this revision. Both parameters default to `INT_MAX`, which disables the
+corresponding phase. A public rollout requires reviewed network parameters.
 
-The release profile reuses the audited depth-one payment opening, script leaf
-`0xc4`, key commitment domain and signature formats of the SHA-256 prototype.
-It does not replace the existing SLH-DSA verifier for depth-one `0xc2`
-payments or authorities, or activate any SHRINCS Sentry owner, P2P signing,
-or ChainLock authentication. The regtest owner switch remains independent.
+## Which block enables what
 
-At the tip, `getblockchaininfo.p2mr` reports the genesis hash, the next block
-height and whether the next block enforces SHRINCS payment spends.
-`paymentSignatureSuite: "shrincs-sha256-v1"` appears only when the compiled
-release profile is active for that next block. It is absent on the experimental
-regtest profile, even if `shrincsPaymentActive` is true. Do not derive release
-capability from a node version, an address prefix, or the regtest boolean.
+Let P be the positive PQ preparation height, A the PQ activation height, and
+S the latest of P, SegWit and DIP0003. A disabled prerequisite keeps S
+disabled. The table applies to a candidate block at height h.
 
-Do not create or fund release-profile addresses until verified activation.
-BIP360's consensus handling of reserved leaf/depth combinations is unchanged;
-relay refusal before activation is not consensus spend protection.
+| Capability | First eligible block | Field in `getblockchaininfo.p2mr` |
+|---|---|---|
+| PQ preparation | P | `preparationActive` |
+| Native SHRINCS payment verification | S | `shrincsPaymentActive` |
+| SHRINCS Sentry owner verification | S | `shrincsOwnerActive` |
+| Mandatory P2MR bridge policy | A | `bridgeRequiresP2MR` |
 
-This change is spend-verification groundwork. It does not add a Core wallet
-ordinary SHRINCS key/address-generation path, change any wallet default, or
-change the rules for bridge payment openings or return payout reconstruction.
-Each requires separate review and qualification before deployment.
+Core selects both SHRINCS verification flags together in
+[`PaymentVerificationFlagsAtHeight`](../src/script/p2mr.cpp). Preparation
+can start before both witness suites are usable on regtest. Regtest uses
+the same height rule with its own parameters. An active suite does not
+establish that a particular wallet can create a signature.
+
+The [chain information RPC](../src/rpc/blockchain.cpp) reports the **next**
+block, h = tip + 1. Check the full `genesisHash`, `nextBlockHeight` and
+applicable flag on the selected chain. When payment verification is active,
+the RPC also returns `paymentSignatureSuite` equal to `shrincs-sha256-v1`.
+Otherwise the field is absent. A zero `bridgeActivationHeight` indicates
+that A is unscheduled. Never infer the bridge requirement from the payment
+suite, a node version or an address prefix.
+
+## Scope
+
+The SHA-256 payment opening uses the depth-one `0xc4` leaf. The existing
+SLH-DSA `0xc2` opening remains separate. Sentry operator, P2P and ChainLock
+authorization have their own rules. Verify wallet support for the chosen
+role and suite before creating or funding a release-profile address.
+
+The [RPC capability test](../test/functional/rpc_protx_capabilities.py)
+checks the boundary and a rescheduled regtest. The [wallet test](../test/functional/wallet_pq_keys.py)
+also covers both flags being active while the bridge requirement is off.
