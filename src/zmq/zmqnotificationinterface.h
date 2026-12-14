@@ -26,7 +26,7 @@ class CDeterministicMNListNEVMAddressDiff;
 class CZMQNotificationInterface final : public CValidationInterface
 {
 public:
-    virtual ~CZMQNotificationInterface();
+    ~CZMQNotificationInterface(); // SYSCOIN: Final notifier owned by its concrete type.
 
     std::list<const CZMQAbstractNotifier*> GetActiveNotifiers() const;
     bool ResetNEVMConnection();
