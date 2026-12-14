@@ -1038,7 +1038,8 @@ public:
     CChainLocksHandler& operator=(const CChainLocksHandler&) = delete;
 
     // SYSCOIN: The private queue can wait for the main validation callbacks.
-    void ScheduleNEVMStartupRecovery() EXCLUSIVE_LOCKS_REQUIRED(!cs_main, !m_lifecycle_mutex);
+    void ScheduleNEVMStartupRecovery()
+        LOCKS_EXCLUDED(cs_main) EXCLUSIVE_LOCKS_REQUIRED(!m_lifecycle_mutex);
     void Start()
         EXCLUSIVE_LOCKS_REQUIRED(!cs_main, !m_lifecycle_mutex,
                                  !m_share_lifecycle_mutex,

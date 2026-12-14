@@ -3439,6 +3439,7 @@ void CChainLocksHandler::Start()
 // maintenance tick. Leave certificate, signing and finality cadence unchanged.
 void CChainLocksHandler::ScheduleNEVMStartupRecovery()
 {
+    AssertLockNotHeld(cs_main);
     LOCK(m_lifecycle_mutex);
     if (!m_scheduler) return;
     m_scheduler->scheduleFromNow([this] {
