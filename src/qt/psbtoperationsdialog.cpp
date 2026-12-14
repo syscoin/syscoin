@@ -91,9 +91,10 @@ void PSBTOperationsDialog::signTransaction()
     // P2MR requires DEFAULT. Keep explicit ALL working on ordinary PSBTs.
     int sighash{SIGHASH_ALL};
     for (unsigned int i = 0; i < m_transaction_data.inputs.size(); ++i) {
+        const auto& input{m_transaction_data.inputs[i]};
         CTxOut coin;
-        if (!PSBTInputSigned(m_transaction_data.inputs[i]) && m_transaction_data.GetInputUTXO(coin, i) &&
-            p2mr::IsOutput(coin.scriptPubKey) && m_wallet_model->wallet().isSpendable(coin.scriptPubKey)) {
+        if (!PSBTInputSigned(input) && m_transaction_data.GetInputUTXO(coin, i) && p2mr::IsOutput(coin.scriptPubKey) &&
+            (input.sighash_type == SIGHASH_DEFAULT || m_wallet_model->wallet().isSpendable(coin.scriptPubKey))) {
             sighash = SIGHASH_DEFAULT;
             break;
         }

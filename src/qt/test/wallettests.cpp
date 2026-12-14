@@ -684,6 +684,34 @@ void PQCoinControlTests::pqCoinControlSend()
     sign_psbt({legacy, second}, SIGHASH_NONE, false);
     sign_psbt({second, legacy}, SIGHASH_ALL, false);
 
+    // This wallet signs the ordinary input before the P2MR co-signer.
+    for (const unsigned pq_index : {0U, 1U}) {
+        const unsigned local_index{1U - pq_index};
+        CMutableTransaction other;
+        other.vin.emplace_back(uint256::ONEV, 0);
+        other.vout.emplace_back(COIN, CScript{} << OP_2 << std::vector<unsigned char>(32, 1));
+        CMutableTransaction draft;
+        draft.vin.resize(2);
+        draft.vin[local_index].prevout = legacy;
+        draft.vin[pq_index].prevout = COutPoint{other.GetHash(), 0};
+        draft.vout.emplace_back(6 * COIN - 2000, GetScriptForDestination(recipient));
+        PartiallySignedTransaction psbt{draft};
+        psbt.inputs[local_index].sighash_type = SIGHASH_ALL;
+        psbt.inputs[pq_index].sighash_type = SIGHASH_DEFAULT;
+        psbt.inputs[pq_index].non_witness_utxo = MakeTransactionRef(other);
+        PSBTOperationsDialog dialog{nullptr, &model, &client};
+        dialog.openWithPSBT(std::move(psbt));
+        dialog.signTransaction();
+        dialog.copyToClipboard();
+        PartiallySignedTransaction result;
+        std::string parse_error;
+        QVERIFY(DecodeBase64PSBT(result, QApplication::clipboard()->text().toStdString(), parse_error));
+        const auto data{PrecomputePSBTData(result)};
+        QVERIFY(PSBTInputSignedAndVerified(result, local_index, &data));
+        QVERIFY(!PSBTInputSigned(result.inputs[pq_index]));
+        QVERIFY(result.inputs[pq_index].sighash_type == SIGHASH_DEFAULT);
+    }
+
     for (const bool mixed : {false, true}) {
         SendCoinsDialog send{platform_style.get()};
         send.setModel(&model);
