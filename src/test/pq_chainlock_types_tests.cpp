@@ -9,6 +9,7 @@
 #include <test/pq_test_util.h>
 #include <test/util/setup_common.h>
 #include <uint256.h>
+#include <util/strencodings.h>
 
 #include <algorithm>
 #include <array>
@@ -208,6 +209,30 @@ BOOST_AUTO_TEST_CASE(child_key_tree_id_is_canonical_and_domain_separated)
         last_valid_first_epoch + 1));
 }
 
+BOOST_AUTO_TEST_CASE(sentry_sdk_global_record_wire_vector)
+{
+    // Pin the full Sentry SDK vector independently of the Core profile constants.
+    GlobalKeyRecord global;
+    global.key_version = 1;
+    global.activated_height = 1440;
+    const auto key{ParseHex("202122232425262728292a2b2c2d2e2f89fd81fdbb5b94129b14761bdc6bf682")};
+    BOOST_REQUIRE_EQUAL(key.size(), global.public_key.size());
+    std::copy(key.begin(), key.end(), global.public_key.begin());
+    auto& child{global.child_key_commitment};
+    child.generation = 1;
+    child.first_epoch = 7;
+    std::fill(child.tree_id.begin(), child.tree_id.end(), 0x66);
+    std::fill(child.root.begin(), child.root.end(), 0x77);
+    BOOST_REQUIRE(global.IsStructurallyValid());
+    DataStream encoded;
+    encoded << global;
+    BOOST_CHECK_EQUAL(HexStr(encoded),
+        "0100010001000000202122232425262728292a2b2c2d2e2f89fd81fdbb5b94129b14761bdc6bf682"
+        "01000200eb0010000100000007000000"
+        "6666666666666666666666666666666666666666666666666666666666666666"
+        "7777777777777777777777777777777777777777777777777777777777777777a0050000");
+}
+
 BOOST_AUTO_TEST_CASE(records_and_commitment_canonicality)
 {
     GlobalKeyRecord global;
@@ -366,10 +391,10 @@ BOOST_AUTO_TEST_CASE(chainlock_share_transcript_canonical_vector)
 
     BOOST_CHECK_EQUAL(
         Hash(encoded).ToString(),
-        "79d12d15ad258eb9c7949116cba74eb96c47eeabe71422828c0bf791e04bb918");
+        "96d68c6a2d83636345f26d571a20bc54fd4209f701a2d0cc48ea80e83575c392");
     BOOST_CHECK_EQUAL(
         GetChainLockShareHash(genesis_hash, transcript).ToString(),
-        "e2b24e25de4dba11130e72bb7e8f78c89bc54ecc11e061706e990f35a75a0ac8");
+        "e1972c617f06368d3c3d70a7116943d42e5c5327f49fd35b2d55e9743462bee6");
 }
 
 BOOST_AUTO_TEST_CASE(final_chainlock_exact_geometry_and_roundtrip)

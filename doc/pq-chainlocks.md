@@ -610,7 +610,7 @@ enrollment. Updating a registered delegate requires authorization by the current
 
 ### 3.3 Scheduled SHA-256 SHRINCS
 
-Child profile 4 (`CHILD_SHRINCS_V1`) uses one independent balanced depth-8
+Child profile 2 (`CHILD_SHRINCS_V1`) uses one independent balanced depth-8
 SHRINCS key per Sentry and quorum epoch. A depth-16 commitment authenticates
 65,536 consecutive epoch public keys. Each signature includes the entire
 compact authentication path. Slot indices 0–230 authorize ChainLocks and
@@ -737,11 +737,15 @@ The final implementation must define one helper for each transcript and publish
 cross-language test vectors. Domains are independent even when the same global
 key is used.
 
-All child-profile, message, record, and journal format numbers remain version
-1. This is an in-place correction of an unreleased protocol: no public network
-or supported datadir contains the superseded draft encoding, and the old child
-implementation is absent. A version bump or migration reader would therefore
-create a compatibility state that never existed.
+The global SLH-DSA profile is 1 and the scheduled SHRINCS child profile is 2.
+The record and child commitment versions are both 1. The 80-byte child
+commitment starts with `01000200eb001000` in little-endian wire order.
+
+Start prelaunch tests with fresh operator keys and fresh state. Regenerate
+commitments, caches and signing fixtures from the launch build. The earlier
+WOTS+ prototype also used child identifier 2, so the identifier alone cannot
+distinguish its roots. Never relabel old commitments or reuse a signing key
+after resetting its journal.
 
 ## 5. On-chain PQ key state
 

@@ -9,6 +9,7 @@
 
 #include <boost/test/unit_test.hpp>
 
+#include <array>
 #include <numeric>
 
 namespace llmq::test {
@@ -188,7 +189,7 @@ BOOST_AUTO_TEST_CASE(frozen_authority_excludes_retired_profiles_and_changed_rost
     const auto binding{profile::MakeBinding(fixture.authority, fixture.chain, vote).value()};
     const auto proof{fixture.MakeProof(binding)};
     BOOST_REQUIRE(profile::VerifyFull(binding, proof));
-    for (uint16_t old{0}; old < CHILD_SHRINCS_V1; ++old) {
+    for (const uint16_t old : std::array<uint16_t, 4>{0, 1, 3, 4}) {
         auto authority{fixture.authority};
         authority.profile = authority.tree.profile = old;
         auto changed{vote};
@@ -216,7 +217,7 @@ BOOST_FIXTURE_TEST_CASE(legacy_slot_schema_cannot_reopen_for_shrincs, BasicTesti
     {
         CDBWrapper db{DBParams{.path = path, .cache_bytes = 1 << 20}};
         const auto old{std::tuple{llmq::CPQSignerJournal::DB_FORMAT_VERSION,
-            uint32_t{0x50514a31}, uint16_t{3}, uint16_t{235}, uint32_t{592}}};
+            uint32_t{0x50514a31}, uint16_t{2}, uint16_t{235}, uint32_t{592}}};
         BOOST_REQUIRE(db.Write(uint8_t{0x70}, old, true));
     }
     llmq::CPQSignerJournal journal{path};

@@ -47,7 +47,7 @@ inline constexpr uint16_t QUORUM_DESCRIPTOR_VERSION{1};
 inline constexpr uint16_t CHAINLOCK_VERSION{1};
 
 inline constexpr uint16_t GLOBAL_SLH_DSA_SHAKE_128S_V1{1};
-inline constexpr uint16_t CHILD_SHRINCS_V1{4};
+inline constexpr uint16_t CHILD_SHRINCS_V1{2};
 
 inline constexpr std::size_t GLOBAL_PUBLIC_KEY_SIZE{32};
 inline constexpr std::size_t GLOBAL_SIGNATURE_SIZE{7856};
