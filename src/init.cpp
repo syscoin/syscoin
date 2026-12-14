@@ -264,19 +264,24 @@ static fs::path GetPidFile(const ArgsManager& args)
     return AbsPathForConfigVal(args, args.GetPathArg("-pid", SYSCOIN_PID_FILENAME));
 }
 
+// Only this process's successful open grants cleanup ownership.
+static fs::path g_owned_pid_file;
+
 [[nodiscard]] static bool CreatePidFile(const ArgsManager& args)
 {
-    std::ofstream file{GetPidFile(args)};
+    const auto path = GetPidFile(args);
+    std::ofstream file{path};
     if (file) {
+        g_owned_pid_file = path;
 #ifdef WIN32
         tfm::format(file, "%d\n", GetCurrentProcessId());
 #else
         tfm::format(file, "%d\n", getpid());
 #endif
-        return true;
-    } else {
-        return InitError(strprintf(_("Unable to create the PID file '%s': %s"), fs::PathToString(GetPidFile(args)), SysErrorString(errno)));
+        file.close();
+        if (file) return true;
     }
+    return InitError(strprintf(_("Unable to create the PID file '%s': %s"), fs::PathToString(path), SysErrorString(errno)));
 }
 
 //////////////////////////////////////////////////////////////////////////////
@@ -544,7 +549,7 @@ void Shutdown(NodeContext& node)
     governance.reset();
     // SYSCOIN
     try {
-        if (node.args && !fs::remove(GetPidFile(*node.args))) {
+        if (const auto path = std::exchange(g_owned_pid_file, {}); !path.empty() && !fs::remove(path)) {
             LogPrintf("%s: Unable to remove PID file: File does not exist\n", __func__);
         }
     } catch (const fs::filesystem_error& e) {

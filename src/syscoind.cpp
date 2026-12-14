@@ -111,7 +111,7 @@ int fork_daemon(bool nochdir, bool noclose, TokenPipeEnd& endpoint)
 
 #endif
 
-static bool ParseArgs(ArgsManager& args, int argc, char* argv[])
+static bool ParseArgs(ArgsManager& args, int argc, char* argv[], common::SettingsSnapshot& settings_snapshot)
 {
     // If Qt is used, parameters/syscoin.conf are parsed in qt/syscoin.cpp's main()
     SetupServerArgs(args);
@@ -120,7 +120,7 @@ static bool ParseArgs(ArgsManager& args, int argc, char* argv[])
         return InitError(Untranslated(strprintf("Error parsing command line arguments: %s", error)));
     }
 
-    if (auto error = common::InitConfig(args)) {
+    if (auto error = common::InitConfig(args, nullptr, &settings_snapshot)) {
         return InitError(error->message, error->details);
     }
 
@@ -154,7 +154,7 @@ static bool ProcessInitCommands(ArgsManager& args)
     return false;
 }
 
-static bool AppInit(NodeContext& node)
+static bool AppInit(NodeContext& node, const common::SettingsSnapshot& settings_snapshot)
 {
     bool fRet = false;
     ArgsManager& args = *Assert(node.args);
@@ -226,6 +226,11 @@ static bool AppInit(NodeContext& node)
             // If locking the data directory failed, exit immediately
             return false;
         }
+        // The retained lock now excludes cooperating owners. Revalidate the
+        // settings used during parameter interaction before publishing them.
+        if (auto error = common::WriteDeferredSettings(args, settings_snapshot)) {
+            return InitError(error->message, error->details);
+        }
         fRet = AppInitInterfaces(node) && AppInitMain(node);
     }
     catch (const std::exception& e) {
@@ -267,12 +272,13 @@ MAIN_FUNCTION
 
     // Interpret command line arguments
     ArgsManager& args = *Assert(node.args);
-    if (!ParseArgs(args, argc, argv)) return EXIT_FAILURE;
+    common::SettingsSnapshot settings_snapshot;
+    if (!ParseArgs(args, argc, argv, settings_snapshot)) return EXIT_FAILURE;
     // Process early info return commands such as -help or -version
     if (ProcessInitCommands(args)) return EXIT_SUCCESS;
 
     // Start application
-    if (AppInit(node)) {
+    if (AppInit(node, settings_snapshot)) {
         WaitForShutdown();
     } else {
         node.exit_status = EXIT_FAILURE;

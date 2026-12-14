@@ -80,6 +80,9 @@ static fs::path GetAuthCookieFile(bool temp=false)
     return AbsPathForConfigVal(gArgs, arg);
 }
 
+// A rejected process never publishes a cookie and owns no cleanup path.
+static fs::path g_owned_cookie_file;
+
 bool GenerateAuthCookie(std::string *cookie_out)
 {
     const size_t COOKIE_SIZE = 32;
@@ -101,10 +104,16 @@ bool GenerateAuthCookie(std::string *cookie_out)
     file.close();
 
     fs::path filepath = GetAuthCookieFile(false);
-    if (!RenameOver(filepath_tmp, filepath)) {
-        LogPrintf("Unable to rename cookie authentication file %s to %s\n", fs::PathToString(filepath_tmp), fs::PathToString(filepath));
+    if (!file || !RenameOver(filepath_tmp, filepath)) {
+        try {
+            fs::remove(filepath_tmp);
+        } catch (const fs::filesystem_error&) {
+            LogPrintf("Unable to remove temporary auth cookie file\n");
+        }
+        LogPrintf("Unable to publish cookie authentication file %s as %s\n", fs::PathToString(filepath_tmp), fs::PathToString(filepath));
         return false;
     }
+    g_owned_cookie_file = filepath;
     LogPrintf("Generated RPC authentication cookie %s\n", fs::PathToString(filepath));
 
     if (cookie_out)
@@ -131,7 +140,10 @@ bool GetAuthCookie(std::string *cookie_out)
 void DeleteAuthCookie()
 {
     try {
-        fs::remove(GetAuthCookieFile());
+        if (!g_owned_cookie_file.empty()) {
+            fs::remove(g_owned_cookie_file);
+            g_owned_cookie_file.clear();
+        }
     } catch (const fs::filesystem_error& e) {
         LogPrintf("%s: Unable to remove random auth cookie file: %s\n", __func__, fsbridge::get_filesystem_error_message(e));
     }
