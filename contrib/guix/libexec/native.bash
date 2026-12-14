@@ -102,7 +102,8 @@ native_install() {
     export CARGO_HOME="$native_prefix/cargo" CARGO_NET_OFFLINE=true
     mkdir -p "$CARGO_HOME"
     sed "s|^directory = .*|directory = \"$native_sources/vendor\"|" "$native_sources/config.toml" > "$CARGO_HOME/config.toml"
-    # Guix may omit cc. Only host units need the native GCC driver and glibc stubs.
+    # Guix may omit cc. After Darwin clears LIBRARY_PATH, GCC needs -B for
+    # glibc startup objects as well as -L for libraries. Keep both host-only.
     local native_static
     native_static=$(store_path gcc-toolchain static)
     cat >> "$CARGO_HOME/config.toml" <<EOF
@@ -112,6 +113,6 @@ target-applies-to-host = true
 host-config = true
 [host]
 linker = "$NATIVE_GCC/bin/gcc"
-rustflags = ["-Lnative=$NATIVE_GCC/lib", "-Lnative=$native_static/lib"]
+rustflags = ["-Clink-arg=-B$NATIVE_GCC/lib/", "-Lnative=$NATIVE_GCC/lib", "-Lnative=$native_static/lib"]
 EOF
 }
