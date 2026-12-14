@@ -33,6 +33,7 @@
 #include <rpc/protocol.h>
 #include <rpc/request.h>
 #include <rpc/server.h>
+#include <scheduler.h>
 #include <script/script.h>
 #include <services/assetconsensus.h>
 #include <shutdown.h>
@@ -785,6 +786,13 @@ public:
     static void ReplayPaymentPreseal(CChainLocksHandler& handler)
     {
         handler.MaybeReplayPaymentAuditPreseal();
+    }
+
+    // SYSCOIN: Drive the production continuation on a test-owned scheduler.
+    static void RunDeferredReplay(CChainLocksHandler& handler, CScheduler& scheduler,
+                                  std::chrono::steady_clock::time_point deadline)
+    {
+        handler.RunDeferredNEVMReplay(scheduler, deadline);
     }
 
     static int32_t PaymentReplayValidatedHeight(const CChainLocksHandler& handler)
@@ -5465,6 +5473,55 @@ BOOST_FIXTURE_TEST_CASE(payment_preseal_roster_replacement_during_engine_query_r
 {
     CheckSourceChangesBeforeSend(/*revise_marker=*/false);
 }
+
+// SYSCOIN BEGIN: A verified non-terminal batch schedules replay, not another signing tick.
+BOOST_FIXTURE_TEST_CASE(payment_preseal_continues_replay_without_advancing_maintenance,
+                        LatePaymentAuditPresealSetup)
+{
+    using Clock = std::chrono::steady_clock;
+    AdmitAll();
+    // Leave one full batch followed by a short tail on the real fixture.
+    for (int i = 0; i < 32 && engine->count + 128 < replay_hashes.size(); ++i) Replay();
+    const auto prefix{engine->count};
+    BOOST_REQUIRE_GT(replay_hashes.size(), prefix + 64);
+    BOOST_REQUIRE_LE(replay_hashes.size(), prefix + 128);
+    BOOST_REQUIRE(engine->durable_pair_requests.empty());
+
+    const bool admission{Access::HasShareAdmission(*handler)};
+    unsigned maintenance_ticks{0};
+    CScheduler scheduler;
+    Clock::time_point first, last;
+    {
+        ActiveDIP active_dip{const_cast<Consensus::Params&>(m_node.chainman->GetConsensus())};
+        Access::RunDeferredReplay(*handler, scheduler, Clock::time_point::min());
+        BOOST_REQUIRE_EQUAL(engine->count, prefix);
+        BOOST_REQUIRE_EQUAL(scheduler.getQueueInfo(first, last), 0U);
+
+        const auto before{Clock::now()};
+        Access::RunDeferredReplay(*handler, scheduler, before + std::chrono::hours{1});
+        BOOST_REQUIRE_EQUAL(engine->count, prefix + 64);
+        BOOST_REQUIRE(engine->durable_pair_requests.empty());
+        BOOST_REQUIRE(handler->HasNEVMReplayObligation());
+        BOOST_REQUIRE_EQUAL(scheduler.getQueueInfo(first, last), 1U);
+        BOOST_CHECK(first >= before + std::chrono::milliseconds{100});
+
+        // Run only the queued continuation. The later periodic task must keep
+        // its deadline, including the single explicit mock-clock adjustment.
+        scheduler.scheduleEvery([&] { ++maintenance_ticks; }, std::chrono::seconds{5});
+        BOOST_REQUIRE_EQUAL(scheduler.getQueueInfo(first, last), 2U);
+        const auto maintenance_due{last};
+        scheduler.schedule([&] { scheduler.stop(); }, first + std::chrono::milliseconds{1});
+        scheduler.MockForward(std::chrono::seconds{1});
+        scheduler.serviceQueue();
+        BOOST_CHECK_EQUAL(maintenance_ticks, 0U);
+        BOOST_REQUIRE_EQUAL(scheduler.getQueueInfo(first, last), 1U);
+        BOOST_CHECK(first == maintenance_due - std::chrono::seconds{1});
+    }
+    BOOST_CHECK_EQUAL(Access::HasShareAdmission(*handler), admission);
+    BOOST_CHECK_EQUAL(engine->durable_pair_requests.size(), 1U);
+    CheckCompleted();
+}
+// SYSCOIN END: Deferred replay scheduling.
 
 BOOST_FIXTURE_TEST_CASE(payment_preseal_engine_failures_preserve_marker_until_exact_tip,
                         LatePaymentAuditPresealSetup)

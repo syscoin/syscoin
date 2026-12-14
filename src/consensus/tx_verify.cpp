@@ -128,43 +128,39 @@ unsigned int GetLegacySigOpCount(const CTransaction& tx)
     return nSigOps;
 }
 
+// SYSCOIN BEGIN: Both counts use the same prevout. Keep their original units until the final weighting.
+static std::pair<unsigned int, int64_t> CountInputSigOps(const CTransaction& tx, const CCoinsViewCache& inputs, uint32_t flags)
+{
+    if (tx.IsCoinBase()) return {};
+
+    unsigned int p2sh{0};
+    int64_t witness{0};
+    for (const auto& in : tx.vin) {
+        const Coin& coin = inputs.AccessCoin(in.prevout);
+        assert(!coin.IsSpent());
+        const auto& script = coin.out.scriptPubKey;
+        if ((flags & SCRIPT_VERIFY_P2SH) && script.IsPayToScriptHash()) {
+            p2sh += script.GetSigOpCount(in.scriptSig);
+        }
+        if (flags & SCRIPT_VERIFY_WITNESS) {
+            witness += CountWitnessSigOps(in.scriptSig, script, &in.scriptWitness, flags);
+        }
+    }
+    return {p2sh, witness};
+}
+
 unsigned int GetP2SHSigOpCount(const CTransaction& tx, const CCoinsViewCache& inputs)
 {
-    if (tx.IsCoinBase())
-        return 0;
-
-    unsigned int nSigOps = 0;
-    for (unsigned int i = 0; i < tx.vin.size(); i++)
-    {
-        const Coin& coin = inputs.AccessCoin(tx.vin[i].prevout);
-        assert(!coin.IsSpent());
-        const CTxOut &prevout = coin.out;
-        if (prevout.scriptPubKey.IsPayToScriptHash())
-            nSigOps += prevout.scriptPubKey.GetSigOpCount(tx.vin[i].scriptSig);
-    }
-    return nSigOps;
+    return CountInputSigOps(tx, inputs, SCRIPT_VERIFY_P2SH).first;
 }
 
 int64_t GetTransactionSigOpCost(const CTransaction& tx, const CCoinsViewCache& inputs, uint32_t flags)
 {
-    int64_t nSigOps = GetLegacySigOpCount(tx) * WITNESS_SCALE_FACTOR;
-
-    if (tx.IsCoinBase())
-        return nSigOps;
-
-    if (flags & SCRIPT_VERIFY_P2SH) {
-        nSigOps += GetP2SHSigOpCount(tx, inputs) * WITNESS_SCALE_FACTOR;
-    }
-
-    for (unsigned int i = 0; i < tx.vin.size(); i++)
-    {
-        const Coin& coin = inputs.AccessCoin(tx.vin[i].prevout);
-        assert(!coin.IsSpent());
-        const CTxOut &prevout = coin.out;
-        nSigOps += CountWitnessSigOps(tx.vin[i].scriptSig, prevout.scriptPubKey, &tx.vin[i].scriptWitness, flags);
-    }
-    return nSigOps;
+    const int64_t legacy{GetLegacySigOpCount(tx) * WITNESS_SCALE_FACTOR};
+    const auto [p2sh, witness] = CountInputSigOps(tx, inputs, flags);
+    return legacy + p2sh * WITNESS_SCALE_FACTOR + witness;
 }
+// SYSCOIN END: One prevout lookup per input.
 // SYSCOIN BEGIN: Extend Bitcoin's input-validation signature with asset totals.
 // bool Consensus::CheckTxInputs(const CTransaction& tx, TxValidationState& state, const CCoinsViewCache& inputs, int nSpendHeight, CAmount& txfee)
 bool Consensus::CheckTxInputs(const CTransaction& tx, TxValidationState& state, const CCoinsViewCache &inputs, int nSpendHeight, CAmount& txfee, CAssetsMap &mapAssetIn, CAssetsMap &mapAssetOut, const Consensus::Params& params)

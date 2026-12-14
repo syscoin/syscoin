@@ -5829,7 +5829,8 @@ bool Chainstate::ReplayDeferredBTCCNEVM(
     const std::function<bool()>& finalize,
     bool& complete,
     std::string& error,
-    const std::function<bool()>& revalidate)
+    const std::function<bool()>& revalidate,
+    bool* more)
 {
     AssertLockNotHeld(cs_main);
     AssertLockNotHeld(m_chainstate_mutex);
@@ -5837,7 +5838,7 @@ bool Chainstate::ReplayDeferredBTCCNEVM(
         LOCK(m_chainstate_mutex);
         std::optional<NEVMBlockReject> rejection;
         if (ReplayDeferredBTCCNEVMLocked(through_height, through_hash, finalize,
-                                        complete, error, rejection, revalidate)) {
+                                        complete, error, rejection, revalidate, more)) {
             return true;
         }
         if (!rejection) return false;
@@ -5865,12 +5866,14 @@ bool Chainstate::ReplayDeferredBTCCNEVMLocked(
     int32_t through_height, const uint256& through_hash,
     const std::function<bool()>& finalize, bool& complete, std::string& error,
     std::optional<NEVMBlockReject>& rejection,
-    const std::function<bool()>& revalidate)
+    const std::function<bool()>& revalidate,
+    bool* more)
 {
     AssertLockNotHeld(cs_main);
     AssertLockHeld(m_chainstate_mutex);
     rejection.reset();
     complete = false;
+    if (more) *more = false; // SYSCOIN: No fast retry on errors or an already applied prefix.
     error.clear();
     if (!fNEVMConnection || through_height < 0 || through_hash.IsNull() ||
         !finalize) {
@@ -5997,6 +6000,11 @@ bool Chainstate::ReplayDeferredBTCCNEVMLocked(
             MAX_DEFERRED_NEVM_REPLAY_BATCH - 1))};
 
     for (int32_t height{first_height}; height <= last_height; ++height) {
+        // SYSCOIN: Leave the durable marker for a fresh pair check on restart.
+        if (m_chainman.m_interrupt) {
+            error = "shutdown";
+            return false;
+        }
         CBlockIndex* index{nullptr};
         uint256 block_hash;
         CBlock block;
@@ -6116,6 +6124,8 @@ bool Chainstate::ReplayDeferredBTCCNEVMLocked(
         }
     }
     complete = last_height == through_height;
+    // SYSCOIN: Finalization can clear complete when a newer tip is selected.
+    if (more) *more = !complete;
     return finalize_at_exact_tip(geth_count, geth_last_syscoin_hash);
 }
 
@@ -6253,31 +6263,22 @@ bool DisconnectNEVMCommitment(ChainstateManager& chainman, BlockValidationState&
     }
     return res;
 }
-// before propagating blocks/txs out to peers we need to fill the OPRETURN with the NEVM DA payload from separate store
-bool FillNEVMData(CBlock &block) {
-    for (size_t i = 0; i < block.vtx.size(); ++i) {
-        const CTransactionRef tx = block.vtx[i];
-        if (tx->IsNEVMData()) {
-            const auto nOut = GetSyscoinDataOutput(*tx);
-            if (nOut != -1) {
-                // already has payload skip it
-                if(!tx->vout[nOut].vchNEVMData.empty()) {
-                    continue;
-                }
-                CNEVMData nevmData(tx->vout[nOut].scriptPubKey);
-                if (!nevmData.IsNull()) {
-                    CMutableTransaction mutable_tx(*tx);
-                    if(pnevmdatablobdb->Read(nevmData.vchVersionHash, mutable_tx.vout[nOut].vchNEVMData) &&
-                            !mutable_tx.vout[nOut].vchNEVMData.empty()) {
-                        // Now create the immutable CTransaction and store its Ref
-                        block.vtx[i] = MakeTransactionRef(std::move(mutable_tx));
-                    }
-                } else {
-                    return false;
-                }
-            } else {
-                return false;
-            }
+// SYSCOIN: Historical sidecars may already be pruned. Clone only when reattaching retained bytes.
+bool FillNEVMData(CBlock& block)
+{
+    for (auto& tx : block.vtx) {
+        if (!tx->IsNEVMData()) continue;
+        const auto nOut = GetSyscoinDataOutput(*tx);
+        if (nOut == -1) return false;
+        if (!tx->vout[nOut].vchNEVMData.empty()) continue;
+
+        const CNEVMData data{tx->vout[nOut].scriptPubKey};
+        if (data.IsNull()) return false;
+        std::vector<uint8_t> payload;
+        if (pnevmdatablobdb->Read(data.vchVersionHash, payload) && !payload.empty()) {
+            CMutableTransaction updated{*tx};
+            updated.vout[nOut].vchNEVMData = std::move(payload);
+            tx = MakeTransactionRef(std::move(updated));
         }
     }
     return true;
@@ -7040,13 +7041,18 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
 
     CBlockUndo blockundo;
 
+    // SYSCOIN: Preserve queue ownership, but allocate sighash data only where scripts can run.
+    const bool use_script_queue{fScriptChecks && parallel_script_checks};
+    const bool fNexusContext = pindex->nHeight >= params.GetConsensus().nNexusStartBlock || fRegTest;
+    fScriptChecks = fScriptChecks && fNexusContext;
+
     // Precomputed transaction data pointers must not be invalidated
     // until after `control` has run the script checks (potentially
     // in multiple threads). Preallocate the vector size so a new allocation
     // doesn't invalidate pointers into the vector, and keep txsdata in scope
     // for as long as `control`.
-    std::vector<PrecomputedTransactionData> txsdata(block.vtx.size());
-    CCheckQueueControl<CScriptCheck> control(fScriptChecks && parallel_script_checks ? &scriptcheckqueue : nullptr);
+    std::vector<PrecomputedTransactionData> txsdata(fScriptChecks ? block.vtx.size() : 0);
+    CCheckQueueControl<CScriptCheck> control(use_script_queue ? &scriptcheckqueue : nullptr);
 
     std::vector<int> prevheights;
     CAmount nFees = 0;
@@ -7054,10 +7060,6 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
     int64_t nSigOpsCost = 0;
     blockundo.vtxundo.reserve(block.vtx.size() - 1);
     std::string connect_error;
-    // SYSCOIN
-    const uint256 blockHash = block.GetHash();
-    bool fNexusContext = pindex->nHeight >= params.GetConsensus().nNexusStartBlock || fRegTest;
-    fScriptChecks = fScriptChecks && fNexusContext;
     CDeterministicMNListNEVMAddressDiff diff;
     // MUST process special txes before updating UTXO to ensure consistency between mempool and block processing
     if (!ProcessSpecialTxsInBlock(m_chainman, block, pindex, state, diff, view,
@@ -7125,7 +7127,9 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
             // be in ConnectBlock because they require the UTXO set
             prevheights.resize(tx.vin.size());
             for (size_t j = 0; j < tx.vin.size(); j++) {
-                prevheights[j] = view.AccessCoin(tx.vin[j].prevout).nHeight;
+                // SYSCOIN: BIP68 ignores the coin height for a disabled relative lock.
+                const auto& in{tx.vin[j]};
+                prevheights[j] = (in.nSequence & CTxIn::SEQUENCE_LOCKTIME_DISABLE_FLAG) ? 0 : view.AccessCoin(in.prevout).nHeight;
             }
 
             if (!SequenceLocks(tx, nLockTimeFlags, prevheights, *pindex)) {
@@ -7256,7 +7260,7 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
 
     const bool bRegTestContext = !fRegTest || (fRegTest && fNEVMConnection);
     if (bRegTestContext && bReverify && pindex->nHeight >= params.GetConsensus().nNEVMStartBlock) {
-        if (!ConnectNEVMCommitment(state, mapNEVMTxRoots, block, pindex, blockHash, (uint32_t)pindex->nHeight, fJustCheck, mapPoDA, diff, false, NEVMNotificationContext::LIVE, rejection, live_nevm_acknowledged)) {
+        if (!ConnectNEVMCommitment(state, mapNEVMTxRoots, block, pindex, block_hash, (uint32_t)pindex->nHeight, fJustCheck, mapPoDA, diff, false, NEVMNotificationContext::LIVE, rejection, live_nevm_acknowledged)) {
             return error("%s: ConnectNEVMCommitment failed with %s", __func__, state.ToString());
         }
         // Helper may return true while leaving state invalid (managed geth shutdown path).
@@ -12948,8 +12952,9 @@ void ChainstateManager::LoadExternalBlockFile(
                         // SYSCOIN
                         bool fReadBlockOk = false;
                         if (dbp) {
-                            // Use ReadBlockFromDisk when dbp is provided (e.g., for specific block lookups)
-                            if (m_blockman.ReadBlockFromDisk(*pblock, *dbp)) {
+                            // SYSCOIN: Only reuse the current scan record, never a queued child or a duplicate repair.
+                            if (m_blockman.ReadBlockFromDisk(*pblock, *dbp, fReindex && !dbp->IsNull() ? &blkdat : nullptr) &&
+                                pblock->GetHash() == hash) {
                                 fReadBlockOk = true;
                             } else {
                                 LogPrint(BCLog::REINDEX, "Failed to read block %s using ReadBlockFromDisk\n", hash.ToString());

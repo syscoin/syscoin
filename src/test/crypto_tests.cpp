@@ -1276,6 +1276,11 @@ BOOST_AUTO_TEST_CASE(muhash_num3072_division)
         }
     };
 
+    // SYSCOIN: The low limb is one but the divisor is 2^3071 + 1.
+    unsigned char high_bit_plus_one[Num3072::BYTE_SIZE]{1};
+    high_bit_plus_one[Num3072::BYTE_SIZE - 1] = 0x80;
+    check_division(one, Num3072{high_bit_plus_one});
+
     const std::vector<Num3072> boundaries{
         Num3072FromLowWord(0), one, Num3072FromLowWord(2), Num3072FromLowWord(3),
         Num3072FromLowWord(LOW_MODULUS - 1, true), modulus,

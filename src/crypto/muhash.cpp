@@ -567,6 +567,8 @@ void Num3072::Divide(const Num3072& a)
     if (this->IsOverflow()) this->FullReduce();
 
     Num3072 inv{};
+    // SYSCOIN: Insert-only MuHash snapshots already have the default denominator of one.
+    if (std::memcmp(a.limbs, inv.limbs, sizeof(a.limbs)) == 0) return;
     if (a.IsOverflow()) {
         Num3072 b = a;
         b.FullReduce();

@@ -5,6 +5,7 @@
 #include <chainparams.h>
 #include <consensus/tx_check.h>
 #include <consensus/validation.h>
+#include <net_processing.h>
 #include <nevm/sha3.h>
 #include <node/blockconnection.h>
 #include <primitives/block.h>
@@ -16,12 +17,16 @@
 #include <streams.h>
 #include <sync.h>
 #include <test/util/coins.h>
+#include <test/util/net.h>
 #include <test/util/setup_common.h>
 #include <test/util/validation.h>
+#include <timedata.h>
 #include <util/time.h>
 #include <validation.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -544,12 +549,52 @@ BOOST_FIXTURE_TEST_CASE(selected_unconnected_carrier_can_recover_its_missing_sid
     const PoDAParams restore{chainman, index->nHeight};
     BlockValidationState state;
     BOOST_REQUIRE(!chainman.ActiveChainstate().ActivateBestChain(state));
+    // SYSCOIN: Advertise enough missing descendants to consume every free
+    // slot before the first post-verack send can request the stored carrier.
+    constexpr int slots{16};
+    CBlockHeader header{complete->GetBlockHeader()};
     {
         LOCK(cs_main);
         BOOST_REQUIRE(chainman.ActiveTip() == index->pprev);
         BOOST_CHECK(index->nStatus & BLOCK_HAVE_DATA);
         BOOST_CHECK_EQUAL(index->nStatus & (BLOCK_FAILED_MASK | BLOCK_PODA_INDEXED), 0U);
         BOOST_REQUIRE(chainman.GetPendingPoDARepair() == index);
+        for (int i{0}; i < slots; ++i) {
+            header.hashPrevBlock = header.GetHash();
+            ++header.nTime;
+            chainman.m_blockman.AddToBlockIndex(header, chainman.m_best_header);
+        }
+    }
+    {
+        LOCK(NetEventsInterface::g_msgproc_mutex);
+        auto& connman = static_cast<ConnmanTestMsg&>(*m_node.connman);
+        auto& peerman = *m_node.peerman;
+        const auto services = ServiceFlags(NODE_NETWORK | NODE_WITNESS);
+        in_addr ip{};
+        ip.s_addr = 0xa0b0c009;
+        CNode peer{1, nullptr, CAddress{CService{ip, 7779}, services}, 0, 2,
+                   CAddress{}, "", ConnectionType::OUTBOUND_FULL_RELAY, false};
+        connman.Handshake(peer, /*successfully_connected=*/false, services, services,
+                          PROTOCOL_VERSION, /*relay_txs=*/true);
+        TestOnlyResetTimeData();
+        const std::atomic<bool> interrupt{false};
+        const auto now = GetTime<std::chrono::microseconds>();
+        CDataStream message{SER_NETWORK, peer.GetCommonVersion()};
+        peerman.ProcessMessage(peer, NetMsgType::VERACK, message, now, interrupt);
+        message << std::vector<CInv>{{MSG_BLOCK, header.GetHash()}};
+        peerman.ProcessMessage(peer, NetMsgType::INV, message, now, interrupt);
+        peer.fPauseSend = false;
+        BOOST_CHECK(peerman.SendMessages(&peer));
+        CNodeStateStats stats;
+        BOOST_CHECK(peerman.GetNodeStateStats(peer.GetId(), stats));
+        peerman.FinalizeNode(peer);
+        BOOST_CHECK_EQUAL(stats.nSyncHeight, index->nHeight + slots);
+        BOOST_REQUIRE_EQUAL(stats.vHeightInFlight.size(), static_cast<size_t>(slots));
+        int expected{index->nHeight};
+        for (int height : stats.vHeightInFlight) {
+            BOOST_CHECK_EQUAL(height, expected);
+            ++expected;
+        }
     }
     BOOST_CHECK(!chainman.ProcessNewBlock(missing, true, true, nullptr));
     BOOST_CHECK(!pnevmdatadb->BlobExists(key));

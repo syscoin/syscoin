@@ -3373,7 +3373,9 @@ void CChainLocksHandler::Start()
         m_scheduler_thread = std::make_unique<std::thread>(
             &util::TraceThread, "pqcl-schdlr",
             [scheduler] { scheduler->serviceQueue(); });
-        scheduler->scheduleEvery([this]() EXCLUSIVE_LOCKS_REQUIRED(
+        // SYSCOIN: Bound the replay burst to this maintenance interval.
+        static constexpr std::chrono::seconds MAINTENANCE_INTERVAL{5};
+        scheduler->scheduleEvery([this, scheduler]() EXCLUSIVE_LOCKS_REQUIRED(
             !cs_main, !m_chainlock_admission_mutex,
             !m_share_lifecycle_mutex, !m_pending_btcc_receipt_mutex,
             !m_pending_payment_audit_receipt_mutex,
@@ -3391,7 +3393,8 @@ void CChainLocksHandler::Start()
             EnforceBestChainLock();
             MaintainPaymentAuditCheckpointGC();
             const bool historical_dependency{RefreshPoWHistoricalSyncBoundary()};
-            MaybeReplayBTCCPreseal();
+            RunDeferredNEVMReplay(*scheduler,
+                std::chrono::steady_clock::now() + MAINTENANCE_INTERVAL);
             const bool payment_dependency{WITH_LOCK(
                 m_needed_btcc_certificate_mutex,
                 return m_needed_btcc_certificate &&
@@ -3423,13 +3426,28 @@ void CChainLocksHandler::Start()
             MaybeRelayLocalChainLockShares();
             MaybeCreateAndSignChainLock();
             MaybeCreateAndSignPaymentAudit();
-        }, std::chrono::seconds{5});
+        }, MAINTENANCE_INTERVAL);
         {
             LOCK(m_share_lifecycle_mutex);
             m_share_admission_gate.SetReady(true);
         }
     }
     RefreshPQHistoryAuthState();
+}
+
+// SYSCOIN: An empty or lagging engine need not wait for the first five-second
+// maintenance tick. Leave certificate, signing and finality cadence unchanged.
+void CChainLocksHandler::ScheduleNEVMStartupRecovery()
+{
+    LOCK(m_lifecycle_mutex);
+    if (!m_scheduler) return;
+    m_scheduler->scheduleFromNow([this] {
+        LogPrint(BCLog::CHAINLOCKS, "NEVM startup recovery wake\n");
+        std::string error;
+        if (!m_chainman.MaybeRecoverNEVMBlockProduction(error)) {
+            LogPrint(BCLog::CHAINLOCKS, "NEVM startup recovery deferred: %s\n", error);
+        }
+    }, std::chrono::milliseconds{0});
 }
 
 void CChainLocksHandler::Stop()
@@ -10584,7 +10602,7 @@ void CChainLocksHandler::AdvancePaymentAuditPresealReplayValidation(
     }
 }
 
-void CChainLocksHandler::MaybeReplayPaymentAuditPreseal()
+void CChainLocksHandler::MaybeReplayPaymentAuditPreseal(bool* more)
 {
     if (!m_chainman.IsPQParticipationAllowed()) return;
     pq::PaymentAuditPresealState durable;
@@ -10797,7 +10815,7 @@ void CChainLocksHandler::MaybeReplayPaymentAuditPreseal()
             [this, expected = *marker] {
                 return ClearPaymentAuditPreseal(expected);
             },
-            complete, error, revalidate)) {
+            complete, error, revalidate, more)) {
         LogPrintf("CChainLocksHandler::%s -- deferred payment-audit NEVM "
                   "replay paused: %s\n",
                   __func__, error);
@@ -11217,7 +11235,26 @@ CChainLocksHandler::AdvanceBTCCReplayValidationFrontier(
         BTCCReplayCarrierStatus::VERIFIED, -1, {}, {}};
 }
 
-void CChainLocksHandler::MaybeReplayBTCCPreseal()
+// SYSCOIN BEGIN: One replay-only continuation at a time on the private scheduler.
+// Re-enter the full selector without retaining a tip, marker or authorization.
+// Stop joins this scheduler while holding m_lifecycle_mutex, so never take it here.
+void CChainLocksHandler::RunDeferredNEVMReplay(
+    CScheduler& scheduler, std::chrono::steady_clock::time_point deadline)
+{
+    if (m_chainman.m_interrupt || std::chrono::steady_clock::now() >= deadline) return;
+    bool more{false};
+    MaybeReplayBTCCPreseal(&more);
+    const auto next{std::chrono::steady_clock::now() + std::chrono::milliseconds{100}};
+    if (!more || m_chainman.m_interrupt || next >= deadline) return;
+    scheduler.schedule([this, &scheduler, deadline]() EXCLUSIVE_LOCKS_REQUIRED(
+        !m_btcc_preseal_mutex, !m_needed_btcc_certificate_mutex,
+        !m_lookup_mutex, !m_verification_mutex) {
+        RunDeferredNEVMReplay(scheduler, deadline);
+    }, next);
+}
+// SYSCOIN END: Bounded deferred replay.
+
+void CChainLocksHandler::MaybeReplayBTCCPreseal(bool* more)
 {
     if (!m_chainman.IsPQParticipationAllowed()) return;
     {
@@ -11234,13 +11271,13 @@ void CChainLocksHandler::MaybeReplayBTCCPreseal()
     if (durable.IsEmpty()) {
         ClearNeededBTCCCertificate(
             NeededBTCCCertificateSource::PRESEAL_REPLAY);
-        MaybeReplayPaymentAuditPreseal();
+        MaybeReplayPaymentAuditPreseal(more);
         return;
     }
     // Payment marker maintenance is independent of Geth progress. In
     // particular, discard a failed prospective block promptly even while a
     // separate BTCC replay obligation remains durable.
-    MaybeReplayPaymentAuditPreseal();
+    MaybeReplayPaymentAuditPreseal(more);
     {
         LOCK(m_btcc_preseal_mutex);
         payment_audit_durable = m_payment_audit_preseal_state;
@@ -11461,7 +11498,7 @@ void CChainLocksHandler::MaybeReplayBTCCPreseal()
             [this, expected = *marker] {
                 return ClearBTCCPreseal(expected);
             },
-            complete, error, revalidate)) {
+            complete, error, revalidate, more)) {
         LogPrintf("CChainLocksHandler::%s -- deferred NEVM replay paused: %s\n",
                   __func__, error);
         return;

@@ -9,7 +9,6 @@ from io import BytesIO
 from threading import Thread
 import hashlib
 import random
-import struct
 import time
 
 from test_framework.test_framework import SyscoinTestFramework
@@ -31,7 +30,6 @@ from test_framework.messages import (
     msg_generic,
     ser_string,
     ser_uint256,
-    ser_vector,
     tx_from_hex,
     uint256_from_str,
 )
@@ -252,18 +250,9 @@ class FeatureNEVMConnectAfterConsensus(SyscoinTestFramework):
         return [h for h in self._connect_syshashes[start_len:] if h not in (0, -1)]
 
     def _serialize_nevm_block(self, block, nevm_data):
-        # Core CBlockHeader does not emit an extra NEVM byte; encode explicitly.
+        # SYSCOIN: The same committed block can be replayed with different payloads.
         assert block.is_nevm()
-        r = b""
-        r += struct.pack("<i", block.nVersion)
-        r += ser_uint256(block.hashPrevBlock)
-        r += ser_uint256(block.hashMerkleRoot)
-        r += struct.pack("<I", block.nTime)
-        r += struct.pack("<I", block.nBits)
-        r += struct.pack("<I", block.nNonce)
-        r += ser_vector(block.vtx, "serialize_with_witness")
-        r += ser_string(nevm_data)
-        return r
+        return block.serialize() + ser_string(nevm_data)
 
     def _build_block(self, node, *, coinbase_excess=0):
         # Rollback arms the mining gate. Its scheduler owns the recovery,

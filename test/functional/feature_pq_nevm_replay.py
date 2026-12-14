@@ -47,21 +47,28 @@ class PQNEVMReplayTest(PQChainLocksTest, FeatureNEVMConnectAfterConsensus):
 
             # The carrier is newer than the last lock. Only the original
             # certificate can authorize replay after the in-memory check is lost.
-            self.stop_node(0)
-            self._stop_zmq_responder()
-            self._start_zmq_responder(address)
-            forwarded = []
+            # SYSCOIN: Exercise the stored cursor and certificate with a fresh engine each time.
+            for extra in ([], ['-reindex-chainstate'], ['-reindex']):
+                self.log.info('Replay with %s', extra or 'ordinary restart')
+                self.stop_node(0)
+                self._stop_zmq_responder()
+                self._start_zmq_responder(address)
+                forwarded = []
 
-            def record(request):
-                forwarded.append((request.sysblockhash, request.btcprevhash))
-                return b"connected"
+                def record(request):
+                    forwarded.append((request.sysblockhash, request.btcprevhash))
+                    return b"connected"
 
-            self._connect_response = record
-            self.start_node(0, args)
-            force_finish_mnsync(node)
-            self.wait_until(lambda: self._applied_syshashes == [int(tip, 16)], timeout=30)
-            assert_equal(forwarded, [(int(tip, 16), cursor)])
-            assert_equal(node.getbestchainlock()["blockhash"], target)
+                self._connect_response = record
+                with node.assert_debug_log(["NEVM startup recovery wake"], timeout=60):
+                    self.start_node(0, args + extra)
+                force_finish_mnsync(node)
+                self.wait_until(lambda: self._applied_syshashes == [int(tip, 16)], timeout=30)
+                assert_equal(forwarded, [(int(tip, 16), cursor)])
+                assert_equal(node.getbestchainlock()["blockhash"], target)
+                assert_equal(node.getbestblockhash(), tip)
+                _, restored = self.read_btcc_receipt(tip)
+                assert_equal(restored['cursor_btc_hash'], cursor)
         finally:
             self._stop_zmq_responder()
 

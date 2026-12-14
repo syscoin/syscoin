@@ -963,12 +963,14 @@ public:
      * The optional revalidator runs under those same locks before engine
      * activity, each block notification, and finalization.
      */
+    // SYSCOIN: Only a verified advance short of the authorized endpoint sets more.
     bool ReplayDeferredBTCCNEVM(int32_t through_height,
                                 const uint256& through_hash,
                                 const std::function<bool()>& finalize,
                                 bool& complete,
                                 std::string& error,
-                                const std::function<bool()>& revalidate = {})
+                                const std::function<bool()>& revalidate = {},
+                                bool* more = nullptr)
         EXCLUSIVE_LOCKS_REQUIRED(!cs_main, !m_chainstate_mutex);
     /**
      * SYSCOIN: Serialize a PQ catch-up rebase with active-chain activation.
@@ -1144,7 +1146,8 @@ private:
                                      const std::function<bool()>& finalize,
                                      bool& complete, std::string& error,
                                      std::optional<NEVMBlockReject>& rejection,
-                                     const std::function<bool()>& revalidate)
+                                     const std::function<bool()>& revalidate,
+                                     bool* more)
         EXCLUSIVE_LOCKS_REQUIRED(m_chainstate_mutex) LOCKS_EXCLUDED(cs_main);
 
     void InvalidBlockFound(CBlockIndex* pindex, const BlockValidationState& state) EXCLUSIVE_LOCKS_REQUIRED(cs_main);

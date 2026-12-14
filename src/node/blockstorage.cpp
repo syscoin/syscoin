@@ -36,6 +36,8 @@
 #include <services/nevmconsensus.h>
 #include <masternode/activemasternode.h>
 #include <algorithm>
+#include <array> // SYSCOIN: bounded disk write buffer
+#include <cstddef> // SYSCOIN: std::byte
 #include <map>
 #include <limits>
 #include <unordered_map>
@@ -857,7 +859,33 @@ CBlockFileInfo* BlockManager::GetBlockFileInfo(size_t n)
     return &m_blockfile_info.at(n);
 }
 
-bool BlockManager::UndoWriteToDisk(const CBlockUndo& blockundo, FlatFilePos& pos, const uint256& hashBlock) const
+// SYSCOIN BEGIN: Batch the small writes from the disk codec without retaining an entire block.
+template <typename Sink, typename T>
+static void WriteDiskPayload(Sink& output, const T& payload)
+{
+    struct Buffer {
+        Sink& sink;
+        std::array<std::byte, 4096> data;
+        size_t used{0};
+
+        explicit Buffer(Sink& out) : sink{out} {}
+        void flush()
+        {
+            if (used) sink.write(Span{data}.first(used));
+            used = 0;
+        }
+        void write(Span<const std::byte> bytes)
+        {
+            if (bytes.size() > data.size() - used) flush();
+            if (bytes.size() >= data.size()) return sink.write(bytes);
+            std::copy(bytes.begin(), bytes.end(), data.begin() + used);
+            used += bytes.size();
+        }
+    } buffer{output};
+    OverrideStream{&buffer, output.GetType(), output.GetVersion()} << payload;
+    buffer.flush();
+}
+bool BlockManager::UndoWriteToDisk(const CBlockUndo& blockundo, FlatFilePos& pos, const uint256& hashBlock, uint64_t serialized_size) const
 {
     // Open history file to append
     CAutoFile fileout{OpenUndoFile(pos)};
@@ -866,7 +894,6 @@ bool BlockManager::UndoWriteToDisk(const CBlockUndo& blockundo, FlatFilePos& pos
     }
 
     // Write index header
-    const auto serialized_size{GetSerializeSize(blockundo, CLIENT_VERSION)};
     if (serialized_size > std::numeric_limits<uint32_t>::max()) {
         return error("%s: undo record size exceeds its framing limit", __func__);
     }
@@ -879,13 +906,12 @@ bool BlockManager::UndoWriteToDisk(const CBlockUndo& blockundo, FlatFilePos& pos
         return error("%s: ftell failed", __func__);
     }
     pos.nPos = static_cast<uint64_t>(fileOutPos);
-    fileout << blockundo;
-
-    // calculate & write checksum
-    HashWriter hasher{};
-    hasher << hashBlock;
-    hasher << blockundo;
-    fileout << hasher.GetHash();
+    // SYSCOIN: The parent hash seeds the checksum but is not part of the record.
+    HashedSourceWriter writer{fileout, fileout.GetType(), fileout.GetVersion()};
+    static_cast<HashWriter&>(writer) << hashBlock;
+    WriteDiskPayload(writer, blockundo);
+    fileout << writer.GetHash();
+    // SYSCOIN END: Keep disk framing and hashing outside the payload buffer.
 
     return true;
 }
@@ -1206,7 +1232,8 @@ bool BlockManager::FindUndoPos(BlockValidationState& state, int nFile, FlatFileP
     return true;
 }
 
-bool BlockManager::WriteBlockToDisk(const CBlock& block, FlatFilePos& pos) const
+// SYSCOIN: Use the exact payload length reserved by SaveBlockToDisk.
+bool BlockManager::WriteBlockToDisk(const CBlock& block, FlatFilePos& pos, uint64_t serialized_size) const
 {
     // Open history file to append
     CAutoFile fileout{OpenBlockFile(pos)};
@@ -1215,7 +1242,6 @@ bool BlockManager::WriteBlockToDisk(const CBlock& block, FlatFilePos& pos) const
     }
 
     // SYSCOIN Write index header
-    const auto serialized_size{GetSerializeSize(block, fileout.GetVersion(), SER_DISK)};
     if (serialized_size > std::numeric_limits<uint32_t>::max()) {
         return error("%s: block record size exceeds its framing limit", __func__);
     }
@@ -1228,7 +1254,7 @@ bool BlockManager::WriteBlockToDisk(const CBlock& block, FlatFilePos& pos) const
         return error("WriteBlockToDisk: ftell failed");
     }
     pos.nPos = static_cast<uint64_t>(fileOutPos);
-    fileout << block;
+    WriteDiskPayload(fileout, block); // SYSCOIN: Coalesce writes without copying large attachments.
 
     return true;
 }
@@ -1242,10 +1268,12 @@ bool BlockManager::WriteUndoDataForBlock(const CBlockUndo& blockundo, BlockValid
     // Write undo information to disk
     if (block.GetUndoPos().IsNull()) {
         FlatFilePos _pos;
-        if (!FindUndoPos(state, block.nFile, _pos, ::GetSerializeSize(blockundo, CLIENT_VERSION) + 40)) {
+        // SYSCOIN: The allocation includes eight framing bytes and the 32-byte checksum.
+        const uint64_t undo_size{::GetSerializeSize(blockundo, CLIENT_VERSION)};
+        if (!FindUndoPos(state, block.nFile, _pos, undo_size + 40)) {
             return error("ConnectBlock(): FindUndoPos failed");
         }
-        if (!UndoWriteToDisk(blockundo, _pos, block.pprev->GetBlockHash())) {
+        if (!UndoWriteToDisk(blockundo, _pos, block.pprev->GetBlockHash(), undo_size)) {
             return FatalError(m_opts.notifications, state, "Failed to write undo data");
         }
         // rev files are written in block height order, whereas blk files are written as blocks come in (often out of order)
@@ -1278,24 +1306,31 @@ bool BlockManager::WriteUndoDataForBlock(const CBlockUndo& blockundo, BlockValid
 /* Generic implementation of block reading that can handle
    both a block and its header.  */
 
+// SYSCOIN BEGIN: The in-order reindex scanner already retains this disk record.
 template<typename T>
-bool BlockManager::ReadBlockOrHeader(T& block, const FlatFilePos& pos) const
+bool BlockManager::ReadBlockOrHeader(T& block, const FlatFilePos& pos, BufferedFile* buffered) const
 {
     block.SetNull();
-
-    // Open history file to read
-    CAutoFile filein{OpenBlockFile(pos, true)};
-    if (filein.IsNull()) {
-        return error("ReadBlockFromDisk: OpenBlockFile failed for %s", pos.ToString());
-    }
-
-    // Read block
     try {
-        filein >> block;
-    }
-    catch (const std::exception& e) {
+        if (buffered && buffered->GetType() == SER_DISK && buffered->GetVersion() == CLIENT_VERSION &&
+            buffered->SetPos(pos.nPos)) {
+            try {
+                *buffered >> block;
+            } catch (const std::ios_base::failure&) {
+                // Retry once without the scan limit for legacy records with a short length prefix.
+                return ReadBlockOrHeader(block, pos, nullptr);
+            }
+        } else {
+            CAutoFile filein{OpenBlockFile(pos, true)};
+            if (filein.IsNull()) {
+                return error("ReadBlockFromDisk: OpenBlockFile failed for %s", pos.ToString());
+            }
+            filein >> block;
+        }
+    } catch (const std::exception& e) {
         return error("%s: Deserialize or I/O error - %s at %s", __func__, e.what(), pos.ToString());
     }
+    // SYSCOIN END: The same consensus checks run after either read.
     const auto& consensus = GetConsensus();
     // Check the header
     // SYSCOIN: Replace Bitcoin CheckProofOfWork with AuxPoW-aware header validation.
@@ -1324,26 +1359,22 @@ bool BlockManager::ReadBlockOrHeader(T& block, const CBlockIndex& pindex) const
 }
 
 // SYSCOIN BEGIN: Wrap shared disk readers with optional NEVM auxiliary-data loading.
-bool BlockManager::ReadBlockFromDisk(CBlock& block, const FlatFilePos& pos) const
+bool BlockManager::ReadBlockFromDisk(CBlock& block, const FlatFilePos& pos, BufferedFile* buffered) const
 {
-    auto res = ReadBlockOrHeader(block, pos);
-    // SYSCOIN
-    if(!FillNEVMData(block)) {
-        return error("ReadBlockFromDisk(): FillNEVMData() failed for %s",
-        block.GetHash().GetHex());
+    if (!ReadBlockOrHeader(block, pos, buffered)) return false;
+    if (!FillNEVMData(block)) {
+        return error("ReadBlockFromDisk(): FillNEVMData() failed for %s", block.GetHash().GetHex());
     }
-    return res;
+    return true;
 }
 
 bool BlockManager::ReadBlockFromDisk(CBlock& block, const CBlockIndex& index, bool load_auxiliary_data) const
 {
-    auto res = ReadBlockOrHeader(block, index);
-    // SYSCOIN
-    if(load_auxiliary_data && !FillNEVMData(block)) {
-        return error("ReadBlockFromDisk(): FillNEVMData() failed for %s",
-        index.GetBlockHash().GetHex());
+    if (!ReadBlockOrHeader(block, index)) return false;
+    if (load_auxiliary_data && !FillNEVMData(block)) {
+        return error("ReadBlockFromDisk(): FillNEVMData() failed for %s", index.GetBlockHash().GetHex());
     }
-    return res;
+    return true;
 }
 // SYSCOIN END: Wrap shared disk readers with optional NEVM auxiliary-data loading.
 
@@ -1389,7 +1420,9 @@ bool BlockManager::ReadRawBlockFromDisk(std::vector<uint8_t>& block, const FlatF
 
 FlatFilePos BlockManager::SaveBlockToDisk(const CBlock& block, int nHeight, const FlatFilePos* dbp)
 {
-    uint64_t nBlockSize{::GetSerializeSize(block, CLIENT_VERSION, SER_DISK)};
+    // SYSCOIN: A known position already points past the header.
+    const uint64_t serialized_size{::GetSerializeSize(block, CLIENT_VERSION, SER_DISK)};
+    uint64_t nBlockSize{serialized_size};
     FlatFilePos blockPos;
     const auto position_known {dbp != nullptr};
     if (position_known) {
@@ -1405,7 +1438,7 @@ FlatFilePos BlockManager::SaveBlockToDisk(const CBlock& block, int nHeight, cons
         return FlatFilePos();
     }
     if (!position_known) {
-        if (!WriteBlockToDisk(block, blockPos)) {
+        if (!WriteBlockToDisk(block, blockPos, serialized_size)) { // SYSCOIN: Exclude the file header.
             m_opts.notifications.fatalError("Failed to write block");
             return FlatFilePos();
         }
@@ -1455,9 +1488,10 @@ bool BlockManager::ReplaceNEVMBlockData(BlockValidationState& state,
         // requires copying its undo before either new position is published.
         if (have_undo && pos.nFile != index.nFile) {
             FlatFilePos undo_pos;
-            if (!FindUndoPos(state, pos.nFile, undo_pos,
-                             GetSerializeSize(undo, CLIENT_VERSION) + 40) ||
-                !UndoWriteToDisk(undo, undo_pos, index.pprev->GetBlockHash())) {
+            // SYSCOIN: Reuse the size when moving the undo record to the replacement file.
+            const uint64_t undo_size{GetSerializeSize(undo, CLIENT_VERSION)};
+            if (!FindUndoPos(state, pos.nFile, undo_pos, undo_size + 40) ||
+                !UndoWriteToDisk(undo, undo_pos, index.pprev->GetBlockHash(), undo_size)) {
                 return state.Error("nevm-payload-replacement-undo-write-failed");
             }
             replacement.nUndoPos = undo_pos.nPos;

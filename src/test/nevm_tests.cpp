@@ -1137,6 +1137,14 @@ BOOST_FIXTURE_TEST_CASE(nevm_blob_sidecar_failures_are_auxiliary, RegTestingSetu
     const std::vector<uint8_t> version_hash = dev::sha3(good_data).asBytes();
     PoDAMAPMemory mapPoDA;
 
+    // SYSCOIN: Only a missing sidecar may be filled. Supplied bytes must reach validation unchanged.
+    const auto omitted = MakeTransactionRef(MakeNEVMDataTx(version_hash, {}));
+    const auto supplied = MakeTransactionRef(MakeNEVMDataTx(version_hash, bad_data));
+    CBlock block;
+    block.vtx = {omitted, supplied};
+    BOOST_REQUIRE(FillNEVMData(block));
+    BOOST_CHECK(block.vtx.front() == omitted);
+
     BOOST_CHECK_EQUAL(
         ProcessNEVMData(m_node.chainman->m_blockman, MakeNEVMDataTx(version_hash, bad_data), /*nMedianTime=*/100, /*nTimeNow=*/100, mapPoDA),
         ProcessNEVMDataResult::AUX_DATA_INVALID);
@@ -1148,9 +1156,15 @@ BOOST_FIXTURE_TEST_CASE(nevm_blob_sidecar_failures_are_auxiliary, RegTestingSetu
     pnevmdatadb->FlushDataToCache(mapPoDA, PoDAFlushSource::Block);
     mapPoDA.clear();
     BOOST_CHECK(pnevmdatadb->BlobExists(version_hash));
+    BOOST_REQUIRE(FillNEVMData(block));
+    BOOST_CHECK(block.vtx.front()->GetHash() == omitted->GetHash());
+    BOOST_CHECK(block.vtx.front()->GetWitnessHash() == omitted->GetWitnessHash());
+    BOOST_CHECK(block.vtx.front()->vout.front().vchNEVMData == good_data);
+    BOOST_CHECK(omitted->vout.front().vchNEVMData.empty());
+    BOOST_CHECK(block.vtx.back() == supplied);
 
     BOOST_CHECK_EQUAL(
-        ProcessNEVMData(m_node.chainman->m_blockman, MakeNEVMDataTx(version_hash, bad_data), /*nMedianTime=*/100, /*nTimeNow=*/100, mapPoDA),
+        ProcessNEVMData(m_node.chainman->m_blockman, *block.vtx.back(), /*nMedianTime=*/100, /*nTimeNow=*/100, mapPoDA),
         ProcessNEVMDataResult::AUX_DATA_INVALID);
     BOOST_CHECK(mapPoDA.empty());
 

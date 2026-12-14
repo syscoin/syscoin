@@ -1037,6 +1037,8 @@ public:
     CChainLocksHandler(const CChainLocksHandler&) = delete;
     CChainLocksHandler& operator=(const CChainLocksHandler&) = delete;
 
+    // SYSCOIN: The private queue can wait for the main validation callbacks.
+    void ScheduleNEVMStartupRecovery() EXCLUSIVE_LOCKS_REQUIRED(!cs_main, !m_lifecycle_mutex);
     void Start()
         EXCLUSIVE_LOCKS_REQUIRED(!cs_main, !m_lifecycle_mutex,
                                  !m_share_lifecycle_mutex,
@@ -2851,11 +2853,17 @@ private:
                                  !m_pending_payment_audit_receipt_mutex,
                                  !m_needed_btcc_certificate_mutex,
                                  !m_signer_reconcile_mutex);
-    void MaybeReplayBTCCPreseal()
+    // SYSCOIN: Only the replay work may continue between maintenance ticks.
+    void RunDeferredNEVMReplay(CScheduler& scheduler,
+                               std::chrono::steady_clock::time_point deadline)
         EXCLUSIVE_LOCKS_REQUIRED(!m_btcc_preseal_mutex,
                                  !m_needed_btcc_certificate_mutex,
                                  !m_lookup_mutex, !m_verification_mutex);
-    void MaybeReplayPaymentAuditPreseal()
+    void MaybeReplayBTCCPreseal(bool* more)
+        EXCLUSIVE_LOCKS_REQUIRED(!m_btcc_preseal_mutex,
+                                 !m_needed_btcc_certificate_mutex,
+                                 !m_lookup_mutex, !m_verification_mutex);
+    void MaybeReplayPaymentAuditPreseal(bool* more = nullptr)
         EXCLUSIVE_LOCKS_REQUIRED(!m_btcc_preseal_mutex, !m_lookup_mutex,
                                  !m_verification_mutex);
     /** Rebind a reorged marker to the last receipt on its surviving prefix. */

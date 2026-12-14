@@ -32,6 +32,7 @@
 #include <vector>
 
 class BlockValidationState;
+class BufferedFile; // SYSCOIN: Reuse the in-order reindex stream.
 class CAutoFile;
 class CBlock;
 class CBlockUndo;
@@ -189,8 +190,9 @@ private:
 
     CAutoFile OpenUndoFile(const FlatFilePos& pos, bool fReadOnly = false) const;
 
-    bool WriteBlockToDisk(const CBlock& block, FlatFilePos& pos) const;
-    bool UndoWriteToDisk(const CBlockUndo& blockundo, FlatFilePos& pos, const uint256& hashBlock) const;
+    // SYSCOIN: The framed payload length is the same one used to allocate the record.
+    bool WriteBlockToDisk(const CBlock& block, FlatFilePos& pos, uint64_t serialized_size) const;
+    bool UndoWriteToDisk(const CBlockUndo& blockundo, FlatFilePos& pos, const uint256& hashBlock, uint64_t serialized_size) const;
 
     /** Select block/rev files for pruneblockchain without changing their indexes or deleting them. */
     void FindFilesToPruneManual(
@@ -433,7 +435,8 @@ public:
     void UnlinkPrunedFiles(const std::set<int>& setFilesToPrune) const;
 
     /** Functions for disk access for blocks */
-    bool ReadBlockFromDisk(CBlock& block, const FlatFilePos& pos) const;
+    // SYSCOIN: Only the in-order reindex caller supplies a buffered record.
+    bool ReadBlockFromDisk(CBlock& block, const FlatFilePos& pos, BufferedFile* buffered = nullptr) const;
     /** Auxiliary loading may be disabled when revalidating the committed disk representation. */
     bool ReadBlockFromDisk(CBlock& block, const CBlockIndex& index, bool load_auxiliary_data = true) const;
     bool ReadRawBlockFromDisk(std::vector<uint8_t>& block, const FlatFilePos& pos) const;
@@ -441,8 +444,9 @@ public:
     bool UndoReadFromDisk(CBlockUndo& blockundo, const CBlockIndex& index) const;
 
     void CleanupBlockRevFiles() const;
+    // SYSCOIN: The same disk checks apply to retained and reopened records.
     template<typename T>
-    bool ReadBlockOrHeader(T& block, const FlatFilePos& pos) const;
+    bool ReadBlockOrHeader(T& block, const FlatFilePos& pos, BufferedFile* buffered = nullptr) const;
     bool ReadBlockHeaderFromDisk(CBlockHeader& block, const CBlockIndex* pindex) const;
     template<typename T>
     bool ReadBlockOrHeader(T& block, const CBlockIndex& pindex) const;

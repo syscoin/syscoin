@@ -100,6 +100,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic> // SYSCOIN: import and RPC readiness
 #include <chrono>
 #include <condition_variable>
 #include <cstddef> // SYSCOIN: size secret-wiping guards.
@@ -107,6 +108,7 @@
 #include <cstdio>
 #include <fstream>
 #include <functional>
+#include <memory> // SYSCOIN: shared startup signal
 #include <optional>
 #include <set>
 #include <string>
@@ -2751,6 +2753,13 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
         vImportFiles.push_back(fs::PathFromString(strFile));
     }
 
+    // SYSCOIN: Import and RPC startup can finish in either order. The second
+    // arrival wakes recovery once, after the loading gate and peer setup.
+    const auto nevm_ready = [arrived = std::make_shared<std::atomic_bool>(false)] {
+        if (arrived->exchange(true) && fNEVMConnection && llmq::chainLocksHandler) {
+            llmq::chainLocksHandler->ScheduleNEVMStartupRecovery();
+        }
+    };
     chainman.m_thread_load = std::thread(&util::TraceThread, "initload", [=, &chainman, &args, &node] {
         // SYSCOIN Import blocks
         ImportBlocks(chainman, vImportFiles, pdsNotificationInterface, deterministicMNManager, activeMasternodeManager, g_wallet_init_interface, node);
@@ -2774,6 +2783,7 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
             }
         }
         if (chainman.m_interrupt) return;
+        nevm_ready();
         // SYSCOIN END: Resolve the NEVM startup pair before starting indexes and mempool.
         // Start indexes initial sync
         if (!StartIndexBackgroundSync(node)) {
@@ -3079,6 +3089,7 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
 
     if (node.peerman) node.peerman->StartScheduledTasks(*node.scheduler);
 
+    nevm_ready(); // SYSCOIN: RPC and peer setup have finished.
 
 #if HAVE_SYSTEM
     StartupNotify(args);

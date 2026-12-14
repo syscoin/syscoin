@@ -33,6 +33,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <tuple> // SYSCOIN
 #include <utility>
 #include <vector>
 #include <algorithm>
@@ -513,8 +514,12 @@ bool CZMQPublishNEVMBlockConnectNotifier::NotifyNEVMBlockConnect(const CNEVMHead
         return false;
     }
     const uint64_t number{static_cast<uint64_t>(int64_t{nHeight} - start + 1)};
-    ss << number << (number == 1 ? uint256{} : block.hashPrevBlock);
-    ss << evmBlock << block.vchNEVMBlockData << nSYSBlockHash << NEVMDataVecOut << diff << btcPrevHashForNEVM;
+    // SYSCOIN: Reserve up front so appending the metadata never copies the entire NEVM payload again.
+    const uint256 previous{number == 1 ? uint256{} : block.hashPrevBlock};
+    const auto pair = std::tie(number, previous, evmBlock, block.vchNEVMBlockData, nSYSBlockHash,
+                               NEVMDataVecOut, diff, btcPrevHashForNEVM);
+    ss.reserve(GetSerializeSize(pair, ss.GetVersion(), ss.GetType()));
+    ss << pair;
     if(!SendZmqMessageNEVM(MSG_NEVMBLOCKCONNECT, &(*ss.begin()), ss.size())) {
         state = "nevm-connect-not-sent";
         return false;

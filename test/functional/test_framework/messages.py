@@ -968,17 +968,18 @@ class CAuxPow(CTransaction):
         self.nIndex = struct.unpack("<I", f.read(4))[0]
         self.vChainMerkleBranch = deser_uint256_vector(f)
         self.nChainIndex = struct.unpack("<I", f.read(4))[0]
-        self.parentBlock.deserialize(f)
+        # SYSCOIN: A Bitcoin parent's version bits cannot extend its 80-byte header.
+        self.parentBlock.deserialize_pure(f)
 
-    def serialize(self):
-        r = b""
-        r += super(CAuxPow, self).serialize()
+    # SYSCOIN: The witness flag also applies to the parent coinbase.
+    def serialize(self, with_witness=True):
+        r = self.serialize_with_witness() if with_witness else self.serialize_without_witness()
         r += ser_uint256(self.hashBlock)
         r += ser_uint256_vector(self.vMerkleBranch)
         r += struct.pack("<I", self.nIndex)
         r += ser_uint256_vector(self.vChainMerkleBranch)
         r += struct.pack("<I", self.nChainIndex)
-        r += self.parentBlock.serialize()
+        r += self.parentBlock.serialize_pure()
         return r
 
 
@@ -1029,23 +1030,26 @@ class CBlockHeader:
     def is_nevm(self):
         return (self.nVersion & VERSION_NEVM) > 0
 
-    def deserialize(self, f):
+    # SYSCOIN BEGIN: Share CPureBlockHeader encoding with AuxPoW and block hashing.
+    def deserialize_pure(self, f):
         self.nVersion = struct.unpack("<i", f.read(4))[0]
         self.hashPrevBlock = deser_uint256(f)
         self.hashMerkleRoot = deser_uint256(f)
         self.nTime = struct.unpack("<I", f.read(4))[0]
         self.nBits = struct.unpack("<I", f.read(4))[0]
         self.nNonce = struct.unpack("<I", f.read(4))[0]
-        if self.is_auxpow():
-            self.auxpow = CAuxPow()
-            self.auxpow.deserialize(f)
-        elif self.is_nevm():
-            # SYSCOIN read 1 byte for nevm data, note auxpow has parent header which puts the extra byte at the end of auxpow
-            f.read(1)
+        self.auxpow = None
         self.sha256 = None
         self.hash = None
 
-    def serialize(self):
+    def deserialize(self, f):
+        self.deserialize_pure(f)
+        # SYSCOIN: Only AuxPoW extends the header. NEVM data follows the transactions.
+        if self.is_auxpow():
+            self.auxpow = CAuxPow()
+            self.auxpow.deserialize(f)
+
+    def serialize_pure(self):
         r = b""
         r += struct.pack("<i", self.nVersion)
         r += ser_uint256(self.hashPrevBlock)
@@ -1053,24 +1057,20 @@ class CBlockHeader:
         r += struct.pack("<I", self.nTime)
         r += struct.pack("<I", self.nBits)
         r += struct.pack("<I", self.nNonce)
+        return r
+
+    def serialize(self, with_witness=True):
+        r = self.serialize_pure()
         if self.is_auxpow():
-            r += self.auxpow.serialize()
-        elif self.is_nevm():
-            # SYSCOIN nevm data, note auxpow reads one extra byte from parent block header so no need to read it if auxpow here
-            r += struct.pack("<b", 0)
+            r += self.auxpow.serialize(with_witness)
         return r
 
     def calc_sha256(self):
         if self.sha256 is None:
-            r = b""
-            r += struct.pack("<i", self.nVersion)
-            r += ser_uint256(self.hashPrevBlock)
-            r += ser_uint256(self.hashMerkleRoot)
-            r += struct.pack("<I", self.nTime)
-            r += struct.pack("<I", self.nBits)
-            r += struct.pack("<I", self.nNonce)
-            self.sha256 = uint256_from_str(hash256(r))
-            self.hash = hash256(r)[::-1].hex()
+            digest = hash256(self.serialize_pure())
+            self.sha256 = uint256_from_str(digest)
+            self.hash = digest[::-1].hex()
+    # SYSCOIN END: Shared pure header encoding.
 
     def rehash(self):
         self.sha256 = None
@@ -1086,19 +1086,25 @@ BLOCK_HEADER_SIZE = len(CBlockHeader().serialize())
 assert_equal(BLOCK_HEADER_SIZE, 80)
 
 class CBlock(CBlockHeader):
-    __slots__ = ("vtx",)
+    # SYSCOIN BEGIN: Keep explicit replay payloads outside the raw block prefix.
+    __slots__ = ("vtx", "vchNEVMBlockData")
 
     def __init__(self, header=None):
         super().__init__(header)
         self.vtx = []
+        self.vchNEVMBlockData = b""
 
-    def deserialize(self, f):
+    def deserialize(self, f, *, with_nevm=False):
         super().deserialize(f)
         self.vtx = deser_vector(f, CTransaction)
+        self.vchNEVMBlockData = deser_string(f) if with_nevm and self.is_nevm() else b""
+
+    def serialize_nevm(self):
+        return ser_string(self.vchNEVMBlockData) if self.is_nevm() else b""
 
     def serialize(self, with_witness=True):
-        r = b""
-        r += super().serialize()
+        r = super().serialize(with_witness)
+        # SYSCOIN END: Keep explicit replay payloads outside the raw block prefix.
         if with_witness:
             r += ser_vector(self.vtx, "serialize_with_witness")
         else:
@@ -1836,10 +1842,11 @@ class msg_block:
             self.block = block
 
     def deserialize(self, f):
-        self.block.deserialize(f)
+        # SYSCOIN: Only a full wire message consumes the trailing NEVM vector.
+        self.block.deserialize(f, with_nevm=True)
 
     def serialize(self):
-        return self.block.serialize()
+        return self.block.serialize() + self.block.serialize_nevm()
 
     def __repr__(self):
         return "msg_block(block=%s)" % (repr(self.block))
@@ -1869,7 +1876,8 @@ class msg_generic:
 class msg_no_witness_block(msg_block):
     __slots__ = ()
     def serialize(self):
-        return self.block.serialize(with_witness=False)
+        # SYSCOIN: Stripping witnesses does not strip the NEVM vector.
+        return self.block.serialize(with_witness=False) + self.block.serialize_nevm()
 
 
 class msg_getaddr:
@@ -2016,14 +2024,20 @@ class msg_headers:
         self.headers = headers if headers is not None else []
 
     def deserialize(self, f):
-        # comment in syscoind indicates these should be deserialized as blocks
-        blocks = deser_vector(f, CBlock)
-        for x in blocks:
-            self.headers.append(CBlockHeader(x))
+        # SYSCOIN: HEADERS encodes empty blocks, including an empty payload on NEVM.
+        for _ in range(deser_compact_size(f)):
+            header = CBlockHeader()
+            header.deserialize(f)
+            header.calc_sha256()
+            deser_compact_size(f)  # Transaction count
+            if header.is_nevm():
+                deser_compact_size(f)  # NEVM payload length
+            self.headers.append(header)
 
     def serialize(self):
-        blocks = [CBlock(x) for x in self.headers]
-        return ser_vector(blocks)
+        return ser_compact_size(len(self.headers)) + b"".join(
+            CBlockHeader.serialize(h) + (b"\x00\x00" if h.is_nevm() else b"\x00")
+            for h in self.headers)
 
     def __repr__(self):
         return "msg_headers(headers=%s)" % repr(self.headers)
@@ -2664,6 +2678,66 @@ class msg_sendtxrcncl:
             (self.version, self.salt)
 
 class TestFrameworkScript(unittest.TestCase):
+    # SYSCOIN: Keep the header, transaction count and trailing NEVM field distinct.
+    def test_nevm_header_boundaries(self):
+        raw = struct.pack("<i", 4 | VERSION_NEVM) + bytes(76)
+        tx = CTransaction()
+        tx.vin = [CTxIn()]
+        body = b"\x01" + tx.serialize()
+        payload = ser_string(b"nevmblock")
+        stream = BytesIO(raw + body + payload)
+        block = CBlock()
+        block.deserialize(stream)
+        self.assertEqual(CBlockHeader(block).serialize(), raw)
+        self.assertEqual(block.serialize(), raw + body)
+        self.assertEqual(stream.read(), payload)
+
+        mixed = b"\x02" + raw + b"\x00\x00" + CBlockHeader().serialize() + b"\x00"
+        stream = BytesIO(mixed)
+        headers = msg_headers()
+        headers.deserialize(stream)
+        self.assertEqual(stream.read(), b"")
+        self.assertEqual(headers.serialize(), mixed)
+        self.assertEqual(msg_headers([block]).serialize(), b"\x01" + raw + b"\x00\x00")
+
+        # SYSCOIN: Both flag bits may also occur in a Bitcoin parent's version.
+        parent = struct.pack("<i", 0x20000180) + bytes(range(76))
+        child = struct.pack("<i", 4 | VERSION_AUXPOW | VERSION_NEVM) + bytes(76)
+        proof = tx.serialize() + bytes(32 + 1 + 4 + 1 + 4) + parent
+        stream = BytesIO(child + proof + body + payload)
+        block.deserialize(stream)
+        self.assertEqual(block.serialize(), child + proof + body)
+        self.assertEqual(stream.read(), payload)
+        self.assertEqual(block.rehash(), uint256_from_str(hash256(child)))
+        self.assertEqual(block.auxpow.parentBlock.rehash(), uint256_from_str(hash256(parent)))
+
+    # SYSCOIN: P2P owns the NEVM suffix. Raw replay tests supply it separately.
+    def test_nevm_block_messages(self):
+        tx = CTransaction()
+        tx.vin = [CTxIn()]
+        tx.wit.vtxinwit = [CTxInWitness()]
+        tx.wit.vtxinwit[0].scriptWitness.stack = [bytes(32)]
+        parent = struct.pack("<I", 0x20000180) + bytes(76)
+
+        def wire(flags, encoded):
+            raw = struct.pack("<i", 4 | flags) + bytes(76)
+            aux = encoded + bytes(42) + parent if flags & VERSION_AUXPOW else b""
+            suffix = ser_string(bytes(253)) if flags & VERSION_NEVM else b""
+            return raw + aux + b"\x01" + encoded + suffix
+
+        for flags in (0, VERSION_AUXPOW, VERSION_NEVM, VERSION_AUXPOW | VERSION_NEVM):
+            full = wire(flags, tx.serialize())
+            stripped = wire(flags, tx.serialize_without_witness())
+            for kind in (msg_block, msg_blocknopoda, msg_no_witness_block):
+                data = stripped if kind is msg_no_witness_block else full
+                stream = BytesIO(data + b"next")
+                message = kind()
+                message.deserialize(stream)
+                self.assertEqual(stream.read(), b"next")
+                self.assertEqual(message.serialize(), data)
+                self.assertEqual(msg_no_witness_block(message.block).serialize(), stripped)
+                self.assertEqual(message.block.rehash(), uint256_from_str(hash256(data[:80])))
+
     def test_nevm_connect_serialization(self):
         def string(raw):
             n = len(raw)

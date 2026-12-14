@@ -5854,10 +5854,22 @@ void PeerManagerImpl::ProcessGetBlockData(CNode& pfrom, Peer& peer, const CInv& 
         pblock = read;
     }
     if (pblock) {
+        // SYSCOIN: Reserve once for large PoDA replies. Disk and weight sizes omit or discount those bytes.
+        const bool reserve_poda{!omit_poda && (pindex->nStatus & BLOCK_PODA_CARRIER)};
+        const auto send_block = [&](const char* type, int flags = 0) {
+            const int version{pfrom.GetCommonVersion() | flags};
+            CSerializedNetMsg msg;
+            msg.m_type = type;
+            if (reserve_poda) {
+                msg.data.reserve(GetSerializeSize(*pblock, version, SER_NETWORK));
+            }
+            CVectorWriter{SER_NETWORK, version, msg.data, 0, *pblock};
+            m_connman.PushMessage(&pfrom, std::move(msg));
+        };
         if (inv.IsMsgBlk()) {
-            m_connman.PushMessage(&pfrom, msgMaker.Make(SERIALIZE_TRANSACTION_NO_WITNESS, NetMsgType::BLOCK, *pblock));
+            send_block(NetMsgType::BLOCK, SERIALIZE_TRANSACTION_NO_WITNESS);
         } else if (inv.IsMsgWitnessBlk() || requested_without_poda) {
-            m_connman.PushMessage(&pfrom, msgMaker.Make(requested_without_poda ? NetMsgType::BLOCKNOPODA : NetMsgType::BLOCK, *pblock));
+            send_block(requested_without_poda ? NetMsgType::BLOCKNOPODA : NetMsgType::BLOCK);
         } else if (inv.IsMsgFilteredBlk()) {
             bool sendMerkleBlock = false;
             CMerkleBlock merkleBlock;
@@ -5897,7 +5909,7 @@ void PeerManagerImpl::ProcessGetBlockData(CNode& pfrom, Peer& peer, const CInv& 
                     m_connman.PushMessage(&pfrom, msgMaker.Make(NetMsgType::CMPCTBLOCK, cmpctblock));
                 }
             } else {
-                m_connman.PushMessage(&pfrom, msgMaker.Make(NetMsgType::BLOCK, *pblock));
+                send_block(NetMsgType::BLOCK); // SYSCOIN: Same full-block encoding on compact fallback.
             }
         }
     }
@@ -11252,8 +11264,15 @@ bool PeerManagerImpl::SendMessages(CNode* pto)
                 }
             }
         }
-        // SYSCOIN
-        if (CanServeBlocks(*peer) && pto->CanRelay() && ((sync_blocks_and_headers_from_peer && !IsLimitedPeer(*peer)) || !m_chainman.IsInitialBlockDownload()) && state.vBlocksInFlight.size() < MAX_BLOCKS_IN_TRANSIT_PER_PEER) {
+        // SYSCOIN: Lookahead can starve a sidecar needed for activation
+        // or a ChainLock switch. Keep ordinary requests first for missing
+        // block bodies and unresolved provisional history.
+        const auto* winner_repair = m_chainman.GetPendingPoDARepair();
+        const bool repair_first{winner_repair && (winner_repair->nStatus & BLOCK_HAVE_DATA)};
+        const auto request_blocks = [&]() EXCLUSIVE_LOCKS_REQUIRED(::cs_main) {
+            if (!CanServeBlocks(*peer) || !pto->CanRelay()) return;
+            if ((!sync_blocks_and_headers_from_peer || IsLimitedPeer(*peer)) && m_chainman.IsInitialBlockDownload()) return;
+            if (state.vBlocksInFlight.size() >= MAX_BLOCKS_IN_TRANSIT_PER_PEER) return;
             std::vector<const CBlockIndex*> vToDownload;
             NodeId staller = -1;
             auto get_inflight_budget = [&state]() {
@@ -11284,14 +11303,14 @@ bool PeerManagerImpl::SendMessages(CNode* pto)
                     LogPrint(BCLog::NET, "Stall started peer=%d\n", staller);
                 }
             }
-        }
+        };
+        if (!repair_first) request_blocks(); // SYSCOIN: Preserve normal scheduling until a stored block needs repair.
 
         // The ordinary scheduler skips stored blocks. Recover the newest
         // pending carrier, reusing block request ownership and timeouts.
         // Limited peers also retain active, unresolved carriers beyond 288
         // blocks. Back off on omissions without delaying a distinct carrier.
         const auto* tip = m_chainman.ActiveTip();
-        const auto* winner_repair = m_chainman.GetPendingPoDARepair();
         const auto* pending = winner_repair ? winner_repair : (tip ? tip->m_last_unchecked_poda : nullptr);
         if (pending && (winner_repair || ((pending->nStatus & BLOCK_HAVE_DATA) &&
             (pending->nStatus & BLOCK_PODA_UNCHECKED) && !m_chainman.HasCompletedInitialBlockDownload() &&
@@ -11314,6 +11333,9 @@ bool PeerManagerImpl::SendMessages(CNode* pto)
                 LogPrint(BCLog::NET, "Requesting pending PoDA block %s peer=%d\n", hash.ToString(), pto->GetId());
             }
         }
+
+        // SYSCOIN: Fill any remaining slots after the repair.
+        if (repair_first) request_blocks();
 
         //
         // Message: getdata (transactions)

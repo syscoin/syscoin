@@ -10152,12 +10152,13 @@ bool ReplayDeferredForTest(Chainstate& chainstate,
                            const std::function<bool()>& finalize,
                            bool& complete,
                            std::string& error,
-                           const std::function<bool()>& revalidate = {})
+                           const std::function<bool()>& revalidate = {},
+                           bool* more = nullptr)
     NO_THREAD_SAFETY_ANALYSIS
 {
     AssertLockNotHeld(::cs_main);
     return chainstate.ReplayDeferredBTCCNEVM(
-        through_height, through_hash, finalize, complete, error, revalidate);
+        through_height, through_hash, finalize, complete, error, revalidate, more);
 }
 
 void AssertMainLockHeldForTest() NO_THREAD_SAFETY_ANALYSIS
@@ -17132,6 +17133,7 @@ BOOST_FIXTURE_TEST_CASE(deferred_nevm_replay_clears_only_at_exact_tip,
     fNEVMConnection = true;
     finalized = false;
     complete = true;
+    bool more{true}; // SYSCOIN: A changed tip alone cannot authorize a fast retry.
     error.clear();
     BOOST_REQUIRE(ReplayDeferredForTest(
         chainstate,
@@ -17140,7 +17142,8 @@ BOOST_FIXTURE_TEST_CASE(deferred_nevm_replay_clears_only_at_exact_tip,
             finalized = true;
             return true;
         },
-        complete, error));
+        complete, error, {}, &more));
+    BOOST_CHECK(!more);
     BOOST_CHECK(!complete);
     BOOST_CHECK(!finalized);
     BOOST_CHECK(error.empty());
@@ -17368,6 +17371,43 @@ BOOST_FIXTURE_TEST_CASE(deferred_nevm_replay_revalidation_preserves_partial_and_
                 target->GetHash());
 }
 
+// SYSCOIN: Restart must use the reported pair even when shutdown prevented
+// the original replay from reaching its batch boundary.
+BOOST_FIXTURE_TEST_CASE(deferred_nevm_replay_resumes_interrupted_batch, StartupNEVMRecoverySetup)
+{
+    auto& chainman{*Assert(m_node.chainman)};
+    const auto first{MineNEVMBlock(/*forward_to_nevm=*/false)};
+    const auto target{MineNEVMBlock(/*forward_to_nevm=*/false)};
+    const int height{WITH_LOCK(::cs_main, return chainman.ActiveHeight())};
+    int finalized{0};
+    bool complete{true}, more{true};
+    std::string error;
+    const auto replay = [&] {
+        return ReplayDeferredForTest(chainman.ActiveChainstate(), height, target->GetHash(),
+            [&] { ++finalized; return true; }, complete, error, {}, &more);
+    };
+    nevm->connect_response = [&](const uint256&, uint32_t) {
+        m_node.kernel->interrupt();
+        return std::string{};
+    };
+    const bool interrupted_result{replay()};
+    m_node.kernel->interrupt.reset();
+    nevm->connect_response = {};
+    BOOST_REQUIRE(!interrupted_result);
+    BOOST_CHECK_EQUAL(error, "shutdown");
+    BOOST_CHECK(!more);
+    BOOST_CHECK(!complete);
+    BOOST_CHECK_EQUAL(finalized, 0);
+    BOOST_REQUIRE_EQUAL(nevm->applied_count, 1U);
+    BOOST_CHECK(nevm->applied_hash == first->GetHash());
+
+    BOOST_REQUIRE_MESSAGE(replay(), error);
+    BOOST_CHECK(!more);
+    BOOST_CHECK(complete);
+    BOOST_CHECK_EQUAL(finalized, 1);
+    BOOST_CHECK((nevm->connected_blocks == std::vector<uint256>{first->GetHash(), target->GetHash()}));
+}
+
 BOOST_FIXTURE_TEST_CASE(deferred_nevm_replay_commits_each_bounded_batch,
                         StartupNEVMRecoverySetup)
 {
@@ -17412,11 +17452,13 @@ BOOST_FIXTURE_TEST_CASE(deferred_nevm_replay_commits_each_bounded_batch,
         return true;
     };
     bool complete{false};
+    bool more{false}; // SYSCOIN: Only the verified non-terminal batch continues.
     std::string error;
     BOOST_REQUIRE_MESSAGE(ReplayDeferredForTest(
         chainstate, target->nHeight, target->GetBlockHash(),
-        finalize, complete, error), error);
+        finalize, complete, error, {}, &more), error);
     BOOST_CHECK(!complete);
+    BOOST_CHECK(more);
     BOOST_CHECK_EQUAL(finalizations, 0U);
     BOOST_CHECK_EQUAL(nevm->applied_count, 64U);
     BOOST_CHECK_EQUAL(nevm->durable_pair_requests, 0U);
@@ -17426,8 +17468,9 @@ BOOST_FIXTURE_TEST_CASE(deferred_nevm_replay_commits_each_bounded_batch,
 
     BOOST_REQUIRE_MESSAGE(ReplayDeferredForTest(
         chainstate, target->nHeight, target->GetBlockHash(),
-        finalize, complete, error), error);
+        finalize, complete, error, {}, &more), error);
     BOOST_CHECK(complete);
+    BOOST_CHECK(!more);
     BOOST_CHECK_EQUAL(finalizations, 1U);
     BOOST_CHECK(error.empty());
     BOOST_CHECK(nevm->connected_blocks == expected_blocks);
@@ -17528,10 +17571,12 @@ BOOST_FIXTURE_TEST_CASE(deferred_nevm_replay_requires_reported_commit_pair,
         return true;
     };
     bool complete{false};
+    bool more{true}; // SYSCOIN: Flush without a matching pair cannot continue.
     std::string error;
     BOOST_CHECK(!ReplayDeferredForTest(
         chainman.ActiveChainstate(), target_height, target->GetHash(),
-        finalize, complete, error));
+        finalize, complete, error, {}, &more));
+    BOOST_CHECK(!more);
     BOOST_CHECK(!complete);
     BOOST_CHECK(!finalized);
     BOOST_CHECK_EQUAL(error, "deferred-nevm-commit-pair-mismatch");

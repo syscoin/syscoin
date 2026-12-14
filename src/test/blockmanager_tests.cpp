@@ -144,6 +144,10 @@ struct NEVMBlockStorageSetup : BasicTestingSetup {
             undo.vtxundo.resize(1);
             undo.vtxundo[0].vprevout.emplace_back(
                 CTxOut{123, CScript{} << OP_TRUE}, 7, false);
+            // SYSCOIN: Exercise a compressed script and asset in both original and replacement undo records.
+            undo.vtxundo[0].vprevout.emplace_back(
+                CTxOut{5000, CScript{} << OP_HASH160 << std::vector<unsigned char>(20, 0x42) << OP_EQUAL,
+                       CAssetCoinInfo{0x100000001ULL, 123}}, 1024, true);
             BlockValidationState state;
             BOOST_REQUIRE(blockman.WriteUndoDataForBlock(undo, state, *index));
         }
@@ -249,6 +253,36 @@ struct BlockManagerTestAccess {
 // use BasicTestingSetup here for the data directory configuration, setup, and cleanup
 BOOST_FIXTURE_TEST_SUITE(blockmanager_tests, BasicTestingSetup)
 
+// SYSCOIN BEGIN: Exercise the in-order reindex fast path and short-record fallback.
+BOOST_FIXTURE_TEST_CASE(reindex_reads_retained_auxpow_nevm_record, NEVMBlockStorageSetup)
+{
+    LOCK(cs_main);
+    Store(/*with_undo=*/false);
+    const auto pos{index->GetBlockPos()};
+    const auto end{pos.nPos + GetSerializeSize(block, CLIENT_VERSION, SER_DISK)};
+    const auto read = [&](const fs::path& path, uint64_t limit) {
+        CAutoFile file{fsbridge::fopen(path, "rb"), CLIENT_VERSION};
+        BOOST_REQUIRE(!file.IsNull());
+        BufferedFile scan{file, 2 * end, end};
+        BOOST_REQUIRE(scan.SetLimit(limit));
+        scan.SkipTo(limit);
+        CBlock actual;
+        BOOST_REQUIRE(blockman.ReadBlockFromDisk(actual, pos, &scan));
+        CDataStream disk{SER_DISK, CLIENT_VERSION}, expected{SER_DISK, CLIENT_VERSION};
+        disk << actual;
+        expected << block;
+        BOOST_CHECK(disk.str() == expected.str());
+    };
+
+    const auto path{blockman.GetBlockPosFilename(pos)};
+    WithMovedFlatFile(path, [&](const fs::path& saved) EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
+        // The normal path cannot be reopened until this callback returns.
+        read(saved, end);
+    });
+    read(path, end - 1);
+}
+// SYSCOIN END: Reindex buffer coverage.
+
 BOOST_FIXTURE_TEST_CASE(nevm_payload_replacement_preserves_metadata_and_reopens, NEVMBlockStorageSetup)
 {
     LOCK(cs_main);
@@ -258,12 +292,15 @@ BOOST_FIXTURE_TEST_CASE(nevm_payload_replacement_preserves_metadata_and_reopens,
     const auto original_undo_pos{index->GetUndoPos()};
     // Force the replacement into another small test block file.
     blockman.GetBlockFileInfo(index->nFile)->nSize = 0x10000;
-    const std::vector<uint8_t> replacement{0x41, 0x42, 0x43, 0x44};
+    const std::vector<uint8_t> replacement(4097, 0x41); // SYSCOIN: Exercise a write larger than the record buffer.
     BlockValidationState state;
     BOOST_REQUIRE(blockman.ReplaceNEVMBlockData(state, *index, replacement));
     BOOST_CHECK(state.IsValid());
     BOOST_CHECK_NE(index->nFile, original_pos.nFile);
     BOOST_CHECK(index->GetUndoPos() != original_undo_pos);
+    for (const auto file : {before.nFile, index->nFile}) {
+        BOOST_CHECK_EQUAL(blockman.GetBlockFileInfo(file)->nUndoSize, GetSerializeSize(undo, CLIENT_VERSION) + 40);
+    }
     CheckReplacementMetadata(before, *index);
     CheckStored(*index, replacement);
     CheckStored(before, block.vchNEVMBlockData);
