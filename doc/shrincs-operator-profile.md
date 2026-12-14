@@ -45,10 +45,30 @@ share contains a 660-byte signature, a 48-byte epoch key and sixteen 32-byte
 siblings. Verify the slot against the authenticated schedule. The global
 credential cannot recreate this signing history.
 
-If the journal is stale or missing, retire the affected voting key and
-commit a fresh root before signing again. A copied or rolled-back datadir
-cannot establish which slots have already been consumed. Keep the old
-journal for diagnosis. Never restore eligibility by clearing it.
+On first signer startup, Core pairs `llmq/pq-signer-journal` with
+`pq-signer-journal.id` in the network data directory. An intact older
+journal keeps its votes and reservations. The ID is a local random value.
+Keep both together during an offline move. After pairing, a missing or
+mismatched journal stops signer startup. A non-signing node can still sync.
+
+If startup fails, stop all copies of the signer and preserve both paths.
+If storage was temporarily unavailable, restore access to the intact,
+current pair. For non-signing sync, omit both `masternodeoperatorseed` and
+`masternodechainlockseed` from the configuration and command line.
+
+If the latest vote history is lost or uncertain, retire the affected
+scheduled keys. Use a fresh independent ChainLock master seed and commit
+its replacement child root through the authorized operator rotation or
+owner recovery path. Respect the first mutable epoch. A global operator
+key change alone can leave the old root active. Provision a fresh data
+directory for the replacement signer, sync it without signing and verify
+the new commitment is effective before enabling that signer. Leave the
+old signer offline. Never clear the marker or journal to resume voting.
+
+The ID stays the same across votes. It cannot detect
+a stale copy of the same journal, a cloned or rolled-back data directory,
+or loss of both records. Before the first successful pairing Core has no
+independent record of previous use. Keep one active signer.
 
 ## Qualification
 

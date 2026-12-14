@@ -3344,16 +3344,16 @@ void CChainLocksHandler::Start()
             LOCK(m_signer_reconcile_mutex);
             const fs::path path{gArgs.GetDataDirNet() / "llmq/pq-signer-journal"};
             try {
-                m_signer_journal = std::make_unique<CPQSignerJournal>(
+                auto journal{std::make_unique<CPQSignerJournal>(
                     path, 1 << 20, [this, path](const std::string& reason) {
                         FailSignerJournal(path, reason);
-                    });
+                    }, gArgs.GetDataDirNet() / "pq-signer-journal.id")};
+                if (!journal->IsHealthy()) return;
+                m_signer_journal = std::move(journal);
             } catch (const std::exception& exception) {
                 FailSignerJournal(path, std::string{"open failed: "} + exception.what());
-                m_signer_journal.reset();
                 return;
             }
-            if (!m_signer_journal->IsHealthy()) return;
         }
         m_started = true;
         CheckActiveState();

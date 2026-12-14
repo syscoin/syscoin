@@ -3,6 +3,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <llmq/pq_chainlock_test_fixture.h>
+#include <llmq/pq_scheduled_signer.h>
 #include <llmq/quorums_chainlocks.h>
 #include <llmq/quorums_commitment.h>
 
@@ -1075,6 +1076,30 @@ public:
     {
         AssertLockNotHeld(::cs_main);
         return handler.IsNEVMReadyForLocalSigning(target_height, target_hash);
+    }
+
+    static bool ConsumeStartupSlots(CChainLocksHandler& handler,
+                                    const pq::PreparedChainLockContext& context,
+                                    const uint256& identity, int32_t startup_height,
+                                    const std::optional<pq::RosterRecoveryPrecommit>& staged)
+    {
+        CChainLocksHandler::CurrentSigningSource source{};
+        if (staged) {
+            // Capture the supplied precommit independently of what the handler
+            // reloads. This fixture has no payment-audit prune checkpoint.
+            CHashWriter recovery{SER_GETHASH, 0};
+            recovery << std::string{"SYS_PQ_ROSTER_RECOVERY_CAPABILITY_V1"}
+                     << context.GenesisHash() << *staged;
+            CHashWriter token{SER_GETHASH, 0};
+            token << std::string{"SYS_PQ_MUTABLE_SIGNING_CONTEXT_V1"}
+                  << uint256{} << recovery.GetHash();
+            source.mutable_signing_context_token = token.GetHash();
+            source.staged_recovery = true;
+        }
+        LOCK(handler.m_share_signing_mutex);
+        handler.m_signer_startup_pro_tx_hash = identity;
+        handler.m_signer_startup_tip_height = startup_height;
+        return handler.ConsumeStartupChainLockSlots(context, source, identity);
     }
 
     static void TrySignChainLock(CChainLocksHandler& handler)
@@ -10179,6 +10204,141 @@ struct SignerJournalFailureSetup : TestingSetup {
     }
 };
 
+BOOST_FIXTURE_TEST_CASE(staged_ready_initialization_preserves_only_the_exact_startup_opportunity,
+                        SignerJournalFailureSetup)
+{
+    using namespace llmq::pq;
+    using Outcome = llmq::PQSignerJournalOutcome;
+    auto& chainman{*m_node.chainman};
+    const uint256 genesis{chainman.GetConsensus().hashGenesisBlock};
+    {
+        BTCCPresealDurabilitySetup::Profile profile{chainman};
+        LOCK(::cs_main);
+        handler = std::make_unique<llmq::CChainLocksHandler>(
+            *m_node.connman, *m_node.peerman, chainman);
+    }
+    const auto& config{*Assert(Access::Config(*handler))};
+    const auto& schedule{config.chainlock_schedule};
+    const auto target{CanonicalRosterRecoveryTargetHeight(schedule, config.btcc_schedule, 3)};
+    BOOST_REQUIRE(target);
+    const auto tip{SigningHeightForTarget(schedule, *target)};
+    BOOST_REQUIRE(tip);
+    BOOST_REQUIRE(llmq::ShouldConsumeChainLockStartupSlot(schedule, *tip, *target));
+    BOOST_REQUIRE(!Access::AuditStore(*handler).GetPruneCheckpoint());
+
+    auto candidate{MakeCatchupChainLock(*target, config.activation_predecessor_height,
+                                        NonNullHash(420'001), 420'002)};
+    auto& statement{candidate.statement};
+    statement.roster_transition = RosterAuthorizationTransitionKind::INITIALIZE;
+    statement.roster_authorization_base = {};
+    statement.accepted_btcc_cursor = {*target, statement.block_hash, NonNullHash(420'003)};
+    statement.btcc_advance = BTCCAdvance::ADVANCE;
+    auto seed{SubjectBeacon(3)};
+    seed.anchor_cursor = statement.accepted_btcc_cursor;
+    auto& window{statement.roster_beacons};
+    window.active.recovery_authority_source.normal_beacon = seed;
+    window.next.epoch = ACTIVE_QUORUMS;
+
+    // Use the same eligible local member for both journals. An empty roster
+    // would make ordinary startup consumption look like the staged exception.
+    const auto epochs{ActiveEpochsAtHeight(schedule, *target)};
+    BOOST_REQUIRE(epochs);
+    auto rosters{std::make_shared<FrozenQuorumRosters>()};
+    std::array<QuorumDescriptor, ACTIVE_QUORUMS> descriptors;
+    for (size_t slot{0}; slot < ACTIVE_QUORUMS; ++slot) {
+        auto& roster{(*rosters)[slot]};
+        auto& descriptor{roster.descriptor};
+        descriptor.epoch = (*epochs)[slot].epoch;
+        descriptor.base_height = (*epochs)[slot].base_height;
+        descriptor.snapshot_height = descriptor.base_height - 288;
+        descriptor.base_hash = NonNullHash(421'000 + slot);
+        descriptor.snapshot_hash = NonNullHash(422'000 + slot);
+        auto& beacon{window.active.seeds[slot]};
+        beacon = seed;
+        beacon.epoch = descriptor.epoch;
+        const auto beacon_hash{GetRosterBeaconCommitmentHash(genesis, beacon)};
+        BOOST_REQUIRE(beacon_hash);
+        descriptor.roster_beacon_hash = *beacon_hash;
+        descriptor.valid_count = QUORUM_SIZE;
+        SetFirstMembers(descriptor.valid_members, QUORUM_SIZE);
+        for (size_t index{0}; index < QUORUM_SIZE; ++index) {
+            auto& member{roster.members[index]};
+            member.pro_tx_hash = NonNullHash(423'000 + slot * QUORUM_SIZE + index);
+            member.eligible = true;
+            ChildKeyTreeCommitment commitment;
+            commitment.generation = 1;
+            commitment.tree_id = *GetChildKeyTreeId(genesis, member.pro_tx_hash, 1, 0);
+            commitment.root = NonNullHash(427'000 + slot * QUORUM_SIZE + index);
+            member.child_root = FrozenChildRootRecord{member.pro_tx_hash, 1, descriptor.epoch, commitment};
+        }
+        descriptor.member_root = ComputeQuorumMemberRoot(genesis, roster);
+        descriptor.child_key_root = ComputeQuorumChildKeyRoot(genesis, roster);
+        descriptors[slot] = descriptor;
+    }
+    statement.quorum_context_hash = GetQuorumContextHash(genesis, *target, statement.block_hash, descriptors);
+    BOOST_REQUIRE(statement.IsStructurallyValid());
+    const auto roster_set{ChainLockStoreTestContextFactory::CreateCanonicalRosterSet(genesis, rosters)};
+    BOOST_REQUIRE(roster_set);
+    const auto context{ChainLockStoreTestContextFactory::Create(schedule, statement, roster_set)};
+    BOOST_REQUIRE(context);
+    const auto& local{rosters->front()};
+    const auto identity{local.members.front().pro_tx_hash};
+    const auto authority{scheduled_share::FrozenAuthority::FromRoster(genesis, local, 0)};
+    BOOST_REQUIRE(authority);
+    const auto binding{scheduled_share::MakeBinding(*authority, schedule,
+        BuildChainLockShareTranscript(candidate, local.descriptor, 0, identity))};
+    BOOST_REQUIRE(binding);
+    const auto key{scheduled_share::JournalKey(*authority, binding->Slot(), *target)};
+    const llmq::PQSignerBranchLock vote{*target, statement.block_hash, GetLogicalChainLockId(genesis, statement)};
+    const auto open_journal = [&](const fs::path& path) {
+        // Close the old LevelDB before reopening the same path.
+        Access::ExchangeSignerJournal(*handler, nullptr).reset();
+        Access::ExchangeSignerJournal(*handler, std::make_unique<llmq::CPQSignerJournal>(path));
+        return Access::SignerJournal(*handler);
+    };
+
+    auto* ordinary{open_journal(m_path_root / "ordinary-startup")};
+    BOOST_REQUIRE(ordinary && ordinary->IsHealthy());
+    BOOST_REQUIRE(Access::ConsumeStartupSlots(*handler, *context, identity, *tip, std::nullopt));
+    BOOST_CHECK(ordinary->Reserve(key, binding->Message(), vote, std::nullopt).outcome == Outcome::CONSUMED);
+
+    const auto path{m_path_root / "staged-startup"};
+    auto* journal{open_journal(path)};
+    BOOST_REQUIRE(journal && journal->IsHealthy());
+    RosterRecoveryPrecommit ready;
+    ready.pending_seed = seed;
+    auto pending{ready};
+    pending.pending_seed.state = RosterBeaconState::PENDING;
+    pending.pending_seed.future_btc_hash.SetNull();
+    auto& persistence{Access::Persistence(*handler)};
+    BOOST_REQUIRE(persistence.PersistRosterRecoveryPrecommit(pending));
+    BOOST_CHECK(!Access::ConsumeStartupSlots(*handler, *context, identity, *tip, pending));
+    BOOST_REQUIRE(persistence.PersistRosterRecoveryPrecommit(ready));
+    BOOST_CHECK(!Access::ConsumeStartupSlots(*handler, *context, identity, *tip, pending));
+    const auto reject = [&](const ChainLockStatement& different) {
+        const auto stale{ChainLockStoreTestContextFactory::Create(schedule, different, roster_set)};
+        BOOST_REQUIRE(stale);
+        BOOST_CHECK(!Access::ConsumeStartupSlots(*handler, *stale, identity, *tip, ready));
+    };
+    auto different{statement};
+    different.block_hash = NonNullHash(430'001);
+    reject(different);
+    different = statement;
+    different.roster_beacons.active.seeds.back().future_btc_hash = NonNullHash(430'002);
+    reject(different);
+    different = statement;
+    different.roster_transition = RosterAuthorizationTransitionKind::KEEP;
+    reject(different);
+
+    BOOST_REQUIRE(Access::ConsumeStartupSlots(*handler, *context, identity, *tip, ready));
+    BOOST_REQUIRE(journal->Reserve(key, binding->Message(), vote, std::nullopt).outcome == Outcome::RESERVED);
+    // An interrupted reservation must stay consumed even with the same READY precommit.
+    journal = open_journal(path);
+    BOOST_REQUIRE(journal && journal->IsHealthy());
+    BOOST_REQUIRE(Access::ConsumeStartupSlots(*handler, *context, identity, *tip, ready));
+    BOOST_CHECK(journal->Reserve(key, binding->Message(), vote, vote).outcome == Outcome::CONSUMED);
+}
+
 BOOST_FIXTURE_TEST_CASE(signer_journal_open_failure_requests_shutdown, SignerJournalFailureSetup)
 {
     Check(Fault::OPEN);
@@ -10202,6 +10362,64 @@ BOOST_FIXTURE_TEST_CASE(signer_journal_runtime_reconciliation_failure_requests_s
 BOOST_FIXTURE_TEST_CASE(non_signing_node_does_not_open_signer_journal, SignerJournalFailureSetup)
 {
     Check(Fault::NON_SIGNER);
+}
+
+BOOST_FIXTURE_TEST_CASE(signer_journal_loss_after_restart_stops_only_configured_signers,
+                        SignerJournalFailureSetup)
+{
+    auto& chainman{*m_node.chainman};
+    {
+        BTCCPresealDurabilitySetup::Profile profile{chainman};
+        LOCK(::cs_main);
+        handler = std::make_unique<llmq::CChainLocksHandler>(
+            *m_node.connman, *m_node.peerman, chainman);
+    }
+    const auto path{gArgs.GetDataDirNet() / "llmq/pq-signer-journal"};
+    const auto marker{gArgs.GetDataDirNet() / "pq-signer-journal.id"};
+    m_node.notifications->m_shutdown_on_fatal_error = true;
+    fMasternodeMode = true;
+    for (int pass{0}; pass < 2; ++pass) {
+        handler->Start();
+        auto* journal{Access::SignerJournal(*handler)};
+        BOOST_REQUIRE(journal && journal->IsHealthy());
+        BOOST_REQUIRE(fs::is_regular_file(marker));
+        BOOST_REQUIRE(!ShutdownRequested());
+        handler->Stop();
+        BOOST_REQUIRE(!Access::SignerJournal(*handler));
+    }
+
+    // Leave the datadir marker intact while making only the journal unavailable.
+    fs::rename(path, path.parent_path() / "saved-signer-journal");
+    std::atomic_size_t fatal_reports{0};
+    DebugLogHelper log{"*** PQ signer journal failure at ", [&](const std::string* line) {
+        if (line) {
+            ++fatal_reports;
+            BOOST_CHECK(line->find(fs::PathToString(path)) != std::string::npos);
+        }
+        return false;
+    }};
+    fMasternodeMode = false;
+    handler->Start();
+    BOOST_CHECK(!Access::SignerJournal(*handler));
+    BOOST_CHECK(!Access::SignerJournalFailed(*handler));
+    BOOST_CHECK(!ShutdownRequested());
+    BOOST_CHECK_EQUAL(m_node.exit_status.load(), original_exit_status);
+    handler->Stop();
+    BOOST_REQUIRE_EQUAL(fatal_reports.load(), 0U);
+    BOOST_REQUIRE(!fs::exists(path));
+    BOOST_REQUIRE(fs::is_regular_file(marker));
+
+    fMasternodeMode = true;
+    handler->Start();
+    BOOST_CHECK(Access::SignerJournalFailed(*handler));
+    BOOST_CHECK(ShutdownRequested());
+    BOOST_CHECK_EQUAL(m_node.exit_status.load(), EXIT_FAILURE);
+    handler->Start();
+    BOOST_CHECK_EQUAL(fatal_reports.load(), 1U);
+    BOOST_CHECK(Access::IsShareAdmissionTerminal(*handler));
+    BOOST_CHECK(!Access::HasShareAdmission(*handler));
+    BOOST_CHECK(!fs::exists(path));
+    BOOST_CHECK(fs::is_regular_file(marker));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

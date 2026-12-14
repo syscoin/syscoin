@@ -201,6 +201,10 @@ public:
     explicit CPQSignerJournal(const fs::path& path, std::size_t cache_bytes = 1 << 20,
                               FailureCallback on_failure = {});
 
+    /** Pair the live signer with an installation record outside the journal directory. */
+    CPQSignerJournal(const fs::path& path, std::size_t cache_bytes,
+                     FailureCallback on_failure, const fs::path& marker);
+
     CPQSignerJournal(const CPQSignerJournal&) = delete;
     CPQSignerJournal& operator=(const CPQSignerJournal&) = delete;
 
@@ -287,7 +291,7 @@ private:
         GUARDED_BY(m_mutex);
     std::size_t m_reconciliation_memo_hits GUARDED_BY(m_mutex){0};
 
-    void Initialize() EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
+    void Initialize(const fs::path& marker) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
     void Fail(PQSignerJournalOutcome outcome, const char* operation,
               const std::string& detail = {}) EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
     void NotifyFailure() EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);

@@ -6,11 +6,15 @@
 
 #include <llmq/pq_chainlock_store.h>
 
-
 #include <hash.h>
+#include <random.h>
+#include <util/fs_helpers.h>
+#include <util/readwritefile.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <exception>
+#include <stdexcept>
 #include <string_view>
 #include <tuple>
 #include <utility>
@@ -22,6 +26,7 @@ constexpr std::uint8_t DB_SCHEMA_KEY{0x70};
 constexpr std::uint8_t DB_SLOT_PREFIX{0x72};
 constexpr std::uint8_t DB_BRANCH_LOCK_PREFIX{0x73};
 constexpr std::uint8_t DB_ACCEPTED_CERTIFICATE_PREFIX{0x74};
+constexpr std::uint8_t DB_INSTALLATION_ID{0x75};
 constexpr std::uint32_t SCHEMA_GUARD{0x50514a31}; // "PQJ1"
 constexpr std::uint32_t SLOT_GUARD{0x534c5431};   // "SLT1"
 constexpr std::uint32_t BRANCH_LOCK_GUARD{0x42524c31}; // "BRL1"
@@ -30,6 +35,38 @@ constexpr std::uint8_t SLOT_RESERVED{1};
 constexpr std::uint8_t SLOT_SIGNED{2};
 constexpr std::string_view STARTUP_CONSUMED_DOMAIN{
     "SYS_PQ_SIGNER_STARTUP_CONSUMED_V1"};
+
+// SYSCOIN: LevelDB creates a new database when CURRENT is missing. Check
+// before opening it, while the node holds the network datadir lock.
+fs::path CheckedJournalPath(const fs::path& path, const fs::path& marker)
+{
+    if (marker.empty()) return path;
+    const auto type{fs::symlink_status(marker).type()};
+    if (type != fs::file_type::not_found) {
+        if (type != fs::file_type::regular) {
+            throw std::runtime_error("invalid signer journal identity file");
+        }
+        if (!fs::is_regular_file(path / "CURRENT")) {
+            throw std::runtime_error("previously initialized signer journal is missing");
+        }
+    }
+    return path;
+}
+
+bool PublishJournalIdentity(const fs::path& marker, const uint256& id)
+{
+    const auto temporary{fs::path{marker.parent_path()} / fs::u8path(GetRandHash().ToString() + ".new")};
+    const auto text{id.ToString()};
+    FILE* file{fsbridge::fopen(temporary, "wbx")};
+    if (!file) return false;
+    const bool committed{std::fwrite(text.data(), 1, text.size(), file) == text.size() && FileCommit(file)};
+    if (std::fclose(file) != 0 || !committed || !RenameOver(temporary, marker)) {
+        std::error_code ignored;
+        fs::remove(temporary, ignored);
+        return false;
+    }
+    return true;
+}
 
 struct SchemaValue
 {
@@ -312,40 +349,80 @@ PQSignerJournalOutcome CPQSignerJournal::ReportCorruptReplay()
 
 CPQSignerJournal::CPQSignerJournal(const fs::path& path, std::size_t cache_bytes,
                                  FailureCallback on_failure) :
+    CPQSignerJournal(path, cache_bytes, std::move(on_failure), {})
+{
+}
+
+CPQSignerJournal::CPQSignerJournal(const fs::path& path, std::size_t cache_bytes,
+                                 FailureCallback on_failure, const fs::path& marker) :
     m_db{DBParams{
-        .path = path,
+        .path = CheckedJournalPath(path, marker),
         .cache_bytes = cache_bytes,
         .memory_only = false,
         .wipe_data = false,
         .obfuscate = false}},
     m_on_failure{std::move(on_failure)}
 {
-    Initialize();
+    Initialize(marker);
 }
 
-void CPQSignerJournal::Initialize()
+void CPQSignerJournal::Initialize(const fs::path& marker)
 {
     FailureNotifier notify{*this};
     LOCK(m_mutex);
     try {
+        const bool established{!marker.empty() && fs::symlink_status(marker).type() != fs::file_type::not_found};
         const SchemaValue expected{};
         if (!m_db.Exists(DB_SCHEMA_KEY)) {
-            // A schema-less nonempty store is corrupt or partially restored.
-            // Adopting it as empty would refund unknown signatures.
-            if (!m_db.IsEmpty()) {
-                Fail(PQSignerJournalOutcome::CORRUPT, __func__);
+            if (established || !m_db.IsEmpty()) {
+                Fail(PQSignerJournalOutcome::CORRUPT, __func__, "missing signer journal schema");
                 return;
             }
             if (!m_db.Write(DB_SCHEMA_KEY, expected, /*fSync=*/true)) {
                 Fail(PQSignerJournalOutcome::DATABASE_ERROR, __func__);
+                return;
             }
+        } else {
+            SchemaValue schema;
+            if (!m_db.Read(DB_SCHEMA_KEY, schema) || schema != expected) {
+                Fail(PQSignerJournalOutcome::CORRUPT, __func__);
+                return;
+            }
+        }
+        if (marker.empty()) return;
+
+        // An intact pre-upgrade journal can enroll once. Commit the ID first
+        // so an interrupted publication can resume without changing any votes.
+        uint256 id;
+        if (established || m_db.Exists(DB_INSTALLATION_ID)) {
+            if (!m_db.Read(DB_INSTALLATION_ID, id) || id.IsNull()) {
+                Fail(PQSignerJournalOutcome::CORRUPT, __func__, "missing signer journal identity");
+                return;
+            }
+        } else {
+            id = GetRandHash();
+            if (!m_db.Write(DB_INSTALLATION_ID, id, /*fSync=*/true)) {
+                Fail(PQSignerJournalOutcome::DATABASE_ERROR, __func__);
+                return;
+            }
+        }
+        if (established) {
+            const auto [ok, saved]{ReadBinaryFile(marker, 65)};
+            if (!ok || saved != id.ToString()) {
+                Fail(PQSignerJournalOutcome::CORRUPT, __func__, "signer journal identity mismatch");
+                return;
+            }
+        } else if (!PublishJournalIdentity(marker, id)) {
+            Fail(PQSignerJournalOutcome::DATABASE_ERROR, __func__, "cannot persist signer journal identity");
             return;
         }
-
-        SchemaValue schema;
-        if (!m_db.Read(DB_SCHEMA_KEY, schema) || schema != expected) {
-            Fail(PQSignerJournalOutcome::CORRUPT, __func__);
+#ifndef WIN32
+        // A failed directory sync can leave the rename visible. Retry the
+        // barrier even on a matching restart before admitting the signer.
+        if (!DirectoryCommit(marker.parent_path())) {
+            Fail(PQSignerJournalOutcome::DATABASE_ERROR, __func__, "cannot sync signer journal identity directory");
         }
+#endif
     } catch (const std::exception& exception) {
         Fail(PQSignerJournalOutcome::DATABASE_ERROR, __func__, exception.what());
     }

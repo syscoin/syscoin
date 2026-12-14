@@ -1856,13 +1856,19 @@ Required behavior:
   that no signature operation occurred. Safety takes precedence over one leaf
   of liveness.
 - Once the node is synchronized, each journal process captures one startup tip
-  per active `proTxHash`. Before the corresponding local signer can run, it
+  per active `proTxHash`. Before ordinary ChainLock or audit signing, it
   fsyncs a batch of tombstones for absent physical slots in the ChainLock
   target or audit seal context whose signing opportunity had opened by that
   tip. Existing `SIGNED` entries retain exact replay, and existing `RESERVED`
   or conflicting entries remain untouched. This idempotent check runs for
   every eligible signing context, including a replacement context introduced
   by a same-height or deeper reorg.
+- Staged ChainLock initialization skips these startup tombstones only after
+  Core checks the current signing context and the persisted `READY` precommit.
+  The `INITIALIZE` statement must match its seed, target height, block hash
+  and BTCC anchor cursor, with `btcc_advance = ADVANCE`. Each new signature
+  still requires a durable reservation. Retries of signed shares return the
+  exact stored bytes.
 - The startup quarantine does not proactively fill historical leaves: it only
   checks a signing context that is live now and was no later than the captured
   floor. It does not chase targets that become signable later in the same
@@ -1889,24 +1895,29 @@ corruption is detected when that record is accessed. Ordinary consumed-leaf,
 branch-conflict, and unauthorized-leaf refusals remain nonfatal. None of these
 local failures invalidates base-chain blocks.
 
-Preserve `llmq/pq-signer-journal` while investigating. A transient storage
-failure can be retried after repairing storage and restarting with the intact
-journal. Deleting it or restoring an older copy loses one-time-key burn history;
-restart quarantine cannot prove safety after an arbitrary rollback or loss.
-If that history cannot be recovered reliably, retire the affected child keys
-and use a fresh seed with an authorized, committed child-root generation.
-Changing the local seed alone does not change frozen on-chain commitments.
+At first signer startup, Core writes a random ID to the journal and to
+`pq-signer-journal.id` in the network data directory. On later starts, if
+the ID file remains but the database is missing or has a different ID,
+Core stops the signer before it can vote. Non-signing nodes can still sync.
+On POSIX, startup also checks that the marker directory can be synced.
+Windows uses a file flush and rename without that directory check.
 
-The local LevelDB implementation provides atomic synchronous writes and crash
-recovery, while the ordinary datadir lock prevents two node processes from
-using one live datadir. Supported operation uses one active signer datadir and
-does not clone it. After an honestly synchronized sequential restore, the
-startup quarantine may sacrifice that operator's current ChainLock and audit
-shares before later schedule slots resume. A coordinated restart can therefore
-make the network miss one current ChainLock round or audit opportunity. An
-HSM/TPM monotonic register or remote signer lease remains necessary to detect
-concurrent clones or rollback behind a stale/eclipsed tip, and is optional
-hardening rather than a consensus rule or activation prerequisite.
+Preserve the ID file and `llmq/pq-signer-journal` together. If access fails
+temporarily, restore access to the current pair before restarting. The ID
+identifies the installation and stays the same across votes. It cannot detect
+an older copy of that journal, loss of both records, or two active copies of
+a data directory. Before the first pairing there is no independent record of
+past use. If the current journal is lost or its history is uncertain,
+[retire the affected voting keys](shrincs-operator-profile.md) and commit a
+new child root from a fresh seed. Wait for that root to take effect before
+enabling the replacement signer.
+
+Use one active signer. LevelDB writes reservations synchronously and the
+data directory lock excludes a second process in that directory. An ordinary
+restart can cost an operator the current ChainLock or audit share, so
+simultaneous restarts can cost the network a round. Detecting concurrent
+clones or rollback requires independent state, such as a monotonic hardware
+counter or an external signer lease.
 
 That operational constraint is not part of quorum counting. Shares are keyed by the
 frozen quorum slot, member index, and proTxHash, and a collector retains at most

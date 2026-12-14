@@ -10,12 +10,14 @@
 #include <dbwrapper.h>
 #include <test/pq_test_util.h>
 #include <test/util/setup_common.h>
+#include <util/fs_helpers.h>
 
 #include <boost/test/unit_test.hpp>
 
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <stdexcept>
 #include <tuple>
 
 namespace llmq::test {
@@ -243,6 +245,121 @@ void CheckOutcome(
 static_assert(llmq::CPQSignerJournal::DB_FORMAT_VERSION == 1);
 
 BOOST_FIXTURE_TEST_SUITE(pq_signer_journal_tests, BasicTestingSetup)
+
+BOOST_AUTO_TEST_CASE(pairing_preserves_legacy_reservations_and_signed_replay)
+{
+    using Outcome = llmq::PQSignerJournalOutcome;
+    const auto path{m_path_root / "pq-signer-journal"};
+    const auto marker{m_path_root / "pq-signer-journal.id"};
+    const auto key{MakeKey()};
+    auto pending{key};
+    ++pending.leaf_index;
+    pending.absolute_height += 5;
+    const auto signature{MakeSignature(17)};
+    {
+        llmq::CPQSignerJournal legacy{path};
+        CheckOutcome(ReserveSlot(legacy, key, MakeHash(11)), Outcome::RESERVED);
+        CheckOutcome(legacy.StoreSignature(key, MakeHash(11), signature), Outcome::STORED);
+        CheckOutcome(ReserveSlot(legacy, pending, MakeHash(12)), Outcome::RESERVED);
+    }
+    BOOST_REQUIRE(!fs::exists(marker));
+    const auto check_history = [&] {
+        llmq::CPQSignerJournal journal{path, 1 << 20, {}, marker};
+        BOOST_REQUIRE(journal.IsHealthy());
+        BOOST_REQUIRE_EQUAL(fs::file_size(marker), 64U);
+        CheckOutcome(ReserveSlot(journal, pending, MakeHash(12)), Outcome::CONSUMED);
+        const auto replay{ReserveSlot(journal, key, MakeHash(11))};
+        CheckOutcome(replay, Outcome::REPLAY);
+        BOOST_REQUIRE(replay.signature.has_value());
+        BOOST_CHECK(*replay.signature == signature);
+    };
+    check_history();
+    check_history();
+
+    const auto saved{m_path_root / "saved"};
+    fs::rename(path, saved);
+    {
+        llmq::CPQSignerJournal other{path, 1 << 20, {}, m_path_root / "other.id"};
+        BOOST_REQUIRE(other.IsHealthy());
+    }
+    {
+        llmq::CPQSignerJournal mismatch{path, 1 << 20, {}, marker};
+        BOOST_CHECK(!mismatch.IsHealthy());
+    }
+    fs::rename(path, m_path_root / "other");
+    fs::rename(saved, path);
+    check_history();
+}
+
+BOOST_AUTO_TEST_CASE(paired_journal_rejects_missing_current_and_empty_database)
+{
+    const auto path{m_path_root / "pq-signer-journal"};
+    const auto marker{m_path_root / "pq-signer-journal.id"};
+    {
+        llmq::CPQSignerJournal original{path, 1 << 20, {}, marker};
+        BOOST_REQUIRE(original.IsHealthy());
+    }
+    fs::rename(path, m_path_root / "saved");
+    BOOST_REQUIRE(fs::create_directory(path));
+    BOOST_CHECK_THROW((llmq::CPQSignerJournal{path, 1 << 20, {}, marker}), std::runtime_error);
+    BOOST_REQUIRE(!fs::exists(path / "CURRENT"));
+
+    const DBParams params{.path = path, .cache_bytes = 1 << 20, .obfuscate = false};
+    {
+        CDBWrapper raw{params};
+        BOOST_REQUIRE(raw.IsEmpty());
+    }
+    BOOST_REQUIRE(fs::exists(path / "CURRENT"));
+    {
+        llmq::CPQSignerJournal replacement{path, 1 << 20, {}, marker};
+        BOOST_CHECK(!replacement.IsHealthy());
+    }
+    CDBWrapper inspected{params};
+    BOOST_CHECK(inspected.IsEmpty());
+}
+
+BOOST_AUTO_TEST_CASE(signer_journal_requires_successful_identity_publication)
+{
+    const auto path{m_path_root / "journal"};
+    const auto marker{m_path_root / "absent" / "journal.id"};
+    {
+        llmq::CPQSignerJournal interrupted{path, 1 << 20, {}, marker};
+        BOOST_CHECK(!interrupted.IsHealthy());
+        BOOST_CHECK(!fs::exists(marker));
+    }
+    BOOST_REQUIRE(fs::create_directory(marker.parent_path()));
+    {
+        llmq::CPQSignerJournal recovered{path, 1 << 20, {}, marker};
+        BOOST_REQUIRE(recovered.IsHealthy());
+    }
+    fs::resize_file(marker, 1);
+    llmq::CPQSignerJournal truncated{path, 1 << 20, {}, marker};
+    BOOST_CHECK(!truncated.IsHealthy());
+}
+
+#ifndef WIN32
+BOOST_AUTO_TEST_CASE(signer_journal_retries_directory_sync_after_visible_rename)
+{
+    const auto path{m_path_root / "journal"};
+    const auto directory{m_path_root / "identity"};
+    const auto marker{directory / "journal.id"};
+    BOOST_REQUIRE(fs::create_directory(directory));
+    // Search and write permissions allow publication and reading the file,
+    // while opening its parent for sync fails for an unprivileged process.
+    fs::permissions(directory, fs::perms::owner_write | fs::perms::owner_exec);
+    const bool privileged{DirectoryCommit(directory)};
+    if (!privileged) {
+        for (int attempt{0}; attempt < 2; ++attempt) {
+            llmq::CPQSignerJournal journal{path, 1 << 20, {}, marker};
+            BOOST_CHECK(!journal.IsHealthy());
+            BOOST_CHECK(fs::is_regular_file(marker));
+        }
+    }
+    fs::permissions(directory, fs::perms::owner_all);
+    llmq::CPQSignerJournal recovered{path, 1 << 20, {}, marker};
+    BOOST_CHECK(recovered.IsHealthy());
+}
+#endif
 
 BOOST_AUTO_TEST_CASE(signed_message_replays_exact_bytes_across_restart)
 {
