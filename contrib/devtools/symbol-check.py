@@ -164,6 +164,8 @@ PE_ALLOWED_LIBRARIES = {
 'SHELL32.dll', # shell API
 'WS2_32.dll', # sockets
 'bcrypt.dll',
+'ntdll.dll', # Windows native APIs used by Rust std
+'USERENV.dll', # user management
 # syscoin-qt only
 'dwmapi.dll', # desktop window manager
 'GDI32.dll', # graphics device interface
@@ -173,7 +175,6 @@ PE_ALLOWED_LIBRARIES = {
 'OLEAUT32.dll', # OLE Automation API
 'SHLWAPI.dll', # light weight shell API
 'USER32.dll', # user interface
-'USERENV.dll', # user management
 'UxTheme.dll', # visual style
 'VERSION.dll', # version checking
 'WINMM.dll', # WinMM audio API
