@@ -172,6 +172,90 @@ pub unsafe extern "C" fn syscoin_shrincs_operator_sign(
     n
 }
 
+/// # Safety
+/// Inputs point to distinct fixed-size arrays for this call. A null digest and
+/// signature request public material only. Signing requires a journal reservation.
+#[no_mangle]
+pub unsafe extern "C" fn syscoin_shrincs_epoch(
+    master: *const [u8; 32],
+    genesis: *const [u8; 32],
+    tree: *const [u8; 32],
+    generation: u32,
+    epoch: u32,
+    slot: u16,
+    digest: *const [u8; 32],
+    public_key: *mut [u8; 48],
+    signature: *mut [u8; 660],
+) -> bool {
+    if master.is_null()
+        || genesis.is_null()
+        || tree.is_null()
+        || generation == 0
+        || public_key.is_null()
+        || digest.is_null() != signature.is_null()
+        || slot >= 235
+        || (digest.is_null() && slot != 0)
+    {
+        return false;
+    }
+    // SAFETY: the fixed-width inputs remain valid for the duration of this call.
+    let (master, genesis, tree) = unsafe { (&*master, &*genesis, &*tree) };
+    if [master, genesis, tree].iter().any(|v| **v == [0; 32]) {
+        return false;
+    }
+    // The tree ID commits to the operator, generation and first epoch. Neither
+    // a reorg nor a different enclosing Merkle root may mint a second slot.
+    let part = |tag| {
+        Sha256::mac(
+            master,
+            &[
+                b"SYS_SENTRY_SHRINCS_SCHEDULED_SEED_V1",
+                genesis,
+                tree,
+                &generation.to_le_bytes(),
+                &epoch.to_le_bytes(),
+                &[tag],
+            ],
+        )
+    };
+    let mut first = part(0);
+    let mut last = part(1);
+    let mut seed = [0; 48];
+    seed[..32].copy_from_slice(&first);
+    seed[32..].copy_from_slice(&last[..16]);
+    cleanse(&mut first);
+    cleanse(&mut last);
+    let derived = Signer::keygen(&seed, Structure::balanced(8).expect("fixed depth"));
+    cleanse(&mut seed);
+    let Ok((mut sk, pk)) = derived else {
+        return false;
+    };
+    let result = if digest.is_null() {
+        true
+    } else {
+        // SAFETY: both message and signature are non-null in signing mode.
+        match Signer::sign(
+            unsafe { &*digest },
+            b"SYS_SENTRY_SHRINCS_SCHEDULED_V1",
+            &sk,
+            Some(slot.into()),
+            None,
+        ) {
+            Ok(sig) if sig.len() == 660 && sig[0] == 247 && sig[17] == slot as u8 => {
+                unsafe { (*signature).copy_from_slice(&sig) };
+                true
+            }
+            _ => false,
+        }
+    };
+    cleanse(&mut sk);
+    if result {
+        // SAFETY: the caller supplied a separate writable public-key array.
+        unsafe { *public_key = pk };
+    }
+    result
+}
+
 fn cleanse(bytes: &mut [u8]) {
     for byte in bytes {
         // Prevent the compiler from eliding final writes of secret material.
@@ -183,6 +267,103 @@ fn cleanse(bytes: &mut [u8]) {
 mod tests {
     use super::*;
     use std::ptr::null;
+
+    #[test]
+    fn scheduled_signatures_use_the_exact_balanced_slot() {
+        let master = [0x31; 32];
+        let genesis = [0x42; 32];
+        let tree = [0x53; 32];
+        let digest = [0x64; 32];
+        let mut key = [0; 48];
+        let mut other = key;
+        let mut sig = [0; 660];
+        // SAFETY: these local arrays have the exact sizes of the C interface.
+        unsafe {
+            assert!(syscoin_shrincs_epoch(
+                &master,
+                &genesis,
+                &tree,
+                1,
+                576,
+                0,
+                null(),
+                &mut key,
+                std::ptr::null_mut()
+            ));
+            assert!(syscoin_shrincs_epoch(
+                &master,
+                &genesis,
+                &tree,
+                1,
+                577,
+                0,
+                null(),
+                &mut other,
+                std::ptr::null_mut()
+            ));
+            assert_ne!(key, other);
+            for slot in [0, 230, 231, 234, 235, 255, 256] {
+                let mut pk = [0; 48];
+                assert_eq!(
+                    syscoin_shrincs_epoch(
+                        &master, &genesis, &tree, 1, 576, slot, &digest, &mut pk, &mut sig
+                    ),
+                    slot < 235
+                );
+                if slot < 235 {
+                    assert_eq!(pk, key);
+                    assert_eq!((sig[0], sig[17]), (247, slot as u8));
+                    let ctx = b"SYS_SENTRY_SHRINCS_SCHEDULED_V1";
+                    assert!(shrincs::verify(&digest, &sig, ctx, &key));
+                    assert!(!shrincs::verify(&digest, &sig, ctx, &other));
+                    assert!(!shrincs::verify(
+                        &digest,
+                        &sig,
+                        b"SYS_SENTRY_SHRINCS_OPERATOR_V1",
+                        &key
+                    ));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn role_switches_on_reused_workers_match_reference() {
+        // Force the same public-seed prefix across roles, then switch keys and back.
+        let contexts: [&[u8]; 3] = [
+            b"SYS_SENTRY_SHRINCS_OWNER_V1",
+            b"SYS_SENTRY_SHRINCS_OPERATOR_V1",
+            b"SYS_SENTRY_SHRINCS_SCHEDULED_V1",
+        ];
+        std::thread::scope(|scope| {
+            for worker in [1u8, 3] {
+                scope.spawn(move || {
+                    for key_byte in [worker, worker + 1, worker] {
+                        let mut seed = [key_byte; 48];
+                        let digest = [key_byte; 32];
+                        for role in [0, 2, 1] {
+                            seed[0] = role as u8;
+                            let (shape, counter) = match role {
+                                0 => (Structure::unbalanced(8), Some(0)),
+                                1 => (Structure::unbalanced(6), None),
+                                _ => (Structure::balanced(8).unwrap(), Some(231)),
+                            };
+                            let (mut sk, pk) = Signer::keygen(&seed, shape).unwrap();
+                            let signature =
+                                Signer::sign(&digest, contexts[role], &sk, counter, None).unwrap();
+                            cleanse(&mut sk);
+                            for (other, ctx) in contexts.iter().enumerate() {
+                                assert_eq!(
+                                    shrincs::verify(&digest, &signature, ctx, &pk),
+                                    role == other
+                                );
+                            }
+                        }
+                    }
+                });
+            }
+        });
+    }
 
     #[test]
     fn prepared_chain_matches_each_reference_hash() {

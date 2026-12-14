@@ -6,9 +6,8 @@
 #define SYSCOIN_LLMQ_PQ_CHAINLOCK_VERIFY_H
 
 #include <checkqueue.h>
-#include <crypto/scheduled_wots/scheduled_wots.h>
 #include <llmq/pq_child_key_tree.h>
-#include <llmq/pq_hidden_slot_proof.h>
+#include <llmq/pq_scheduled_share.h>
 #include <llmq/pq_chainlock_schedule.h>
 #include <llmq/pq_chainlock_types.h>
 #include <llmq/pq_roster_beacon.h>
@@ -31,7 +30,7 @@ class CChainLocksHandler;
 namespace llmq::pq {
 
 class FrozenQuorumRosterCache;
-class ScheduledWOTSSuccessCache;
+class ScheduledShareSuccessCache;
 
 /**
  * Deterministic state for one roster slot at the epoch snapshot.
@@ -445,40 +444,40 @@ private:
 using PreparedChainLockContextPtr =
     std::shared_ptr<const PreparedChainLockContext>;
 
-/** One self-contained scheduled-WOTS verification job. */
-class ScheduledWOTSCheck {
+/** One self-contained scheduled SHRINCS verification job. */
+class ScheduledShareCheck {
 public:
-    ScheduledWOTSCheck(hidden_slot::ShareBinding binding, AuthenticatedChildSignature proof);
+    ScheduledShareCheck(scheduled_share::ShareBinding binding, AuthenticatedChildSignature proof);
 
     [[nodiscard]] bool operator()() const;
 
-    [[nodiscard]] const hidden_slot::ShareBinding& GetBinding() const noexcept { return m_binding; }
+    [[nodiscard]] const scheduled_share::ShareBinding& GetBinding() const noexcept { return m_binding; }
     [[nodiscard]] uint8_t GetLeafIndex() const noexcept { return m_binding.Slot(); }
-    [[nodiscard]] const scheduled_wots::hidden::Hash& GetMessageBytes() const noexcept { return m_binding.Message(); }
+    [[nodiscard]] const uint256& GetMessageBytes() const noexcept { return m_binding.Message(); }
     [[nodiscard]] const AuthenticatedChildSignature& GetProof() const noexcept { return m_proof; }
 
 private:
-    void UseSuccessCache(ScheduledWOTSSuccessCache* cache) noexcept;
+    void UseSuccessCache(ScheduledShareSuccessCache* cache) noexcept;
     void AccumulateResult(std::atomic<bool>* result) noexcept;
 
-    hidden_slot::ShareBinding m_binding;
+    scheduled_share::ShareBinding m_binding;
     AuthenticatedChildSignature m_proof;
     uint256 m_success_cache_key;
     uint256 m_success_cache_signature_hash;
-    ScheduledWOTSSuccessCache* m_success_cache{nullptr};
+    ScheduledShareSuccessCache* m_success_cache{nullptr};
     std::atomic<bool>* m_accumulated_result{nullptr};
 
     friend class ChainLockVerifier;
 };
 
-using ScheduledWOTSCheckQueue = CCheckQueue<ScheduledWOTSCheck>;
+using ScheduledShareCheckQueue = CCheckQueue<ScheduledShareCheck>;
 
 struct PreparedChainLockVerification {
-    std::vector<ScheduledWOTSCheck> checks;
+    std::vector<ScheduledShareCheck> checks;
 };
 
 /** Prepare one share against an already fully validated exact context. */
-[[nodiscard]] std::optional<ScheduledWOTSCheck>
+[[nodiscard]] std::optional<ScheduledShareCheck>
 PrepareChainLockShareVerification(
     const ChainLockShare& share,
     const PreparedChainLockContext& context,
@@ -516,8 +515,8 @@ BuildCompactChainLockShare(
 
 /**
  * Perform every bounded structural, roster, root, context, and signer mapping
- * check and produce exactly FINAL_SIGNATURE_COUNT independent WOTS+ jobs.
- * No WOTS+ hash computation is performed by this function.
+ * check and produce exactly FINAL_SIGNATURE_COUNT independent SHRINCS jobs.
+ * No SHRINCS hash computation is performed by this function.
  */
 /** Prepare a final certificate against an intrinsically verified roster set. */
 [[nodiscard]] std::optional<PreparedChainLockVerification>
@@ -540,8 +539,8 @@ PrepareFinalChainLockVerification(
  * verification. A caller-supplied queue may have zero or more worker threads;
  * its start/stop lifetime must contain this call.
  */
-[[nodiscard]] bool VerifyScheduledWOTSChecks(std::vector<ScheduledWOTSCheck>&& checks,
-                                            ScheduledWOTSCheckQueue* queue = nullptr);
+[[nodiscard]] bool VerifyScheduledShareChecks(std::vector<ScheduledShareCheck>&& checks,
+                                            ScheduledShareCheckQueue* queue = nullptr);
 
 /** RAII-owned queue. Destruction joins all workers; callers must not race it. */
 class ChainLockVerifier final {
@@ -559,21 +558,18 @@ public:
     ChainLockVerifier(ChainLockVerifier&&) = delete;
     ChainLockVerifier& operator=(ChainLockVerifier&&) = delete;
 
-    [[nodiscard]] bool VerifyShare(ScheduledWOTSCheck check);
-    [[nodiscard]] bool VerifyChecks(std::vector<ScheduledWOTSCheck>&& checks)
+    [[nodiscard]] bool VerifyShare(ScheduledShareCheck check);
+    [[nodiscard]] bool VerifyChecks(std::vector<ScheduledShareCheck>&& checks)
         EXCLUSIVE_LOCKS_REQUIRED(!m_preflight_mutex);
 
-    /** Only yields a leaf from the exact proof and frozen signing context already verified. */
-    [[nodiscard]] std::optional<scheduled_wots::hidden::Hash> GetVerifiedLeaf(
-        const hidden_slot::ShareBinding& binding, const AuthenticatedChildSignature& proof) const;
     [[nodiscard]] uint64_t GetSuccessCacheMissCountForTesting() const;
 
 private:
     mutable Mutex m_preflight_mutex;
     FastRandomContext m_preflight_rng GUARDED_BY(m_preflight_mutex);
     // Declared before the queue so it outlives destruction of queued checks.
-    std::unique_ptr<ScheduledWOTSSuccessCache> m_success_cache;
-    ScheduledWOTSCheckQueue m_queue;
+    std::unique_ptr<ScheduledShareSuccessCache> m_success_cache;
+    ScheduledShareCheckQueue m_queue;
 };
 
 } // namespace llmq::pq

@@ -28,7 +28,7 @@ class PQOperatorLifecycleTest(AuxPoWMiningMixin, SyscoinTestFramework):
         parser.add_argument(
             "--real-pq-tree",
             action="store_true",
-            help="build the full scheduled-WOTS operator tree instead of the lifecycle-only stub",
+            help="build the full SHRINCS epoch operator tree instead of the lifecycle-only stub",
         )
 
     def set_test_params(self):

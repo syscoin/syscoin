@@ -5,7 +5,7 @@ and independent security review
 
 This document specifies the intended replacement for Syscoin's BLS/DKG
 ChainLock stack. It is implementation guidance for the consensus, wire, state,
-and migration work. It does not claim that the scheduled Merkle-WOTS+ child
+and migration work. It does not claim that the scheduled SHA-256 SHRINCS child
 signature profile is standardized, audited, or ready for mainnet.
 
 The final activated implementation has no BLS cryptography and no DKG. It keeps
@@ -30,7 +30,7 @@ The design fixes the following decisions:
 - The global key authenticates long-lived operator duties, direct MNAUTH, and
   one fixed-depth Merkle commitment to automatically derived short-lived
   ChainLock keys.
-- Each member has a distinct **scheduled Merkle-WOTS+** child key for each
+- Each member has a distinct **scheduled SHA-256 SHRINCS** child key for each
   quorum epoch. The child profile has an explicit protocol-assigned leaf for
   every authorized signing purpose and is never used for MNAUTH, provider
   updates, governance, or another epoch.
@@ -94,15 +94,15 @@ The current quorum geometry remains the starting point:
 | `PQ_EPOCH_BLOCKS` | 288 | Blocks between quorum epochs |
 | `PQ_CL_PERIOD` | 5 | Absolute eligible ChainLock-height cadence |
 | `PQ_CL_SIGN_LAG` | 5 | Local generation delay; not part of certificate validity |
-| `SCHEDULED_WOTS_TREE_HEIGHT` | 8 | Height of each child key's 256-leaf WOTS+ Merkle tree |
-| `SCHEDULED_WOTS_TREE_LEAF_COUNT` | 256 | Complete physical leaf domain |
-| `SCHEDULED_WOTS_CHAINLOCK_LEAF_COUNT` | 231 | Leaves 0 through 230 reserved for ordinary ChainLocks |
-| `SCHEDULED_WOTS_PAYMENT_AUDIT_LEAF_BASE` | 231 | First of four payment-audit leaves |
-| `SCHEDULED_WOTS_PAYMENT_AUDIT_LEAF_COUNT` | 4 | Leaves 231 through 234 reserved for audits |
-| `SCHEDULED_WOTS_USAGE_CAP` | 235 | Exact authorized leaf domain; leaves 235 through 255 are invalid |
+| `SCHEDULED_TREE_HEIGHT` | 8 | Depth of the balanced SHRINCS key for one Sentry and epoch |
+| `SCHEDULED_TREE_LEAF_COUNT` | 256 | Complete physical leaf domain |
+| `SCHEDULED_CHAINLOCK_LEAF_COUNT` | 231 | Leaves 0 through 230 reserved for ordinary ChainLocks |
+| `SCHEDULED_PAYMENT_AUDIT_LEAF_BASE` | 231 | First of four payment-audit leaves |
+| `SCHEDULED_PAYMENT_AUDIT_LEAF_COUNT` | 4 | Leaves 231 through 234 reserved for audits |
+| `SCHEDULED_USAGE_CAP` | 235 | Exact authorized leaf domain; leaves 235 through 255 are invalid |
 | `CHILD_KEY_TREE_DEPTH` | 16 | One commitment covers 65,536 consecutive epochs |
 | `CHILD_KEY_TREE_MAX_GENERATION` | 16 | One initial root plus at most 15 exceptional replacements per operator |
-| `CHILD_KEY_PROOF_SIZE` | 544 bytes | 32-byte epoch root plus sixteen 32-byte siblings in the signer-side authorization proof |
+| `CHILD_KEY_PROOF_SIZE` | 560 bytes | 48-byte epoch public key plus sixteen 32-byte siblings in the signer-side authorization proof |
 | `MAX_PQ_CLSIG_BYTES` | 4,000,000 | Hard wire and allocation limit, including framing |
 
 The deployment-specific epoch origin is `PQ_EPOCH_ORIGIN`. For height `h`:
@@ -153,8 +153,8 @@ chainLockLeaf = (targetHeight - firstEligibleHeight) / PQ_CL_PERIOD
 
 The result must be an exact cadence point in the span and in `0..230`. Thus the
 first eligible target uses leaf 0 and the maximum 231st target uses leaf 230.
-The leaf is derived independently by signer and verifier; it is not selected by
-the signer and is not serialized in the signature.
+Signer and verifier derive the slot independently. The encoded compact index
+must match that slot exactly.
 
 Payment audits use the four remaining authorized leaves. With the full
 payment-audit schedule validated and `sealEpoch = epoch(sealHeight)`:
@@ -170,7 +170,7 @@ and the burn-before-sign journal prevents that leaf from being reused.
 
 If a future protocol changes the active lifetime, cadence, or audit purposes,
 it must introduce a new child-profile ID and leaf schedule. It must not silently
-reuse `CHILD_HIDDEN_SLOT_WOTS_V1` with a wider authorized domain.
+reuse `CHILD_SHRINCS_V1` with a wider authorized domain.
 
 ## 3. Cryptographic key hierarchy
 
@@ -512,8 +512,7 @@ Operator registration publishes this SLH public key, including its 16-byte
 root. That root is a standing target for the lifetime of the operator key.
 A generic quantum search against a fixed 128-bit target has a scale of
 about 2^64 candidate checks. This estimate excludes the cost of each check.
-The separate 32-byte commitments for unopened WOTS slots protect the scheduled
-shares and do not extend the hiding period of the global operator key.
+The independent epoch keys do not change the exposure of the global key.
 
 It is used for:
 
@@ -609,47 +608,38 @@ PQ funding signatures protect the voting role independently of ownership. From a
 branch at the vote's anchor height. Owner rotations preserve the height of first
 enrollment. Updating a registered delegate requires authorization by the current PQ owner.
 
-### 3.3 Hidden-slot Merkle-WOTS+ child key
+### 3.3 Scheduled SHA-256 SHRINCS
 
-The registered child profile is 3, `SYS-HIDDEN-SLOT-WOTS-SHA256-OUTER-V1`.
-Each member authorizes 235 scheduled slots per epoch under a height-8 Merkle
-tree. A depth-16 commitment covers 65,536 consecutive epoch roots. ChainLock
-and payment-audit verification obtain the authorized outer root and each
-member's schedule from the frozen roster.
+Child profile 4 (`CHILD_SHRINCS_V1`) uses one independent balanced depth-8
+SHRINCS key per Sentry and quorum epoch. A depth-16 commitment authenticates
+65,536 consecutive epoch public keys. Each signature includes the entire
+compact authentication path. Slot indices 0–230 authorize ChainLocks and
+231–234 authorize payment audits. The verifier rejects all other indices,
+depths and stateless encodings in this role.
 
-A signer derives each slot's WOTS secret, randomizer key and 16-byte public seed separately
-from the full 32-byte master. Its 32-byte leaf commits to the public seed and WOTS verification
-value. All eight inner Merkle levels are 32 bytes wide. The signing digest binds the frozen
-outer root, network, operator, tree ID and generation, epoch, slot, purpose, slot public seed,
-randomizer and complete application share hash. That hash includes the reporter's own
-observed-members bitmap for a payment audit. The verifier derives the slot from the schedule
-and reconstructs the epoch root before checking it against the frozen outer root. All slot
-keys and commitments are derived independently of the resulting outer root.
+The signer and verifier bind the network, frozen commitment, operator and
+scheduled slot to the complete purpose-specific application hash. For an
+audit this includes the reporter's own observed-members bitmap.
 
-The cold witness carries `R[16] || WOTS[560] || slot_public_seed[16]`, eight inner siblings
-and sixteen outer siblings. A receiver authenticates 118 pair roots once per signer/epoch.
-On first use it checks the supplied 32-byte sibling, caches both ordered child commitments,
-and can omit the sibling on later use of the pair. Slot 234's sibling is canonical padding.
-Requesting compact data requires retaining the advertised cache state through reconstruction
-and comparing the canonical full witness ID to the requested ID.
+```text
+digest = Hash(SYS_PQ_SHRINCS_SCHEDULED_SHARE_V1,
+              genesisHash, outerRoot, proTxHash, treeId, generation,
+              epoch, uint8(slot), applicationShareHash)
+context = SYS_SENTRY_SHRINCS_SCHEDULED_V1
+```
 
-| Certificate payload | Bytes |
-|---|---:|
-| Full | 1,091,284 |
-| Compact, every selected pair expanded | 476,116 |
-| Compact, `u` siblings requested | 476,116 + 32 × `u` |
+The signer checks the epoch key and its outer proof before reserving the
+physical slot in the journal. A different outer root changes the digest
+without granting another use of that slot. The signer checks each new or
+replayed signature against the authenticated key, digest and exact slot.
+An audit also requires the recorded seal. A restart can replay only the
+original signed statement.
 
-The journal reserves a physical slot under its genesis, profile, operator, tree ID, epoch and
-slot index. A changed outer root changes the replay digest without creating another slot.
-Audit signing requires the exact recorded seal. The journal binds its schema to profile 3 and preserves the exact 592-byte signed body for retransmission after a restart.
-
-The test suite can be run with `src/test/test_syscoin --run_test=pq_hidden_slot_tests`. The
-full-sized certificate fixture generates each selected slot's WOTS key and signature. The
-unvisited subtrees in that fixture use synthetic commitments. Separate tests build whole
-epoch trees and exercise the ChainLock/audit boundary and padding. These checks establish
-wire and verification behavior. Independent cryptographic analysis is needed for the estimated
-single unopened-slot quantum work factor. The exposed 128-bit digest still has a generic
-roughly 2^64 quantum-query target.
+The epoch public key is common to its authorized slots. Its disclosure
+does not disclose any other epoch seed. The public key and path may be
+reused after authentication under the frozen roster. The inner signature
+is always complete. Section 7 describes how to reconstruct the canonical
+witness when a peer already knows some or all of the epoch keys.
 
 ### 3.4 Separation requirements
 
@@ -667,16 +657,17 @@ never sign:
 
 The reference signer imports an independent 32-byte `chainlockSeed`. Consensus
 derives `treeId` by hashing `SYS_PQ_CHILD_TREE_ID_V1`, the network genesis
-hash, `proTxHash`, tree generation, and first covered epoch. Each slot's WOTS secret seed, randomizer key and public
-seed are the first 16 bytes of separate HMAC-SHA256 outputs keyed by the full
-master. The input is the profile string without a NUL, a distinct one-byte
-tag, genesis hash, operator ID, tree ID, generation, epoch, slot and purpose.
-The randomizer uses HMAC-SHA256 keyed by the slot's randomizer key. The message
-digest and tree commitments use SHA-256 under separate tags.
+hash, `proTxHash`, tree generation, and first covered epoch. The first 48
+bytes from two HMAC-SHA256 blocks seed the epoch key. Domain strings use
+their ASCII bytes without a trailing NUL.
 
 ```text
 treeId = SHA256d(raw("SYS_PQ_CHILD_TREE_ID_V1") || genesisHash ||
                  proTxHash || LE32(generation) || LE32(firstEpoch))
+part(tag) = HMAC-SHA256(chainlockSeed,
+            raw("SYS_SENTRY_SHRINCS_SCHEDULED_SEED_V1") ||
+            genesisHash || treeId || LE32(generation) || LE32(epoch) || uint8(tag))
+epochSeed = part(0) || part(1)[0:16]
 ```
 
 The ChainLock seed is never derived from the global SLH secret, so a key-only
@@ -694,7 +685,7 @@ root-changing rotation or owner recovery does not. An exhausted or revoked
 operator must use normal deterministic-masternode replacement.
 
 One root covers `2^16 * 288` blocks, about 89.7 years at the nominal 150-second
-block spacing. Across its epochs it has `2^24` physical WOTS leaves, of which
+block spacing. Across its epochs it has `2^24` physical slots, of which
 `2^16 * 235` are authorized. This is finite child-root coverage, not the
 signature budget of the reusable SLH operator or voting key. Replace the child
 root before its covered epochs end; rotating only the global SLH key does not
@@ -720,7 +711,7 @@ SYS_PQ_PROVIDER_REVOKE_V1
 SYS_PQ_GOV_TRIGGER_V1
 SYS_PQ_GOV_VOTE_V1
 SYS_PQ_CHILD_TREE_ID_V1
-SYS-HIDDEN-SLOT-WOTS-SHA256-OUTER-V1 (SHA-256 or HMAC-SHA256, operation-specific one-byte tag)
+SYS_PQ_SHRINCS_SCHEDULED_SHARE_V1
 SYS_PQ_CHILD_TREE_LEAF_V1
 SYS_PQ_CHILD_TREE_NODE_V1
 SYS_PQ_CHILD_ROOT_LEAF_V1
@@ -770,7 +761,7 @@ PQGlobalKeyRecord {
 
 ChildKeyTreeCommitment {
     uint16  version;             // exactly 1
-    uint16  profile;             // CHILD_HIDDEN_SLOT_WOTS_V1
+    uint16  profile;             // CHILD_SHRINCS_V1
     uint16  usageCap;            // exactly 235
     uint16  depth;               // exactly 16
     uint32  generation;          // 1..16, increments on root change
@@ -838,19 +829,18 @@ For leaf index `i`:
 
 ```text
 epoch = firstEpoch + i
-context = (genesisHash, proTxHash, treeId, generation, epoch)
-epochRoot = HiddenSlotEpochTree(chainlockSeed[32], context).Root()
+epochPublicKey = SHRINCS.KeyGen(epochSeed, balanced(8)).publicKey
 leaf = Hash(SYS_PQ_CHILD_TREE_LEAF_V1,
             genesisHash, treeId, generation, firstEpoch, depth,
-            CHILD_HIDDEN_SLOT_WOTS_V1, 235, epoch, epochRoot)
+            CHILD_SHRINCS_V1, 235, epoch, epochPublicKey)
 ```
 
 The complete binary tree has 65,536 leaves and uses a distinct tagged internal
 node hash. Registration saves the public tree atomically in the network data
 directory so a co-located operator can reuse it. The signer checks the profile,
 network, tree ID, generation, epoch range, internal hashes and root before use.
-Its serialized outer public cache is approximately 4 MiB, separate
-from the per-epoch cache of 32-byte leaf and internal commitments. Consensus records the 80-byte outer commitment.
+The public tree occupies approximately 4 MiB on disk. Consensus records
+the 80-byte outer commitment.
 Every sentry derives the same leaf secret and proof automatically from its
 independent seed, without a wallet on the sentry and without an external call
 per epoch.
@@ -941,7 +931,7 @@ PQQuorumDescriptor {
     uint256 baseHash;
     int32   snapshotHeight;
     uint256 snapshotHash;
-    uint16  profile;              // CHILD_HIDDEN_SLOT_WOTS_V1
+    uint16  profile;              // CHILD_SHRINCS_V1
     uint16  usageCap;             // 235
     bitset400 validMembers;
     uint256 memberRoot;           // ordered proTxHash leaves
@@ -1177,11 +1167,13 @@ fixes recovery membership. The durable local winner remains the wire
 predecessor and ancestry floor.
 
 The canonical `PQChainLockShare`, including its member identity, outer
-depth-16 child-key proof, and scheduled signature, is exactly 3,151 bytes.
+depth-16 child-key proof, and scheduled signature, is exactly 3,011 bytes.
 
 ### 7.2 Final raw CLSIG
 
-Each signer provides its WOTS body and two Merkle paths. The verifier recovers the signed slot and compares the resulting outer root with the deterministic frozen roster.
+Each signer supplies a compact signature, epoch public key and outer Merkle
+path. The verifier authenticates that key under the frozen root and verifies
+the signature at the scheduled slot.
 
 ```text
 PQChainLock {
@@ -1209,8 +1201,8 @@ PQChainLock {
 }
 
 AuthenticatedChildSignature {
-    bytes592 body;                    // R[16] || WOTS[560] || slot public seed[16]
-    bytes32 innerSiblings[8];
+    bytes660 body;                    // full balanced depth-8 signature
+    bytes48 epochPublicKey;
     bytes32 outerSiblings[16];
 }
 ```
@@ -1223,11 +1215,12 @@ There are no per-signature lengths or member indices in the signature array.
 Authenticated-signature and complete wire sizes are:
 
 ```text
-proof bytes per signer = 32 + 16 * 32 = 544
-authenticated signer   = 592 + 8 × 32 + 16 × 32 = 1,360 bytes
-3 * 267 * 1,360        = 1,089,360 bytes
+proof bytes per signer = 48 + 16 * 32 = 560
+authenticated signer   = 660 + 560 = 1,220 bytes
+3 * 267 * 1,220        = 977,220 bytes
 statement/mask/bitmaps/count = 1,924 bytes
-complete fixed wire    = 1,091,284 bytes
+complete fixed wire    = 979,144 bytes
+compact body           = 1,924 + 801 * 660 = 530,584 bytes
 ```
 
 The fixed header and four 50-byte bitmaps keep the complete canonical encoding
@@ -1252,7 +1245,7 @@ witness for the same statement.
 
 ### 7.3 Verification order
 
-A verifier performs cheap checks before any scheduled-WOTS+ work:
+A verifier performs cheap checks before any scheduled SHRINCS work:
 
 1. Enforce the 4,000,000-byte message limit and exact fixed encoding.
 2. Check version/profile, eligible height, known fully validated block, previous
@@ -1266,7 +1259,7 @@ A verifier performs cheap checks before any scheduled-WOTS+ work:
    mask, zero unselected bitmap, and exactly 267 bits in every selected bitmap.
 5. Check eligibility and bind each exact share transcript to the member, scheduled slot, profile and frozen outer root.
 6. Validate BTCC cursor structure and chain ancestry.
-7. Recover all 801 WOTS slot commitments and verify their inner and outer paths using the bounded verification pool.
+7. Verify all 801 epoch openings and scheduled signatures using the bounded verification pool.
 8. Recheck the target-branch/context snapshot before publishing the result.
 9. Atomically accept the first valid logical statement for the height and apply
    existing ChainLock fork/finality semantics.
@@ -1279,11 +1272,10 @@ only after the preflight succeeds. Relay occurs only after complete
 verification.
 
 Each successful-member cache entry binds the complete frozen authority, scheduled
-slot and message. It holds the hash of the first valid full proof including both
-paths and its verified 32-byte leaf commitment. After accepting a full certificate,
-a node can use those leaves to warm its relay cache. It authenticates each leaf
-and its sibling against the registered descriptor before recording the pair.
-The 4,096 cached leaves add up to 128 KiB. Alternate signatures always undergo verification
+slot and message. It holds the hash of the complete authenticated signature.
+A cache hit requires the identical full proof. The separate public descriptor
+cache holds authenticated epoch keys and their outer paths. It cannot replace
+verification of a new signature. Alternate signatures undergo verification
 and never replace or refresh an occupied entry, even when valid. Invalid
 signatures are never cached. This prevents a Byzantine signer's valid signature
 variants from consuming additional slots for the same member statement while
@@ -1322,17 +1314,17 @@ trusted aggregator.
 
 An ordinary full node can download the same final certificate in a compact
 form. Once the node accepts a ChainLock, it advertises the four verified rosters
-and the descriptor and pair caches for each roster with `CLCACHE`. Its 532 bytes contain four roster IDs, four 400-bit descriptor bitmaps, four pair indices and four 400-bit verified pair bitmaps. Authenticated
-sentry links can advertise the locally prepared signing rosters before the
-first certificate. A sentry supplies a public descriptor for its own scheduled
-key. To fetch missing entries, the receiver sends `GETCLDESC` with one
-32-byte roster ID and a 50-byte bitmap requesting up to 16 members. The
-supplier replies with one `CLDESC` per available requested member. The
-receiver checks the outer membership proof against
-the member's registered commitment and recomputes the epoch root from
-118 pair roots. Each descriptor carries these roots and 16 outer siblings,
-for 4,288 bytes before its roster ID and member index. Rotation retains the entries
-for rosters still active. Restart rebuilds the in-memory descriptor cache.
+and the authenticated keys for each roster with `CLCACHE`. Its 328 bytes
+contain four roster IDs and four 400-bit descriptor bitmaps. Authenticated
+Sentry links can advertise prepared signing rosters before the first
+certificate. To fetch missing entries, the receiver sends `GETCLDESC` with
+one 32-byte roster ID and a 50-byte bitmap requesting up to 16 members.
+The supplier replies with one `CLDESC` per available requested member.
+Each descriptor carries a 48-byte epoch key and 16 outer siblings, for
+560 bytes before its roster ID and member index. The receiver checks the
+proof against the frozen member commitment. A full certificate also supplies
+the selected members' authenticated keys. Rotation retains entries for
+rosters still active. Restart rebuilds the in-memory descriptor cache.
 
 A serving peer announces the exact certificate in a 333-byte `CLANN`. It
 includes the logical ID, full witness ID, target height and block hash, quorum
@@ -1343,22 +1335,20 @@ the receiver chooses the format using **that peer's** announcement.
 For a whole download, a receiver with authenticated descriptors for all 801
 listed signers pins those entries and requests compact. Otherwise it
 requests full. `GETCLDATA` names the logical ID, witness ID, format and a
-fresh nonzero 64-bit attempt ID. A compact request also pins a 200-byte sibling bitmap.
+fresh nonzero 64-bit attempt ID. Both whole-certificate requests are 73 bytes.
 The sender strips the omitted paths directly from its verified full certificate.
 It can serve compact immediately after restart, even with an empty descriptor
 cache. A full request returns `CLSIG` with a 40-byte witness and attempt prefix
-followed by the 1,091,284-byte certificate. A compact request
-returns `CMPCLSIG` with a 40-byte witness and attempt prefix, a 476,116-byte body and 32 bytes per requested sibling. A peer that has lost the exact witness
-returns `CLNOTFOUND` echoing the request (73 bytes for full or 273 bytes for compact). A delayed miss resolves
+followed by the 979,144-byte certificate. A compact request
+returns `CMPCLSIG` with a 40-byte witness and attempt prefix, a 530,584-byte body. A peer that has lost the exact witness
+returns `CLNOTFOUND` echoing the request (73 bytes for whole or 273 bytes for partial). A delayed miss resolves
 only the attempt it names, including when a newer request is for the same
 witness in the same format. When the peer holds a
 replacement witness for that logical ID, it can offer the replacement before
 reporting the old witness unavailable.
 
-Each compact signer entry contains the original 16-byte randomizer, 560-byte
-WOTS+ signature and 16-byte slot public seed. An unexpanded pair requires
-one 32-byte sibling. The receiver verifies the signed slot, restores the cached
-outer proof and derives the remaining seven inner siblings from the pair tree. It checks the full witness ID
+Each compact signer entry contains the entire 660-byte signature. The
+receiver restores the cached epoch key and path. It checks the full witness ID
 and signer information against the announcement and runs ordinary certificate
 verification. A reply in the wrong format fails request admission. A roster
 rotation while a download is in flight preserves its pinned entries. At most
@@ -1371,7 +1361,7 @@ When it has descriptors for every missing member it requests compact entries.
 Otherwise it requests full entries. The supplier reads its own stored certificate
 in signer order and sends one `PARTCLSIG` containing the logical ID, witness ID,
 attempt ID and the requested signatures. With 700 local signatures and 101
-missing, that reply is 59,864 bytes plus 32 per requested sibling in compact form, or 137,432 bytes in full form, including
+missing, that reply is 66,732 bytes in compact form or 123,292 bytes in full form, including
 its 72-byte prefix and excluding P2P framing.
 
 Ordinary downloads use one supplier at a time. When a missing certificate
@@ -1399,19 +1389,15 @@ limit of two deliveries for that roster member on the connection.
 
 A live share names the signing statement by its 32-byte logical ID and packs
 `quorumSlot * 400 + memberIndex` into two bytes. On a cold link the sender
-appends the 1,360-byte authenticated child signature, for 1,394 bytes total.
-When the peer advertises the exact signer's descriptor, the sender appends
-the 592-byte slot body and a 32-byte sibling, for **658 bytes**. A peer
-that advertised the exact verified pair receives **626 bytes**. Each advertisement
-belongs to one connection and its named roster. The receiver rebuilds the proof
-from cached paths, reserves the member position, and verifies the signature.
-Duplicates skip signature verification. An invalid signature is rejected, and
-only a verified share can warm the pair cache. Compact certificates likewise
-rebuild canonical bytes before the witness ID and signature checks.
-A receiver missing the descriptor or the required sibling can send the 34-byte statement and position
+appends the 1,220-byte authenticated signature, for 1,254 bytes total.
+When the peer advertises the signer's descriptor, the sender appends the
+660-byte signature, for 694 bytes total. Each advertisement belongs to one
+connection and its named roster. The receiver restores the authenticated
+key and path, reserves the member position and verifies the signature.
+A receiver missing the descriptor can send the 34-byte statement and position
 back on that authenticated connection to request the full share. The sender
 can repair an offered position once from its verified collector. The
-self-contained 3,151-byte share is used in historical payment-audit evidence.
+self-contained 3,011-byte share is used in historical payment-audit evidence.
 
 An authenticated receiver can acknowledge a share directly to its original signer
 with a 34-byte `pqclack`. The signer suppresses repeats to that connection for up
@@ -1424,7 +1410,7 @@ same statement can use one `pqclbatch` frame. The frame carries a 32-byte
 statement, one count byte, and each share's form byte, two-byte position and body.
 Locally originated shares and repair responses use individual frames. The
 receiver checks the complete frame length before processing one entry per
-regular peer scheduling turn. Eight entries carrying siblings take 5,073 bytes
+regular peer scheduling turn. Eight warm entries take 5,361 bytes
 with v1 framing. Actual savings depend on shares already queued on that link.
 
 When an eligible peer's send buffer fills, an alternate healthy connection to
@@ -1435,11 +1421,9 @@ eight pending positions from the verified collector. The connection drops its
 pending positions on reauthentication, and each pending statement expires after
 15 minutes. Locally signed shares keep the existing journal-backed retry path.
 
-Scheduled-WOTS verification can process independent chains in parallel on
-supported x86-64 CPUs. Runtime CPU detection selects a supported backend.
-The scalar path covers other machines and builds configured with
-`--disable-asm`. Signing parameters, the message transcript, the public-key
-check and the one-time signing journal are shared across these paths.
+Independent signatures can be verified in parallel. The C++ verifier uses
+the shared SHA-256 implementation. Signing and verification agree on the
+role context, frozen authority and exact assigned slot.
 
 All eligible child-key members across the four active rosters form one
 deterministic union relay overlay keyed by the quorum-context hash. A separate
@@ -1475,7 +1459,7 @@ The authenticated P2P sender is a transport relay, not necessarily the member
 that created the share. Admission requires the relay to be an eligible
 child-key member in the active union; the transcript independently names the
 original roster, slot, and signer. The collector verifies that original
-identity and its scheduled-WOTS+ signature against frozen state before relaying
+identity and its scheduled SHRINCS signature against frozen state before relaying
 the share once. After one witness verifies, any later witness for that member slot is
 discarded before cryptography, and an invalid first witness never reserves the
 slot.
@@ -1855,8 +1839,8 @@ For a payment audit it is the audit window's exclusive carrier end. Once
 entered, the exact crash-durable marker may sustain `PENDING` while the node
 catches up, but unrelated ancestry and an early header fail closed.
 
-At the five-block interval the warm certificate payload is 476,116 bytes and
-the cold payload is 1,091,284 bytes. Compact P2P adds a 40-byte witness and attempt prefix and 32 bytes per requested sibling. Benchmark both paths under adversarial
+At the five-block interval the warm certificate payload is 530,584 bytes and
+the cold payload is 979,144 bytes. Compact P2P adds a 40-byte witness and attempt prefix. Benchmark both paths under adversarial
 load, including descriptor traffic and verification of all 801 signatures.
 
 ## 8. Crash-safe signer leaf journal
@@ -2197,7 +2181,7 @@ BTCCReceiptState {
 The hash commits the prior state, carrier height/hash, and exact receipt. Every
 ChainLock statement signs the indexed state at its target. Once a fully
 verified descendant ChainLock covers the carrier, that threshold statement
-seals the ordered prefix. A non-null outcome makes the original 1,091,284-byte
+seals the ordered prefix. A non-null outcome makes the original 979,144-byte
 receipt certificate prunable once no serving/bootstrap historical-sync or other
 durable dependency still owns it; a canonical null outcome objectively retires the
 unreceipted cursor. Until the carrier outcome is covered, a locally accepted
@@ -2451,7 +2435,7 @@ only for the exact epoch, row, frozen descriptor, member slot, ordinary
 ChainLock statement, and child-key proof.
 
 Authenticated roster peers reconcile each open row with a fixed 125-byte
-`PQPOSEHAVE` bitmap and 3,190-byte `PQPOSERESP` objects. A response is written
+`PQPOSEHAVE` bitmap and 3,050-byte `PQPOSERESP` objects. A response is written
 to the staging WAL before relay. At the deadline the store issues a real fsync
 barrier, replaces raw shares with a checksummed local 400-bit summary, and
 refuses later mutation. At most two raw rows are open and 24 summaries are
@@ -2473,7 +2457,7 @@ Bitcoin hash, receipt-bound K, the network genesis, and the subject descriptor
 select one already frozen row. An operator cannot wait for row selection and
 then back-sign the selected old response.
 
-The audit uses a separate purpose-domain scheduled-WOTS+ certificate. For each
+The audit uses a separate purpose-domain scheduled SHRINCS certificate. For each
 reporter child, signer and verifier validate the full payment-audit schedule and
 derive `231 + (sealEpoch - childEpoch)` at the exact seal B; the four active
 reporter epochs therefore use leaves 231 through 234. Its common statement
@@ -2483,9 +2467,9 @@ previous payment-state root.
 Observation is deliberately not a common bitmap: every one of the 801 audit
 signers carries its own frozen 400-bit report. This avoids fragmenting the
 one-time audit slot when honest signers observed slightly different response
-sets. Each audit share is 3,550 bytes. Each final report witness is exactly
-1,410 bytes: one 50-byte report bitmap plus one 1,360-byte authenticated child
-signature. The final `PQPOSECERT` is 1,131,683 bytes: exactly 267
+sets. Each audit share is 3,410 bytes. Each final report witness is exactly
+1,270 bytes: one 50-byte report bitmap plus one 1,220-byte authenticated child
+signature. The final `PQPOSECERT` is 1,019,543 bytes: exactly 267
 reporter/signature witnesses from each of three selected active rosters,
 announced and requested by exact witness ID.
 
@@ -2582,7 +2566,7 @@ startup imports are order-independent. Once durable finality crosses the
 carrier end, ordinary bounded eviction may remove both records.
 
 Historical IBD and marker-bound replay do not require an already pruned
-1,131,683-byte certificate. If the full witness is absent, the node rederives
+1,019,543-byte certificate. If the full witness is absent, the node rederives
 the subject roster from the historical snapshot, applies the committed
 `online_members` bitmap, and requires both
 the resulting probation root and cumulative receipt state to match the block
@@ -2703,7 +2687,7 @@ outstanding obligation or turn provisional state into ordinary authority.
 Consequently, an already authorized participating node that restarts or falls
 behind can recover through a covering CLSIG, retained ordinary proofs, or the
 eligible terminal audit's historical replay proof. It need not retain a
-permanent 1,131,683-byte-per-epoch audit archive. Recovery still requires the
+permanent 1,019,543-byte-per-epoch audit archive. Recovery still requires the
 chosen full certificate bytes and the historical inputs needed to verify them:
 hash commitments cannot recreate pruned witnesses or unavailable snapshots.
 If neither local storage nor reachable peers can supply an applicable proof,
@@ -2934,7 +2918,7 @@ restore, or enforce a PQ ChainLock.
 An existing validated legacy datadir captures its exact `A-1` predecessor and
 rebuilds Core and paired Geth state through the migration described above.
 Operators can then confirm their first PQ owner enrollment and register their
-global SLH operator and scheduled-WOTS+ child root while ChainLocks remain disabled
+global SLH operator and scheduled SHRINCS child root while ChainLocks remain disabled
 by spork. A preexisting operator registration is retained. The first eligible snapshots
 that include the new owner can select that operator. Sentries also need a registered
 PQ voting delegate for rewards. Their deterministic MN
@@ -3105,15 +3089,14 @@ Expected failures are fail-closed:
 - Official FIPS 205 SLH-DSA-SHAKE-128s ACVP/KAT vectors for key generation,
   signature generation, and signature verification against the exact pinned,
   minimized implementation.
-- Scheduled-WOTS+ KATs and differential vectors for key generation, public-key
-  derivation, deterministic signing, and verification at every authorized
-  leaf; mutate `R`, WOTS elements, authentication nodes, message, public key,
-  and implicit leaf independently.
+- Cross-implementation vectors for SHA-256 SHRINCS key derivation, signing
+  and verification at every authorized slot. Check the exact assigned index,
+  complete path, public key, message and separation from every other role.
 - Golden bytes for global registration, rotation, child commitments/proofs,
   MNAUTH, quorum descriptors, share transcripts, and final CLSIG.
-- Exact size tests for the 592-byte hidden-slot body, 1,360-byte authenticated
-  signer, 626-byte warm live share, 1,394-byte cold live share, 34-byte repair
-  request, 3,151-byte self-contained share, and 1,091,284-byte final CLSIG; reject
+- Exact size tests for the 660-byte compact signature, 1,220-byte authenticated
+  signer, 694-byte warm live share, 1,254-byte cold live share, 34-byte repair
+  request, 3,011-byte self-contained share, and 979,144-byte final CLSIG; reject
   one-byte-over, truncated, and length-confusion encodings.
 - Bitmap tests for 266/267/268 bits, including non-byte-aligned residual bits,
   duplicate/reordered slots, selected masks with 2/3/4 bits, and non-zero
@@ -3190,7 +3173,7 @@ Expected failures are fail-closed:
 
 - Default CI P2P coverage must negotiate protocol 70018, enforce authenticated
   share admission, exercise CLSIG inventory/request tracking, and decode an
-  exact 1,091,284-byte certificate with 801 authenticated signature slots
+  exact 979,144-byte certificate with 801 authenticated signature slots
   without changing the 400/267/3-of-4 consensus geometry.
 - Exactly 267 valid signatures in each of any three active quorums.
 - Parallel verification produces identical results at every thread count.
@@ -3235,7 +3218,7 @@ Expected failures are fail-closed:
   importing historical coverage, and accept an ordinary later C. During a
   separate prolonged outage with no completed newer C available, the returning
   operator must clear the historical signing gate, prepare its ordinary recovery
-  context, and contribute actual local scheduled-WOTS+ shares through the
+  context, and contribute actual local scheduled SHRINCS shares through the
   production signer and collector. Signing-context publication alone is not
   sufficient. Its actual D and the fresh receiver's absent finality must remain
   unchanged until an ordinary threshold certificate is accepted.
@@ -3309,7 +3292,7 @@ Expected failures are fail-closed:
   with 801 valid signatures and adversarial invalid bundles.
 - `pq_chainlock_integration_tests` deterministically constructs all four
   400-member rosters and completes production collector/verifier acceptance
-  with 801 real scheduled-WOTS+ signatures and the exact 1,091,284-byte wire
+  with 801 real scheduled SHRINCS signatures and the exact 979,144-byte wire
   object.
   `feature_pq_chainlocks.py` separately loads a checksummed, exact-branch
   regtest roster fixture, forwards real shares between authenticated peers,
@@ -3380,8 +3363,8 @@ Expected failures are fail-closed:
 - Exactly 267 audit signatures in each of exactly three active rosters, with
   one common base statement, 801 signer-bound report bitmaps, exact 134-of-267
   per-roster classification, and no common-bitmap convergence requirement.
-- Exact 3,190-byte response, 3,550-byte share, 1,410-byte report witness, and
-  1,131,683-byte final audit bounds; exact-witness-ID
+- Exact 3,050-byte response, 3,410-byte share, 1,270-byte report witness, and
+  1,019,543-byte final audit bounds; exact-witness-ID
   requested retrieval, at most four live unapplied witness candidates (one per
   three-of-four reporter mask), one-large-object-per-pass upload accounting,
   timeout, and wrong-ID handling.
@@ -3464,7 +3447,7 @@ Expected failures are fail-closed:
 The native payment-preseal cases in `pq_chainlock_handler_tests.cpp` begin at
 an already-connected compact-receipt boundary with modeled validated indexes
 and canonical historical snapshots. Ordinary archive cases model prior
-signature admission. The historical cases generate 400 real operator WOTS
+signature admission. The historical cases generate 400 real SHRINCS epoch
 keys and child proofs and verify all 801 terminal-audit signatures through the
 real verifier, including PeerManager ingress, request accounting, probation
 derivation, restart, and
@@ -3602,8 +3585,8 @@ The following must be resolved in code and release artifacts before activation:
 - official FIPS 205 SLH-DSA-SHAKE-128s ACVP/KAT evidence for key generation,
   signature generation, and signature verification using the exact pinned,
   minimized implementation on every supported platform;
-- independent review of the exact scheduled-WOTS+ construction, its SHA-256
-  and HMAC-SHA256 domains, 32-byte slot commitment, 592-byte body,
+- independent review of the exact scheduled SHRINCS construction, its SHA-256
+  and HMAC-SHA256 domains, 48-byte epoch key, 660-byte signature,
   explicit 235-leaf schedule, KAT hashes, source revision, bounded-use argument,
   and audit results;
 - production resource targets for the fixed protocol-70018 share/CLSIG relay,
@@ -3612,7 +3595,7 @@ The following must be resolved in code and release artifacts before activation:
   compact-replay, active/prospective pre-seal, covering-CLSIG checkpoint, and
   atomic pruning lifecycle, including proof that normal multi-year operation
   retains only a live/uncovered certificate suffix rather than accumulating
-  1,131,683 bytes every epoch;
+  1,019,543 bytes every epoch;
 - operational sizing, alerts, and recovery tests for synchronous replay-snapshot
   writes and the intentionally unbounded block/DMN/PQ retention during a
   prolonged certificate or Geth outage;
@@ -3668,9 +3651,9 @@ Each active epoch signing cache retains 256 leaf commitments and 255 internal co
 
 Activation remains disabled until the complete Section 14 matrix passes on all
 supported platforms, the payment-audit replay/checkpoint rules receive
-independent consensus/security review, the scheduled-WOTS+ construction
+independent consensus/security review, the scheduled SHRINCS construction
 receives independent cryptographic review, and the 801-signature/proof verifier
-and 1,091,284-byte relay path meet explicit resource targets. Shadow success
+and 979,144-byte relay path meet explicit resource targets. Shadow success
 alone is not cryptographic validation.
 
 ## 16. References and security caveat
@@ -3680,8 +3663,7 @@ alone is not cryptographic validation.
 - Dash, [DIP-0008: ChainLocks](https://github.com/dashpay/dips/blob/master/dip-0008.md), for the ancestry-finality model from which the existing Syscoin flow derives.
 
 FIPS 205 standardizes the global SLH-DSA-SHAKE-128s profile. The scheduled
-Merkle-WOTS+ child construction uses SHA-256 with compressed WOTS+ addresses.
-It is a custom profile. Its explicit-index,
+SHRINCS child profile uses SHA-256. Its explicit-index,
 bounded-use composition and this raw multi-quorum protocol still require
 independent review. This document is an engineering design to make assumptions,
 state, wire behavior, and failure modes reviewable; it is not a

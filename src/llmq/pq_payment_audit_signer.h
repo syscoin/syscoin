@@ -32,7 +32,6 @@ public:
         uint8_t quorum_slot,
         uint16_t member_index,
         const LocalOperatorKeyManager& keys,
-        const scheduled_wots::hidden::EpochTree& epoch_tree,
         const ChildKeyProof& child_key_proof,
         const std::optional<PQSignerBranchLock>& expected_accepted_certificate,
         ChainLockSigningError* error = nullptr);

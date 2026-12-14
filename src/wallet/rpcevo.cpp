@@ -33,7 +33,7 @@
 #include <governance/governancevote.h>
 
 #include <llmq/pq_global_auth.h>
-#include <llmq/pq_hidden_slot_tree.h>
+#include <llmq/pq_child_key_tree.h>
 
 #include <masternode/masternodemeta.h>
 #include <masternode/pq_operatorkeys.h>
@@ -280,13 +280,13 @@ static llmq::pq::ChildKeyTreeCommitment BuildChildKeyTreeCommitment(
     }
     std::optional<llmq::pq::ChildKeyTree> tree;
     if (fixture_root.IsNull() || verify_fixture) {
-        tree = llmq::pq::hidden_slot::BuildRegistrationTree(
-            chainlock_seed, pro_tx_hash, config,
+        tree = llmq::pq::ChildKeyTree::Build(
+            chainlock_seed, config,
             llmq::pq::DefaultChildKeyTreeWorkerCount());
         if (!tree) {
             throw JSONRPCError(
                 RPC_INTERNAL_ERROR,
-                "Failed to build the fixed-depth scheduled-WOTS public-key tree");
+                "Failed to build the fixed-depth scheduled SHRINCS public-key tree");
         }
         if (verify_fixture && tree->GetRoot() != fixture_root) {
             throw JSONRPCError(
@@ -305,7 +305,7 @@ static llmq::pq::ChildKeyTreeCommitment BuildChildKeyTreeCommitment(
     commitment.root = fixture_root.IsNull() ? tree->GetRoot() : fixture_root;
     if (!commitment.IsStructurallyValid()) {
         throw JSONRPCError(RPC_INTERNAL_ERROR,
-                           "Generated scheduled-WOTS child-key commitment is invalid");
+                           "Generated scheduled SHRINCS child-key commitment is invalid");
     }
     if (tree) {
         // A co-located operator can open this exact public tree when its registration becomes active.

@@ -149,70 +149,38 @@ public:
 
         // Serialize foreground epoch derivations without holding the worker or active identity lock.
         std::lock_guard derive_lock{m_epoch_derivation_mutex};
-        std::shared_ptr<const scheduled_wots::hidden::EpochTree> epoch_tree;
+        const auto ready = [&]() -> ReadyTree* {
+            if (m_genesis_hash != genesis_hash || m_pro_tx_hash != pro_tx_hash ||
+                !ContainsCommitment(m_desired, record.commitment)) return nullptr;
+            const auto it{std::find_if(m_ready.begin(), m_ready.end(), [&](const auto& entry) {
+                return entry.commitment == record.commitment;
+            })};
+            return it == m_ready.end() ? nullptr : &*it;
+        };
         {
             std::lock_guard lock{m_mutex};
-            if (m_genesis_hash != genesis_hash || m_pro_tx_hash != pro_tx_hash ||
-                !ContainsCommitment(m_desired, record.commitment)) {
-                return std::nullopt;
+            const auto* entry{ready()};
+            if (!entry) return std::nullopt;
+            const auto cached{entry->proofs.find(record.epoch)};
+            if (cached != entry->proofs.end()) {
+                return ActiveChildSigningMaterial{cached->second, nullptr, 0, 0};
             }
-            const auto it{std::find_if(
-                m_ready.begin(), m_ready.end(), [&](const auto& entry) {
-                    return entry.commitment == record.commitment;
-                })};
-            if (it == m_ready.end()) return std::nullopt;
-            const auto cached{it->epoch_trees.find(record.epoch)};
-            if (cached != it->epoch_trees.end()) epoch_tree = cached->second;
         }
+        const auto key{m_key_manager->DeriveEpochPublicKey(genesis_hash, pro_tx_hash, record.commitment, record.epoch)};
+        if (!key) return std::nullopt;
 
-        if (!epoch_tree) {
-            auto derived{m_key_manager->BuildHiddenEpochTree(genesis_hash, pro_tx_hash, record.commitment, record.epoch)};
-            if (!derived) return std::nullopt;
-            auto candidate{
-                std::make_shared<scheduled_wots::hidden::EpochTree>(
-                    std::move(*derived))};
-            std::lock_guard lock{m_mutex};
-            if (m_genesis_hash != genesis_hash || m_pro_tx_hash != pro_tx_hash ||
-                !ContainsCommitment(m_desired, record.commitment)) {
-                return std::nullopt;
-            }
-            const auto it{std::find_if(
-                m_ready.begin(), m_ready.end(), [&](const auto& entry) {
-                    return entry.commitment == record.commitment;
-                })};
-            if (it == m_ready.end()) return std::nullopt;
-            const auto [cached, inserted]{
-                it->epoch_trees.emplace(record.epoch, std::move(candidate))};
-            epoch_tree = cached->second;
-            while (it->epoch_trees.size() > MAX_CACHED_ACTIVE_CHILD_KEYS) {
-                it->epoch_trees.erase(it->epoch_trees.begin());
-            }
-        }
-        const auto& public_key{epoch_tree->Root()};
-
-        std::optional<ChildKeyProof> proof;
-        {
-            // Key derivation is expensive, so keep it outside this lock and
-            // revalidate that Request() did not replace the ready tree.
-            std::lock_guard lock{m_mutex};
-            if (m_genesis_hash != genesis_hash || m_pro_tx_hash != pro_tx_hash ||
-                !ContainsCommitment(m_desired, record.commitment)) {
-                return std::nullopt;
-            }
-            const auto it{std::find_if(
-                m_ready.begin(), m_ready.end(), [&](const auto& entry) {
-                    return entry.commitment == record.commitment;
-                })};
-            if (it == m_ready.end()) return std::nullopt;
-            proof = it->tree.GetConsensusProof(public_key, record.epoch);
-        }
-        if (!proof || proof->public_key != public_key ||
-            !VerifyCommittedChildKeyProof(
-                genesis_hash, record.commitment, record.epoch, *proof)) {
+        // Request() can replace the identity or its tree while deriving the public key.
+        std::lock_guard lock{m_mutex};
+        auto* entry{ready()};
+        if (!entry) return std::nullopt;
+        const auto proof{entry->tree.GetConsensusProof(*key, record.epoch)};
+        if (!proof || proof->public_key != *key ||
+            !VerifyCommittedChildKeyProof(genesis_hash, record.commitment, record.epoch, *proof)) {
             return std::nullopt;
         }
-        return ActiveChildSigningMaterial{
-            std::move(epoch_tree), *proof, nullptr, 0, 0};
+        entry->proofs.emplace(record.epoch, *proof);
+        if (entry->proofs.size() > MAX_CACHED_ACTIVE_CHILD_KEYS) entry->proofs.erase(entry->proofs.begin());
+        return ActiveChildSigningMaterial{*proof, nullptr, 0, 0};
     }
 
     bool IsBuilding(const ChildKeyTreeCommitment& commitment) const
@@ -230,8 +198,7 @@ private:
     struct ReadyTree {
         ChildKeyTreeCommitment commitment;
         ChildKeyTree tree;
-        std::map<uint32_t,
-                 std::shared_ptr<const scheduled_wots::hidden::EpochTree>> epoch_trees;
+        std::map<uint32_t, ChildKeyProof> proofs;
     };
 
     struct TransientFailure {

@@ -3,7 +3,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <llmq/pq_chainlock_signer.h>
-#include <llmq/pq_hidden_slot_signer.h>
+#include <llmq/pq_scheduled_signer.h>
 #include <masternode/pq_operatorkeys.h>
 
 #include <hash.h>
@@ -61,7 +61,6 @@ ChainLockSigningResult ChainLockShareSigner::Sign(
     uint8_t quorum_slot,
     uint16_t member_index,
     const LocalOperatorKeyManager& keys,
-    const scheduled_wots::hidden::EpochTree& epoch_tree,
     const ChildKeyProof& child_key_proof,
     const std::optional<PQSignerBranchLock>& expected_branch_lock,
     ChainLockSigningError* error)
@@ -112,9 +111,8 @@ ChainLockSigningResult ChainLockShareSigner::Sign(
     if (!member.eligible || !member.child_root) {
         return Failure(error, ChainLockSigningError::INVALID_MEMBER);
     }
-    const auto authority{hidden_slot::FrozenAuthority::FromRoster(m_genesis_hash, roster, member_index)};
-    const auto inner{epoch_tree.Path(*leaf_index)};
-    if (!authority || !inner || epoch_tree.Root() != child_key_proof.public_key) {
+    const auto authority{scheduled_share::FrozenAuthority::FromRoster(m_genesis_hash, roster, member_index)};
+    if (!authority) {
         return Failure(error, ChainLockSigningError::SECRET_KEY_MISMATCH);
     }
 
@@ -126,13 +124,13 @@ ChainLockSigningResult ChainLockShareSigner::Sign(
     if (!share.transcript.IsStructurallyValid()) {
         return Failure(error, ChainLockSigningError::INVALID_CONTEXT);
     }
-    const auto result{hidden_slot::SignChainLock(m_journal, keys.m_chainlock_master_seed, *authority,
-        m_schedule, share.transcript, *inner, child_key_proof.siblings, expected_branch_lock)};
+    const auto result{scheduled_share::SignChainLock(m_journal, keys.m_chainlock_master_seed, *authority,
+        m_schedule, share.transcript, child_key_proof, expected_branch_lock)};
     if (!result.body) {
         return Failure(error, result.outcome == PQSignerJournalOutcome::INVALID_ARGUMENT
             ? ChainLockSigningError::SECRET_KEY_MISMATCH : MapJournalError(result.outcome));
     }
-    share.authenticated_signature = {*result.body, *inner, child_key_proof.siblings};
+    share.authenticated_signature = {*result.body, child_key_proof};
     return {.share = std::move(share), .replayed = result.outcome == PQSignerJournalOutcome::REPLAY};
 }
 

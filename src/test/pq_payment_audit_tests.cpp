@@ -18,6 +18,8 @@
 #include <limits>
 #include <vector>
 
+#include <test/pq_test_util.h>
+
 #include <boost/test/unit_test.hpp>
 
 using namespace llmq::pq;
@@ -143,11 +145,10 @@ PaymentAuditSeed Seed(const PaymentAuditEpochSchedule& schedule)
 
 AuthenticatedChildSignature Signature(uint16_t salt)
 {
-    AuthenticatedChildSignature signature;
-
-    signature.inner[0][1] = static_cast<uint8_t>(salt);
-    signature.body[0] = static_cast<uint8_t>(salt);
-    signature.body[1] = static_cast<uint8_t>(salt >> 8);
+    auto signature{llmq::pq::test::PlaceholderShare()};
+    signature.key_proof.public_key[1] = static_cast<uint8_t>(salt);
+    signature.body[2] = static_cast<uint8_t>(salt);
+    signature.body[3] = static_cast<uint8_t>(salt >> 8);
     return signature;
 }
 

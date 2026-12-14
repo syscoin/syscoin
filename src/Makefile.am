@@ -555,14 +555,10 @@ libsyscoin_node_a_SOURCES = \
   llmq/pq_chainlock_store.cpp \
   llmq/pq_chainlock_store.h \
   llmq/pq_child_key_derivation.h \
-  llmq/pq_hidden_slot_tree.cpp \
-  llmq/pq_hidden_slot_tree.h \
-  llmq/pq_hidden_slot_signer.cpp \
-  llmq/pq_hidden_slot_signer.h \
-  llmq/pq_hidden_slot_proof.cpp \
-  llmq/pq_hidden_slot_proof.h \
-  llmq/pq_hidden_slot_certificate.cpp \
-  llmq/pq_hidden_slot_certificate.h \
+  llmq/pq_scheduled_signer.cpp \
+  llmq/pq_scheduled_signer.h \
+  llmq/pq_scheduled_share.cpp \
+  llmq/pq_scheduled_share.h \
   llmq/pq_child_key_tree.cpp \
   llmq/pq_child_key_tree.h \
   llmq/pq_chainlock_signer.cpp \
@@ -791,7 +787,7 @@ crypto_libsyscoin_crypto_base_la_CPPFLAGS = $(AM_CPPFLAGS)
 crypto_libsyscoin_crypto_base_la_CXXFLAGS = $(AM_CXXFLAGS) $(PIE_FLAGS) -static
 crypto_libsyscoin_crypto_base_la_LDFLAGS = $(AM_LDFLAGS) -static
 
-# SYSCOIN: Fork-only SLH-DSA and scheduled-WOTS sources are grouped at the tail
+# SYSCOIN: Fork-only cryptography sources are grouped at the tail
 # of this contiguous list because the MSVC project generator consumes it whole.
 crypto_libsyscoin_crypto_base_la_SOURCES = \
   crypto/aes.cpp \
@@ -817,7 +813,6 @@ crypto_libsyscoin_crypto_base_la_SOURCES = \
   crypto/sha1.h \
   crypto/sha256.cpp \
   crypto/sha256.h \
-  crypto/sha256_wots.h \
   crypto/sha3.cpp \
   crypto/sha3.h \
   crypto/sha512.cpp \
@@ -843,15 +838,7 @@ crypto_libsyscoin_crypto_base_la_SOURCES = \
   crypto/slhdsa/vendor/slh_param.h \
   crypto/slhdsa/vendor/slh_shake.c \
   crypto/slhdsa/vendor/slh_sys.h \
-  crypto/slhdsa/vendor/slh_var.h \
-  crypto/slhdsa/vendor/slh_wots_internal.h \
-  crypto/scheduled_wots/hidden_slots.cpp \
-  crypto/scheduled_wots/hidden_slots.h \
-  crypto/scheduled_wots/scheduled_wots.cpp \
-  crypto/scheduled_wots/scheduled_wots.h \
-  crypto/scheduled_wots/wots_simd.cpp \
-  crypto/scheduled_wots/wots_simd.h \
-  crypto/scheduled_wots/wots_simd_impl.inc
+  crypto/slhdsa/vendor/slh_var.h
 
 if USE_ASM
 crypto_libsyscoin_crypto_base_la_SOURCES += crypto/sha256_sse4.cpp

@@ -6,6 +6,7 @@
 
 #include <hash.h>
 #include <streams.h>
+#include <test/pq_test_util.h>
 #include <test/util/setup_common.h>
 #include <uint256.h>
 
@@ -105,15 +106,15 @@ FinalChainLock ValidChainLock()
     FinalChainLock chainlock;
     chainlock.statement = ValidStatement();
     chainlock.selected_quorum_mask = 0b1011;
-    chainlock.signatures.resize(FINAL_SIGNATURE_COUNT);
+    chainlock.signatures.resize(FINAL_SIGNATURE_COUNT, llmq::pq::test::PlaceholderShare());
     SetFirstMembers(chainlock.signer_bitmaps[0], QUORUM_THRESHOLD);
     SetFirstMembers(chainlock.signer_bitmaps[1], QUORUM_THRESHOLD);
     SetFirstMembers(chainlock.signer_bitmaps[3], QUORUM_THRESHOLD);
     for (std::size_t sig{0}; sig < chainlock.signatures.size(); ++sig) {
 
-        chainlock.signatures[sig].body[0] =
+        chainlock.signatures[sig].body[2] =
             static_cast<uint8_t>(sig);
-        chainlock.signatures[sig].body[1] =
+        chainlock.signatures[sig].body[3] =
             static_cast<uint8_t>(sig >> 8);
     }
     return chainlock;
@@ -326,7 +327,8 @@ BOOST_AUTO_TEST_CASE(chainlock_share_exact_geometry_and_roundtrip)
     ChainLockShare share;
     share.transcript = ValidTranscript();
 
-    share.authenticated_signature.body[0] = 1;
+    share.authenticated_signature = llmq::pq::test::PlaceholderShare();
+    share.authenticated_signature.body[2] = 1;
     BOOST_REQUIRE(share.IsStructurallyValid());
     BOOST_CHECK_EQUAL(&share.GetStatement(), &share.transcript.statement);
 
@@ -364,10 +366,10 @@ BOOST_AUTO_TEST_CASE(chainlock_share_transcript_canonical_vector)
 
     BOOST_CHECK_EQUAL(
         Hash(encoded).ToString(),
-        "2be049f959573d98a55cb9332bc79c52f6c6b32a99d9dd00c1e2528dd3772a69");
+        "79d12d15ad258eb9c7949116cba74eb96c47eeabe71422828c0bf791e04bb918");
     BOOST_CHECK_EQUAL(
         GetChainLockShareHash(genesis_hash, transcript).ToString(),
-        "2289647e762f67f1ad319c77ba2e5fa9552f7e9b208516ff69342a924399b6c3");
+        "e2b24e25de4dba11130e72bb7e8f78c89bc54ecc11e061706e990f35a75a0ac8");
 }
 
 BOOST_AUTO_TEST_CASE(final_chainlock_exact_geometry_and_roundtrip)
@@ -420,8 +422,8 @@ BOOST_AUTO_TEST_CASE(compact_final_chainlock_has_canonical_header_and_exact_witn
 {
     auto full{ValidChainLock()};
     for (std::size_t i{0}; i < full.signatures.size(); ++i) {
-        full.signatures[i].body.front() = static_cast<uint8_t>(i);
-        full.signatures[i].body[sizeof(scheduled_wots::CompactSignature) - 1] =
+        full.signatures[i].body[2] = static_cast<uint8_t>(i);
+        full.signatures[i].body[CHILD_SIGNATURE_SIZE - 1] =
             static_cast<uint8_t>(i >> 8);
     }
     auto compact{CompactFinalChainLock::FromFull(full)};
@@ -446,17 +448,9 @@ BOOST_AUTO_TEST_CASE(compact_final_chainlock_has_canonical_header_and_exact_witn
 
     compact->signer_bitmaps[2][0] = 1;
     BOOST_CHECK_THROW(encoded << *compact, std::ios_base::failure);
-    ChainLockSignerBitmaps needed{};
-    SetQuorumMember(needed[0], 0);
-    full.signatures.front().inner.front()[0] = 0x73;
-    const auto adaptive{CompactFinalChainLock::FromFull(full, needed)};
-    BOOST_REQUIRE(adaptive);
-    DataStream with_sibling;
-    with_sibling << *adaptive;
-    BOOST_REQUIRE_EQUAL(with_sibling.size(), CompactFinalChainLock::WIRE_SIZE + 32U);
-    BOOST_CHECK_EQUAL(adaptive->siblings.at(0).front(), 0x73);
-    BOOST_CHECK_THROW(ReadCompactFinalChainLock(with_sibling, with_sibling.size()), std::ios_base::failure);
-    BOOST_CHECK(ReadCompactFinalChainLock(with_sibling, with_sibling.size(), needed) == *adaptive);
+    full.signatures.front().body[17] = SCHEDULED_USAGE_CAP;
+    BOOST_CHECK(!CompactFinalChainLock::FromFull(full));
+    full.signatures.front().body[17] = 0;
 
     full.selected_quorum_mask = 0;
     BOOST_CHECK(!CompactFinalChainLock::FromFull(full));
@@ -465,9 +459,9 @@ BOOST_AUTO_TEST_CASE(compact_final_chainlock_has_canonical_header_and_exact_witn
 BOOST_AUTO_TEST_CASE(child_relay_descriptor_wire_roundtrip)
 {
     ChildRelayDescriptor descriptor;
-    descriptor.outer.back() = uint256{3};
-    descriptor.pairs.front().front() = 0x11;
-    descriptor.pairs.back().back() = 0x99;
+    descriptor.siblings.back() = uint256{3};
+    descriptor.public_key.front() = 0x11;
+    descriptor.public_key.back() = 0x99;
     DataStream wire;
     wire << descriptor;
     BOOST_REQUIRE_EQUAL(wire.size(), ChildRelayDescriptor::WIRE_SIZE);
@@ -569,7 +563,7 @@ BOOST_AUTO_TEST_CASE(logical_and_witness_ids_are_separated)
         second.signer_bitmaps[0][member / 8] |=
             static_cast<uint8_t>(uint8_t{1} << (member % 8));
     }
-    second.signatures[0].body[0] ^= 1;
+    second.signatures[0].body[2] ^= 1;
 
     BOOST_REQUIRE(first.IsStructurallyValid());
     BOOST_REQUIRE(second.IsStructurallyValid());
@@ -641,7 +635,7 @@ BOOST_AUTO_TEST_CASE(chainlock_announcement_wire_identifies_exact_witness)
     BOOST_CHECK(wire.empty());
 
     // Changing only the witness cannot be detected by the logical ID.
-    certificate.signatures.back().body[0] ^= 1;
+    certificate.signatures.back().body[2] ^= 1;
     auto alternate{ChainLockAnnouncement::FromFull(
         certificate, certificate.GetLogicalId(genesis), certificate.GetWitnessId(genesis))};
     BOOST_CHECK(alternate.logical_id == offer.logical_id);

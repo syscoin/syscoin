@@ -37,9 +37,10 @@ from feature_pq_chainlocks import (
     REGISTRATION_CUTOFF_BLOCKS,
     ROSTER_SNAPSHOT_LAG,
     SIGN_LAG,
+    compact_chainlock_payload,
 )
 from test_framework.authproxy import JSONRPCException
-from test_framework.messages import msg_clsig, msg_getclsig
+from test_framework.messages import msg_clsig, msg_cmpclsig, msg_getcldata, msg_getclsig
 from test_framework.p2p import P2PInterface, p2p_lock
 from test_framework.util import assert_equal, force_finish_mnsync, p2p_port
 
@@ -367,8 +368,7 @@ class PQPrunedSyncTest(PQChainLocksTest):
 
             self.wait_until(selected, timeout=180)
             self.assert_unchanged_finality(node, durable)
-            self.request_chainlock(peer, artifact["certificate"])
-            peer.send_message(msg_clsig.for_request(peer.last_message["getcldata"], artifact["certificate"]))
+            self.send_requested_certificate(peer, artifact["certificate"])
             outcome = None
 
             def imported_or_rejected():
@@ -767,14 +767,23 @@ class PQPrunedSyncTest(PQChainLocksTest):
                            "%064x" % 0x22, 1)
         return peer
 
+    def send_requested_certificate(self, peer, certificate):
+        # A full certificate authenticates all its epoch keys. The active
+        # roster and the receiver's retained keys change during catch-up.
+        request = self.request_chainlock(peer, certificate, encoding=None)
+        if request.encoding == msg_getcldata.COMPACT:
+            peer.send_message(msg_cmpclsig(compact_chainlock_payload(certificate, request)))
+        else:
+            assert_equal(request.encoding, msg_getcldata.FULL)
+            peer.send_message(msg_clsig.for_request(request, certificate))
+
     def submit_expected_certificate(self, node, artifact, target, marker, identity):
         expected = "%064x" % artifact["logical_hash"]
         busy = "CLSIG %s at %d deferred/rejected: pq-clsig-verifier-busy" % (expected, target)
         for attempt in range(4):
             offset = node.debug_log_size(encoding="utf8")
             peer = self.certificate_provider(node, "%s-%d" % (marker, attempt), identity + attempt)
-            self.request_chainlock(peer, artifact["certificate"])
-            peer.send_message(msg_clsig.for_request(peer.last_message["getcldata"], artifact["certificate"]))
+            self.send_requested_certificate(peer, artifact["certificate"])
 
             def accepted_or_busy():
                 if self.best_id(node) == expected:

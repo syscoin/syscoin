@@ -14,8 +14,8 @@
 namespace llmq::pq {
 namespace {
 constexpr size_t STATEMENT_BYTES{32};
-constexpr std::array<size_t, 3> LIVE_SHARE_SIZES{
-    DescriptorChainLockShare::WIRE_SIZE, DescriptorChainLockShare::WITH_SIBLING_SIZE, CompactChainLockShare::WIRE_SIZE};
+constexpr std::array<size_t, 2> LIVE_SHARE_SIZES{
+    DescriptorChainLockShare::WIRE_SIZE, CompactChainLockShare::WIRE_SIZE};
 }
 
 std::vector<uint8_t> EncodeLiveShareBatch(std::span<const std::span<const uint8_t>> shares)
@@ -127,18 +127,12 @@ ChainLockRelayAvailability ChainLockRelayCache::AvailabilityLocked(const RosterV
     result.roster_ids = view.ids;
     for (size_t slot{0}; slot < ACTIVE_QUORUMS; ++slot) {
         if (!view.entries[slot]) continue;
-        const auto& entries{*view.entries[slot]};
-        result.members[slot] = entries.members;
-        LOCK(entries.pairs->mutex);
-        if (entries.pairs->pair >= 0) {
-            result.pair_indices[slot] = static_cast<uint8_t>(entries.pairs->pair);
-            result.pair_members[slot] = entries.pairs->members;
-        }
+        result.members[slot] = view.entries[slot]->members;
     }
     return result;
 }
 
-std::shared_ptr<const ChainLockRelaySnapshot> ChainLockRelayCache::Snapshot(const ChainLockAnnouncement* offer, const ChainLockScheduleConfig* schedule) const
+std::shared_ptr<const ChainLockRelaySnapshot> ChainLockRelayCache::Snapshot(const ChainLockAnnouncement* offer) const
 {
     LOCK(m_mutex);
     for (const auto* view : {&m_accepted, &m_prepared}) {
@@ -153,16 +147,6 @@ std::shared_ptr<const ChainLockRelaySnapshot> ChainLockRelayCache::Snapshot(cons
         snapshot->m_descriptors = std::move(descriptors);
         for (size_t slot{0}; slot < ACTIVE_QUORUMS; ++slot) {
             snapshot->m_entries[slot] = view->entries[slot]->entries;
-            snapshot->m_needed[slot] = snapshot->m_availability.members[slot];
-            if (!offer || !schedule) continue;
-            const auto leaf{ChainLockLeafIndex(*schedule, snapshot->m_descriptors[slot].epoch, offer->height)};
-            if (!leaf) continue;
-            for (size_t member{0}; member < QUORUM_SIZE; ++member) {
-                const auto& entry{snapshot->m_entries[slot][member]};
-                if (!entry || !IsQuorumMemberSet(offer->signer_bitmaps[slot], member)) continue;
-                LOCK(entry->mutex);
-                if (!entry->cache.NeedsSibling(*leaf)) snapshot->m_needed[slot][member / 8] &= ~(1U << (member % 8));
-            }
         }
         return snapshot;
     }
@@ -170,8 +154,7 @@ std::shared_ptr<const ChainLockRelaySnapshot> ChainLockRelayCache::Snapshot(cons
 }
 
 std::optional<CompactChainLockShare> ChainLockRelayCache::AssembleShareCandidate(
-    const DescriptorChainLockShare& share, const PreparedChainLockContext& context,
-    const std::optional<scheduled_wots::hidden::Hash>& sibling) const
+    const DescriptorChainLockShare& share, const PreparedChainLockContext& context) const
 {
     const auto signer{share.GetSignerPosition()};
     if (!signer || share.statement_logical_id != context.StatementLogicalId()) return std::nullopt;
@@ -179,72 +162,30 @@ std::optional<CompactChainLockShare> ChainLockRelayCache::AssembleShareCandidate
     const auto leaf{ChainLockLeafIndex(context.Schedule(), roster.epoch, context.Statement().height)};
     if (!leaf) return std::nullopt;
     const auto id{GetRelayRosterId(context.GenesisHash(), roster)};
-    std::shared_ptr<const ChainLockRelaySnapshot::Entry> entry;
-    {
-        LOCK(m_mutex);
-        const auto found{Find(id)};
-        if (found) entry = found->view.entries[found->slot]->entries[signer->member_index];
-    }
-    if (!entry) return std::nullopt;
-    CompactChainLockShare result{static_cast<const ChainLockShareRef&>(share), {}};
-    LOCK(entry->mutex);
-    auto proof{entry->cache.AssembleCandidate(*leaf, share.signature, sibling)};
-    if (!proof) return std::nullopt;
-    result.authenticated_signature = std::move(*proof);
+    const auto proof{Get(id, signer->member_index)};
+    if (!proof || shrincs_dev::ScheduledShareSlot(share.signature) != *leaf) return std::nullopt;
+    CompactChainLockShare result{static_cast<const ChainLockShareRef&>(share), {share.signature, *proof}};
+    if (!result.IsStructurallyValid()) return std::nullopt;
     return result;
 }
 
-void ChainLockRelayCache::RememberVerifiedShare(const CompactChainLockShare& share, const PreparedChainLockContext& context,
-                                                const ChainLockVerifier* verifier) const
+void ChainLockRelayCache::RememberVerifiedShare(const CompactChainLockShare& share, const PreparedChainLockContext& context)
 {
     const auto pos{share.GetSignerPosition()};
     if (!pos || share.statement_logical_id != context.StatementLogicalId()) return;
-    const auto& roster{context.Rosters()[pos->quorum_slot].descriptor};
-    const auto leaf{ChainLockLeafIndex(context.Schedule(), roster.epoch, context.Statement().height)};
-    if (!leaf) return;
-    const auto id{GetRelayRosterId(context.GenesisHash(), roster)};
-    std::shared_ptr<const ChainLockRelaySnapshot::Entry> entry;
-    {
-        LOCK(m_mutex);
-        const auto found{Find(id)};
-        if (found) entry = found->view.entries[found->slot]->entries[pos->member_index];
-    }
-    if (!entry) return;
-    {
-        LOCK(entry->mutex);
-        if (!entry->cache.NeedsSibling(*leaf)) return;
-    }
-    if (verifier) {
-        const auto& authority{entry->authority};
-        const ChainLockShareTranscript transcript{context.Statement(), authority.epoch, authority.quorum_base_hash,
-                                                  authority.member_index, authority.operator_id};
-        const auto binding{hidden_slot::MakeBinding(authority, context.Schedule(), transcript)};
-        if (!binding) return;
-        const auto recovered{verifier->GetVerifiedLeaf(*binding, share.authenticated_signature)};
-        if (recovered) {
-            LOCK(entry->mutex);
-            if (entry->cache.RememberPair(*binding, *recovered, share.authenticated_signature.inner.front())) {
-                entry->PublishPair(binding->Slot());
-            }
-            return;
-        }
-    }
-    (void)entry->Expand(context.Schedule(), context.Statement(), share.authenticated_signature.body,
-                        share.authenticated_signature.inner.front());
+    const auto id{GetRelayRosterId(context.GenesisHash(), context.Rosters()[pos->quorum_slot].descriptor)};
+    (void)Accept(id, pos->member_index, share.authenticated_signature.key_proof);
 }
 
-void ChainLockRelayCache::RememberVerifiedCertificate(const FinalChainLock& full, const PreparedChainLockContext& context,
-                                                      const ChainLockVerifier* verifier) const
+void ChainLockRelayCache::RememberVerifiedCertificate(const FinalChainLock& full, const PreparedChainLockContext& context)
 {
+    if (full.statement != context.Statement() || !full.IsStructurallyValid()) return;
     size_t ordinal{0};
     for (size_t slot{0}; slot < ACTIVE_QUORUMS; ++slot) {
+        const auto id{GetRelayRosterId(context.GenesisHash(), context.Rosters()[slot].descriptor)};
         for (size_t member{0}; member < QUORUM_SIZE; ++member) {
             if (!IsQuorumMemberSet(full.signer_bitmaps[slot], member)) continue;
-            CompactChainLockShare share;
-            share.statement_logical_id = context.StatementLogicalId();
-            share.signer_position = slot * QUORUM_SIZE + member;
-            share.authenticated_signature = full.signatures[ordinal++];
-            RememberVerifiedShare(share, context, verifier);
+            (void)Accept(id, member, full.signatures[ordinal++].key_proof);
         }
     }
 }
@@ -256,7 +197,7 @@ std::optional<ChildRelayDescriptor> ChainLockRelayCache::Get(const uint256& id, 
     if (!slot || member >= QUORUM_SIZE) return std::nullopt;
     const auto& entry{slot->view.entries[slot->slot]->entries[member]};
     if (!entry) return std::nullopt;
-    return entry->descriptor;
+    return *entry;
 }
 
 RelayDescriptorAdmission ChainLockRelayCache::Accept(const uint256& id, uint16_t member,
@@ -276,28 +217,24 @@ RelayDescriptorAdmission ChainLockRelayCache::Accept(const uint256& id, uint16_t
         rosters = current->view.rosters;
     }
     const auto& roster{rosters->Rosters()[slot]};
-    auto authority{hidden_slot::FrozenAuthority::FromRoster(rosters->GenesisHash(), roster, member)};
-    if (!authority) return RelayDescriptorAdmission::INVALID;
-    auto prepared{hidden_slot::PairCache::Build(*authority, {descriptor.pairs, descriptor.outer})};
-    if (!prepared) return RelayDescriptorAdmission::INVALID;
+    auto authority{scheduled_share::FrozenAuthority::FromRoster(rosters->GenesisHash(), roster, member)};
+    if (!authority || !scheduled_share::VerifyEpochKey(*authority, descriptor)) return RelayDescriptorAdmission::INVALID;
 
     LOCK(m_mutex);
     const auto current{Find(id)};
     if (!current) return RelayDescriptorAdmission::INACTIVE;
     auto& cached{*current->view.entries[current->slot]};
     if (cached.entries[member]) return RelayDescriptorAdmission::ALREADY_KNOWN;
-    cached.entries[member] = std::make_shared<const ChainLockRelaySnapshot::Entry>(std::move(*authority), descriptor, std::move(*prepared), cached.pairs);
+    cached.entries[member] = std::make_shared<const ChildRelayDescriptor>(descriptor);
     SetQuorumMember(cached.members, member);
     return RelayDescriptorAdmission::ACCEPTED;
 }
 
 void ChainLockRelayCache::RememberLocal(const uint256& genesis, const QuorumDescriptor& roster,
-                                        uint16_t member, const ChildKeyProof& proof,
-                                        const scheduled_wots::hidden::EpochTree& key)
+                                        uint16_t member, const ChildKeyProof& descriptor)
 {
     if (member >= QUORUM_SIZE) return;
     const auto id{GetRelayRosterId(genesis, roster)};
-    ChildRelayDescriptor descriptor;
     {
         LOCK(m_mutex);
         const auto slot{Find(id)};
@@ -305,11 +242,9 @@ void ChainLockRelayCache::RememberLocal(const uint256& genesis, const QuorumDesc
         if (std::any_of(m_pending_local.begin(), m_pending_local.end(), [&](const auto& local) {
                 return local.id == id && local.member == member;
             })) return;
-        descriptor.pairs = key.Pairs();
-        descriptor.outer = proof.siblings;
         if (!slot) {
             if (m_pending_local.size() == ACTIVE_QUORUMS) m_pending_local.pop_front();
-            m_pending_local.push_back({id, member, std::move(descriptor)});
+            m_pending_local.push_back({id, member, descriptor});
             return;
         }
     }
@@ -332,50 +267,13 @@ bool ChainLockRelaySnapshot::Covers(const ChainLockAnnouncement& announcement, c
     return true;
 }
 
-ChainLockSignerBitmaps ChainLockRelaySnapshot::NeededSiblings(const ChainLockSignerBitmaps& requested) const
-{
-    auto result{requested};
-    for (size_t slot{0}; slot < ACTIVE_QUORUMS; ++slot)
-        for (size_t byte{0}; byte < BITMAP_SIZE; ++byte) result[slot][byte] &= m_needed[slot][byte];
-    return result;
-}
-
-void ChainLockRelaySnapshot::Entry::PublishPair(uint8_t leaf) const
-{
-    LOCK(availability->mutex);
-    const int pair{leaf / 2};
-    if (pair > availability->pair) {
-        availability->pair = pair;
-        availability->members = {};
-    }
-    if (pair == availability->pair) SetQuorumMember(availability->members, authority.member_index);
-}
-
-std::optional<AuthenticatedChildSignature> ChainLockRelaySnapshot::Entry::Expand(
-    const ChainLockScheduleConfig& schedule, const ChainLockStatement& statement,
-    const scheduled_wots::hidden::Body& body, const std::optional<scheduled_wots::hidden::Hash>& sibling) const
-{
-    const ChainLockShareTranscript transcript{statement, authority.epoch, authority.quorum_base_hash,
-                                             authority.member_index, authority.operator_id};
-    const auto binding{hidden_slot::MakeBinding(authority, schedule, transcript)};
-    if (!binding) return std::nullopt;
-    LOCK(mutex);
-    auto proof{cache.Expand(*binding, body, sibling)};
-    if (proof) PublishPair(binding->Slot());
-    return proof;
-}
-
 bool ChainLockRelaySnapshot::AssembleSignature(size_t slot, size_t member, uint16_t leaf,
-    const scheduled_wots::hidden::Body& signature,
-    const std::optional<scheduled_wots::hidden::Hash>& sibling, AuthenticatedChildSignature& result) const
+    const ChildSignature& signature, AuthenticatedChildSignature& result) const
 {
-    const auto& entry{m_entries[slot][member]};
-    if (!entry) return false;
-    LOCK(entry->mutex);
-    auto proof{entry->cache.AssembleCandidate(leaf, signature, sibling)};
-    if (!proof) return false;
-    result = std::move(*proof);
-    return true;
+    const auto& proof{m_entries[slot][member]};
+    if (!proof || shrincs_dev::ScheduledShareSlot(signature) != leaf) return false;
+    result = {signature, *proof};
+    return result.IsStructurallyValid();
 }
 
 bool ChainLockRelaySnapshot::Expand(const ChainLockScheduleConfig& schedule, const CompactFinalChainLock& compact,
@@ -389,7 +287,6 @@ bool ChainLockRelaySnapshot::Expand(const ChainLockScheduleConfig& schedule, con
     }
     FinalChainLock full{compact.statement, compact.selected_quorum_mask, compact.signer_bitmaps, {}};
     full.signatures.reserve(FINAL_SIGNATURE_COUNT);
-    size_t sibling_index{0};
     for (size_t slot{0}; slot < ACTIVE_QUORUMS; ++slot) {
         if (!(compact.selected_quorum_mask & (1U << slot))) continue;
         const auto leaf{ChainLockLeafIndex(schedule, m_descriptors[slot].epoch, compact.statement.height)};
@@ -398,15 +295,9 @@ bool ChainLockRelaySnapshot::Expand(const ChainLockScheduleConfig& schedule, con
             if (!IsQuorumMemberSet(compact.signer_bitmaps[slot], member)) continue;
             const auto& signature{compact.signatures[full.signatures.size()]};
             auto& restored{full.signatures.emplace_back()};
-            std::optional<scheduled_wots::hidden::Hash> sibling;
-            if (IsQuorumMemberSet(compact.needed_siblings[slot], member)) {
-                if (sibling_index >= compact.siblings.size()) return false;
-                sibling = compact.siblings[sibling_index++];
-            }
-            if (!AssembleSignature(slot, member, *leaf, signature, sibling, restored)) return false;
+            if (!AssembleSignature(slot, member, *leaf, signature, restored)) return false;
         }
     }
-    if (sibling_index != compact.siblings.size()) return false;
     result = std::move(full);
     return true;
 }
@@ -422,19 +313,17 @@ bool IsValidPartialChainLockMask(const ChainLockSignerBitmaps& offered, const Ch
 }
 
 bool WritePartialChainLockSignatures(CVectorWriter& body, const FinalChainLock& full,
-                                    const ChainLockSignerBitmaps& missing, bool compact, const ChainLockSignerBitmaps& needed)
+                                    const ChainLockSignerBitmaps& missing, bool compact)
 {
     if (!full.IsStructurallyValid() || !IsValidPartialChainLockMask(full.signer_bitmaps, missing)) return false;
     size_t offset{0};
     for (size_t slot{0}; slot < ACTIVE_QUORUMS; ++slot) {
-        if (!IsQuorumBitmapSubset(needed[slot], missing[slot]) || (!compact && CountSet(needed[slot]))) return false;
         for (size_t member{0}; member < QUORUM_SIZE; ++member) {
             if (!IsQuorumMemberSet(full.signer_bitmaps[slot], member)) continue;
             const auto& signature{full.signatures[offset++]};
             if (!IsQuorumMemberSet(missing[slot], member)) continue;
             if (compact) {
                 body << signature.body;
-                if (IsQuorumMemberSet(needed[slot], member)) body << signature.inner.front();
             } else {
                 body << signature;
             }
@@ -456,12 +345,10 @@ bool PartialChainLockPlan::CanUseCompact(const ChainLockRelaySnapshot& snapshot)
 }
 
 bool PartialChainLockPlan::Reconstruct(CDataStream& body, const ChainLockRelaySnapshot* compact_snapshot,
-                                       FinalChainLock& result, const ChainLockSignerBitmaps& needed) const
+                                       FinalChainLock& result) const
 {
-    size_t siblings{0};
-    for (const auto& bits : needed) siblings += CountSet(bits);
-    const size_t entry_size{compact_snapshot ? sizeof(scheduled_wots::hidden::Body) : AuthenticatedChildSignature::WIRE_SIZE};
-    if (body.size() != MissingCount() * entry_size + siblings * sizeof(scheduled_wots::hidden::Hash) || (compact_snapshot && !CanUseCompact(*compact_snapshot))) return false;
+    const size_t entry_size{compact_snapshot ? sizeof(ChildSignature) : AuthenticatedChildSignature::WIRE_SIZE};
+    if (body.size() != MissingCount() * entry_size || (compact_snapshot && !CanUseCompact(*compact_snapshot))) return false;
 
     FinalChainLock full{m_statement, m_offer.selected_quorum_mask, m_offer.signer_bitmaps, {}};
     full.signatures.reserve(FINAL_SIGNATURE_COUNT);
@@ -477,11 +364,9 @@ bool PartialChainLockPlan::Reconstruct(CDataStream& body, const ChainLockRelaySn
             if (!IsQuorumMemberSet(m_missing[slot], member)) {
                 full.signatures.push_back(*local++);
             } else if (compact_snapshot) {
-                scheduled_wots::hidden::Body signature;
+                ChildSignature signature;
                 body >> signature;
-                std::optional<scheduled_wots::hidden::Hash> sibling;
-                if (IsQuorumMemberSet(needed[slot], member)) body >> sibling.emplace();
-                if (!compact_snapshot->AssembleSignature(slot, member, *leaf, signature, sibling, full.signatures.emplace_back())) return false;
+                if (!compact_snapshot->AssembleSignature(slot, member, *leaf, signature, full.signatures.emplace_back())) return false;
             } else {
                 body >> full.signatures.emplace_back();
             }

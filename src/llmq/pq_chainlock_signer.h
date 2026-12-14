@@ -5,7 +5,6 @@
 #ifndef SYSCOIN_LLMQ_PQ_CHAINLOCK_SIGNER_H
 #define SYSCOIN_LLMQ_PQ_CHAINLOCK_SIGNER_H
 
-#include <crypto/scheduled_wots/hidden_slots.h>
 #include <llmq/pq_chainlock_schedule.h>
 #include <llmq/pq_chainlock_verify.h>
 #include <llmq/pq_signer_journal.h>
@@ -58,7 +57,6 @@ public:
         uint8_t quorum_slot,
         uint16_t member_index,
         const LocalOperatorKeyManager& keys,
-        const scheduled_wots::hidden::EpochTree& epoch_tree,
         const ChildKeyProof& child_key_proof,
         const std::optional<PQSignerBranchLock>& expected_branch_lock,
         ChainLockSigningError* error = nullptr);

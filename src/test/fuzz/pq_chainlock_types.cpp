@@ -6,6 +6,7 @@
 #include <llmq/pq_payment_audit.h>
 
 #include <streams.h>
+#include <test/pq_test_util.h>
 #include <test/fuzz/FuzzedDataProvider.h>
 #include <test/fuzz/fuzz.h>
 #include <util/check.h>
@@ -93,7 +94,7 @@ void InitializeFinalChainLockFixture()
     SetFirstMembers(chainlock.signer_bitmaps[0], QUORUM_THRESHOLD);
     SetFirstMembers(chainlock.signer_bitmaps[1], QUORUM_THRESHOLD);
     SetFirstMembers(chainlock.signer_bitmaps[3], QUORUM_THRESHOLD);
-    chainlock.signatures.resize(FINAL_SIGNATURE_COUNT);
+    chainlock.signatures.resize(FINAL_SIGNATURE_COUNT, llmq::pq::test::PlaceholderShare());
     for (std::size_t index{0}; index < chainlock.signatures.size(); ++index) {
 
         chainlock.signatures[index].body[0] =
@@ -396,7 +397,7 @@ void DecodeCompactChainLockShareSemanticBoundary(
     }
     }
     if (provider.ConsumeBool()) {
-        share.authenticated_signature.outer = {};
+        share.authenticated_signature.key_proof.siblings = {};
     }
     DecodeCompactChainLockShare(EncodeCompactChainLockShare(share));
 }

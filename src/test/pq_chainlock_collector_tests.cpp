@@ -120,7 +120,7 @@ struct CollectorFixture {
     ChainLockStatement statement;
     std::array<FrozenQuorumRoster, ACTIVE_QUORUMS> rosters;
     RosterAuthorizationVerificationContext authorization;
-    std::optional<test::HiddenTestKey> member_secret_key;
+    std::optional<test::EpochTestKey> member_secret_key;
     ChildKeyProof member_key_proof;
 };
 
@@ -137,11 +137,11 @@ std::unique_ptr<CollectorFixture> MakeFixture()
         ActiveEpochsAtHeight(fixture->schedule, fixture->statement.height)};
     BOOST_REQUIRE(active_epochs);
     const uint32_t first_epoch{active_epochs->front().epoch};
-    test::HiddenTestKey::Hash seed{};
+    test::EpochTestKey::Hash seed{};
     std::iota(seed.begin(), seed.end(), uint8_t{1});
-    fixture->member_secret_key = test::HiddenTestKey::Create(fixture->genesis_hash, NonNullHash(10'000), first_epoch, seed);
+    fixture->member_secret_key = test::EpochTestKey::Create(fixture->genesis_hash, NonNullHash(10'000), first_epoch, seed);
     BOOST_REQUIRE(fixture->member_secret_key);
-    const auto& member_public_key = fixture->member_secret_key->epoch_tree.Root();
+    const auto& member_public_key = fixture->member_secret_key->public_key;
     fixture->statement.roster_beacons.active = ReadyBundle(first_epoch);
     BindRecoverySource(fixture->statement.roster_beacons.active);
     fixture->statement.roster_beacons.next.epoch =
@@ -312,7 +312,7 @@ BOOST_AUTO_TEST_CASE(prepared_context_is_exact_reusable_and_owned)
         ChainLockVerificationError::INVALID_AUTHORIZATION);
 
     auto bad_proof{share};
-    bad_proof.authenticated_signature.outer[0].begin()[0] ^= 1;
+    bad_proof.authenticated_signature.key_proof.siblings[0].begin()[0] ^= 1;
     auto bad_opening{PrepareChainLockShareVerification(bad_proof, *context, &verification_error)};
     BOOST_REQUIRE(bad_opening);
     BOOST_CHECK(!(*bad_opening)());
@@ -460,7 +460,7 @@ BOOST_AUTO_TEST_CASE(cloned_signer_cannot_add_quorum_weight)
     BOOST_CHECK_EQUAL(collector->ShareCounts()[0], 1);
 
     auto alternate_witness{share};
-    alternate_witness.authenticated_signature.body[0] ^= 1;
+    alternate_witness.authenticated_signature.body[2] ^= 1;
     BOOST_CHECK(collector->AddVerifiedShare(alternate_witness, &error) ==
                 ShareCollectionResult::DUPLICATE);
     BOOST_CHECK(error == ShareCollectionError::DUPLICATE);
@@ -589,7 +589,7 @@ BOOST_AUTO_TEST_CASE(descriptor_share_bootstraps_before_finality_and_repairs_fro
     const auto warm{DescriptorChainLockShare::FromFull(*full)};
     DataStream stream;
     stream << warm;
-    BOOST_CHECK_EQUAL(stream.size(), 626U);
+    BOOST_CHECK_EQUAL(stream.size(), 694U);
     DescriptorChainLockShare wire;
     stream >> wire;
     BOOST_CHECK(stream.empty());
@@ -599,30 +599,22 @@ BOOST_AUTO_TEST_CASE(descriptor_share_bootstraps_before_finality_and_repairs_fro
     BOOST_CHECK(!cache.Snapshot());
     BOOST_CHECK(!cache.AssembleShareCandidate(wire, *context));
     const auto id{GetRelayRosterId(context->GenesisHash(), context->Rosters()[0].descriptor)};
-    ChildRelayDescriptor descriptor{fixture->member_secret_key->epoch_tree.Pairs(), fixture->member_key_proof.siblings};
+    const auto& descriptor{fixture->member_key_proof};
     auto damaged{descriptor};
-    damaged.pairs[0][0] ^= 1;
+    damaged.public_key[0] ^= 1;
     BOOST_CHECK(cache.Accept(id, 0, damaged) == RelayDescriptorAdmission::INVALID);
     BOOST_CHECK(!cache.AssembleShareCandidate(wire, *context));
     BOOST_REQUIRE(cache.Accept(id, 0, descriptor) == RelayDescriptorAdmission::ACCEPTED);
-    BOOST_CHECK(!cache.AssembleShareCandidate(wire, *context));
-    auto wrong_sibling{full->authenticated_signature.inner.front()};
-    wrong_sibling[0] ^= 1;
+    BOOST_REQUIRE(cache.AssembleShareCandidate(wire, *context) == full);
+    auto wrong_slot{wire};
+    wrong_slot.signature[17] ^= 1;
+    BOOST_CHECK(!cache.AssembleShareCandidate(wrong_slot, *context));
     auto collector{ChainLockCollector::Create(context)};
     BOOST_REQUIRE(collector);
-    const auto wrong{cache.AssembleShareCandidate(wire, *context, wrong_sibling)};
-    BOOST_REQUIRE(wrong);
-    const auto wrong_share{ExpandCompactChainLockShare(*wrong, *context)};
-    BOOST_REQUIRE(wrong_share);
     ShareCollectionError error;
-    BOOST_CHECK(collector->AddVerifiedShare(*wrong_share, &error) == ShareCollectionResult::REJECTED);
-    BOOST_CHECK(error == ShareCollectionError::INVALID_SIGNATURE);
-    BOOST_CHECK(!IsQuorumMemberSet(cache.Availability(true).pair_members[0], 0));
-    BOOST_REQUIRE(cache.AssembleShareCandidate(wire, *context, full->authenticated_signature.inner.front()) == full);
-    BOOST_CHECK(!IsQuorumMemberSet(cache.Availability(true).pair_members[0], 0));
     auto damaged_wire{wire};
     damaged_wire.signature[12] ^= 1;
-    const auto damaged_proof{cache.AssembleShareCandidate(damaged_wire, *context, full->authenticated_signature.inner.front())};
+    const auto damaged_proof{cache.AssembleShareCandidate(damaged_wire, *context)};
     BOOST_REQUIRE(damaged_proof);
     const auto damaged_share{ExpandCompactChainLockShare(*damaged_proof, *context)};
     BOOST_REQUIRE(damaged_share);
@@ -636,9 +628,8 @@ BOOST_AUTO_TEST_CASE(descriptor_share_bootstraps_before_finality_and_repairs_fro
     BOOST_REQUIRE(collector->CompleteShareVerification(std::move(*reservation)) == ShareCollectionResult::ACCEPTED);
     auto checked{PrepareChainLockShareVerification(share, *context)};
     BOOST_REQUIRE(checked);
-    BOOST_REQUIRE(verifier.GetVerifiedLeaf(checked->GetBinding(), full->authenticated_signature));
-    cache.RememberVerifiedShare(*full, *context, &verifier);
-    BOOST_REQUIRE(IsQuorumMemberSet(cache.Availability(true).pair_members[0], 0));
+    BOOST_CHECK(verifier.VerifyShare(*checked));
+    cache.RememberVerifiedShare(*full, *context);
     BOOST_CHECK(cache.AssembleShareCandidate(wire, *context) == full);
     BOOST_CHECK(cache.Availability().roster_ids[0].IsNull());
     BOOST_CHECK(IsQuorumMemberSet(cache.Availability(true).members[0], 0));
@@ -716,7 +707,7 @@ BOOST_AUTO_TEST_CASE(partial_certificate_pins_verified_shares_and_expands_only_r
     const auto cold{cache.Snapshot(&offer)};
     BOOST_REQUIRE(cold);
     BOOST_CHECK(!plan->CanUseCompact(*cold));
-    ChildRelayDescriptor descriptor{fixture->member_secret_key->epoch_tree.Pairs(), fixture->member_key_proof.siblings};
+    const auto& descriptor{fixture->member_key_proof};
     const auto id{GetRelayRosterId(context->GenesisHash(), context->Rosters()[0].descriptor)};
     BOOST_REQUIRE(cache.Accept(id, 0, descriptor) == RelayDescriptorAdmission::ACCEPTED);
     const auto warm{cache.Snapshot(&offer)};
@@ -725,23 +716,22 @@ BOOST_AUTO_TEST_CASE(partial_certificate_pins_verified_shares_and_expands_only_r
     BOOST_CHECK(plan->CanUseCompact(*warm));
     cache.SetPreparedRosters(nullptr);
     for (const bool compact : {false, true}) {
-        const auto needed{compact ? warm->NeededSiblings(plan->Missing()) : ChainLockSignerBitmaps{}};
         std::vector<unsigned char> bytes;
         CVectorWriter writer{SER_NETWORK, 0, bytes, 0};
-        BOOST_REQUIRE(WritePartialChainLockSignatures(writer, full, plan->Missing(), compact, needed));
-        BOOST_CHECK_EQUAL(bytes.size(), compact ? sizeof(scheduled_wots::hidden::Body) + 32 : AuthenticatedChildSignature::WIRE_SIZE);
+        BOOST_REQUIRE(WritePartialChainLockSignatures(writer, full, plan->Missing(), compact));
+        BOOST_CHECK_EQUAL(bytes.size(), compact ? CHILD_SIGNATURE_SIZE : AuthenticatedChildSignature::WIRE_SIZE);
         CDataStream body{bytes, SER_NETWORK, 0};
         FinalChainLock reconstructed;
-        BOOST_REQUIRE(plan->Reconstruct(body, compact ? warm.get() : nullptr, reconstructed, needed));
+        BOOST_REQUIRE(plan->Reconstruct(body, compact ? warm.get() : nullptr, reconstructed));
         BOOST_CHECK(body.empty());
         BOOST_CHECK(reconstructed == full);
 
         bytes.back() ^= 1;
         CDataStream altered{bytes, SER_NETWORK, 0};
-        BOOST_CHECK(!plan->Reconstruct(altered, compact ? warm.get() : nullptr, reconstructed, needed));
+        BOOST_CHECK(!plan->Reconstruct(altered, compact ? warm.get() : nullptr, reconstructed));
         bytes.pop_back();
         CDataStream short_body{bytes, SER_NETWORK, 0};
-        BOOST_CHECK(!plan->Reconstruct(short_body, compact ? warm.get() : nullptr, reconstructed, needed));
+        BOOST_CHECK(!plan->Reconstruct(short_body, compact ? warm.get() : nullptr, reconstructed));
     }
 }
 
@@ -810,7 +800,7 @@ BOOST_AUTO_TEST_CASE(pending_reservation_deduplicates_before_crypto)
     BOOST_CHECK(!collector->ReserveShareVerification(share, &error));
     BOOST_CHECK(error == ShareCollectionError::DUPLICATE);
     auto alternate_witness{share};
-    alternate_witness.authenticated_signature.body[0] ^= 1;
+    alternate_witness.authenticated_signature.body[2] ^= 1;
     BOOST_CHECK(!collector->ReserveShareVerification(
         alternate_witness, &error));
     BOOST_CHECK(error == ShareCollectionError::DUPLICATE);
@@ -846,7 +836,7 @@ BOOST_AUTO_TEST_CASE(failed_reservation_releases_slot_for_valid_retry)
     BOOST_CHECK_EQUAL(collector->ShareCounts()[0], 0U);
 
     auto invalid_proof{valid};
-    invalid_proof.authenticated_signature.outer[0]
+    invalid_proof.authenticated_signature.key_proof.siblings[0]
         .begin()[0] ^= 1;
     auto proof_reservation{collector->ReserveShareVerification(
         invalid_proof, &error)};
@@ -1026,11 +1016,11 @@ BOOST_AUTO_TEST_CASE(finalizes_exact_lowest_three_ready_quorums_canonically)
     BOOST_CHECK(final->IsStructurallyValid());
     BOOST_CHECK_EQUAL(final->selected_quorum_mask, 0b1110);
     BOOST_CHECK_EQUAL(final->signatures.size(), FINAL_SIGNATURE_COUNT);
-    BOOST_CHECK_EQUAL(final->signatures[0].body[0], 0xb1);
+    BOOST_CHECK_EQUAL(final->signatures[0].body[2], 0xb1);
     BOOST_CHECK_EQUAL(
-        final->signatures[QUORUM_THRESHOLD].body[0], 0xc2);
+        final->signatures[QUORUM_THRESHOLD].body[2], 0xc2);
     BOOST_CHECK_EQUAL(
-        final->signatures[2 * QUORUM_THRESHOLD].body[0], 0xd3);
+        final->signatures[2 * QUORUM_THRESHOLD].body[2], 0xd3);
     BOOST_CHECK(!final->SignatureOffset(0, 0));
     BOOST_CHECK_EQUAL(*final->SignatureOffset(3, QUORUM_THRESHOLD - 1),
                       FINAL_SIGNATURE_COUNT - 1);
@@ -1354,7 +1344,6 @@ BOOST_AUTO_TEST_CASE(live_batch_preserves_order_and_each_share_encoding)
 {
     std::vector<uint8_t> warm(DescriptorChainLockShare::WIRE_SIZE, 0x11);
     auto first{warm};
-    first.resize(DescriptorChainLockShare::WITH_SIBLING_SIZE, 0x22);
     auto cold{warm};
     cold.resize(CompactChainLockShare::WIRE_SIZE, 0x33);
     ++first[32];
@@ -1370,13 +1359,13 @@ BOOST_AUTO_TEST_CASE(live_batch_preserves_order_and_each_share_encoding)
     encoded.push_back(0);
     BOOST_CHECK(!DecodeLiveShareBatch(encoded));
     encoded = EncodeLiveShareBatch(mixed);
-    encoded[33] = 3;
+    encoded[33] = 2;
     BOOST_CHECK(!DecodeLiveShareBatch(encoded));
     ++cold[0];
     BOOST_CHECK(EncodeLiveShareBatch(mixed).empty());
     std::array<std::span<const uint8_t>, MAX_LIVE_SHARE_BATCH> ready;
     ready.fill(first);
-    BOOST_CHECK_EQUAL(EncodeLiveShareBatch(ready).size() + 24, 5073U);
+    BOOST_CHECK_EQUAL(EncodeLiveShareBatch(ready).size() + 24, 5361U);
     BOOST_CHECK(EncodeLiveShareBatch(std::span{ready}.first(1)).empty());
 }
 

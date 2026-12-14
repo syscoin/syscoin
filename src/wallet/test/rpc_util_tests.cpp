@@ -37,7 +37,7 @@ llmq::pq::ChildKeyTreeCommitment ScheduleBoundTestCommitment(
         uint256::ONEV, uint256::TWOV, generation, first_epoch)};
     BOOST_REQUIRE(tree_id);
     // A schedule-bound stand-in exposes stale-root relabeling without the
-    // production builder's 65,536 scheduled-WOTS key expansions.
+    // production builder's 65,536 SHRINCS epoch key expansions.
     CHashWriter writer{SER_GETHASH, 0};
     writer << std::string{"SYS_PQ_WALLET_SCHEDULE_TEST_V1"}
            << *tree_id << generation << first_epoch;

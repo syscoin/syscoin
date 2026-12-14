@@ -6,7 +6,6 @@
 
 #include <llmq/pq_chainlock_store.h>
 
-#include <crypto/scheduled_wots/hidden_slots.h>
 
 #include <hash.h>
 
@@ -36,7 +35,7 @@ struct SchemaValue
 {
     std::uint32_t version{CPQSignerJournal::DB_FORMAT_VERSION};
     std::uint32_t guard{SCHEMA_GUARD};
-    std::uint16_t child_profile{pq::CHILD_HIDDEN_SLOT_WOTS_V1};
+    std::uint16_t child_profile{pq::CHILD_SHRINCS_V1};
     std::uint16_t usage_cap{PQ_CHILD_USAGE_CAP};
     std::uint32_t signature_size{PQ_CHILD_SIGNATURE_SIZE};
 
@@ -164,9 +163,9 @@ bool IsValidKey(const PQSignerJournalKey& key, std::uint16_t profile)
 {
     const bool leaf_matches_purpose{
         (key.purpose == PQSignerPurpose::CHAINLOCK &&
-         key.leaf_index < pq::SCHEDULED_WOTS_PAYMENT_AUDIT_LEAF_BASE) ||
+         key.leaf_index < pq::SCHEDULED_PAYMENT_AUDIT_LEAF_BASE) ||
         (key.purpose == PQSignerPurpose::PAYMENT_AUDIT &&
-         key.leaf_index >= pq::SCHEDULED_WOTS_PAYMENT_AUDIT_LEAF_BASE &&
+         key.leaf_index >= pq::SCHEDULED_PAYMENT_AUDIT_LEAF_BASE &&
          key.leaf_index < PQ_CHILD_USAGE_CAP)};
     return !key.genesis_hash.IsNull() &&
            key.child_profile == profile &&
@@ -313,14 +312,6 @@ PQSignerJournalOutcome CPQSignerJournal::ReportCorruptReplay()
 
 CPQSignerJournal::CPQSignerJournal(const fs::path& path, std::size_t cache_bytes,
                                  FailureCallback on_failure) :
-    CPQSignerJournal(path, cache_bytes, std::move(on_failure),
-                     pq::CHILD_HIDDEN_SLOT_WOTS_V1)
-{
-}
-
-CPQSignerJournal::CPQSignerJournal(const fs::path& path, std::size_t cache_bytes,
-                                 FailureCallback on_failure, std::uint16_t child_profile) :
-    m_child_profile{child_profile},
     m_db{DBParams{
         .path = path,
         .cache_bytes = cache_bytes,
@@ -337,12 +328,7 @@ void CPQSignerJournal::Initialize()
     FailureNotifier notify{*this};
     LOCK(m_mutex);
     try {
-        if (m_child_profile != pq::CHILD_SCHEDULED_WOTS_SHAKE_128_V1 &&
-            m_child_profile != scheduled_wots::hidden::PROFILE_ID) {
-            Fail(PQSignerJournalOutcome::INVALID_ARGUMENT, __func__, "unknown child profile");
-            return;
-        }
-        const SchemaValue expected{.child_profile = m_child_profile};
+        const SchemaValue expected{};
         if (!m_db.Exists(DB_SCHEMA_KEY)) {
             // A schema-less nonempty store is corrupt or partially restored.
             // Adopting it as empty would refund unknown signatures.
@@ -394,7 +380,7 @@ PQSignerJournalResult CPQSignerJournal::ReserveImpl(
     FailureNotifier notify{*this};
     LOCK(m_mutex);
     if (m_failure) return Result(*m_failure);
-    if (!IsValidKey(key, m_child_profile) || message_hash.IsNull() ||
+    if (!IsValidKey(key, pq::CHILD_SHRINCS_V1) || message_hash.IsNull() ||
         !statement_lock.IsStructurallyValid() ||
         statement_lock.height != key.absolute_height ||
         (require_accepted_certificate !=
@@ -411,7 +397,7 @@ PQSignerJournalResult CPQSignerJournal::ReserveImpl(
         SlotValue slot;
         const bool slot_exists{m_db.Exists(slot_key)};
         if (slot_exists) {
-            if (!m_db.Read(slot_key, slot) || !IsValidSlot(slot, m_child_profile) ||
+            if (!m_db.Read(slot_key, slot) || !IsValidSlot(slot, pq::CHILD_SHRINCS_V1) ||
                 PQSignerJournalLeafKey{slot.logical_key} != leaf_key) {
                 Fail(PQSignerJournalOutcome::CORRUPT, __func__);
                 m_pending.clear();
@@ -560,7 +546,7 @@ bool CPQSignerJournal::ConsumeIfAbsent(
     try {
         std::map<PQSignerJournalLeafKey, PQSignerJournalKey> unique;
         for (const auto& key : keys) {
-            if (!IsValidKey(key, m_child_profile)) return false;
+            if (!IsValidKey(key, pq::CHILD_SHRINCS_V1)) return false;
             const PQSignerJournalLeafKey leaf_key{key};
             const auto [it, inserted]{unique.emplace(leaf_key, key)};
             if (!inserted && it->second != key) return false;
@@ -572,7 +558,7 @@ bool CPQSignerJournal::ConsumeIfAbsent(
             const SlotDatabaseKey slot_key{key};
             if (m_db.Exists(slot_key)) {
                 SlotValue slot;
-                if (!m_db.Read(slot_key, slot) || !IsValidSlot(slot, m_child_profile) ||
+                if (!m_db.Read(slot_key, slot) || !IsValidSlot(slot, pq::CHILD_SHRINCS_V1) ||
                     PQSignerJournalLeafKey{slot.logical_key} != leaf_key) {
                     Fail(PQSignerJournalOutcome::CORRUPT, __func__);
                     m_pending.clear();
@@ -674,7 +660,7 @@ PQSignerJournalResult CPQSignerJournal::ReconcileDurableAcceptedChainLock(
     if (m_failure) return Result(*m_failure);
     if (!IsValidBranchIdentity(genesis_hash, pro_tx_hash,
                                chainlock.statement.height) ||
-        !chainlock.IsInternallyConsistent(genesis_hash, m_child_profile)) {
+        !chainlock.IsInternallyConsistent(genesis_hash, pq::CHILD_SHRINCS_V1)) {
         return Result(PQSignerJournalOutcome::INVALID_ARGUMENT);
     }
 
@@ -754,7 +740,7 @@ PQSignerJournalResult CPQSignerJournal::StoreSignature(
     FailureNotifier notify{*this};
     LOCK(m_mutex);
     if (m_failure) return Result(*m_failure);
-    if (!IsValidKey(key, m_child_profile) || message_hash.IsNull()) {
+    if (!IsValidKey(key, pq::CHILD_SHRINCS_V1) || message_hash.IsNull()) {
         return Result(PQSignerJournalOutcome::INVALID_ARGUMENT);
     }
 
@@ -771,7 +757,7 @@ PQSignerJournalResult CPQSignerJournal::StoreSignature(
             }
             return Result(PQSignerJournalOutcome::NOT_RESERVED);
         }
-        if (!m_db.Read(slot_key, slot) || !IsValidSlot(slot, m_child_profile) ||
+        if (!m_db.Read(slot_key, slot) || !IsValidSlot(slot, pq::CHILD_SHRINCS_V1) ||
             PQSignerJournalLeafKey{slot.logical_key} != leaf_key) {
             Fail(PQSignerJournalOutcome::CORRUPT, __func__);
             m_pending.clear();

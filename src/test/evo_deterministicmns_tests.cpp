@@ -1806,7 +1806,7 @@ static void CheckEmptyPQPaymentRegistration(bool start_empty)
     BOOST_REQUIRE(tree_id);
     commitment.tree_id = *tree_id;
     // This manager-level fixture authenticates registration and commits to a
-    // child root; it does not build or exercise a scheduled-WOTS signing tree.
+    // child root; it does not build or exercise a SHRINCS epoch signing tree.
     commitment.root = MakeSnapshotKey(94'000);
     BOOST_REQUIRE(commitment.IsStructurallyValid());
 

@@ -5,7 +5,6 @@
 #include <llmq/pq_child_key_tree.h>
 
 #include <clientversion.h>
-#include <crypto/scheduled_wots/hidden_slots.h>
 #include <hash.h>
 #include <llmq/pq_child_key_derivation.h>
 #include <random.h>
@@ -112,7 +111,7 @@ void WriteTreeMetadata(CHashWriter& writer, const ChildKeyTreeConfig& config)
 {
     writer << config.genesis_hash << config.tree_id << config.generation
            << config.first_epoch << config.depth << config.profile
-           << SCHEDULED_WOTS_USAGE_CAP;
+           << SCHEDULED_USAGE_CAP;
 }
 
 uint256 GetCacheChecksum(const ChildKeyTreeConfig& config,
@@ -172,7 +171,7 @@ std::size_t DefaultChildKeyTreeWorkerCount() noexcept
 bool ChildKeyTreeConfig::IsValid() const noexcept
 {
     if (genesis_hash.IsNull() || tree_id.IsNull() ||
-        (profile != CHILD_SCHEDULED_WOTS_SHAKE_128_V1 && profile != scheduled_wots::hidden::PROFILE_ID) ||
+        profile != CHILD_SHRINCS_V1 ||
         !IsValidChildKeyTreeGeneration(generation) ||
         depth < CHILD_KEY_TREE_MIN_DEPTH || depth > CHILD_KEY_TREE_MAX_DEPTH) {
         return false;
@@ -206,7 +205,7 @@ std::optional<ChildKeyTreeConfig> ChildKeyTreeConfig::FromCommitment(
     const uint256& genesis_hash,
     const ChildKeyTreeCommitment& commitment) noexcept
 {
-    if (genesis_hash.IsNull() || commitment.profile != CHILD_HIDDEN_SLOT_WOTS_V1 ||
+    if (genesis_hash.IsNull() || commitment.profile != CHILD_SHRINCS_V1 ||
         !commitment.IsStructurallyValid()) {
         return std::nullopt;
     }
@@ -251,7 +250,6 @@ std::optional<ChildKeyTree> ChildKeyTree::Build(
     std::size_t worker_count,
     const std::atomic<bool>* cancel)
 {
-    if (config.profile != CHILD_SCHEDULED_WOTS_SHAKE_128_V1) return std::nullopt;
     return BuildFromEpochKeys(config, [&](uint32_t epoch) {
         return DeriveCommittedChildPublicKey(chainlock_master_seed, config.genesis_hash,
                                              config.tree_id, config.generation, epoch);

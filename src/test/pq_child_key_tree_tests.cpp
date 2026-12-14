@@ -50,7 +50,7 @@ ChildKeyTreeConfig TestConfig()
         .generation = 1,
         .first_epoch = 100,
         .depth = 4,
-        .profile = CHILD_SCHEDULED_WOTS_SHAKE_128_V1,
+        .profile = CHILD_SHRINCS_V1,
     };
 }
 

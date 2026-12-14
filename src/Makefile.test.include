@@ -182,6 +182,7 @@ SYSCOIN_TESTS =\
   test/pq_recovery_refresh_tests.cpp \
   test/pq_quorum_overlay_tests.cpp \
   test/pq_relay_fallback_tests.cpp \
+  test/pq_scheduled_share_tests.cpp \
   test/pq_signer_journal_tests.cpp \
   test/prevector_tests.cpp \
   test/raii_event_tests.cpp \
@@ -285,7 +286,6 @@ endif # ENABLE_WALLET
 
 test_test_syscoin_SOURCES = $(SYSCOIN_TEST_SUITE) $(SYSCOIN_TESTS) $(JSON_TEST_FILES) $(RAW_TEST_FILES)
 
-test_test_syscoin_SOURCES += test/pq_hidden_slot_tests.cpp
 test_test_syscoin_CPPFLAGS = $(AM_CPPFLAGS) $(SYSCOIN_INCLUDES) $(TESTDEFS) $(BOOST_CPPFLAGS) $(EVENT_CFLAGS) $(SQLITE_CFLAGS)
 test_test_syscoin_LDADD = $(LIBTEST_UTIL)
 if ENABLE_WALLET
@@ -400,7 +400,6 @@ test_fuzz_fuzz_SOURCES = \
  test/fuzz/pq_governance_auth.cpp \
  test/fuzz/pq_providertx.cpp \
  test/fuzz/pq_slhdsa.cpp \
- test/fuzz/pq_scheduled_wots.cpp \
  test/fuzz/primitives_transaction.cpp \
  test/fuzz/process_message.cpp \
  test/fuzz/process_messages.cpp \

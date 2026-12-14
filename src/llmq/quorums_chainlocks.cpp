@@ -5,7 +5,7 @@
 #include <llmq/quorums_chainlocks.h>
 #include <llmq/btc_header_policy.h>
 #include <llmq/pq_btcc.h>
-#include <llmq/pq_hidden_slot_signer.h>
+#include <llmq/pq_scheduled_signer.h>
 #include <llmq/pq_quorum_overlay.h>
 
 #include <chain.h>
@@ -3838,9 +3838,9 @@ bool CChainLocksHandler::ConsumeStartupChainLockSlots(
                 !member.child_root) {
                 continue;
             }
-            const auto authority{pq::hidden_slot::FrozenAuthority::FromRoster(m_genesis_hash, roster, member_index)};
+            const auto authority{pq::scheduled_share::FrozenAuthority::FromRoster(m_genesis_hash, roster, member_index)};
             if (!authority) return false;
-            keys.push_back(pq::hidden_slot::JournalKey(*authority, *leaf_index, statement.height));
+            keys.push_back(pq::scheduled_share::JournalKey(*authority, *leaf_index, statement.height));
         }
     }
     if (!m_signer_journal->ConsumeIfAbsent(keys)) return false;
@@ -3893,9 +3893,9 @@ bool CChainLocksHandler::ConsumeStartupPaymentAuditSlots(
                 !member.child_root) {
                 continue;
             }
-            const auto authority{pq::hidden_slot::FrozenAuthority::FromRoster(m_genesis_hash, roster, member_index)};
+            const auto authority{pq::scheduled_share::FrozenAuthority::FromRoster(m_genesis_hash, roster, member_index)};
             if (!authority) return false;
-            keys.push_back(pq::hidden_slot::JournalKey(*authority, *leaf_index, statement.commitment.seal_height));
+            keys.push_back(pq::scheduled_share::JournalKey(*authority, *leaf_index, statement.commitment.seal_height));
         }
     }
     if (!m_signer_journal->ConsumeIfAbsent(keys)) return false;
@@ -4217,7 +4217,7 @@ pq::RelayDescriptorAdmission CChainLocksHandler::AcceptRelayDescriptor(
 
 std::shared_ptr<const pq::ChainLockRelaySnapshot> CChainLocksHandler::GetRelaySnapshot(const pq::ChainLockAnnouncement* offer) const
 {
-    return m_chainlock_relay_cache.Snapshot(offer, m_config ? &m_config->chainlock_schedule : nullptr);
+    return m_chainlock_relay_cache.Snapshot(offer);
 }
 
 std::shared_ptr<const pq::PartialChainLockPlan> CChainLocksHandler::GetPartialRelayPlan(
@@ -17792,8 +17792,7 @@ void CChainLocksHandler::ProcessChainLockShare(CNode* from,
         punish(100, "bad-pq-clack-size");
         return;
     }
-    const bool has_sibling{size == pq::DescriptorChainLockShare::WITH_SIBLING_SIZE};
-    const bool descriptor_share{has_sibling || size == pq::DescriptorChainLockShare::WIRE_SIZE};
+    const bool descriptor_share{size == pq::DescriptorChainLockShare::WIRE_SIZE};
     if (!repair && !descriptor_share && size != pq::CompactChainLockShare::WIRE_SIZE) {
         punish(100, "bad-pq-clshare-size");
         return;
@@ -17801,14 +17800,12 @@ void CChainLocksHandler::ProcessChainLockShare(CNode* from,
 
     pq::ChainLockShareRef ref;
     pq::DescriptorChainLockShare warm;
-    std::optional<scheduled_wots::hidden::Hash> warm_sibling;
     pq::CompactChainLockShare full;
     try {
         if (repair) {
             payload >> ref;
         } else if (descriptor_share) {
             payload >> warm;
-            if (has_sibling) payload >> warm_sibling.emplace();
             ref = warm;
         } else {
             payload >> full;
@@ -17843,7 +17840,7 @@ void CChainLocksHandler::ProcessChainLockShare(CNode* from,
         return;
     }
     if (descriptor_share) {
-        auto restored{m_chainlock_relay_cache.AssembleShareCandidate(warm, *prepared_context, warm_sibling)};
+        auto restored{m_chainlock_relay_cache.AssembleShareCandidate(warm, *prepared_context)};
         if (!restored) {
             // A report can race a roster change or cache reset. Request one
             // descriptor-independent copy over the same authenticated link.
@@ -17902,7 +17899,7 @@ void CChainLocksHandler::ProcessChainLockShare(CNode* from,
         }
         return;
     }
-    m_chainlock_relay_cache.RememberVerifiedShare(full, *prepared_context, &m_verifier);
+    m_chainlock_relay_cache.RememberVerifiedShare(full, *prepared_context);
     const auto collection_is_current = [&]() {
         if (!IsShareAdmissionGenerationCurrent(admission_generation) ||
             !IsCurrentSigningSource(contexts->source)) {
@@ -20749,7 +20746,7 @@ bool CChainLocksHandler::ProcessNewChainLockInternal(
         }
     }
 
-    if (warm_context) m_chainlock_relay_cache.RememberVerifiedCertificate(chainlock, *warm_context, &m_verifier);
+    if (warm_context) m_chainlock_relay_cache.RememberVerifiedCertificate(chainlock, *warm_context);
 
     // Only a fully verified certificate that crossed the durable-accept fsync
     // may create the immutable accepted row used by payment-audit signing. A
@@ -21590,16 +21587,14 @@ void CChainLocksHandler::MaybeRelayLocalChainLockShares()
 }
 
 static void QueueChainLockShare(CConnman& connman, CNode& node, const pq::CompactChainLockShare& share,
-                                const uint256& other_statement, const uint256& roster_id, uint8_t leaf,
+                                const uint256& other_statement, const uint256& roster_id,
                                 bool fallback_only, bool forwarded)
 {
     const CNetMsgMaker maker{node.GetCommonVersion()};
-    bool pair_known{false};
     CSerializedNetMsg message;
-    if (node.OfferDescriptorShare(other_statement, roster_id, share, fallback_only, leaf, &pair_known)) {
+    if (node.OfferDescriptorShare(other_statement, roster_id, share, fallback_only)) {
         const auto warm{pq::DescriptorChainLockShare::FromFull(share)};
-        message = pair_known ? maker.Make(NetMsgType::PQCLSHARE, warm)
-                             : maker.Make(NetMsgType::PQCLSHARE, warm, share.authenticated_signature.inner.front());
+        message = maker.Make(NetMsgType::PQCLSHARE, warm);
     } else {
         message = maker.Make(NetMsgType::PQCLSHARE, share);
     }
@@ -21646,7 +21641,7 @@ void CChainLocksHandler::MaybeRelayDeferredChainLockShares(CNode& peer)
         const auto leaf{pq::ChainLockLeafIndex(prepared->Schedule(), roster.epoch, prepared->Statement().height)};
         if (leaf && peer.GetVerifiedProRegTxHash() == identity) {
             QueueChainLockShare(m_connman, peer, *share, contexts->OtherStatementId(variant),
-                                pq::GetRelayRosterId(prepared->GenesisHash(), roster), *leaf,
+                                pq::GetRelayRosterId(prepared->GenesisHash(), roster),
                                 /*fallback_only=*/false, /*forwarded=*/true);
         }
     }
@@ -21735,7 +21730,7 @@ void CChainLocksHandler::RelayChainLockShare(
             node->DeferForwardedShare(identity, other_statement, *compact, SteadyClock::now());
             return;
         }
-        QueueChainLockShare(m_connman, *node, *compact, other_statement, roster_id, *leaf, fallback_only, forwarded);
+        QueueChainLockShare(m_connman, *node, *compact, other_statement, roster_id, fallback_only, forwarded);
     };
     m_connman.ForEachNode([&](CNode* node) { visit(node, /*defer_paused=*/false); });
     if (forwarded && saw_paused) {
@@ -21977,7 +21972,7 @@ void CChainLocksHandler::MaybeCreateAndSignChainLock()
                 m_genesis_hash, local_pro_tx_hash, *member.child_root)};
             if (!signing_material) {
                 LogPrint(BCLog::CHAINLOCKS,
-                         "CChainLocksHandler::%s -- committed scheduled-WOTS child "
+                         "CChainLocksHandler::%s -- committed scheduled SHRINCS child "
                          "key cache is unavailable for epoch %u\n",
                          __func__, roster.descriptor.epoch);
                 continue;
@@ -21987,7 +21982,7 @@ void CChainLocksHandler::MaybeCreateAndSignChainLock()
             if (!exact_signing_capability_is_current()) return;
             m_chainlock_relay_cache.RememberLocal(
                 m_genesis_hash, roster.descriptor, static_cast<uint16_t>(member_index),
-                signing_material->key_proof, *signing_material->epoch_tree);
+                signing_material->key_proof);
             const auto expected_branch_lock{m_signer_journal->GetBranchLock(
                 m_genesis_hash, local_pro_tx_hash,
                 candidate_branch_lock.height)};
@@ -22011,7 +22006,7 @@ void CChainLocksHandler::MaybeCreateAndSignChainLock()
                 *signing_context,
                 static_cast<uint8_t>(slot),
                 static_cast<uint16_t>(member_index),
-                *signing_material->active_key_manager, *signing_material->epoch_tree,
+                *signing_material->active_key_manager,
                 signing_material->key_proof,
                 expected_branch_lock,
                 &signing_error)};
@@ -22021,7 +22016,7 @@ void CChainLocksHandler::MaybeCreateAndSignChainLock()
                     signing_error !=
                         pq::ChainLockSigningError::JOURNAL_CONFLICT) {
                     LogPrint(BCLog::CHAINLOCKS,
-                             "CChainLocksHandler::%s -- scheduled-WOTS share signing "
+                             "CChainLocksHandler::%s -- scheduled SHRINCS share signing "
                              "failed for epoch %u, error=%u\n",
                              __func__, roster.descriptor.epoch,
                              static_cast<uint8_t>(signing_error));
@@ -22279,7 +22274,7 @@ void CChainLocksHandler::MaybeCreateAndSignPaymentAudit()
                 m_genesis_hash, local_pro_tx_hash, *member.child_root)};
             if (!signing_material) {
                 LogPrint(BCLog::CHAINLOCKS,
-                         "CChainLocksHandler::%s -- committed scheduled-WOTS child "
+                         "CChainLocksHandler::%s -- committed scheduled SHRINCS child "
                          "key cache is unavailable for payment-audit epoch "
                          "%u\n",
                          __func__, roster.descriptor.epoch);
@@ -22306,7 +22301,7 @@ void CChainLocksHandler::MaybeCreateAndSignPaymentAudit()
                 *signing_context, reporter_observed_members,
                 static_cast<uint8_t>(slot),
                 static_cast<uint16_t>(member_index),
-                *signing_material->active_key_manager, *signing_material->epoch_tree,
+                *signing_material->active_key_manager,
                 signing_material->key_proof,
                 expected_accepted_certificate, &signing_error)};
             if (!signed_share.share) {
@@ -22315,7 +22310,7 @@ void CChainLocksHandler::MaybeCreateAndSignPaymentAudit()
                     signing_error !=
                         pq::ChainLockSigningError::JOURNAL_CONFLICT) {
                     LogPrint(BCLog::CHAINLOCKS,
-                             "CChainLocksHandler::%s -- payment-audit scheduled-WOTS "
+                             "CChainLocksHandler::%s -- payment-audit scheduled SHRINCS "
                              "share signing failed for epoch %u, error=%u\n",
                              __func__, roster.descriptor.epoch,
                              static_cast<uint8_t>(signing_error));

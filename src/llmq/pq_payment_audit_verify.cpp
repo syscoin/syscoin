@@ -34,7 +34,7 @@ std::optional<std::size_t> FindQuorumSlot(
     return std::nullopt;
 }
 
-std::optional<ScheduledWOTSCheck> PrepareSignatureCheck(
+std::optional<ScheduledShareCheck> PrepareSignatureCheck(
     const uint256& genesis_hash,
     const PaymentAuditScheduleConfig& schedule,
     uint8_t leaf_index,
@@ -43,17 +43,17 @@ std::optional<ScheduledWOTSCheck> PrepareSignatureCheck(
     const FrozenQuorumRoster& roster,
     PaymentAuditVerificationError* error)
 {
-    const auto authority{hidden_slot::FrozenAuthority::FromRoster(genesis_hash, roster, transcript.member_index)};
+    const auto authority{scheduled_share::FrozenAuthority::FromRoster(genesis_hash, roster, transcript.member_index)};
     if (!authority || authority->operator_id != transcript.member_pro_tx_hash) {
         SetError(error, PaymentAuditVerificationError::INVALID_SIGNER);
         return std::nullopt;
     }
-    const auto binding{hidden_slot::MakeBinding(*authority, schedule, transcript)};
+    const auto binding{scheduled_share::MakeBinding(*authority, schedule, transcript)};
     if (!binding || binding->Slot() != leaf_index) {
         SetError(error, PaymentAuditVerificationError::INVALID_CHILD_PROOF);
         return std::nullopt;
     }
-    return ScheduledWOTSCheck{*binding, authenticated};
+    return ScheduledShareCheck{*binding, authenticated};
 }
 
 bool ValidatePaymentAuditResponseEnvelope(
@@ -186,7 +186,7 @@ std::optional<std::size_t> PreparedPaymentAuditContext::FindQuorumSlot(
     return llmq::pq::FindQuorumSlot(transcript, Rosters());
 }
 
-std::optional<ScheduledWOTSCheck>
+std::optional<ScheduledShareCheck>
 PreparePaymentAuditResponseVerification(
     const PaymentAuditResponse& response,
     const PaymentAuditHave& expected,
@@ -273,7 +273,7 @@ PaymentAuditShareTranscript BuildPaymentAuditShareTranscript(
 
 namespace {
 
-std::optional<ScheduledWOTSCheck>
+std::optional<ScheduledShareCheck>
 PreparePaymentAuditShareVerificationInternal(
     const uint256& genesis_hash,
     const PaymentAuditScheduleConfig& schedule,
@@ -321,7 +321,7 @@ PreparePaymentAuditShareVerificationInternal(
 
 } // namespace
 
-std::optional<ScheduledWOTSCheck> PreparePaymentAuditShareVerification(
+std::optional<ScheduledShareCheck> PreparePaymentAuditShareVerification(
     const PaymentAuditShare& share,
     const PreparedPaymentAuditContext& context,
     PaymentAuditVerificationError* error)

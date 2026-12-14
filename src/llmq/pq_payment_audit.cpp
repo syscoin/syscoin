@@ -332,9 +332,9 @@ std::optional<uint8_t> PaymentAuditLeafIndex(
             return std::nullopt;
         }
         const uint16_t leaf{
-            static_cast<uint16_t>(SCHEDULED_WOTS_PAYMENT_AUDIT_LEAF_BASE +
+            static_cast<uint16_t>(SCHEDULED_PAYMENT_AUDIT_LEAF_BASE +
                                   (*seal_epoch - child_epoch))};
-        if (leaf >= SCHEDULED_WOTS_USAGE_CAP) return std::nullopt;
+        if (leaf >= SCHEDULED_USAGE_CAP) return std::nullopt;
         return static_cast<uint8_t>(leaf);
     }
     return std::nullopt;

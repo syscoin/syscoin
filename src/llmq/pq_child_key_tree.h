@@ -44,7 +44,7 @@ struct ChildKeyTreeConfig {
     uint32_t generation{0};
     uint32_t first_epoch{0};
     uint16_t depth{0};
-    uint16_t profile{CHILD_HIDDEN_SLOT_WOTS_V1};
+    uint16_t profile{CHILD_SHRINCS_V1};
 
     [[nodiscard]] bool IsValid() const noexcept;
     [[nodiscard]] std::size_t LeafCount() const noexcept;
@@ -61,7 +61,7 @@ struct ChildKeyTreeProof {
 };
 
 /**
- * Complete public Merkle cache for one deterministic scheduled-WOTS range.
+ * Complete public Merkle cache for one deterministic scheduled SHRINCS range.
  * Secret keys are derived only transiently and are never retained here.
  */
 class ChildKeyTree final {

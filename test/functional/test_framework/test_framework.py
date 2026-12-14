@@ -1342,13 +1342,13 @@ class DashTestFramework(AuxPoWMiningMixin, SyscoinTestFramework):
             proTxHash = self.nodes[0].sendrawtransaction(protx_result)
 
         # Preparation uses the legacy ProReg form. One owner-authorized
-        # transaction binds the global key and deterministic scheduled-WOTS
+        # transaction binds the global key and deterministic SHRINCS epoch
         # tree root before the PQ-only activation height.
         self.generate(self.nodes[0], 1)
         registered_mn = self.nodes[0].protx_info(proTxHash)
         collateral_txid = registered_mn["collateralHash"]
         collateral_vout = registered_mn["collateralIndex"]
-        # SYSCOIN: constructing the fixed 65,536-leaf scheduled-WOTS commitment is the
+        # SYSCOIN: constructing the fixed 65,536-leaf SHRINCS epoch commitment is the
         # only setup RPC that can exceed the ordinary 60-second test budget on
         # low-core CI builders. Give this one call a bounded fresh connection
         # without weakening timeout detection for every other RPC.

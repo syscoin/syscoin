@@ -729,7 +729,7 @@ class ZMQTest(AuxPoWMiningMixin, SyscoinTestFramework):
         mn.collateral_height = self.nodes[0].getblockcount() + 1
         self.mn_count = self.mn_count + 1
         self.generate(self.nodes[0], 1)
-        # SYSCOIN: Building and signing the fixed scheduled-WOTS root can exceed the
+        # SYSCOIN: Building and signing the fixed SHRINCS epoch root can exceed the
         # ordinary RPC timeout on reference SLH-DSA builds. Scope the larger
         # budget to this cryptographic setup call only.
         operator_registration_rpc = get_rpc_proxy(

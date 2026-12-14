@@ -376,7 +376,7 @@ static RPCHelpMan getmemoryinfo()
                                 {RPCResult::Type::NUM, "externally_pinned_state_bytes", "Registry allocation payload alive outside the snapshot cache"},
                                 {RPCResult::Type::NUM, "live_registry_views", "Number of live immutable registry snapshot-view objects"},
                                 {RPCResult::Type::NUM, "live_roster_contexts", "Number of live verified immutable roster capabilities"},
-                                {RPCResult::Type::NUM, "verification_worker_pinned_bytes", "Scheduled-WOTS check-vector payload currently retained by verifiers"},
+                                {RPCResult::Type::NUM, "verification_worker_pinned_bytes", "Scheduled SHRINCS check-vector payload currently retained by verifiers"},
                                 {RPCResult::Type::NUM, "audit_runtime_pinned_bytes", "Estimated allocation payload retained by live payment-audit runtime state"},
                             }},
                             // SYSCOIN END: PQ shared-state memory accounting.

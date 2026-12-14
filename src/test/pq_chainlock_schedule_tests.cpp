@@ -181,7 +181,7 @@ BOOST_AUTO_TEST_CASE(exact_child_lifetime_usage_bound)
         BOOST_REQUIRE(span);
         observed_max = std::max(observed_max, span->count);
         BOOST_CHECK_LE(span->count, PQ_MAX_ELIGIBLE_TARGETS_PER_CHILD);
-        BOOST_CHECK_LE(span->count, SCHEDULED_WOTS_USAGE_CAP);
+        BOOST_CHECK_LE(span->count, SCHEDULED_USAGE_CAP);
 
         uint16_t enumerated{0};
         for (int32_t height{span->first_height}; height <= span->last_height;
@@ -243,11 +243,11 @@ BOOST_AUTO_TEST_CASE(payment_audit_leaf_mapping_uses_full_schedule_and_231_to_23
         BOOST_REQUIRE(leaf);
         BOOST_CHECK_EQUAL(
             static_cast<unsigned>(*leaf),
-            static_cast<unsigned>(SCHEDULED_WOTS_PAYMENT_AUDIT_LEAF_BASE +
+            static_cast<unsigned>(SCHEDULED_PAYMENT_AUDIT_LEAF_BASE +
                                   distance));
     }
-    BOOST_CHECK_EQUAL(SCHEDULED_WOTS_PAYMENT_AUDIT_LEAF_BASE, 231U);
-    BOOST_CHECK_EQUAL(SCHEDULED_WOTS_USAGE_CAP - 1, 234U);
+    BOOST_CHECK_EQUAL(SCHEDULED_PAYMENT_AUDIT_LEAF_BASE, 231U);
+    BOOST_CHECK_EQUAL(SCHEDULED_USAGE_CAP - 1, 234U);
 
     BOOST_CHECK(!PaymentAuditLeafIndex(config, 3, audit->seal_height, 0));
     BOOST_CHECK(!PaymentAuditLeafIndex(config, 3, audit->seal_height, 5));

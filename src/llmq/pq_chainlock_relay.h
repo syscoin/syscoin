@@ -7,7 +7,7 @@
 
 #include <llmq/pq_chainlock_schedule.h>
 #include <llmq/pq_chainlock_verify.h>
-#include <llmq/pq_hidden_slot_proof.h>
+#include <llmq/pq_scheduled_share.h>
 #include <sync.h>
 
 #include <array>
@@ -35,7 +35,7 @@ enum class RelayDescriptorAdmission { ACCEPTED, ALREADY_KNOWN, INACTIVE, INVALID
 [[nodiscard]] bool IsValidPartialChainLockMask(const ChainLockSignerBitmaps& offered,
                                                const ChainLockSignerBitmaps& missing);
 [[nodiscard]] bool WritePartialChainLockSignatures(CVectorWriter& body, const FinalChainLock& full,
-                                                  const ChainLockSignerBitmaps& missing, bool compact, const ChainLockSignerBitmaps& needed = {});
+                                                  const ChainLockSignerBitmaps& missing, bool compact);
 
 /** The exact paths advertised for one CompactFinalChainLock request. A later
  * rotation or cache refill cannot change the request's decoder. */
@@ -43,7 +43,6 @@ class ChainLockRelaySnapshot final {
 public:
     [[nodiscard]] const ChainLockRelayAvailability& Availability() const noexcept { return m_availability; }
     [[nodiscard]] bool Covers(const ChainLockAnnouncement& announcement) const;
-    [[nodiscard]] ChainLockSignerBitmaps NeededSiblings(const ChainLockSignerBitmaps& requested) const;
     /** Rebuild canonical bytes for exact witness matching and normal certificate verification. */
     [[nodiscard]] bool Expand(const ChainLockScheduleConfig& schedule, const CompactFinalChainLock& compact,
                               FinalChainLock& result) const;
@@ -52,33 +51,12 @@ private:
     friend class PartialChainLockPlan;
     [[nodiscard]] bool Covers(const ChainLockAnnouncement& announcement, const ChainLockSignerBitmaps& members) const;
     [[nodiscard]] bool AssembleSignature(size_t slot, size_t member, uint16_t leaf,
-        const scheduled_wots::hidden::Body& body, const std::optional<scheduled_wots::hidden::Hash>& sibling,
-        AuthenticatedChildSignature& result) const;
+        const ChildSignature& body, AuthenticatedChildSignature& result) const;
     ChainLockRelaySnapshot() = default;
     ChainLockRelaySnapshot(const ChainLockRelaySnapshot&) = delete;
     ChainLockRelaySnapshot& operator=(const ChainLockRelaySnapshot&) = delete;
 
-    struct PairAvailability {
-        mutable Mutex mutex;
-        int pair GUARDED_BY(mutex){-1};
-        QuorumBitmap members GUARDED_BY(mutex){};
-    };
-    struct Entry {
-        Entry(hidden_slot::FrozenAuthority auth, ChildRelayDescriptor desc, hidden_slot::PairCache prepared,
-              std::shared_ptr<PairAvailability> pair_availability)
-            : authority{std::move(auth)}, descriptor{std::move(desc)}, cache{std::move(prepared)}, availability{std::move(pair_availability)} {}
-        const hidden_slot::FrozenAuthority authority;
-        const ChildRelayDescriptor descriptor;
-        mutable Mutex mutex;
-        mutable hidden_slot::PairCache cache GUARDED_BY(mutex);
-        const std::shared_ptr<PairAvailability> availability;
-        void PublishPair(uint8_t leaf) const EXCLUSIVE_LOCKS_REQUIRED(mutex);
-        [[nodiscard]] std::optional<AuthenticatedChildSignature> Expand(const ChainLockScheduleConfig& schedule,
-            const ChainLockStatement& statement, const scheduled_wots::hidden::Body& body,
-            const std::optional<scheduled_wots::hidden::Hash>& sibling) const EXCLUSIVE_LOCKS_REQUIRED(!mutex);
-    };
-    ChainLockSignerBitmaps m_needed{};
-    using MemberEntries = std::array<std::shared_ptr<const Entry>, QUORUM_SIZE>;
+    using MemberEntries = std::array<std::shared_ptr<const ChildRelayDescriptor>, QUORUM_SIZE>;
     uint256 m_genesis;
     std::array<QuorumDescriptor, ACTIVE_QUORUMS> m_descriptors{};
     ChainLockRelayAvailability m_availability;
@@ -94,7 +72,7 @@ public:
     [[nodiscard]] size_t MissingCount() const noexcept { return FINAL_SIGNATURE_COUNT - m_local.size(); }
     [[nodiscard]] bool CanUseCompact(const ChainLockRelaySnapshot& snapshot) const;
     [[nodiscard]] bool Reconstruct(CDataStream& body, const ChainLockRelaySnapshot* compact_snapshot,
-                                   FinalChainLock& result, const ChainLockSignerBitmaps& needed = {}) const;
+                                   FinalChainLock& result) const;
 private:
     friend class ChainLockCollector;
     PartialChainLockPlan(const PreparedChainLockContext& context, const ChainLockAnnouncement& offer,
@@ -114,24 +92,21 @@ public:
     void SetRosters(VerifiedRosterSetPtr rosters) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
     void SetPreparedRosters(VerifiedRosterSetPtr rosters) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
     void RememberLocal(const uint256& genesis, const QuorumDescriptor& roster,
-                       uint16_t member, const ChildKeyProof& proof, const scheduled_wots::hidden::EpochTree& key) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
+                       uint16_t member, const ChildKeyProof& proof) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
     [[nodiscard]] ChainLockRelayAvailability Availability(bool for_signing_peer = false) const EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
     [[nodiscard]] std::optional<ChildRelayDescriptor> Get(const uint256& id, uint16_t member) const EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
     [[nodiscard]] RelayDescriptorAdmission Accept(const uint256& id, uint16_t member,
                                                   const ChildRelayDescriptor& descriptor) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
     [[nodiscard]] std::optional<CompactChainLockShare> AssembleShareCandidate(
-        const DescriptorChainLockShare& share, const PreparedChainLockContext& context,
-        const std::optional<scheduled_wots::hidden::Hash>& sibling = std::nullopt) const EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
-    void RememberVerifiedShare(const CompactChainLockShare& share, const PreparedChainLockContext& context, const ChainLockVerifier* verifier = nullptr) const EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
-    void RememberVerifiedCertificate(const FinalChainLock& full, const PreparedChainLockContext& context, const ChainLockVerifier* verifier = nullptr) const EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
-    [[nodiscard]] std::shared_ptr<const ChainLockRelaySnapshot> Snapshot(const ChainLockAnnouncement* offer = nullptr,
-        const ChainLockScheduleConfig* schedule = nullptr) const EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
+        const DescriptorChainLockShare& share, const PreparedChainLockContext& context) const EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
+    void RememberVerifiedShare(const CompactChainLockShare& share, const PreparedChainLockContext& context) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
+    void RememberVerifiedCertificate(const FinalChainLock& full, const PreparedChainLockContext& context) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
+    [[nodiscard]] std::shared_ptr<const ChainLockRelaySnapshot> Snapshot(const ChainLockAnnouncement* offer = nullptr) const EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
 
 private:
     struct RosterEntries {
         QuorumBitmap members{};
         ChainLockRelaySnapshot::MemberEntries entries{};
-        std::shared_ptr<ChainLockRelaySnapshot::PairAvailability> pairs{std::make_shared<ChainLockRelaySnapshot::PairAvailability>()};
     };
     struct RosterView {
         VerifiedRosterSetPtr rosters;

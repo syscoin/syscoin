@@ -24,7 +24,6 @@ class ChainstateManager;
 namespace llmq::pq {
 
 struct ActiveChildSigningMaterial {
-    std::shared_ptr<const scheduled_wots::hidden::EpochTree> epoch_tree;
     ChildKeyProof key_proof;
     std::shared_ptr<const LocalOperatorKeyManager> active_key_manager;
     uint32_t active_global_key_version{0};
@@ -33,10 +32,10 @@ struct ActiveChildSigningMaterial {
 
 /**
  * Asynchronous owner of validated outer child-key trees and the bounded set
- * of active inner scheduled-WOTS signing caches.
+ * of authenticated public epoch keys.
  *
  * Request() schedules the 2^16-leaf outer build on a worker. A signing
- * caller derives a missing inner epoch tree outside the active identity lock.
+ * caller derives a missing epoch key outside the active identity lock.
  */
 class ActiveChildKeyCache final {
 public:

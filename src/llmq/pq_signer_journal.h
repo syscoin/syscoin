@@ -5,8 +5,8 @@
 #ifndef SYSCOIN_LLMQ_PQ_SIGNER_JOURNAL_H
 #define SYSCOIN_LLMQ_PQ_SIGNER_JOURNAL_H
 
-#include <crypto/scheduled_wots/hidden_slots.h>
 #include <dbwrapper.h>
+#include <llmq/pq_chainlock_types.h>
 #include <serialize.h>
 #include <sync.h>
 #include <uint256.h>
@@ -30,15 +30,12 @@ struct FinalChainLockRecordMetadata;
 namespace test {
 class PQPaymentAuditVerifyTestAccess;
 class PQSignerJournalTestAccess;
-class HiddenSlotJournalTestAccess;
+class ScheduledShareJournalTestAccess;
 }
 
-inline constexpr std::size_t PQ_CHILD_SIGNATURE_SIZE{
-    sizeof(scheduled_wots::hidden::Body)};
-inline constexpr std::uint16_t PQ_CHILD_USAGE_CAP{
-    scheduled_wots::hidden::AUTHORIZED_SLOTS};
-
-using PQChildSignature = scheduled_wots::hidden::Body;
+inline constexpr std::size_t PQ_CHILD_SIGNATURE_SIZE{pq::CHILD_SIGNATURE_SIZE};
+inline constexpr std::uint16_t PQ_CHILD_USAGE_CAP{pq::SCHEDULED_USAGE_CAP};
+using PQChildSignature = pq::ChildSignature;
 
 enum class PQSignerPurpose : std::uint8_t {
     CHAINLOCK = 1,
@@ -171,7 +168,7 @@ struct PQSignerJournalResult
 };
 
 /**
- * Durable burn-before-sign state for scheduled WOTS+ child keys.
+ * Durable burn-before-sign state for scheduled SHRINCS child keys.
  *
  * This database must live outside chainstate/EvoDB and must never be restored,
  * rewound, or erased during a reorg. A RESERVED entry is intentionally not
@@ -203,11 +200,6 @@ public:
      */
     explicit CPQSignerJournal(const fs::path& path, std::size_t cache_bytes = 1 << 20,
                               FailureCallback on_failure = {});
-
-    /** Open a dedicated journal for the given wire profile. An existing database
-     * recording a different profile fails its schema check before use. */
-    CPQSignerJournal(const fs::path& path, std::size_t cache_bytes,
-                     FailureCallback on_failure, std::uint16_t child_profile);
 
     CPQSignerJournal(const CPQSignerJournal&) = delete;
     CPQSignerJournal& operator=(const CPQSignerJournal&) = delete;
@@ -269,7 +261,7 @@ private:
     friend class CChainLocksHandler;
     friend class test::PQPaymentAuditVerifyTestAccess;
     friend class test::PQSignerJournalTestAccess;
-    friend class test::HiddenSlotJournalTestAccess;
+    friend class test::ScheduledShareJournalTestAccess;
 
     struct PendingReservation {
         uint256 message_hash;
@@ -284,7 +276,6 @@ private:
     };
 
     class FailureNotifier;
-    const std::uint16_t m_child_profile;
     CDBWrapper m_db;
     const FailureCallback m_on_failure;
     mutable Mutex m_mutex;

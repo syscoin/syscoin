@@ -27,16 +27,10 @@ that parameter set, remove unused SHA-2 state, prefix externally visible C
 symbols, make byte-order handling explicit and fail closed when it is unknown,
 preserve canonical SHAKE lane bytes on big-endian targets, and cleanse
 transient key-derived buffers. SHA-2, prehash, experimental parameters, test
-drivers, and upstream build files are intentionally not vendored. A private
-Syscoin adapter exposes only the pinned SHAKE-128s WOTS+ and tree-hash
-primitives to the separately specified scheduled child profile; it does not
-expand the public SLH-DSA API or alter global signatures. The scheduled
-verification adapter can complete the 35 public chains in parallel on x86-64
-with AVX2 or AVX-512F. Both backends use the pinned scalar checksum, endpoint
-compression and tree hash. Other builds use the original scalar chain loop.
+drivers, and upstream build files are intentionally not vendored.
 
-The C++ wrappers, private adapter header, and local self-test are Syscoin code
-under the repository's MIT license.
+The C++ wrapper and local self-test are Syscoin code under the repository's
+MIT license.
 
 ## API and invariants
 

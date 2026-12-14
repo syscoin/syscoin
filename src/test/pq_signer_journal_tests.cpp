@@ -8,6 +8,7 @@
 #include <llmq/pq_chainlock_types.h>
 
 #include <dbwrapper.h>
+#include <test/pq_test_util.h>
 #include <test/util/setup_common.h>
 
 #include <boost/test/unit_test.hpp>
@@ -84,7 +85,7 @@ llmq::PQSignerJournalKey MakeKey()
 {
     return {
         .genesis_hash = uint256{1},
-        .child_profile = llmq::pq::CHILD_HIDDEN_SLOT_WOTS_V1,
+        .child_profile = llmq::pq::CHILD_SHRINCS_V1,
         .pro_tx_hash = uint256{2},
         .quorum_epoch = 17,
         .child_key_hash = uint256{3},
@@ -180,8 +181,8 @@ llmq::pq::FinalChainLock MakeCertificate(
     SetFirstMembers(chainlock.signer_bitmaps[0], llmq::pq::QUORUM_THRESHOLD);
     SetFirstMembers(chainlock.signer_bitmaps[1], llmq::pq::QUORUM_THRESHOLD);
     SetFirstMembers(chainlock.signer_bitmaps[3], llmq::pq::QUORUM_THRESHOLD);
-    chainlock.signatures.resize(llmq::pq::FINAL_SIGNATURE_COUNT);
-    chainlock.signatures[0].body[0] = witness_salt;
+    chainlock.signatures.resize(llmq::pq::FINAL_SIGNATURE_COUNT, llmq::pq::test::PlaceholderShare());
+    chainlock.signatures[0].body[2] = witness_salt;
     return chainlock;
 }
 
@@ -760,7 +761,7 @@ BOOST_AUTO_TEST_CASE(certificate_marker_detects_conflicting_durable_restore)
     const auto certificate{
         MakeCertificate(key.absolute_height, MakeHash(70'000), 21)};
     auto conflicting_witness{certificate};
-    conflicting_witness.signatures[0].body[0] = 22;
+    conflicting_witness.signatures[0].body[2] = 22;
 
     llmq::CPQSignerJournal journal{path};
     CheckOutcome(
@@ -854,11 +855,11 @@ BOOST_AUTO_TEST_CASE(authorized_leaf_domain_is_exact_without_usage_counter)
     const auto first_key{MakeKey()};
     auto last_chainlock_key{first_key};
     last_chainlock_key.leaf_index =
-        llmq::pq::SCHEDULED_WOTS_PAYMENT_AUDIT_LEAF_BASE - 1;
+        llmq::pq::SCHEDULED_PAYMENT_AUDIT_LEAF_BASE - 1;
     auto first_audit_key{first_key};
     first_audit_key.purpose = llmq::PQSignerPurpose::PAYMENT_AUDIT;
     first_audit_key.leaf_index =
-        llmq::pq::SCHEDULED_WOTS_PAYMENT_AUDIT_LEAF_BASE;
+        llmq::pq::SCHEDULED_PAYMENT_AUDIT_LEAF_BASE;
     auto last_audit_key{first_audit_key};
     last_audit_key.leaf_index = llmq::PQ_CHILD_USAGE_CAP - 1;
     auto invalid_key{first_key};
@@ -884,7 +885,7 @@ BOOST_AUTO_TEST_CASE(authorized_leaf_domain_is_exact_without_usage_counter)
 
         auto wrong_chainlock_leaf{first_key};
         wrong_chainlock_leaf.leaf_index =
-            llmq::pq::SCHEDULED_WOTS_PAYMENT_AUDIT_LEAF_BASE;
+            llmq::pq::SCHEDULED_PAYMENT_AUDIT_LEAF_BASE;
         CheckOutcome(ReserveSlot(journal, wrong_chainlock_leaf, uint256{5}),
                      llmq::PQSignerJournalOutcome::INVALID_ARGUMENT);
         auto wrong_audit_leaf{first_key};
@@ -953,7 +954,7 @@ BOOST_AUTO_TEST_CASE(payment_audit_uses_distinct_slot_without_moving_branch_lock
     auto audit_key{chainlock_key};
     audit_key.purpose = llmq::PQSignerPurpose::PAYMENT_AUDIT;
     audit_key.leaf_index =
-        llmq::pq::SCHEDULED_WOTS_PAYMENT_AUDIT_LEAF_BASE;
+        llmq::pq::SCHEDULED_PAYMENT_AUDIT_LEAF_BASE;
     const uint256 audit_message{MakeHash(202)};
     CheckOutcome(journal.ReservePaymentAudit(
                      audit_key, audit_message, seal_lock),
@@ -995,7 +996,7 @@ BOOST_AUTO_TEST_CASE(audit_slot_without_accepted_certificate_fails_closed)
     auto audit_key{base_key};
     audit_key.purpose = llmq::PQSignerPurpose::PAYMENT_AUDIT;
     audit_key.leaf_index =
-        llmq::pq::SCHEDULED_WOTS_PAYMENT_AUDIT_LEAF_BASE;
+        llmq::pq::SCHEDULED_PAYMENT_AUDIT_LEAF_BASE;
     const uint256 message{MakeHash(204)};
     {
         llmq::CPQSignerJournal journal{path};
@@ -1047,7 +1048,7 @@ BOOST_AUTO_TEST_CASE(all_key_dimensions_are_isolated)
                  llmq::PQSignerJournalOutcome::RESERVED);
 
     other = base;
-    other.child_profile = llmq::pq::CHILD_SCHEDULED_WOTS_SHAKE_128_V1;
+    other.child_profile = 3; // retired prelaunch profile
     CheckOutcome(ReserveSlot(journal, other, message_hash),
                  llmq::PQSignerJournalOutcome::INVALID_ARGUMENT);
 
@@ -1072,7 +1073,7 @@ BOOST_AUTO_TEST_CASE(all_key_dimensions_are_isolated)
                  llmq::PQSignerJournalOutcome::RESERVED);
 
     other = base;
-    // The physical WOTS leaf remains unique even across malformed metadata.
+    // The physical SHRINCS slot remains unique even across malformed metadata.
     other.absolute_height -= 5;
     CheckOutcome(ReserveSlot(journal, other, message_hash),
                  llmq::PQSignerJournalOutcome::CONFLICT);
@@ -1135,7 +1136,7 @@ BOOST_AUTO_TEST_CASE(first_runtime_failure_reports_after_unlock_and_preserves_jo
             auto key{base};
             if (operation == 3) {
                 key.purpose = llmq::PQSignerPurpose::PAYMENT_AUDIT;
-                key.leaf_index = llmq::pq::SCHEDULED_WOTS_PAYMENT_AUDIT_LEAF_BASE;
+                key.leaf_index = llmq::pq::SCHEDULED_PAYMENT_AUDIT_LEAF_BASE;
             }
             const auto slot_key{std::make_tuple(uint8_t{0x72},
                 llmq::CPQSignerJournal::DB_FORMAT_VERSION,

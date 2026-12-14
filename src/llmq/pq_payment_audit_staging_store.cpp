@@ -95,8 +95,8 @@ struct DiskSchema {
     uint32_t guard{SCHEMA_GUARD};
     uint256 genesis_hash;
     uint16_t audit_version{PAYMENT_AUDIT_VERSION};
-    uint16_t child_profile{CHILD_HIDDEN_SLOT_WOTS_V1};
-    uint16_t child_usage_cap{SCHEDULED_WOTS_USAGE_CAP};
+    uint16_t child_profile{CHILD_SHRINCS_V1};
+    uint16_t child_usage_cap{SCHEDULED_USAGE_CAP};
     uint32_t child_signature_size{CHILD_SIGNATURE_SIZE};
     uint32_t response_wire_size{PaymentAuditResponse::WIRE_SIZE};
     uint8_t row_count{PAYMENT_AUDIT_ROW_COUNT};

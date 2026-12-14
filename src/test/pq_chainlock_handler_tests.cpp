@@ -10,7 +10,6 @@
 #include <auxpow.h>
 #include <consensus/merkle.h>
 #include <consensus/params.h>
-#include <crypto/scheduled_wots/scheduled_wots.h>
 #include <dsnotificationinterface.h>
 #include <evo/deterministicmns.h>
 #include <evo/mnauth.h>
@@ -246,7 +245,8 @@ llmq::pq::FinalPaymentAudit MakePaymentAuditCandidate(
             PaymentAuditReportWitness witness;
             SetFirstMembers(witness.observed_members, observed_count);
 
-            witness.authenticated_signature.body[0] =
+            witness.authenticated_signature = llmq::pq::test::PlaceholderShare();
+            witness.authenticated_signature.body[2] =
                 static_cast<uint8_t>(salt + slot + reporter);
             audit.report_witnesses.push_back(std::move(witness));
         }
@@ -315,12 +315,12 @@ llmq::pq::FinalChainLock MakeCatchupChainLock(
     chainlock.statement.roster_authorization_base = {
         previous_height, previous_hash, NonNullHash(26'000 + salt)};
     chainlock.selected_quorum_mask = 0b0111;
-    chainlock.signatures.resize(llmq::pq::FINAL_SIGNATURE_COUNT);
+    chainlock.signatures.resize(llmq::pq::FINAL_SIGNATURE_COUNT, llmq::pq::test::PlaceholderShare());
     for (std::size_t slot{0}; slot < llmq::pq::REQUIRED_QUORUMS; ++slot) {
         SetFirstMembers(chainlock.signer_bitmaps[slot],
                         llmq::pq::QUORUM_THRESHOLD);
     }
-    chainlock.signatures.front().body.front() =
+    chainlock.signatures.front().body[2] =
         static_cast<uint8_t>(salt);
     return chainlock;
 }
@@ -3475,7 +3475,7 @@ struct LatePaymentAuditPresealSetup : TestingSetup {
     llmq::pq::QuorumBuildConfig quorum_config;
     llmq::pq::FrozenQuorumRosterCachePtr signing_roster_cache;
     mutable std::mutex signing_keys_mutex;
-    mutable std::map<std::pair<uint32_t, std::size_t>, llmq::pq::test::SparseHiddenTestKey> signing_keys;
+    mutable std::map<std::pair<uint32_t, std::size_t>, llmq::pq::test::AuthorizedEpochKey> signing_keys;
     const bool signed_terminal;
     const bool invalid_terminal_signature;
     const bool signed_historical_base;
@@ -3676,25 +3676,15 @@ struct LatePaymentAuditPresealSetup : TestingSetup {
         BOOST_REQUIRE(Access::QuorumConfig(*handler));
     }
 
-    const llmq::pq::test::SparseHiddenTestKey& SigningKey(std::size_t tag, uint32_t epoch) const
+    const llmq::pq::test::AuthorizedEpochKey& SigningKey(std::size_t tag, uint32_t epoch) const
     {
         using namespace llmq::pq;
         std::lock_guard lock{signing_keys_mutex};
         const auto index = std::pair{epoch, tag};
         const auto existing = signing_keys.find(index);
         if (existing != signing_keys.end()) return existing->second;
-        std::set<uint8_t> slots;
-        const PaymentAuditScheduleConfig schedule{config.chainlock_schedule, config.btcc_schedule};
-        const uint32_t terminal_subject = 5;
-        const auto terminal = BuildPaymentAuditEpochSchedule(schedule, terminal_subject).value();
-        if (auto slot = PaymentAuditLeafIndex(schedule, terminal_subject, terminal.seal_height, epoch)) slots.insert(*slot);
-        if (signed_historical_base) {
-            const auto base_height = historical_base_before_terminal
-                ? CARRIERS.back() - static_cast<int32_t>(PQ_BTCC_NEVM_LAG) : CARRIERS.back();
-            if (auto slot = ChainLockLeafIndex(config.chainlock_schedule, epoch, base_height)) slots.insert(*slot);
-        }
-        return signing_keys.emplace(index, test::SparseHiddenTestKey::Create(genesis, NonNullHash(1'220'000 + tag),
-            epoch, (uint64_t{epoch} << 32) | (tag + 1), slots)).first->second;
+        return signing_keys.emplace(index, test::AuthorizedEpochKey::Create(genesis, NonNullHash(1'220'000 + tag),
+            epoch, (uint64_t{epoch} << 32) | (tag + 1))).first->second;
     }
 
     void SignTerminalAudit(llmq::pq::FinalPaymentAudit& audit)
@@ -3952,7 +3942,7 @@ struct LatePaymentAuditPresealSetup : TestingSetup {
             if (invalid_terminal_signature) {
                 // Commit the corrupted witness ID into the carrier below,
                 // so rejection cannot be explained by a mismatching ID.
-                audit.report_witnesses.front().authenticated_signature.body[0] ^= 1;
+                audit.report_witnesses.front().authenticated_signature.body[2] ^= 1;
             }
         }
         BOOST_REQUIRE(audit.IsStructurallyValid());
@@ -10386,7 +10376,7 @@ BOOST_FIXTURE_TEST_CASE(
     // Install already-servable bytes at the handler's normal serving seam.
     // Certificate admission and signature verification have separate tests.
     auto servable{MakeCatchupChainLock(2'000, 1'995, NonNullHash(921'100), 44)};
-    servable.signatures.front().inner.front().front() = 0x54;
+    servable.signatures.front().body.back() = 0x54;
     auto certificate{std::make_shared<const FinalChainLock>(std::move(servable))};
     BOOST_REQUIRE(certificate->IsStructurallyValid());
     Access::SetServableHistoricalCertificate(*handler, certificate);
@@ -10397,7 +10387,6 @@ BOOST_FIXTURE_TEST_CASE(
     BOOST_CHECK(offer->witness_id == certificate->GetWitnessId(genesis));
     const ChainLockDataRequest full_request{logical_id, offer->witness_id, ChainLockDataRequest::FULL, 1};
     ChainLockDataRequest compact_request{logical_id, offer->witness_id, ChainLockDataRequest::COMPACT, 2};
-    SetQuorumMember(compact_request.needed_siblings[0], 0);
 
     in_addr ipv4_addr;
     ipv4_addr.s_addr = 0xa0b0c009;
@@ -10489,7 +10478,6 @@ BOOST_FIXTURE_TEST_CASE(
         BOOST_CHECK(echoed.witness_id == expected.witness_id);
         BOOST_CHECK_EQUAL(echoed.attempt_id, expected.attempt_id);
         BOOST_CHECK_EQUAL(echoed.encoding, expected.encoding);
-        BOOST_CHECK(echoed.needed_siblings == expected.needed_siblings);
         BOOST_CHECK(echoed.missing == expected.missing);
         BOOST_CHECK(payload.empty());
     };
@@ -10536,11 +10524,10 @@ BOOST_FIXTURE_TEST_CASE(
         payload >> witness >> attempt;
         BOOST_CHECK(witness == compact_request.witness_id);
         BOOST_CHECK_EQUAL(attempt, compact_request.attempt_id);
-        const auto compact{ReadCompactFinalChainLock(payload, payload.size(), compact_request.needed_siblings)};
+        const auto compact{ReadCompactFinalChainLock(payload, payload.size())};
         BOOST_CHECK(compact.signer_bitmaps == certificate->signer_bitmaps);
         BOOST_CHECK(compact.signatures.front() == certificate->signatures.front().body);
-        BOOST_REQUIRE_EQUAL(compact.siblings.size(), 1U);
-        BOOST_CHECK(compact.siblings.front() == certificate->signatures.front().inner.front());
+        BOOST_CHECK(compact.signatures.front() == certificate->signatures.front().body);
         BOOST_CHECK(payload.empty());
     }
     check_score(0);
@@ -11029,7 +11016,7 @@ BOOST_FIXTURE_TEST_CASE(
 
     const llmq::PQSignerJournalKey reserved_key{
         .genesis_hash = genesis,
-        .child_profile = CHILD_HIDDEN_SLOT_WOTS_V1,
+        .child_profile = CHILD_SHRINCS_V1,
         .pro_tx_hash = pro_tx_hash,
         .quorum_epoch = 17,
         .child_key_hash = NonNullHash(921'002),
@@ -12338,7 +12325,8 @@ BOOST_FIXTURE_TEST_CASE(published_rotate_fallback_survives_real_mnauth_and_tip_c
     own.transcript = BuildChainLockShareTranscript(local_candidate, local_roster.descriptor,
         static_cast<uint16_t>(std::distance(local_roster.members.begin(), local_member)), local);
 
-    own.authenticated_signature.body[0] = 1;
+    own.authenticated_signature = llmq::pq::test::PlaceholderShare();
+    own.authenticated_signature.body[2] = 1;
     Access::CacheLocalRelayShare(*handler, own);
     Access::StartRelayFallback(*handler, candidates, 0);
     Access::RelayLocalShares(*handler);
@@ -12685,7 +12673,8 @@ BOOST_FIXTURE_TEST_CASE(chainlock_fallback_relays_only_local_cached_shares_after
     ChainLockShare own;
     own.transcript = BuildChainLockShareTranscript(certificate, roster.descriptor, 0, local);
 
-    own.authenticated_signature.body[0] = 42;
+    own.authenticated_signature = llmq::pq::test::PlaceholderShare();
+    own.authenticated_signature.body[2] = 42;
     BOOST_REQUIRE(own.IsStructurallyValid());
     auto remote{own};
     remote.transcript = BuildChainLockShareTranscript(certificate, roster.descriptor, 1, roster.members[1].pro_tx_hash);
@@ -12734,12 +12723,11 @@ BOOST_FIXTURE_TEST_CASE(chainlock_fallback_relays_only_local_cached_shares_after
     check_share(ready_last); // The same retry reached the healthy link.
     Access::RelayLocalShares(*handler);
     const auto warm_bytes{drain(ready)};
-    BOOST_REQUIRE_EQUAL(warm_bytes.size(), CMessageHeader::HEADER_SIZE + DescriptorChainLockShare::WITH_SIBLING_SIZE);
+    BOOST_REQUIRE_EQUAL(warm_bytes.size(), CMessageHeader::HEADER_SIZE + DescriptorChainLockShare::WIRE_SIZE);
     CDataStream warm_stream{std::vector<unsigned char>{warm_bytes.begin() + CMessageHeader::HEADER_SIZE, warm_bytes.end()},
                             SER_NETWORK, PROTOCOL_VERSION};
     DescriptorChainLockShare warm;
-    scheduled_wots::hidden::Hash first_sibling;
-    warm_stream >> warm >> first_sibling;
+    warm_stream >> warm;
     BOOST_CHECK(warm_stream.empty());
     BOOST_CHECK(warm.statement_logical_id == context->StatementLogicalId());
     BOOST_CHECK_EQUAL(warm.signer_position, 0U);
@@ -12783,7 +12771,7 @@ BOOST_FIXTURE_TEST_CASE(chainlock_fallback_relays_only_local_cached_shares_after
     // re-read its actual verified row and use the peer's current descriptor.
     const ChainLockShareRef remote_ref{context->StatementLogicalId(), 1};
     normal_peer->fPauseSend = true;
-    remote.authenticated_signature.body[1] = 1;
+    remote.authenticated_signature.body[3] = 1;
     Access::RelayCollectedShare(*handler, remote);
     BOOST_CHECK(normal_peer->HasDeferredShares(SteadyClock::now()));
     BOOST_CHECK(!normal_peer->HasShareRepair(remote_ref));
@@ -12795,16 +12783,14 @@ BOOST_FIXTURE_TEST_CASE(chainlock_fallback_relays_only_local_cached_shares_after
     normal_peer->SetChainLockRelayAvailability(advertised);
     handler->MaybeRelayDeferredChainLockShares(*normal_peer);
     const auto resumed{drain(normal_peer)};
-    BOOST_REQUIRE_EQUAL(resumed.size(), CMessageHeader::HEADER_SIZE + DescriptorChainLockShare::WITH_SIBLING_SIZE);
+    BOOST_REQUIRE_EQUAL(resumed.size(), CMessageHeader::HEADER_SIZE + DescriptorChainLockShare::WIRE_SIZE);
     CDataStream resumed_stream{std::vector<unsigned char>{resumed.begin() + CMessageHeader::HEADER_SIZE, resumed.end()},
                                SER_NETWORK, PROTOCOL_VERSION};
     DescriptorChainLockShare resumed_share;
-    scheduled_wots::hidden::Hash resumed_sibling;
-    resumed_stream >> resumed_share >> resumed_sibling;
+    resumed_stream >> resumed_share;
     BOOST_CHECK(resumed_stream.empty());
     BOOST_CHECK(static_cast<const ChainLockShareRef&>(resumed_share) == remote_ref);
     BOOST_CHECK(resumed_share.signature == remote.authenticated_signature.body);
-    BOOST_CHECK(resumed_sibling == remote.authenticated_signature.inner.front());
     BOOST_CHECK(normal_peer->HasShareRepair(remote_ref));
     BOOST_CHECK(!normal_peer->HasDeferredShares(SteadyClock::now()));
     handler->MaybeRelayDeferredChainLockShares(*normal_peer);
@@ -12815,7 +12801,7 @@ BOOST_FIXTURE_TEST_CASE(chainlock_fallback_relays_only_local_cached_shares_after
     normal_peer->fPauseSend = true;
     auto next_remote{remote};
     next_remote.transcript = BuildChainLockShareTranscript(certificate, roster.descriptor, 2, roster.members[2].pro_tx_hash);
-    next_remote.authenticated_signature.body[1] = 2;
+    next_remote.authenticated_signature.body[3] = 2;
     Access::RelayCollectedShare(*handler, next_remote);
     BOOST_CHECK(!normal_peer->HasDeferredShares(SteadyClock::now()));
     BOOST_CHECK(drain(normal_peer).empty());
@@ -14015,7 +14001,7 @@ void PQAuthorizationBasePathSetup::CheckHistoricalPrefix(bool reauthorize_after_
         const auto original_journal{Access::ExchangeSignerJournal(*handler, std::move(journal))};
         const llmq::PQSignerJournalKey key{
             .genesis_hash = genesis,
-            .child_profile = CHILD_HIDDEN_SLOT_WOTS_V1,
+            .child_profile = CHILD_SHRINCS_V1,
             .pro_tx_hash = NonNullHash(949'100),
             .quorum_epoch = *epoch,
             .child_key_hash = NonNullHash(949'101),

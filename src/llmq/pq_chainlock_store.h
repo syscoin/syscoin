@@ -362,7 +362,7 @@ using ChainLockDurableHistoricalSyncAccept = std::function<bool(
     const VerifiedHistoricalSyncSuccessor&,
     bool)>;
 
-/** Small immutable token retained while the 801 WOTS+ checks run. */
+/** Small immutable token retained while the 801 SHRINCS checks run. */
 struct PreparedFinalChainLockCandidate {
     uint256 logical_id;
     uint256 witness_id;
@@ -400,7 +400,7 @@ struct FinalChainLockRecordMetadata {
      */
     [[nodiscard]] bool IsInternallyConsistent(
         const uint256& genesis_hash,
-        uint16_t expected_child_profile = CHILD_HIDDEN_SLOT_WOTS_V1) const;
+        uint16_t expected_child_profile = CHILD_SHRINCS_V1) const;
 
     [[nodiscard]] RosterAuthorizationBaseIdentity AuthorizationBase() const
         noexcept
@@ -547,7 +547,7 @@ public:
         EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
 
     /**
-     * Commit a candidate only after the caller has completed every WOTS+ check.
+     * Commit a candidate only after the caller has completed every SHRINCS check.
      * Passing false records the witness as rejected. A successful path repeats
      * all mutable predecessor and branch checks before first-winner acceptance.
      */

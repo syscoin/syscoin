@@ -80,7 +80,6 @@ struct SignerFixture {
     std::array<FrozenQuorumRoster, ACTIVE_QUORUMS> rosters;
     RosterAuthorizationVerificationContext authorization;
     std::optional<LocalOperatorKeyManager> keys;
-    std::optional<scheduled_wots::hidden::EpochTree> epoch_tree;
     ChildKeyProof child_key_proof;
 };
 
@@ -149,10 +148,9 @@ std::unique_ptr<SignerFixture> MakeFixture()
 
     ChainLockMasterSeed master{};
     for (std::size_t i{0}; i < master.size(); ++i) master[i] = static_cast<uint8_t>(i + 11);
-    auto test_key{test::HiddenTestKey::Create(fixture->genesis_hash, fixture->local_pro_tx_hash, 0, master)};
+    auto test_key{test::EpochTestKey::Create(fixture->genesis_hash, fixture->local_pro_tx_hash, 0, master)};
     BOOST_REQUIRE(test_key);
-    const auto child_public_key{test_key->epoch_tree.Root()};
-    fixture->epoch_tree.emplace(std::move(test_key->epoch_tree));
+    const auto child_public_key{test_key->public_key};
     slhdsa::KeyGenerationSeed global_seed{};
     global_seed.fill(7);
     auto global{slhdsa::GenerateSecretKey(global_seed)};
@@ -262,7 +260,7 @@ BOOST_AUTO_TEST_CASE(signs_after_durable_reservation_and_replays_exact_share)
 
     const auto first{signer.Sign(
         *context, 0, 0,
-        *fixture->keys, *fixture->epoch_tree, fixture->child_key_proof,
+        *fixture->keys, fixture->child_key_proof,
         std::nullopt, &error)};
     BOOST_REQUIRE(first.share);
     BOOST_CHECK(!first.replayed);
@@ -275,7 +273,7 @@ BOOST_AUTO_TEST_CASE(signs_after_durable_reservation_and_replays_exact_share)
 
     const auto replay{signer.Sign(
         *context, 0, 0,
-        *fixture->keys, *fixture->epoch_tree, fixture->child_key_proof,
+        *fixture->keys, fixture->child_key_proof,
         journal.GetBranchLock(fixture->genesis_hash,
                               fixture->local_pro_tx_hash,
                               fixture->statement.height),
@@ -295,7 +293,7 @@ BOOST_AUTO_TEST_CASE(refuses_equivocation_and_wrong_secret_key)
     ChainLockSigningError error{ChainLockSigningError::NONE};
     BOOST_REQUIRE(signer.Sign(
         *context, 0, 0,
-        *fixture->keys, *fixture->epoch_tree, fixture->child_key_proof,
+        *fixture->keys, fixture->child_key_proof,
         std::nullopt, &error).share);
 
     auto competing{fixture->statement};
@@ -309,7 +307,7 @@ BOOST_AUTO_TEST_CASE(refuses_equivocation_and_wrong_secret_key)
     const auto competing_context{PrepareContext(*fixture, competing)};
     BOOST_CHECK(!signer.Sign(
         *competing_context, 0, 0,
-        *fixture->keys, *fixture->epoch_tree, fixture->child_key_proof,
+        *fixture->keys, fixture->child_key_proof,
         journal.GetBranchLock(fixture->genesis_hash,
                               fixture->local_pro_tx_hash,
                               fixture->statement.height),
@@ -333,7 +331,7 @@ BOOST_AUTO_TEST_CASE(refuses_equivocation_and_wrong_secret_key)
     const auto other_height_context{PrepareContext(*fixture, other_height)};
     BOOST_CHECK(!signer.Sign(
         *other_height_context, 0, 0,
-        other_manager, *fixture->epoch_tree, fixture->child_key_proof,
+        other_manager, fixture->child_key_proof,
         journal.GetBranchLock(fixture->genesis_hash,
                               fixture->local_pro_tx_hash,
                               other_height.height),
@@ -353,7 +351,7 @@ BOOST_AUTO_TEST_CASE(rejects_wrong_operator_before_journal_reservation)
     ChainLockSigningError error{ChainLockSigningError::NONE};
     BOOST_CHECK(!signer.Sign(
         *context, 3, 0,
-        *fixture->keys, *fixture->epoch_tree, fixture->child_key_proof,
+        *fixture->keys, fixture->child_key_proof,
         std::nullopt, &error).share);
     BOOST_CHECK(error == ChainLockSigningError::WRONG_OPERATOR);
     BOOST_CHECK(!journal.GetBranchLock(
@@ -376,7 +374,7 @@ BOOST_AUTO_TEST_CASE(rejects_invalid_schedule_before_leaf_reservation)
     ChainLockSigningError error{ChainLockSigningError::NONE};
     BOOST_CHECK(!signer.Sign(
         *context, 0, 0,
-        *fixture->keys, *fixture->epoch_tree, fixture->child_key_proof,
+        *fixture->keys, fixture->child_key_proof,
         std::nullopt, &error).share);
     BOOST_CHECK(error == ChainLockSigningError::INVALID_SCHEDULE);
     BOOST_CHECK(!journal.GetBranchLock(
@@ -397,7 +395,7 @@ BOOST_AUTO_TEST_CASE(rejects_mismatched_prepared_context_before_reservation)
         wrong_genesis, fixture->local_pro_tx_hash,
         fixture->schedule, journal};
     BOOST_CHECK(!wrong_genesis_signer.Sign(
-        *context, 0, 0, *fixture->keys, *fixture->epoch_tree,
+        *context, 0, 0, *fixture->keys,
         fixture->child_key_proof, std::nullopt, &error).share);
     BOOST_CHECK(error == ChainLockSigningError::INVALID_CONTEXT);
     BOOST_CHECK(!journal.GetBranchLock(
@@ -411,7 +409,7 @@ BOOST_AUTO_TEST_CASE(rejects_mismatched_prepared_context_before_reservation)
         fixture->genesis_hash, fixture->local_pro_tx_hash,
         other_schedule, journal};
     BOOST_CHECK(!wrong_schedule_signer.Sign(
-        *context, 0, 0, *fixture->keys, *fixture->epoch_tree,
+        *context, 0, 0, *fixture->keys,
         fixture->child_key_proof, std::nullopt, &error).share);
     BOOST_CHECK(error == ChainLockSigningError::INVALID_CONTEXT);
     BOOST_CHECK(!journal.GetBranchLock(

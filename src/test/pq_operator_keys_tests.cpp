@@ -104,11 +104,6 @@ private:
 static_assert(!std::is_copy_constructible_v<LocalOperatorKeyManager>);
 static_assert(!std::is_copy_assignable_v<LocalOperatorKeyManager>);
 static_assert(std::is_nothrow_move_constructible_v<LocalOperatorKeyManager>);
-static_assert(scheduled_wots::KEY_GENERATION_SEED_SIZE == 48);
-static_assert(!std::is_copy_constructible_v<scheduled_wots::SecretKey>);
-static_assert(!std::is_copy_assignable_v<scheduled_wots::SecretKey>);
-static_assert(std::is_nothrow_move_constructible_v<scheduled_wots::SecretKey>);
-static_assert(std::is_nothrow_move_assignable_v<scheduled_wots::SecretKey>);
 
 BOOST_AUTO_TEST_SUITE(pq_operator_keys_tests)
 
@@ -329,15 +324,15 @@ BOOST_FIXTURE_TEST_CASE(superseded_child_build_yields_to_cached_root_and_epoch_l
     const auto config{ChildKeyTreeConfig::FromCommitment(genesis, current)};
     BOOST_REQUIRE(config);
     // Only these two epochs will sign. Populate the rest of the public file with
-    // synthetic keys to exercise the production-depth loader without 65,536 WOTS builds.
-    const auto first{manager->BuildHiddenEpochTree(genesis, operator_id, current, 0)};
-    const auto second{manager->BuildHiddenEpochTree(genesis, operator_id, current, 1)};
+    // synthetic keys to exercise the production-depth loader without 65,536 key derivations.
+    const auto first{manager->DeriveEpochPublicKey(genesis, operator_id, current, 0)};
+    const auto second{manager->DeriveEpochPublicKey(genesis, operator_id, current, 1)};
     BOOST_REQUIRE(first && second);
     ChildPublicKey padding{};
     padding.fill(5);
     const auto tree{ChildKeyTree::BuildFromEpochKeys(*config, [&](uint32_t epoch) -> ChildPublicKey {
-        if (epoch == 0) return first->Root();
-        if (epoch == 1) return second->Root();
+        if (epoch == 0) return *first;
+        if (epoch == 1) return *second;
         return padding;
     }, 1, nullptr)};
     BOOST_REQUIRE(tree);
@@ -575,29 +570,29 @@ BOOST_AUTO_TEST_CASE(committed_child_kdf_is_deterministic_and_tree_bound)
         return commitment;
     };
     const auto original{commitment_for(genesis, operator_id, 1)};
-    const auto first{first_manager.BuildHiddenEpochTree(genesis, operator_id, original, 9)};
-    const auto second{second_manager.BuildHiddenEpochTree(genesis, operator_id, original, 9)};
+    const auto first{first_manager.DeriveEpochPublicKey(genesis, operator_id, original, 9)};
+    const auto second{second_manager.DeriveEpochPublicKey(genesis, operator_id, original, 9)};
     BOOST_REQUIRE(first && second);
-    BOOST_CHECK(first->Root() == second->Root());
+    BOOST_CHECK(*first == *second);
     const auto other_network{NonNullHash(4)};
     const auto other_id{NonNullHash(5)};
-    const auto network{first_manager.BuildHiddenEpochTree(other_network, operator_id,
+    const auto network{first_manager.DeriveEpochPublicKey(other_network, operator_id,
         commitment_for(other_network, operator_id, 1), 9)};
-    const auto identity{first_manager.BuildHiddenEpochTree(genesis, other_id,
+    const auto identity{first_manager.DeriveEpochPublicKey(genesis, other_id,
         commitment_for(genesis, other_id, 1), 9)};
-    const auto generation{first_manager.BuildHiddenEpochTree(genesis, operator_id,
+    const auto generation{first_manager.DeriveEpochPublicKey(genesis, operator_id,
         commitment_for(genesis, operator_id, 2), 9)};
-    const auto epoch{first_manager.BuildHiddenEpochTree(genesis, operator_id, original, 10)};
-    const auto master{DeterministicManager(0xb0).BuildHiddenEpochTree(genesis, operator_id, original, 9)};
+    const auto epoch{first_manager.DeriveEpochPublicKey(genesis, operator_id, original, 10)};
+    const auto master{DeterministicManager(0xb0).DeriveEpochPublicKey(genesis, operator_id, original, 9)};
     BOOST_REQUIRE(network && identity && generation && epoch && master);
-    BOOST_CHECK(first->Root() != network->Root());
-    BOOST_CHECK(first->Root() != identity->Root());
-    BOOST_CHECK(first->Root() != generation->Root());
-    BOOST_CHECK(first->Root() != epoch->Root());
-    BOOST_CHECK(first->Root() != master->Root());
-    BOOST_CHECK(!first_manager.BuildHiddenEpochTree(other_network, operator_id, original, 9));
-    BOOST_CHECK(!first_manager.BuildHiddenEpochTree(genesis, other_id, original, 9));
-    BOOST_CHECK(!first_manager.BuildHiddenEpochTree(genesis, operator_id, original, CHILD_KEY_TREE_LEAF_COUNT));
+    BOOST_CHECK(*first != *network);
+    BOOST_CHECK(*first != *identity);
+    BOOST_CHECK(*first != *generation);
+    BOOST_CHECK(*first != *epoch);
+    BOOST_CHECK(*first != *master);
+    BOOST_CHECK(!first_manager.DeriveEpochPublicKey(other_network, operator_id, original, 9));
+    BOOST_CHECK(!first_manager.DeriveEpochPublicKey(genesis, other_id, original, 9));
+    BOOST_CHECK(!first_manager.DeriveEpochPublicKey(genesis, operator_id, original, CHILD_KEY_TREE_LEAF_COUNT));
     ChainLockMasterSeed seed{}, imported{};
     seed.front() = 1;
     BOOST_CHECK(ImportChainLockMasterSeed(seed, imported) && imported == seed);

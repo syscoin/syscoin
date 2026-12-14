@@ -315,8 +315,8 @@ struct DiskSchema {
     uint32_t recent_chainlocks_capacity{0};
 
     uint16_t chainlock_version{CHAINLOCK_VERSION};
-    uint16_t child_profile{CHILD_HIDDEN_SLOT_WOTS_V1};
-    uint16_t child_usage_cap{SCHEDULED_WOTS_USAGE_CAP};
+    uint16_t child_profile{CHILD_SHRINCS_V1};
+    uint16_t child_usage_cap{SCHEDULED_USAGE_CAP};
     uint32_t child_signature_size{CHILD_SIGNATURE_SIZE};
     uint16_t quorum_size{QUORUM_SIZE};
     uint16_t quorum_threshold{QUORUM_THRESHOLD};

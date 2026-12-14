@@ -662,7 +662,7 @@ SelectFinalPaymentAuditVerificationPath(
     bool runtime_generation_current,
     bool roster_source_generation_current) noexcept;
 
-/** Retry one immutable local aggregate without repeating scheduled-WOTS work. */
+/** Retry one immutable local aggregate without repeating scheduled SHRINCS work. */
 [[nodiscard]] bool IsPaymentAuditFinalizationRetryDue(
     std::chrono::microseconds now,
     std::optional<std::chrono::microseconds> last_attempt) noexcept;
@@ -1020,7 +1020,7 @@ GetVerifiedPaymentAuditReceiptTransition(
     const VerifiedPaymentAuditReceiptTransitionPtr& verified) noexcept;
 
 /**
- * Live certificate and authenticated scheduled-WOTS-share handler. There is no DKG,
+ * Live certificate and authenticated scheduled SHRINCS-share handler. There is no DKG,
  * threshold-key ceremony, recovered-signature layer, or BLS state.
  */
 class CChainLocksHandler final : private pq::ChainLockFinalityContext {
@@ -1691,7 +1691,7 @@ private:
         PRESEAL_REPLAY,
     };
 
-    /** Immutable admission capability retained across the WOTS+ checks. */
+    /** Immutable admission capability retained across the SHRINCS checks. */
     struct BTCCReceiptArchiveCapability {
         BTCCReceiptArchiveSource source{
             BTCCReceiptArchiveSource::PENDING_CARRIER};

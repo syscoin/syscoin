@@ -1132,7 +1132,7 @@ public:
     void SetChainLockRelayAvailability(const llmq::pq::ChainLockRelayAvailability& availability)
         EXCLUSIVE_LOCKS_REQUIRED(!m_chainlock_share_relay_mutex);
     bool OfferDescriptorShare(const uint256& other_statement, const uint256& roster_id,
-                              const llmq::pq::ChainLockShareRef& ref, bool fallback_only, uint8_t leaf = 255, bool* pair_known = nullptr)
+                              const llmq::pq::ChainLockShareRef& ref, bool fallback_only)
         EXCLUSIVE_LOCKS_REQUIRED(!m_chainlock_share_relay_mutex);
     bool RequestShareRepair(const uint256& other_statement, const llmq::pq::ChainLockShareRef& ref,
                             std::chrono::steady_clock::time_point now) EXCLUSIVE_LOCKS_REQUIRED(!m_chainlock_share_relay_mutex);

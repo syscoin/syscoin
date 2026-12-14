@@ -158,7 +158,7 @@ PreparedChainLockContextPtr MakeStatementBoundDurableContext(
 {
     auto rosters{std::make_unique<FrozenQuorumRosters>()};
     std::array<QuorumDescriptor, ACTIVE_QUORUMS> descriptors;
-    std::vector<test::SparseHiddenTestKey> signers;
+    std::vector<test::AuthorizedEpochKey> signers;
     signers.reserve(FINAL_SIGNATURE_COUNT);
     for (std::size_t slot{0}; slot < ACTIVE_QUORUMS; ++slot) {
         auto& roster{(*rosters)[slot]};
@@ -194,8 +194,8 @@ PreparedChainLockContextPtr MakeStatementBoundDurableContext(
             if (chainlock.SignatureOffset(slot, member).has_value()) {
                 const auto leaf = ChainLockLeafIndex(schedule, descriptor.epoch, chainlock.statement.height);
                 BOOST_REQUIRE(leaf);
-                auto key = test::SparseHiddenTestKey::Create(genesis_hash, frozen.pro_tx_hash,
-                    descriptor.epoch, identity, {*leaf});
+                auto key = test::AuthorizedEpochKey::Create(genesis_hash, frozen.pro_tx_hash,
+                    descriptor.epoch, identity);
                 frozen.child_root = key.authorization.record;
                 signers.emplace_back(std::move(key));
             } else {
@@ -384,11 +384,11 @@ FinalChainLock MakeChainLock(int32_t height,
     }
     chainlock.statement.payment_probation_state_hash = NonNullHash(30'000);
     chainlock.selected_quorum_mask = 0b0111;
-    chainlock.signatures.resize(FINAL_SIGNATURE_COUNT);
+    chainlock.signatures.resize(FINAL_SIGNATURE_COUNT, llmq::pq::test::PlaceholderShare());
     for (std::size_t slot{0}; slot < REQUIRED_QUORUMS; ++slot) {
         SetFirstMembers(chainlock.signer_bitmaps[slot], QUORUM_THRESHOLD);
     }
-    chainlock.signatures.front().body.front() = static_cast<uint8_t>(salt);
+    chainlock.signatures.front().body[2] = static_cast<uint8_t>(salt);
     return chainlock;
 }
 
@@ -3915,12 +3915,12 @@ BOOST_AUTO_TEST_CASE(
                         : persistence.PersistRecoveryCatchupBest(candidate, context);
                 };
                 auto bad_child_proof{recovered};
-                bad_child_proof.signatures.front().outer.front() =
+                bad_child_proof.signatures.front().key_proof.siblings.front() =
                     NonNullHash(84'054);
                 auto invalid_proof = PrepareFinalChainLockVerification(
                     bad_child_proof, *recovery_context, &verification_error);
                 BOOST_REQUIRE(invalid_proof);
-                BOOST_CHECK(!VerifyScheduledWOTSChecks(std::move(invalid_proof->checks)));
+                BOOST_CHECK(!VerifyScheduledShareChecks(std::move(invalid_proof->checks)));
                 check_uncommitted();
 
                 for (unsigned mutation{0}; mutation < 5; ++mutation) {

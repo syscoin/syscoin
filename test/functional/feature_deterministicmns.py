@@ -399,7 +399,7 @@ class DIP3Test(AuxPoWMiningMixin, SyscoinTestFramework):
         # The migration bootstrap verifier occupying node 1 is deliberately
         # stopped until start_mn() reuses that slot.
         self.generate(node, 1, sync_fun=self.no_op)
-        # Building the fixed 65,536-leaf scheduled-WOTS commitment can exceed the
+        # Building the fixed 65,536-leaf SHRINCS epoch commitment can exceed the
         # ordinary RPC timeout on low-core test hosts. The focused operator
         # lifecycle test owns rotation and mempool-auth coverage; this broad
         # test builds exactly one root solely to retain payment enforcement.

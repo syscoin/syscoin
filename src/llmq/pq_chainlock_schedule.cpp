@@ -313,7 +313,7 @@ std::optional<uint8_t> ChainLockLeafIndex(
     const uint64_t ordinal{
         static_cast<uint64_t>(offset / config.chainlock_period)};
     if (ordinal >= span->count ||
-        ordinal >= SCHEDULED_WOTS_CHAINLOCK_LEAF_COUNT) {
+        ordinal >= SCHEDULED_CHAINLOCK_LEAF_COUNT) {
         return std::nullopt;
     }
     return static_cast<uint8_t>(ordinal);

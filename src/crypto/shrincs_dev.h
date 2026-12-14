@@ -5,6 +5,7 @@
 #include <span.h>
 #include <array>
 #include <cstdint>
+#include <optional>
 namespace shrincs_dev {
 using PublicKey = std::array<unsigned char, 48>;
 inline constexpr uint8_t OWNER_SUITE{0xc6};
@@ -22,6 +23,13 @@ inline constexpr uint8_t SCHEDULED_SHARE_DEPTH{8};
 inline constexpr uint8_t SCHEDULED_SHARE_LEAF_HEIGHT{255 - SCHEDULED_SHARE_DEPTH};
 inline constexpr uint16_t SCHEDULED_SHARE_SLOTS{235};
 inline constexpr size_t SCHEDULED_SHARE_BYTES{1 + 16 + 1 + 514 + SCHEDULED_SHARE_DEPTH * 16};
+/** Decode the compact header only. Consensus derives the required slot independently. */
+inline std::optional<uint8_t> ScheduledShareSlot(Span<const unsigned char> signature) noexcept
+{
+    if (signature.size() != SCHEDULED_SHARE_BYTES || signature[0] != SCHEDULED_SHARE_LEAF_HEIGHT ||
+        signature[17] >= SCHEDULED_SHARE_SLOTS) return std::nullopt;
+    return signature[17];
+}
 /** Balanced depth 8, exactly the protocol-assigned slot.
  * The caller must authenticate the epoch key and derive the expected slot
  * and digest from the frozen consensus context; no fallback is accepted. */

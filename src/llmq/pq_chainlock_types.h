@@ -5,8 +5,7 @@
 #ifndef SYSCOIN_LLMQ_PQ_CHAINLOCK_TYPES_H
 #define SYSCOIN_LLMQ_PQ_CHAINLOCK_TYPES_H
 
-#include <crypto/scheduled_wots/scheduled_wots.h>
-#include <crypto/scheduled_wots/hidden_slots.h>
+#include <crypto/shrincs_dev.h>
 #include <hash.h>
 #include <serialize.h>
 #include <span.h>
@@ -48,13 +47,12 @@ inline constexpr uint16_t QUORUM_DESCRIPTOR_VERSION{1};
 inline constexpr uint16_t CHAINLOCK_VERSION{1};
 
 inline constexpr uint16_t GLOBAL_SLH_DSA_SHAKE_128S_V1{1};
-inline constexpr uint16_t CHILD_SCHEDULED_WOTS_SHAKE_128_V1{1}; // Legacy primitive vectors only.
-inline constexpr uint16_t CHILD_HIDDEN_SLOT_WOTS_V1{scheduled_wots::hidden::PROFILE_ID};
+inline constexpr uint16_t CHILD_SHRINCS_V1{4};
 
 inline constexpr std::size_t GLOBAL_PUBLIC_KEY_SIZE{32};
 inline constexpr std::size_t GLOBAL_SIGNATURE_SIZE{7856};
-inline constexpr std::size_t CHILD_PUBLIC_KEY_SIZE{32};
-inline constexpr std::size_t CHILD_SIGNATURE_SIZE{sizeof(scheduled_wots::hidden::Body)};
+inline constexpr std::size_t CHILD_PUBLIC_KEY_SIZE{sizeof(shrincs_dev::PublicKey)};
+inline constexpr std::size_t CHILD_SIGNATURE_SIZE{shrincs_dev::SCHEDULED_SHARE_BYTES};
 inline constexpr uint16_t CHILD_KEY_TREE_DEPTH{16};
 /** One initial tree plus at most fifteen exceptional root replacements. */
 inline constexpr uint32_t CHILD_KEY_TREE_MAX_GENERATION{16};
@@ -63,18 +61,18 @@ inline constexpr std::size_t CHILD_KEY_TREE_LEAF_COUNT{
 inline constexpr std::size_t CHILD_KEY_PROOF_SIZE{
     CHILD_PUBLIC_KEY_SIZE + CHILD_KEY_TREE_DEPTH * 32};
 
-inline constexpr uint16_t SCHEDULED_WOTS_TREE_HEIGHT{8};
-inline constexpr uint16_t SCHEDULED_WOTS_TREE_LEAF_COUNT{256};
-inline constexpr uint16_t SCHEDULED_WOTS_CHAINLOCK_LEAF_COUNT{231};
-inline constexpr uint16_t SCHEDULED_WOTS_PAYMENT_AUDIT_LEAF_BASE{
-    SCHEDULED_WOTS_CHAINLOCK_LEAF_COUNT};
-inline constexpr uint16_t SCHEDULED_WOTS_PAYMENT_AUDIT_LEAF_COUNT{4};
-inline constexpr uint16_t SCHEDULED_WOTS_USAGE_CAP{235};
-static_assert(SCHEDULED_WOTS_USAGE_CAP ==
-              SCHEDULED_WOTS_CHAINLOCK_LEAF_COUNT +
-                  SCHEDULED_WOTS_PAYMENT_AUDIT_LEAF_COUNT);
-static_assert(SCHEDULED_WOTS_USAGE_CAP <=
-              SCHEDULED_WOTS_TREE_LEAF_COUNT);
+inline constexpr uint16_t SCHEDULED_TREE_HEIGHT{shrincs_dev::SCHEDULED_SHARE_DEPTH};
+inline constexpr uint16_t SCHEDULED_TREE_LEAF_COUNT{1U << SCHEDULED_TREE_HEIGHT};
+inline constexpr uint16_t SCHEDULED_CHAINLOCK_LEAF_COUNT{231};
+inline constexpr uint16_t SCHEDULED_PAYMENT_AUDIT_LEAF_BASE{
+    SCHEDULED_CHAINLOCK_LEAF_COUNT};
+inline constexpr uint16_t SCHEDULED_PAYMENT_AUDIT_LEAF_COUNT{4};
+inline constexpr uint16_t SCHEDULED_USAGE_CAP{shrincs_dev::SCHEDULED_SHARE_SLOTS};
+static_assert(SCHEDULED_USAGE_CAP ==
+              SCHEDULED_CHAINLOCK_LEAF_COUNT +
+                  SCHEDULED_PAYMENT_AUDIT_LEAF_COUNT);
+static_assert(SCHEDULED_USAGE_CAP <=
+              SCHEDULED_TREE_LEAF_COUNT);
 inline constexpr std::size_t QUORUM_SIZE{400};
 inline constexpr uint16_t QUORUM_MIN_VALID{300};
 inline constexpr std::size_t QUORUM_MAX_BYZANTINE{
@@ -131,7 +129,8 @@ static_assert(ACTIVE_QUORUMS * QUORUM_SIZE <=
 // an owner/voter commitment or a role opening.
 using GlobalPublicKey = std::array<uint8_t, GLOBAL_PUBLIC_KEY_SIZE>;
 using GlobalSignature = std::array<uint8_t, GLOBAL_SIGNATURE_SIZE>;
-using ChildPublicKey = std::array<uint8_t, CHILD_PUBLIC_KEY_SIZE>;
+using ChildPublicKey = shrincs_dev::PublicKey;
+using ChildSignature = std::array<uint8_t, CHILD_SIGNATURE_SIZE>;
 using QuorumBitmap = std::array<uint8_t, BITMAP_SIZE>;
 using ChainLockSignerBitmaps = std::array<QuorumBitmap, ACTIVE_QUORUMS>;
 
@@ -178,8 +177,8 @@ struct ChildKeyTreeCommitment {
         4 * sizeof(uint16_t) + 2 * sizeof(uint32_t) + 2 * 32};
 
     uint16_t version{CHILD_KEY_TREE_COMMITMENT_VERSION};
-    uint16_t profile{CHILD_HIDDEN_SLOT_WOTS_V1};
-    uint16_t usage_cap{SCHEDULED_WOTS_USAGE_CAP};
+    uint16_t profile{CHILD_SHRINCS_V1};
+    uint16_t usage_cap{SCHEDULED_USAGE_CAP};
     uint16_t depth{CHILD_KEY_TREE_DEPTH};
     uint32_t generation{0};
     uint32_t first_epoch{0};
@@ -258,68 +257,41 @@ struct ChildKeyProof {
     friend bool operator==(const ChildKeyProof&, const ChildKeyProof&) = default;
 };
 
-/** Public relay material. Both the outer key proof and the inner roots must
- * be authenticated before their paths may be used to expand a certificate. */
-struct ChildRelayDescriptor {
-    scheduled_wots::hidden::PairRoots pairs{};
-    std::array<uint256, CHILD_KEY_TREE_DEPTH> outer{};
-    static constexpr std::size_t WIRE_SIZE{sizeof(pairs) + sizeof(outer)};
-    static_assert(WIRE_SIZE == 4'288);
-
-    SERIALIZE_METHODS(ChildRelayDescriptor, obj)
-    {
-        for (auto& root : obj.pairs) READWRITE(root);
-        for (auto& sibling : obj.outer) READWRITE(sibling);
-    }
-    friend bool operator==(const ChildRelayDescriptor&, const ChildRelayDescriptor&) = default;
-};
+/** A cached descriptor supplies only the public epoch key and its Merkle path.
+ * Every relay still carries a complete signed message. */
+using ChildRelayDescriptor = ChildKeyProof;
+static_assert(ChildRelayDescriptor::WIRE_SIZE == 560);
 
 struct ChainLockRelayAvailability {
     std::array<uint256, ACTIVE_QUORUMS> roster_ids{};
     std::array<QuorumBitmap, ACTIVE_QUORUMS> members{};
+    static constexpr size_t WIRE_SIZE{ACTIVE_QUORUMS * (uint256::size() + BITMAP_SIZE)};
 
-    // The receiver can expand both leaves for the advertised pair. Each roster
-    // advances independently. Empty bitmaps never assert a cached commitment.
-    std::array<uint8_t, ACTIVE_QUORUMS> pair_indices{};
-    std::array<QuorumBitmap, ACTIVE_QUORUMS> pair_members{};
-    static constexpr size_t WIRE_SIZE{ACTIVE_QUORUMS * (uint256::size() + 2 * BITMAP_SIZE + 1)};
     SERIALIZE_METHODS(ChainLockRelayAvailability, obj)
     {
         for (auto& id : obj.roster_ids) READWRITE(id);
         for (auto& bitmap : obj.members) READWRITE(bitmap);
-        READWRITE(obj.pair_indices);
-        for (auto& bitmap : obj.pair_members) READWRITE(bitmap);
-        SER_READ(obj, for (size_t slot = 0; slot < ACTIVE_QUORUMS; ++slot) {
-            if (obj.pair_indices[slot] >= scheduled_wots::hidden::PAIR_COUNT ||
-                !IsQuorumBitmapSubset(obj.pair_members[slot], obj.members[slot])) {
-                throw std::ios_base::failure("invalid ChainLock pair availability");
-            }
-        });
     }
     friend bool operator==(const ChainLockRelayAvailability&, const ChainLockRelayAvailability&) = default;
 };
 
-/** Canonical frozen-root proof. Recover the signed slot from the body, then
- * reconstruct the epoch and registered outer roots from the two paths. */
 struct AuthenticatedChildSignature {
-    scheduled_wots::hidden::Body body{};
-    scheduled_wots::hidden::InnerPath inner{};
-    std::array<uint256, CHILD_KEY_TREE_DEPTH> outer{};
-    static constexpr std::size_t WIRE_SIZE{sizeof(body) + sizeof(inner) + CHILD_KEY_TREE_DEPTH * uint256::size()};
+    ChildSignature body{};
+    ChildKeyProof key_proof;
+    static constexpr std::size_t WIRE_SIZE{CHILD_SIGNATURE_SIZE + ChildKeyProof::WIRE_SIZE};
 
     SERIALIZE_METHODS(AuthenticatedChildSignature, obj)
     {
-        READWRITE(obj.body);
-        for (auto& sibling : obj.inner) READWRITE(sibling);
-        for (auto& sibling : obj.outer) READWRITE(sibling);
+        READWRITE(obj.body, obj.key_proof);
     }
 
-    // The fixed-width witness has no redundant fields. Authenticity requires
-    // VerifyFull against the bound roster, statement and physical slot.
-    [[nodiscard]] bool IsStructurallyValid() const noexcept { return true; }
+    [[nodiscard]] bool IsStructurallyValid() const noexcept
+    {
+        return shrincs_dev::ScheduledShareSlot(body).has_value() && key_proof.IsStructurallyValid();
+    }
     friend bool operator==(const AuthenticatedChildSignature&, const AuthenticatedChildSignature&) = default;
 };
-static_assert(AuthenticatedChildSignature::WIRE_SIZE == 1360);
+static_assert(AuthenticatedChildSignature::WIRE_SIZE == 1220);
 
 struct BTCCursor {
     static constexpr std::size_t WIRE_SIZE{sizeof(int32_t) + 2 * 32};
@@ -635,8 +607,8 @@ struct QuorumDescriptor {
     int32_t snapshot_height{-1};
     uint256 snapshot_hash;
     uint256 roster_beacon_hash;
-    uint16_t profile{CHILD_HIDDEN_SLOT_WOTS_V1};
-    uint16_t usage_cap{SCHEDULED_WOTS_USAGE_CAP};
+    uint16_t profile{CHILD_SHRINCS_V1};
+    uint16_t usage_cap{SCHEDULED_USAGE_CAP};
     QuorumBitmap valid_members{};
     uint256 member_root;
     uint256 child_key_root;
@@ -651,7 +623,7 @@ struct QuorumDescriptor {
                   obj.valid_count);
     }
 
-    [[nodiscard]] bool IsStructurallyValid(uint16_t expected_child_profile = CHILD_HIDDEN_SLOT_WOTS_V1) const;
+    [[nodiscard]] bool IsStructurallyValid(uint16_t expected_child_profile = CHILD_SHRINCS_V1) const;
     friend bool operator==(const QuorumDescriptor&, const QuorumDescriptor&) = default;
 };
 
@@ -664,7 +636,7 @@ struct ChainLockStatement {
         BTCCReceiptState::WIRE_SIZE +
         PaymentAuditReceiptState::WIRE_SIZE + 32};
     uint16_t version{CHAINLOCK_VERSION};
-    uint16_t child_profile{CHILD_HIDDEN_SLOT_WOTS_V1};
+    uint16_t child_profile{CHILD_SHRINCS_V1};
     int32_t height{-1};
     uint256 block_hash;
     int32_t previous_chainlock_height{-1};
@@ -703,7 +675,7 @@ struct ChainLockStatement {
                               roster_transition));
     }
 
-    [[nodiscard]] bool IsStructurallyValid(uint16_t expected_child_profile = CHILD_HIDDEN_SLOT_WOTS_V1) const;
+    [[nodiscard]] bool IsStructurallyValid(uint16_t expected_child_profile = CHILD_SHRINCS_V1) const;
     friend bool operator==(const ChainLockStatement&, const ChainLockStatement&) = default;
 };
 
@@ -724,7 +696,7 @@ struct ChainLockShareTranscript {
                   obj.member_index, obj.member_pro_tx_hash);
     }
 
-    [[nodiscard]] bool IsStructurallyValid(uint16_t expected_child_profile = CHILD_HIDDEN_SLOT_WOTS_V1) const;
+    [[nodiscard]] bool IsStructurallyValid(uint16_t expected_child_profile = CHILD_SHRINCS_V1) const;
     friend bool operator==(const ChainLockShareTranscript&, const ChainLockShareTranscript&) = default;
 };
 
@@ -736,7 +708,7 @@ struct ChainLockShare {
     static constexpr std::size_t WIRE_SIZE{
         ChainLockShareTranscript::WIRE_SIZE +
         AuthenticatedChildSignature::WIRE_SIZE};
-    static_assert(WIRE_SIZE == 3'151);
+    static_assert(WIRE_SIZE == 3'011);
 
     ChainLockShareTranscript transcript;
     AuthenticatedChildSignature authenticated_signature;
@@ -794,7 +766,7 @@ struct ChainLockShareRef {
 struct CompactChainLockShare : ChainLockShareRef {
     static constexpr std::size_t WIRE_SIZE{
         ChainLockShareRef::WIRE_SIZE + AuthenticatedChildSignature::WIRE_SIZE};
-    static_assert(WIRE_SIZE == 1'394);
+    static_assert(WIRE_SIZE == 1'254);
 
     AuthenticatedChildSignature authenticated_signature;
 
@@ -814,9 +786,9 @@ struct CompactChainLockShare : ChainLockShareRef {
 
 /** For a recipient that advertised this exact roster member's descriptor. */
 struct DescriptorChainLockShare : ChainLockShareRef {
-    static constexpr std::size_t WIRE_SIZE{ChainLockShareRef::WIRE_SIZE + sizeof(scheduled_wots::hidden::Body)};
-    static_assert(WIRE_SIZE == 626);
-    scheduled_wots::hidden::Body signature{};
+    static constexpr std::size_t WIRE_SIZE{ChainLockShareRef::WIRE_SIZE + shrincs_dev::SCHEDULED_SHARE_BYTES};
+    static_assert(WIRE_SIZE == 694);
+    ChildSignature signature{};
 
     SERIALIZE_METHODS(DescriptorChainLockShare, obj)
     {
@@ -824,8 +796,6 @@ struct DescriptorChainLockShare : ChainLockShareRef {
     }
 
     [[nodiscard]] static DescriptorChainLockShare FromFull(const CompactChainLockShare& full);
-
-    static constexpr std::size_t WITH_SIBLING_SIZE{WIRE_SIZE + sizeof(scheduled_wots::hidden::Hash)};
 
 };
 
@@ -864,7 +834,7 @@ void SerializeFinalChainLockHeader(Type& obj, Stream& s, Operation ser_action, u
 
 template <typename Type, typename Stream, typename Operation>
 void SerializeFinalChainLock(Type& obj, Stream& s, Operation ser_action,
-                             uint16_t expected_profile = CHILD_HIDDEN_SLOT_WOTS_V1)
+                             uint16_t expected_profile = CHILD_SHRINCS_V1)
 {
     SerializeFinalChainLockHeader(obj, s, ser_action, expected_profile);
     SER_READ(obj, obj.signatures.resize(FINAL_SIGNATURE_COUNT));
@@ -879,7 +849,7 @@ struct FinalChainLock {
         ChainLockStatement::WIRE_SIZE + sizeof(uint8_t) + ACTIVE_QUORUMS * BITMAP_SIZE + sizeof(uint16_t)};
     static constexpr std::size_t WIRE_SIZE{HEADER_SIZE + FINAL_SIGNATURE_COUNT * AuthenticatedChildSignature::WIRE_SIZE};
     static_assert(WIRE_SIZE < MAX_CHAINLOCK_SIZE);
-    static_assert(WIRE_SIZE == 1'091'284);
+    static_assert(WIRE_SIZE == 979'144);
 
     ChainLockStatement statement;
     uint8_t selected_quorum_mask{0};
@@ -935,44 +905,21 @@ struct CompactFinalChainLock {
     static constexpr std::size_t WIRE_SIZE{
         ChainLockStatement::WIRE_SIZE + sizeof(uint8_t) +
         ACTIVE_QUORUMS * BITMAP_SIZE + sizeof(uint16_t) +
-        FINAL_SIGNATURE_COUNT * sizeof(scheduled_wots::hidden::Body)};
-    static_assert(WIRE_SIZE == 476'116);
+        FINAL_SIGNATURE_COUNT * shrincs_dev::SCHEDULED_SHARE_BYTES};
+    static_assert(WIRE_SIZE == 530'584);
 
     ChainLockStatement statement;
     uint8_t selected_quorum_mask{0};
     std::array<QuorumBitmap, ACTIVE_QUORUMS> signer_bitmaps{};
-    std::vector<scheduled_wots::hidden::Body> signatures;
-    // On the wire siblings follow only the bodies selected by the request.
-    std::vector<scheduled_wots::hidden::Hash> siblings;
-    ChainLockSignerBitmaps needed_siblings{};
+    std::vector<ChildSignature> signatures;
 
     SERIALIZE_METHODS(CompactFinalChainLock, obj)
     {
         SER_WRITE(obj, if (!obj.IsStructurallyValid()) throw std::ios_base::failure("invalid compact ChainLock"));
-        SerializeFinalChainLockHeader(obj, s, ser_action, CHILD_HIDDEN_SLOT_WOTS_V1);
-        size_t ordinal{0}, sibling{0};
-        SER_READ(obj, obj.signatures.resize(FINAL_SIGNATURE_COUNT); obj.siblings.clear());
-        for (size_t slot = 0; slot < ACTIVE_QUORUMS; ++slot) {
-            if (!IsQuorumBitmapSubset(obj.needed_siblings[slot], obj.signer_bitmaps[slot]))
-                throw std::ios_base::failure("invalid compact sibling selection");
-            for (size_t member = 0; member < QUORUM_SIZE; ++member) {
-                if (!IsQuorumMemberSet(obj.signer_bitmaps[slot], member)) continue;
-                READWRITE(obj.signatures.at(ordinal++));
-                if (IsQuorumMemberSet(obj.needed_siblings[slot], member)) {
-                    SER_READ(obj, obj.siblings.emplace_back());
-                    READWRITE(obj.siblings.at(sibling++));
-                }
-            }
-        }
+        SerializeFinalChainLock(obj, s, ser_action);
     }
 
-    [[nodiscard]] static size_t WireSize(const ChainLockSignerBitmaps& needed)
-    {
-        size_t count{0};
-        for (const auto& bits : needed) count += CountSet(bits);
-        return WIRE_SIZE + count * sizeof(scheduled_wots::hidden::Hash);
-    }
-    [[nodiscard]] static std::optional<CompactFinalChainLock> FromFull(const FinalChainLock& full, const ChainLockSignerBitmaps& needed = {});
+    [[nodiscard]] static std::optional<CompactFinalChainLock> FromFull(const FinalChainLock& full);
     [[nodiscard]] bool IsStructurallyValid() const;
     friend bool operator==(const CompactFinalChainLock&, const CompactFinalChainLock&) = default;
 };
@@ -1015,13 +962,12 @@ FinalChainLock ReadFinalChainLock(Stream& stream, std::size_t payload_size)
 }
 
 template <typename Stream>
-CompactFinalChainLock ReadCompactFinalChainLock(Stream& stream, std::size_t payload_size, const ChainLockSignerBitmaps& needed = {})
+CompactFinalChainLock ReadCompactFinalChainLock(Stream& stream, std::size_t payload_size)
 {
-    if (payload_size != CompactFinalChainLock::WireSize(needed)) {
+    if (payload_size != CompactFinalChainLock::WIRE_SIZE) {
         throw std::ios_base::failure("invalid compact PQ ChainLock payload size");
     }
     CompactFinalChainLock chainlock;
-    chainlock.needed_siblings = needed;
     stream >> chainlock;
     return chainlock;
 }
@@ -1033,9 +979,9 @@ CompactFinalChainLock ReadCompactFinalChainLock(Stream& stream, std::size_t payl
 
 static_assert(FinalChainLockSerializedSize() < MAX_CHAINLOCK_SIZE);
 static_assert(ChainLockShareTranscript::WIRE_SIZE == 1'791);
-static_assert(ChainLockShare::WIRE_SIZE == 3'151);
-static_assert(CompactChainLockShare::WIRE_SIZE == 1'394);
-static_assert(FinalChainLockSerializedSize() == 1'091'284);
+static_assert(ChainLockShare::WIRE_SIZE == 3'011);
+static_assert(CompactChainLockShare::WIRE_SIZE == 1'254);
+static_assert(FinalChainLockSerializedSize() == 979'144);
 
 } // namespace llmq::pq
 

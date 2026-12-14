@@ -6,8 +6,6 @@
 #define SYSCOIN_MASTERNODE_PQ_OPERATORKEYS_H
 
 #include <crypto/slhdsa/slhdsa.h>
-#include <crypto/scheduled_wots/scheduled_wots.h>
-#include <crypto/scheduled_wots/hidden_slots.h>
 #include <llmq/pq_child_key_derivation.h>
 #include <llmq/pq_child_key_tree.h>
 
@@ -22,7 +20,7 @@ namespace llmq::pq {
  *
  * The secret is never exposed by this API. Only narrowly domain-separated
  * authorization signing and the independent-seed ChainLock child KDF are
- * available. Returned child keys are move-only and cleanse storage.
+ * available.
  */
 class LocalOperatorKeyManager final {
 public:
@@ -57,7 +55,7 @@ public:
         const uint256& authorization_hash,
         GlobalSignature& signature) const noexcept;
 
-    [[nodiscard]] std::optional<scheduled_wots::hidden::EpochTree> BuildHiddenEpochTree(
+    [[nodiscard]] std::optional<ChildPublicKey> DeriveEpochPublicKey(
         const uint256& genesis, const uint256& pro_tx_hash,
         const ChildKeyTreeCommitment& commitment, uint32_t epoch) const;
 

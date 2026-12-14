@@ -2286,28 +2286,25 @@ class msg_getcldata:
     PARTIAL_FULL = 2
     PARTIAL_COMPACT = 3
 
-    def __init__(self, logical_id=0, witness_id=0, encoding=FULL, attempt_id=1, missing=b"", needed_siblings=None):
+    def __init__(self, logical_id=0, witness_id=0, encoding=FULL, attempt_id=1, missing=b""):
         self.logical_id = logical_id
         self.witness_id = witness_id
         self.encoding = encoding
         self.attempt_id = attempt_id
         self.missing = missing
-        self.needed_siblings = (bytes(200) if encoding in (self.COMPACT, self.PARTIAL_COMPACT) else b"") if needed_siblings is None else needed_siblings
 
     def deserialize(self, f):
         logical, witness, self.encoding, self.attempt_id = self.wire.unpack(f.read(self.wire.size))
         self.logical_id = uint256_from_str(logical)
         self.witness_id = uint256_from_str(witness)
         self.missing = f.read(200) if self.encoding in (self.PARTIAL_FULL, self.PARTIAL_COMPACT) else b""
-        self.needed_siblings = f.read(200) if self.encoding in (self.COMPACT, self.PARTIAL_COMPACT) else b""
         assert not f.read()
         self.serialize()
 
     def serialize(self):
         assert len(self.missing) == (200 if self.encoding in (self.PARTIAL_FULL, self.PARTIAL_COMPACT) else 0)
-        assert len(self.needed_siblings) == (200 if self.encoding in (self.COMPACT, self.PARTIAL_COMPACT) else 0)
         return (self.wire.pack(ser_uint256(self.logical_id), ser_uint256(self.witness_id), self.encoding, self.attempt_id)
-                + self.missing + self.needed_siblings)
+                + self.missing)
 
     def __repr__(self):
         return "%s(logical_id=%064x, witness_id=%064x, encoding=%d, attempt_id=%d)" % (
@@ -2342,7 +2339,7 @@ class msg_pqclbatch(msg_pqclshare):
     def from_shares(cls, shares):
         assert 2 <= len(shares) <= 8
         statement = shares[0][:32]
-        forms = {626: 0, 658: 1, 1394: 2}
+        forms = {694: 0, 1254: 1}
         assert all(share[:32] == statement for share in shares)
         return cls(statement + bytes([len(shares)]) +
                    b"".join(bytes([forms[len(share)]]) + share[32:] for share in shares))

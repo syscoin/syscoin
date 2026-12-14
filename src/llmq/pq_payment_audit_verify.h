@@ -98,11 +98,11 @@ using PreparedPaymentAuditContextPtr =
     std::shared_ptr<const PreparedPaymentAuditContext>;
 
 struct PreparedPaymentAuditVerification {
-    std::vector<ScheduledWOTSCheck> checks;
+    std::vector<ScheduledShareCheck> checks;
 };
 
 /** Prepare one response against its exact prevalidated ordinary ChainLock. */
-[[nodiscard]] std::optional<ScheduledWOTSCheck>
+[[nodiscard]] std::optional<ScheduledShareCheck>
 PreparePaymentAuditResponseVerification(
     const PaymentAuditResponse& response,
     const PaymentAuditHave& expected,
@@ -139,7 +139,7 @@ PreparePaymentAuditResponseVerification(
     const uint256& member_pro_tx_hash);
 
 /** Prepare one share against an already validated exact live audit context. */
-[[nodiscard]] std::optional<ScheduledWOTSCheck>
+[[nodiscard]] std::optional<ScheduledShareCheck>
 PreparePaymentAuditShareVerification(
     const PaymentAuditShare& share,
     const PreparedPaymentAuditContext& context,

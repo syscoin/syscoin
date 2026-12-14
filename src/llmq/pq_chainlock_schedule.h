@@ -34,7 +34,7 @@ static_assert(PQ_FIRST_ELIGIBLE_TARGET_OFFSET == 865);
 static_assert(PQ_ACTIVE_LIFETIME_BLOCKS == 1152);
 static_assert(PQ_MAX_ELIGIBLE_TARGETS_PER_CHILD == 231);
 static_assert(PQ_MAX_ELIGIBLE_TARGETS_PER_CHILD ==
-              SCHEDULED_WOTS_CHAINLOCK_LEAF_COUNT);
+              SCHEDULED_CHAINLOCK_LEAF_COUNT);
 
 /**
  * The profile fixes every field except the deployment-specific epoch origin.
@@ -170,7 +170,7 @@ CurrentChainLockSigningWindow(
 [[nodiscard]] std::optional<EligibleTargetSpan> EligibleTargetsForEpoch(
     const ChainLockScheduleConfig& config, uint32_t epoch) noexcept;
 
-/** Canonical one-time WOTS+ leaf for one child epoch and ChainLock target. */
+/** Canonical one-time SHRINCS leaf for one child epoch and ChainLock target. */
 [[nodiscard]] std::optional<uint8_t> ChainLockLeafIndex(
     const ChainLockScheduleConfig& config,
     uint32_t child_epoch,

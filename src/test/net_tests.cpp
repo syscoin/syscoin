@@ -1015,7 +1015,7 @@ BOOST_AUTO_TEST_CASE(pq_chainlock_socket_batches_only_adjacent_forwarded_shares)
     };
     send(NetMsgType::PING, std::vector<uint8_t>(8), false);
     const auto a{share(7, 1, DescriptorChainLockShare::WIRE_SIZE)};
-    const auto b{share(7, 2, DescriptorChainLockShare::WITH_SIBLING_SIZE)};
+    const auto b{share(7, 2, DescriptorChainLockShare::WIRE_SIZE)};
     const auto own{share(7, 3, CompactChainLockShare::WIRE_SIZE)};
     const auto repair{share(7, 4, CompactChainLockShare::WIRE_SIZE)};
     const auto next{share(8, 5, DescriptorChainLockShare::WIRE_SIZE)};
@@ -1137,25 +1137,19 @@ BOOST_AUTO_TEST_CASE(pq_chainlock_partial_request_formats_and_repair_credit)
         BOOST_CHECK(!request.IsValid());
         SetQuorumMember(request.missing[1], 13);
         SetQuorumMember(request.missing[2], 9);
-        if (request.IsCompact()) SetQuorumMember(request.needed_siblings[2], 9);
         BOOST_CHECK(request.IsValid());
         BOOST_CHECK_EQUAL(request.IsCompact(), encoding == ChainLockDataRequest::PARTIAL_COMPACT);
         CDataStream stream{SER_NETWORK, PROTOCOL_VERSION};
         stream << request;
-        BOOST_CHECK_EQUAL(stream.size(), request.IsCompact() ? 473U : 273U);
-        // The selected rows precede the receiver's exact sibling mask.
+        BOOST_CHECK_EQUAL(stream.size(), 273U);
         BOOST_CHECK_EQUAL(std::to_integer<unsigned>(stream[73 + BITMAP_SIZE + 1]), 1U << 5);
-        if (request.IsCompact()) {
-            BOOST_CHECK_EQUAL(std::to_integer<unsigned>(stream[273 + BITMAP_SIZE + 1]), 0U);
-            BOOST_CHECK_EQUAL(std::to_integer<unsigned>(stream[273 + 2 * BITMAP_SIZE + 1]), 1U << 1);
-        }
+        BOOST_CHECK_EQUAL(std::to_integer<unsigned>(stream[73 + 2 * BITMAP_SIZE + 1]), 1U << 1);
         ChainLockDataRequest decoded;
         stream >> decoded;
         BOOST_REQUIRE(stream.empty());
         BOOST_CHECK(decoded.missing == request.missing);
-        BOOST_CHECK(decoded.needed_siblings == request.needed_siblings);
         BOOST_CHECK(decoded.logical_id == id && decoded.witness_id == witness && decoded.attempt_id == 11);
-        SetQuorumMember(decoded.needed_siblings[0], 0);
+        decoded.missing = {};
         BOOST_CHECK(!decoded.IsValid());
         BOOST_CHECK_EQUAL(decoded.encoding, encoding);
         for (std::size_t slot{0}; slot < REQUIRED_QUORUMS; ++slot) {

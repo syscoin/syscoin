@@ -4,7 +4,6 @@
 
 #include <llmq/pq_chainlock_verify.h>
 #include <crypto/hmac_sha256.h>
-#include <crypto/sha256_wots.h>
 #include <streams.h>
 
 #include <support/cleanse.h>
@@ -164,7 +163,7 @@ std::unique_ptr<VerificationFixture> MakeVerificationFixture(
     fixture.chainlock.statement.quorum_context_hash = NonNullHash(1);
     fixture.chainlock.statement.payment_probation_state_hash = NonNullHash(2);
     fixture.chainlock.selected_quorum_mask = 0b0111;
-    fixture.chainlock.signatures.resize(FINAL_SIGNATURE_COUNT);
+    fixture.chainlock.signatures.resize(FINAL_SIGNATURE_COUNT, llmq::pq::test::PlaceholderShare());
 
     const auto active_epochs{ActiveEpochsAtHeight(
         fixture.schedule, fixture.chainlock.statement.height)};
@@ -269,10 +268,10 @@ std::unique_ptr<VerificationFixture> MakeVerificationFixture(
                     fixture.rosters[slot].descriptor.epoch,
                     UniqueChildKey(slot, member),
                     1 + slot * QUORUM_SIZE + member)};
-            fixture.chainlock.signatures[index].outer = authorization.proof.siblings;
-            fixture.chainlock.signatures[index].body[0] =
+            fixture.chainlock.signatures[index].key_proof = authorization.proof;
+            fixture.chainlock.signatures[index].body[2] =
                 static_cast<uint8_t>(index);
-            fixture.chainlock.signatures[index].body[1] =
+            fixture.chainlock.signatures[index].body[3] =
                 static_cast<uint8_t>(index >> 8);
         }
     }
@@ -414,7 +413,7 @@ void SelectRetainedRecoveryRosters(VerificationFixture& fixture)
             fixture.genesis_hash, fixture.rosters[3].members[member].pro_tx_hash,
             fixture.rosters[3].descriptor.epoch, UniqueChildKey(3, member),
             1 + 3 * QUORUM_SIZE + member)};
-        chainlock.signatures[2 * QUORUM_THRESHOLD + member].outer = child.proof.siblings;
+        chainlock.signatures[2 * QUORUM_THRESHOLD + member].key_proof = child.proof;
     }
 }
 // SYSCOIN END: Preserve selected-roster admission across prepared contexts.
@@ -731,9 +730,9 @@ BOOST_AUTO_TEST_CASE(preparation_recomputes_roots_context_and_canonical_mapping)
 
     // The serialized signature order crosses from the last threshold member
     // quorum slot 1/member 0 without an encoded index.
-    const auto signature_tag = [](const ScheduledWOTSCheck& check) {
-        return static_cast<uint16_t>(check.GetProof().body[0]) |
-               (static_cast<uint16_t>(check.GetProof().body[1]) << 8);
+    const auto signature_tag = [](const ScheduledShareCheck& check) {
+        return static_cast<uint16_t>(check.GetProof().body[2]) |
+               (static_cast<uint16_t>(check.GetProof().body[3]) << 8);
     };
     BOOST_CHECK_EQUAL(signature_tag(prepared->checks[0]), 0U);
     BOOST_CHECK_EQUAL(
@@ -746,11 +745,14 @@ BOOST_AUTO_TEST_CASE(preparation_recomputes_roots_context_and_canonical_mapping)
     const auto& member = fixture->rosters[1].members[0];
     const auto transcript = BuildChainLockShareTranscript(
         fixture->chainlock, fixture->rosters[1].descriptor, 0, member.pro_tx_hash);
-    const uint256 expected_hash = GetChainLockShareHash(fixture->genesis_hash, transcript);
-    BOOST_CHECK_EQUAL_COLLECTIONS(
-        prepared->checks[QUORUM_THRESHOLD].GetMessageBytes().begin(),
-        prepared->checks[QUORUM_THRESHOLD].GetMessageBytes().end(), expected_hash.begin(),
-        expected_hash.end());
+    const auto& expected_authority{prepared->checks[QUORUM_THRESHOLD].GetBinding().Authority()};
+    const auto expected_slot{ChainLockLeafIndex(fixture->schedule, expected_authority.epoch, transcript.statement.height)};
+    BOOST_REQUIRE(expected_slot);
+    const auto expected_hash{TaggedHash("SYS_PQ_SHRINCS_SCHEDULED_SHARE_V1", fixture->genesis_hash,
+        member.child_root->commitment.root, member.pro_tx_hash, member.child_root->commitment.tree_id,
+        member.child_root->commitment.generation, expected_authority.epoch, *expected_slot,
+        GetChainLockShareHash(fixture->genesis_hash, transcript))};
+    BOOST_CHECK(prepared->checks[QUORUM_THRESHOLD].GetMessageBytes() == expected_hash);
     BOOST_CHECK(prepared->checks[QUORUM_THRESHOLD].GetBinding().Authority().outer_root ==
                 member.child_root->commitment.root);
     const auto expected_leaf{ChainLockLeafIndex(
@@ -808,7 +810,7 @@ BOOST_AUTO_TEST_CASE(verified_roster_preparation_reuses_intrinsic_validation)
     BOOST_CHECK(error == ChainLockVerificationError::INVALID_AUTHORIZATION);
 
     auto bad_proof{fixture->chainlock};
-    bad_proof.signatures[0].outer[0].begin()[0] ^= 1;
+    bad_proof.signatures[0].key_proof.siblings[0].begin()[0] ^= 1;
     const auto invalid_job{PrepareFinalChainLockVerification(
         fixture->schedule, bad_proof, *roster_set, fixture->authorization, &error)};
     BOOST_REQUIRE(invalid_job);
@@ -1016,28 +1018,28 @@ BOOST_AUTO_TEST_CASE(preparation_rejects_duplicate_members_and_child_keys)
 
 // Production checks get their binding from the admitted roster. Build one
 // real frozen member and exercise different scheduled slots under that root.
-struct HiddenCheckFixture {
-    hidden_slot::crypto::Hash master{};
-    std::vector<ScheduledWOTSCheck> jobs;
+struct ScheduledCheckFixture {
+    ChainLockMasterSeed master{};
+    std::vector<ScheduledShareCheck> jobs;
 
-    explicit HiddenCheckFixture(size_t count)
+    explicit ScheduledCheckFixture(size_t count)
     {
         auto fixture{MakeVerificationFixture(1950)};
         auto& roster{fixture->rosters.front()};
         auto& member{roster.members.front()};
         for (size_t i = 0; i < master.size(); ++i) master[i] = i + 91;
-        const auto key{test::HiddenTestKey::Create(fixture->genesis_hash, member.pro_tx_hash, roster.descriptor.epoch, master)};
+        const auto key{test::EpochTestKey::Create(fixture->genesis_hash, member.pro_tx_hash, roster.descriptor.epoch, master)};
         BOOST_REQUIRE(key);
         const auto auth{test::MakeSyntheticChildAuthorization(fixture->genesis_hash, member.pro_tx_hash,
-                                                             roster.descriptor.epoch, key->epoch_tree.Root(), 90'001)};
+                                                             roster.descriptor.epoch, key->public_key, 90'001)};
         member.child_root = auth.record;
-        const auto authority{hidden_slot::FrozenAuthority::FromRoster(fixture->genesis_hash, roster, 0)};
+        const auto authority{scheduled_share::FrozenAuthority::FromRoster(fixture->genesis_hash, roster, 0)};
         BOOST_REQUIRE(authority);
         for (size_t i = 0; i < count; ++i) {
             auto transcript{BuildChainLockShareTranscript(fixture->chainlock, roster.descriptor, 0, member.pro_tx_hash)};
             transcript.statement.height += i * PQ_CL_PERIOD;
             transcript.statement.block_hash = NonNullHash(50'000 + i);
-            const auto binding{hidden_slot::MakeBinding(*authority, fixture->schedule, transcript)};
+            const auto binding{scheduled_share::MakeBinding(*authority, fixture->schedule, transcript)};
             BOOST_REQUIRE(binding);
             AuthenticatedChildSignature proof;
             BOOST_REQUIRE(key->SignProof(*binding, auth.proof.siblings, proof));
@@ -1045,86 +1047,28 @@ struct HiddenCheckFixture {
         }
     }
 
-    // A legitimate test signer may choose a different R. Independently encode
-    // the specified secret-seed and digest inputs so the exact-proof cache is
-    // exercised with multiple valid bodies for the same statement.
-    AuthenticatedChildSignature Variant(uint8_t r) const
-    {
-        const auto& job{jobs.front()};
-        const auto& binding{job.GetBinding()};
-        const auto& context{binding.SigningContext()};
-        const uint32_t slot{binding.Slot()};
-        auto proof{job.GetProof()};
-        const auto slot_fields = [&](CDataStream& stream) {
-            stream << context.genesis << context.operator_id << context.tree_id << context.generation << context.epoch
-                   << slot << uint8_t{1}; // ChainLock purpose
-        };
-        const auto tagged = [](uint8_t tag) {
-            CDataStream stream{SER_NETWORK, PROTOCOL_VERSION};
-            const char* profile = hidden_slot::crypto::PROFILE;
-            stream.write(AsBytes(Span{profile, sizeof(hidden_slot::crypto::PROFILE) - 1}));
-            stream << tag;
-            return stream;
-        };
-        auto seed_input{tagged(1)};
-        slot_fields(seed_input);
-        hidden_slot::crypto::Hash secret_seed;
-        CHMAC_SHA256(master.data(), master.size()).Write(UCharCast(seed_input.data()), seed_input.size()).Finalize(secret_seed.data());
 
-        auto randomizer{std::span{proof.body}.first<16>()};
-        randomizer.front() ^= r;
-        const auto public_seed{std::span{proof.body}.last<16>()};
-        auto digest_input{tagged(5)};
-        digest_input << binding.OuterRoot();
-        slot_fields(digest_input);
-        digest_input.write(AsBytes(Span{public_seed.data(), public_seed.size()}));
-        digest_input.write(AsBytes(Span{randomizer.data(), randomizer.size()}));
-        digest_input << binding.Message();
-        hidden_slot::crypto::Hash digest;
-        CSHA256().Write(UCharCast(digest_input.data()), digest_input.size()).Finalize(digest.data());
-        sha256_wots::Node message;
-        std::copy_n(digest.begin(), message.size(), message.begin());
-        const auto digits{sha256_wots::CheckedDigits(message)};
-        const std::array<uint8_t, 48> padding{};
-        CSHA256 prefix;
-        prefix.Write(public_seed.data(), public_seed.size()).Write(padding.data(), padding.size());
-        for (size_t chain = 0; chain < digits.size(); ++chain) {
-            const auto hash = [&](const auto& addr, const auto& input) {
-                CSHA256{prefix}.Write(addr.data(), addr.size()).Write(input.data(), message.size()).Finalize(digest.data());
-            };
-            hash(sha256_wots::Addr(0, 0, 5, slot, chain), secret_seed);
-            for (uint8_t step = 0; step < digits[chain]; ++step) {
-                hash(sha256_wots::Addr(0, 0, 0, slot, chain, step), digest);
-            }
-            std::copy_n(digest.begin(), message.size(), proof.body.begin() + message.size() * (chain + 1));
-        }
-        return proof;
-    }
 };
 
 BOOST_AUTO_TEST_CASE(real_signature_check_and_owned_queue_lifecycle)
 {
-    const HiddenCheckFixture real{2};
+    const ScheduledCheckFixture real{2};
     BOOST_CHECK_EQUAL(GetPQVerificationMemoryStats().verification_worker_pinned_bytes, 0U);
     for (const size_t threads : {1U, 2U}) {
         ChainLockVerifier verifier{threads};
-        BOOST_CHECK(!verifier.GetVerifiedLeaf(real.jobs[0].GetBinding(), real.jobs[0].GetProof()));
         BOOST_CHECK(verifier.VerifyChecks({real.jobs[0], real.jobs[1]}));
-        const auto& binding{real.jobs[0].GetBinding()};
-        const auto expected{scheduled_wots::hidden::RecoverLeaf(binding.SigningContext(), binding.Slot(),
-            binding.OuterRoot(), binding.Message(), real.jobs[0].GetProof().body)};
-        BOOST_REQUIRE(expected);
-        BOOST_CHECK(verifier.GetVerifiedLeaf(binding, real.jobs[0].GetProof()) == expected);
-        BOOST_CHECK(!verifier.GetVerifiedLeaf(real.jobs[1].GetBinding(), real.jobs[0].GetProof()));
+        BOOST_CHECK_EQUAL(verifier.GetSuccessCacheMissCountForTesting(), 2U);
+        BOOST_CHECK(verifier.VerifyChecks({real.jobs[0], real.jobs[1]}));
+        BOOST_CHECK_EQUAL(verifier.GetSuccessCacheMissCountForTesting(), 2U);
         for (size_t changed = 0; changed < 3; ++changed) {
             auto proof{real.jobs[0].GetProof()};
-            if (changed == 0) proof.body.front() ^= 1;
-            if (changed == 1) proof.inner.front().front() ^= 1;
-            if (changed == 2) proof.outer.front().begin()[0] ^= 1;
-            BOOST_CHECK(!verifier.VerifyChecks({ScheduledWOTSCheck{real.jobs[0].GetBinding(), proof}}));
-            BOOST_CHECK(!verifier.GetVerifiedLeaf(binding, proof));
+            if (changed == 0) proof.body[2] ^= 1;
+            if (changed == 1) proof.key_proof.public_key.front() ^= 1;
+            if (changed == 2) proof.key_proof.siblings.front().begin()[0] ^= 1;
+            BOOST_CHECK(!verifier.VerifyChecks({ScheduledShareCheck{real.jobs[0].GetBinding(), proof}}));
+            BOOST_CHECK_EQUAL(verifier.GetSuccessCacheMissCountForTesting(), 3U + changed);
         }
-        BOOST_CHECK(!verifier.VerifyChecks({ScheduledWOTSCheck{real.jobs[1].GetBinding(), real.jobs[0].GetProof()}}));
+        BOOST_CHECK(!verifier.VerifyChecks({ScheduledShareCheck{real.jobs[1].GetBinding(), real.jobs[0].GetProof()}}));
         BOOST_CHECK_EQUAL(GetPQVerificationMemoryStats().verification_worker_pinned_bytes, 0U);
     }
 
@@ -1132,7 +1076,7 @@ BOOST_AUTO_TEST_CASE(real_signature_check_and_owned_queue_lifecycle)
     // all work, and an empty batch is a successful no-op for helper users.
     {
         ChainLockVerifier verifier{/*worker_threads=*/0};
-        std::vector<ScheduledWOTSCheck> checks;
+        std::vector<ScheduledShareCheck> checks;
         checks.push_back(real.jobs.front());
         BOOST_CHECK(verifier.VerifyChecks(std::move(checks)));
         BOOST_CHECK(verifier.VerifyChecks({}));
@@ -1150,10 +1094,10 @@ BOOST_AUTO_TEST_CASE(real_signature_check_and_owned_queue_lifecycle)
 BOOST_AUTO_TEST_CASE(success_cache_is_exact_bounded_and_failure_preserving)
 {
     constexpr std::size_t CHECK_COUNT{8};
-    const HiddenCheckFixture real{CHECK_COUNT};
+    const ScheduledCheckFixture real{CHECK_COUNT};
     const auto make_check = [&](std::size_t index) { return real.jobs.at(index); };
     const auto make_batch = [&] {
-        std::vector<ScheduledWOTSCheck> checks;
+        std::vector<ScheduledShareCheck> checks;
         checks.reserve(CHECK_COUNT);
         for (std::size_t i{0}; i < CHECK_COUNT; ++i) {
             checks.push_back(make_check(i));
@@ -1166,8 +1110,8 @@ BOOST_AUTO_TEST_CASE(success_cache_is_exact_bounded_and_failure_preserving)
                                    /*success_cache_capacity=*/16};
         auto bad_batch{make_batch()};
         auto bad_signature{real.jobs.front().GetProof()};
-        bad_signature.body.front() ^= 1;
-        bad_batch[0] = ScheduledWOTSCheck{
+        bad_signature.body[2] ^= 1;
+        bad_batch[0] = ScheduledShareCheck{
             real.jobs.front().GetBinding(), bad_signature};
 
         const uint64_t before{verifier.GetSuccessCacheMissCountForTesting()};
@@ -1187,7 +1131,7 @@ BOOST_AUTO_TEST_CASE(success_cache_is_exact_bounded_and_failure_preserving)
         const uint64_t repeat_before{
             verifier.GetSuccessCacheMissCountForTesting()};
         auto repeated_bad_batch{make_batch()};
-        repeated_bad_batch[0] = ScheduledWOTSCheck{
+        repeated_bad_batch[0] = ScheduledShareCheck{
             real.jobs.front().GetBinding(), bad_signature};
         BOOST_CHECK(!verifier.VerifyChecks(std::move(repeated_bad_batch)));
         BOOST_CHECK_EQUAL(
@@ -1205,7 +1149,7 @@ BOOST_AUTO_TEST_CASE(success_cache_is_exact_bounded_and_failure_preserving)
         // success, and failures are never cached.
         for (int retry{0}; retry < 2; ++retry) {
             const uint64_t before_mismatch{verifier.GetSuccessCacheMissCountForTesting()};
-            BOOST_CHECK(!verifier.VerifyChecks({ScheduledWOTSCheck{real.jobs[1].GetBinding(), real.jobs[0].GetProof()}}));
+            BOOST_CHECK(!verifier.VerifyChecks({ScheduledShareCheck{real.jobs[1].GetBinding(), real.jobs[0].GetProof()}}));
             BOOST_CHECK_EQUAL(verifier.GetSuccessCacheMissCountForTesting() - before_mismatch, 1U);
         }
     }
@@ -1213,28 +1157,28 @@ BOOST_AUTO_TEST_CASE(success_cache_is_exact_bounded_and_failure_preserving)
     {
         ChainLockVerifier verifier{/*worker_threads=*/0, /*batch_size=*/1,
                                    /*success_cache_capacity=*/2};
-        std::vector<ScheduledWOTSCheck> first;
+        std::vector<ScheduledShareCheck> first;
         first.push_back(make_check(0));
         BOOST_CHECK(verifier.VerifyChecks(std::move(first)));
 
-        std::vector<ScheduledWOTSCheck> second;
+        std::vector<ScheduledShareCheck> second;
         second.push_back(make_check(1));
         BOOST_CHECK(verifier.VerifyChecks(std::move(second)));
 
-        std::vector<ScheduledWOTSCheck> third;
+        std::vector<ScheduledShareCheck> third;
         third.push_back(make_check(2));
         BOOST_CHECK(verifier.VerifyChecks(std::move(third)));
 
         const uint64_t eviction_before{
             verifier.GetSuccessCacheMissCountForTesting()};
-        std::vector<ScheduledWOTSCheck> retained;
+        std::vector<ScheduledShareCheck> retained;
         retained.push_back(make_check(1));
         BOOST_CHECK(verifier.VerifyChecks(std::move(retained)));
         BOOST_CHECK_EQUAL(
             verifier.GetSuccessCacheMissCountForTesting() - eviction_before,
             0U);
 
-        std::vector<ScheduledWOTSCheck> evicted;
+        std::vector<ScheduledShareCheck> evicted;
         evicted.push_back(make_check(0));
         BOOST_CHECK(verifier.VerifyChecks(std::move(evicted)));
         BOOST_CHECK_EQUAL(
@@ -1257,109 +1201,33 @@ BOOST_AUTO_TEST_CASE(success_cache_is_exact_bounded_and_failure_preserving)
         std::invalid_argument);
 }
 
-BOOST_AUTO_TEST_CASE(success_cache_pins_first_valid_signature_per_statement)
+BOOST_AUTO_TEST_CASE(concurrent_success_cache_keeps_exact_proofs_and_authorities_separate)
 {
-    constexpr std::size_t CACHE_CAPACITY{2};
-    constexpr std::size_t VARIANT_COUNT{6};
-    const HiddenCheckFixture real{CACHE_CAPACITY + 1};
-    std::vector<AuthenticatedChildSignature> originals;
-    for (const auto& job : real.jobs) originals.push_back(job.GetProof());
-    std::array<AuthenticatedChildSignature, VARIANT_COUNT> variants;
-    for (size_t i = 0; i < variants.size(); ++i) {
-        variants[i] = real.Variant(i + 1);
-        BOOST_REQUIRE(variants[i] != originals.front());
-    }
-
-    const auto check_one = [&](ChainLockVerifier& verifier, uint8_t leaf,
-                               const AuthenticatedChildSignature& signature,
-                               bool expected_valid, uint64_t expected_misses) {
-        const uint64_t before{verifier.GetSuccessCacheMissCountForTesting()};
-        std::vector<ScheduledWOTSCheck> checks;
-        checks.emplace_back(real.jobs.at(leaf).GetBinding(), signature);
-        BOOST_CHECK_EQUAL(verifier.VerifyChecks(std::move(checks)),
-                          expected_valid);
-        BOOST_CHECK(checks.empty());
-        BOOST_CHECK_EQUAL(
-            verifier.GetSuccessCacheMissCountForTesting() - before,
-            expected_misses);
-    };
-    const auto variant_batch = [&] {
-        std::vector<ScheduledWOTSCheck> checks;
-        for (const auto& signature : variants) {
-            checks.emplace_back(real.jobs.front().GetBinding(), signature);
+    const ScheduledCheckFixture real{2};
+    for (const size_t workers : {0U, 2U}) {
+        ChainLockVerifier verifier{workers, /*batch_size=*/1, /*success_cache_capacity=*/2};
+        std::promise<void> start;
+        const auto ready{start.get_future().share()};
+        std::array<std::thread, 8> threads;
+        std::array<bool, 8> results{};
+        for (size_t i{0}; i < threads.size(); ++i) {
+            threads[i] = std::thread([&, i] {
+                ready.wait();
+                const auto& job{real.jobs[i % 2]};
+                auto proof{job.GetProof()};
+                if (i & 2) proof.body[201] ^= 1;
+                if (i & 4) proof.key_proof.siblings[3].data()[0] ^= 1;
+                results[i] = verifier.VerifyChecks({ScheduledShareCheck{job.GetBinding(), proof}});
+            });
         }
-        return checks;
-    };
-
-    for (const std::size_t worker_threads : {0U, 2U}) {
-        BOOST_TEST_CONTEXT("worker_threads=" << worker_threads) {
-            ChainLockVerifier verifier{worker_threads, /*batch_size=*/1,
-                                       CACHE_CAPACITY};
-            check_one(verifier, 0, originals[0], true, 1);
-            check_one(verifier, 1, originals[1], true, 1);
-
-            // More variants than cache slots and preflight jobs exercise the
-            // queue without letting alternate successes evict either base.
-            for (int retry{0}; retry < 2; ++retry) {
-                const uint64_t before{
-                    verifier.GetSuccessCacheMissCountForTesting()};
-                BOOST_CHECK(verifier.VerifyChecks(variant_batch()));
-                BOOST_CHECK_EQUAL(
-                    verifier.GetSuccessCacheMissCountForTesting() - before,
-                    VARIANT_COUNT);
-                check_one(verifier, 0, originals[0], true, 0);
-                check_one(verifier, 1, originals[1], true, 0);
-            }
-
-            auto invalid_variant{variants[0]};
-            invalid_variant.body[0] ^= 1;
-            auto invalid_new_base{originals[2]};
-            invalid_new_base.body[0] ^= 1;
-            for (int retry{0}; retry < 2; ++retry) {
-                check_one(verifier, 0, invalid_variant, false, 1);
-                check_one(verifier, 2, invalid_new_base, false, 1);
-            }
-            check_one(verifier, 0, originals[0], true, 0);
-            check_one(verifier, 1, originals[1], true, 0);
-
-            check_one(verifier, 2, originals[2], true, 1);
-            check_one(verifier, 1, originals[1], true, 0);
-            check_one(verifier, 0, originals[0], true, 1);
-
-            ChainLockVerifier competing{worker_threads, /*batch_size=*/1,
-                                        CACHE_CAPACITY};
-            std::promise<void> start;
-            const auto start_signal{start.get_future().share()};
-            std::array<bool, VARIANT_COUNT> results{};
-            std::array<std::thread, VARIANT_COUNT> threads;
-            for (std::size_t i{0}; i < variants.size(); ++i) {
-                threads[i] = std::thread([&, i, start_signal] {
-                    start_signal.wait();
-                    std::vector<ScheduledWOTSCheck> checks;
-                    checks.emplace_back(real.jobs.front().GetBinding(), variants[i]);
-                    results[i] = competing.VerifyChecks(std::move(checks));
-                });
-            }
-            start.set_value();
-            for (auto& thread : threads) thread.join();
-            BOOST_CHECK(std::all_of(results.begin(), results.end(),
-                                    [](bool valid) { return valid; }));
-            // Singleton preflights race first insertion without acquiring
-            // queue control; exactly one successful encoding must survive.
-            std::size_t hits{0};
-            for (const auto& signature : variants) {
-                const uint64_t before{
-                    competing.GetSuccessCacheMissCountForTesting()};
-                std::vector<ScheduledWOTSCheck> checks;
-                checks.emplace_back(real.jobs.front().GetBinding(), signature);
-                BOOST_CHECK(competing.VerifyChecks(std::move(checks)));
-                const uint64_t misses{
-                    competing.GetSuccessCacheMissCountForTesting() - before};
-                BOOST_CHECK_LE(misses, 1U);
-                if (misses == 0) ++hits;
-            }
-            BOOST_CHECK_EQUAL(hits, 1U);
-        }
+        start.set_value();
+        for (auto& t : threads) t.join();
+        for (size_t i{0}; i < results.size(); ++i) BOOST_CHECK_EQUAL(results[i], i < 2);
+        const auto before{verifier.GetSuccessCacheMissCountForTesting()};
+        BOOST_CHECK(verifier.VerifyChecks({real.jobs[0], real.jobs[1]}));
+        BOOST_CHECK_EQUAL(verifier.GetSuccessCacheMissCountForTesting(), before);
+        BOOST_CHECK(!verifier.VerifyChecks({ScheduledShareCheck{real.jobs[1].GetBinding(), real.jobs[0].GetProof()}}));
+        BOOST_CHECK_EQUAL(verifier.GetSuccessCacheMissCountForTesting(), before + 1);
     }
 }
 

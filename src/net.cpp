@@ -4554,7 +4554,7 @@ void CNode::SetChainLockRelayAvailability(const llmq::pq::ChainLockRelayAvailabi
 }
 
 bool CNode::OfferDescriptorShare(const uint256& other_statement, const uint256& roster_id,
-                                 const llmq::pq::ChainLockShareRef& ref, bool fallback_only, uint8_t leaf, bool* pair_known)
+                                 const llmq::pq::ChainLockShareRef& ref, bool fallback_only)
 {
     const auto signer{ref.GetSignerPosition()};
     LOCK(m_chainlock_share_relay_mutex);
@@ -4563,10 +4563,6 @@ bool CNode::OfferDescriptorShare(const uint256& other_statement, const uint256& 
     const auto it{std::find(availability.roster_ids.begin(), availability.roster_ids.end(), roster_id)};
     if (it == availability.roster_ids.end() ||
         !llmq::pq::IsQuorumMemberSet(availability.members[it - availability.roster_ids.begin()], signer->member_index)) return false;
-    const size_t slot{static_cast<size_t>(it - availability.roster_ids.begin())};
-    if (pair_known) *pair_known = leaf < scheduled_wots::hidden::AUTHORIZED_SLOTS &&
-        (leaf == scheduled_wots::hidden::AUTHORIZED_SLOTS - 1 ||
-         (availability.pair_indices[slot] == leaf / 2 && llmq::pq::IsQuorumMemberSet(availability.pair_members[slot], signer->member_index)));
     auto& offers{ChainLockShareRelayState::ForStatement(m_chainlock_share_relay->sent, ref.statement_logical_id, other_statement)};
     if (llmq::pq::IsQuorumMemberSet(offers.repaired[signer->quorum_slot], signer->member_index)) return false;
     llmq::pq::SetQuorumMember(offers.offered[signer->quorum_slot], signer->member_index);

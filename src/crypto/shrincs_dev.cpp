@@ -4,7 +4,6 @@
 
 #include <crypto/common.h>
 #include <crypto/sha256.h>
-#include <crypto/sha256_wots.h>
 
 #include <algorithm>
 #include <array>
@@ -17,11 +16,22 @@ using Byte = unsigned char;
 using Bytes = Span<const Byte>;
 using Node = std::array<Byte, 16>;
 using Digest = std::array<Byte, 32>;
-using sha256_wots::Addr;
-using sha256_wots::Address;
+using Address = std::array<Byte, 22>;
 
 constexpr unsigned WOTS_C_HASH{16}, WOTS_C_PK{17}, FXMSS_TREE{18}, WOTS_C_GRIND{22};
 constexpr unsigned WOTS_HASH{0}, WOTS_PK{1}, XMSS_TREE{2}, FORS_TREE{3}, FORS_ROOTS{4};
+
+Address Addr(Byte layer, uint64_t tree, Byte type, uint32_t key = 0, uint32_t height = 0, uint32_t index = 0)
+{
+    Address out{};
+    out[0] = layer;
+    WriteBE64(out.data() + 1, tree);
+    out[9] = type;
+    WriteBE32(out.data() + 10, key);
+    WriteBE32(out.data() + 14, height);
+    WriteBE32(out.data() + 18, index);
+    return out;
+}
 
 Digest Hash(CSHA256 hash, std::initializer_list<Bytes> inputs)
 {
@@ -48,13 +58,79 @@ Node Parent(const CSHA256& seed, const Address& addr, const Node& node, Bytes si
 Node RecoverWots(const CSHA256& seed, const Bytes sig, Byte layer, uint64_t tree, uint32_t key,
                  Bytes digits, Byte chain_type, Byte public_type)
 {
-    sha256_wots::Chains chains;
-    assert(digits.size() <= chains.size() && sig.size() == digits.size() * Node{}.size());
-    for (size_t i = 0; i < digits.size(); ++i) {
-        std::copy_n(sig.begin() + i * Node{}.size(), Node{}.size(), chains[i].begin());
+    constexpr size_t block_size{64};
+    constexpr size_t node_offset{std::tuple_size_v<Address>};
+    constexpr size_t suffix_size{node_offset + std::tuple_size_v<Node>};
+    static_assert(suffix_size < 56);
+    constexpr unsigned chain_end{15};
+    constexpr size_t no_chain{35};
+    assert(digits.size() <= no_chain);
+
+    CSHA256 tips{seed};
+    const auto pk_addr{Addr(layer, tree, public_type, key)};
+    tips.Write(pk_addr.data(), pk_addr.size());
+    std::array<Node, no_chain> recovered;
+    std::array<Byte, 2 * block_size> blocks{};
+    const auto init_padding = [&](size_t lane) {
+        auto* block = blocks.data() + lane * block_size;
+        block[suffix_size] = 0x80;
+        WriteBE64(block + 56, (block_size + suffix_size) * 8);
+    };
+    init_padding(0);
+    init_padding(1);
+    struct Lane {
+        size_t chain{no_chain};
+        unsigned step{chain_end};
+    } lanes[2];
+    size_t next{0};
+    const auto fill = [&](size_t lane) {
+        auto* block = blocks.data() + lane * block_size;
+        while (next < digits.size()) {
+            const size_t i = next++;
+            if (digits[i] == chain_end) {
+                std::copy_n(sig.begin() + 16 * i, 16, recovered[i].begin());
+                continue;
+            }
+            const auto address = Addr(layer, tree, chain_type, key, i, digits[i]);
+            std::copy(address.begin(), address.end(), block);
+            std::copy_n(sig.begin() + 16 * i, 16, block + node_offset);
+            lanes[lane] = {i, digits[i]};
+            return;
+        }
+        lanes[lane].chain = no_chain;
+        lanes[lane].step = chain_end;
+    };
+    const auto advance = [&](size_t lane, const Byte* digest) {
+        auto* block = blocks.data() + lane * block_size;
+        auto& item = lanes[lane];
+        if (++item.step == chain_end) {
+            std::copy_n(digest, 16, recovered[item.chain].begin());
+            fill(lane);
+        } else {
+            block[node_offset - 1] = item.step; // Low byte of the WOTS hash step.
+            std::copy_n(digest, 16, block + node_offset);
+        }
+    };
+    fill(0);
+    if (CSHA256::HasPaddedBlocks2Acceleration()) {
+        fill(1);
+        while (lanes[0].chain != no_chain && lanes[1].chain != no_chain) {
+            std::array<Byte, 2 * CSHA256::OUTPUT_SIZE> digests;
+            seed.FinalizePaddedBlocks2(digests.data(), blocks.data());
+            advance(0, digests.data());
+            advance(1, digests.data() + CSHA256::OUTPUT_SIZE);
+        }
     }
-    sha256_wots::RunChains<sha256_wots::Operation::VERIFY>(seed, chains, layer, tree, chain_type, key, digits);
-    return sha256_wots::Compress(seed, Addr(layer, tree, public_type, key), std::span{chains}.first(digits.size()));
+    for (size_t lane = 0; lane != 2; ++lane) {
+        while (lanes[lane].chain != no_chain) {
+            Digest digest;
+            seed.FinalizePaddedBlock(digest.data(), blocks.data() + lane * block_size);
+            advance(lane, digest.data());
+        }
+    }
+    // Lane completion order is unrelated to the WOTS public-key order.
+    for (size_t i = 0; i < digits.size(); ++i) tips.Write(recovered[i].data(), recovered[i].size());
+    return Truncate(Hash(tips, {}));
 }
 
 std::array<Byte, 32> Digits(const Node& node)
@@ -123,7 +199,13 @@ bool Stateless(Bytes pk, Bytes sig, const CSHA256& seed, Bytes message)
     }
     auto node{Truncate(Hash(roots, {}))};
     for (unsigned layer = 0; layer < 5; ++layer) {
-        const auto digits{sha256_wots::CheckedDigits(node)};
+        const auto msg_digits{Digits(node)};
+        const unsigned checksum{480U - std::accumulate(msg_digits.begin(), msg_digits.end(), 0U)};
+        std::array<Byte, 35> digits;
+        std::copy(msg_digits.begin(), msg_digits.end(), digits.begin());
+        digits[32] = checksum >> 8;
+        digits[33] = (checksum >> 4) & 15;
+        digits[34] = checksum & 15;
         node = RecoverWots(seed, remaining.first(560), layer, tree, key, digits, WOTS_HASH, WOTS_PK);
         remaining = remaining.subspan(560);
         for (unsigned level = 1; level <= 9; ++level) {
@@ -192,8 +274,7 @@ bool VerifyColdCollateralSpend(Bytes key, Bytes digest, Bytes signature)
 }
 bool VerifyScheduledShare(Bytes key, Bytes digest, Bytes signature, uint16_t expected_slot)
 {
-    if (expected_slot >= SCHEDULED_SHARE_SLOTS || signature.size() != SCHEDULED_SHARE_BYTES ||
-        signature[0] != SCHEDULED_SHARE_LEAF_HEIGHT || signature[17] != expected_slot) return false;
-    return Verify("SYS_SENTRY_SHRINCS_SCHEDULED_V1", key, digest, signature);
+    return ScheduledShareSlot(signature) == expected_slot &&
+           Verify("SYS_SENTRY_SHRINCS_SCHEDULED_V1", key, digest, signature);
 }
 } // namespace shrincs_dev
