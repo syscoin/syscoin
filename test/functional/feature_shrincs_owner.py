@@ -44,15 +44,38 @@ class ShrincsOwnerTest(PQOwnerKeyTest):
         owner = self.customer.protx_generate_owner_key("shrincs-sha256")
         backup = self.customer.dumppqkey(owner)
         assert backup.startswith("syspqkey2:")
-        fee = self.fund_customer()
+        fee = self.customer.getnewaddress(address_type="p2mr")
+        mn["fee_address"] = self.provider.getnewaddress(address_type="p2mr")
+        funding = self.controller.sendmany("", {fee: 1, mn["fee_address"]: 1})
+        enrolled = "shrincs-sha256:" + owner
+        assert_raises_rpc_error(-32603, "No funds at specified address", self.customer.protx_update_owner,
+                                mn["protx_hash"], enrolled, fee)
+        self.generate(node, 1)
         assert_raises_rpc_error(-8, "suite mismatch", self.customer.protx_update_owner, mn["protx_hash"], owner, fee)
-        self.customer.protx_update_owner(mn["protx_hash"], "shrincs-sha256:" + owner, fee, self.customer.protx_generate_voting_key())
+        assert_raises_rpc_error(-8, "payment address cannot serve as the owner", self.customer.protx_update_owner,
+                                mn["protx_hash"], fee, fee)
+        assert_raises_rpc_error(-8, "separate P2MR voting address", self.customer.protx_update_owner,
+                                mn["protx_hash"], enrolled, fee, fee)
+        assert_raises_rpc_error(-8, "P2MR payment address for fees", self.customer.protx_update_owner,
+                                mn["protx_hash"], enrolled, owner)
+        # The owner can authorize the operator before separately enrolling a voter.
+        migration = self.customer.protx_update_owner(mn["protx_hash"], enrolled, fee)
         self.generate(node, 1)
         assert_equal(self.state(mn)["pqOwnerSuite"], "shrincs-sha256")
+        assert "pqVotingCommitment" not in self.state(mn)
         request = self.prepare(mn)
+        assert_raises_rpc_error(-8, "payment address cannot serve as the owner",
+                                self.customer.protx_register_operator_sign, request, fee)
         signature = self.customer.protx_register_operator_sign(request)
         tx = self.provider.protx_register_operator_submit(request, signature)
         self.generate(node, 1)
+        for txid, source in ((migration, fee), (tx, mn["fee_address"])):
+            decoded = node.getrawtransaction(txid, True)
+            vin, = decoded["vin"]
+            assert_equal(vin["txid"], funding)
+            assert_equal(len(vin["txinwitness"]), 4)
+            change, = [out for out in decoded["vout"] if out["value"] > 0]
+            assert_equal(change["scriptPubKey"]["address"], source)
         assert_equal(node.getrawtransaction(tx, True)["confirmations"], 1)
         assert_equal(node.protx_operator_key_info(mn["protx_hash"])["keyVersion"], 1)
         assert not node.protx_capabilities()["pqActive"]
@@ -72,8 +95,8 @@ class ShrincsOwnerTest(PQOwnerKeyTest):
             self.controller.sendtoaddress(addr, Decimal("1"))
         self.generate(node, 1)
 
-        def rotate(wallet, fee, size, submit=True):
-            raw = wallet.protx_update_owner(mn["protx_hash"], "", fee, "", "", False)
+        def rotate(wallet, fee, size, submit=True, voter=""):
+            raw = wallet.protx_update_owner(mn["protx_hash"], "", fee, voter, "", False)
             decoded = node.decoderawtransaction(raw)
             script, = (bytes.fromhex(out["scriptPubKey"]["hex"]) for out in decoded["vout"]
                        if out["scriptPubKey"]["type"] == "nulldata")
@@ -84,7 +107,9 @@ class ShrincsOwnerTest(PQOwnerKeyTest):
                 node.sendrawtransaction(raw)
                 self.generate(node, 1)
 
-        rotate(restored, restored_fee, 5777)
+        voter = restored.protx_generate_voting_key()
+        rotate(restored, restored_fee, 5777, voter=voter)
+        assert_equal(self.state(mn)["votingAddress"], voter)
         assert_equal(self.state(mn)["pqOwnerKeyVersion"], 3)
         assert_equal(self.state(mn)["pqOwnerSuite"], "shrincs-sha256")
         node.unloadwallet("restored")
@@ -223,14 +248,28 @@ class ShrincsOwnerTest(PQOwnerKeyTest):
         cold = provider.protx_generate_collateral_key()
         fresh = owner.protx_generate_owner_key("shrincs-sha256")
         funds = provider.getnewaddress()
-        provider.sendtoaddress(funds, Decimal("100.5"))
+        legacy = provider.getnewaddress(address_type="bech32")
+        payout = owner.getnewaddress(address_type="p2mr")
+        funding = provider.sendmany("", {funds: Decimal("100.5"), legacy: 100, payout: 1})
         self.generate(node, 1)
-        tx = provider.protx_register_fund(cold["address"], "", "shrincs-sha256:" + fresh, "",
-            owner.protx_generate_voting_key(), 0, provider.getnewaddress(), funds, True, cold["key_commitment"])
+        coin, = provider.listunspent(1, 1, [legacy])
+        outpoint = {"txid": funding, "vout": coin["vout"]}
+        args = ("", "shrincs-sha256:" + fresh, "", owner.protx_generate_voting_key(), 0, payout, funds)
+        error = "SHRINCS owner registration requires P2MR collateral"
+        assert_raises_rpc_error(-8, error, provider.protx_register_fund, legacy, *args, False)
+        for register in (provider.protx_register, provider.protx_register_prepare):
+            assert_raises_rpc_error(-8, error, register, funding, coin["vout"], *args)
+            assert outpoint not in provider.listlockunspent()
+        tx = provider.protx_register_fund(cold["address"], *args, True, cold["key_commitment"])
         self.generate(node, 1)
         state = node.protx_info(tx)["state"]
         assert_equal(state["pqOwnerSuite"], "shrincs-sha256")
         assert_equal(state["ownerAddress"], fresh)
+        # With no explicit fee source, the funded PAYMENT payout is also eligible.
+        update = owner.protx_update_owner(tx)
+        vin, = node.getrawtransaction(update, True)["vin"]
+        assert_equal(vin["txid"], funding)
+        assert_equal(len(vin["txinwitness"]), 4)
 
 
 if __name__ == "__main__":

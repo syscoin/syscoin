@@ -502,6 +502,13 @@ static void ConfigureProviderOwnerKey(CProRegTx& payload, const std::string& own
     }
 }
 
+// A valid payment address cannot be opened under the owner or voting domain.
+static bool IsLocalPaymentAddress(const CWallet& wallet, const llmq::pq::RoleCommitment& commitment)
+{
+    LOCK(wallet.cs_wallet);
+    return wallet.IsPaymentP2MRScript(CScript{} << OP_2 << ToByteVector(commitment));
+}
+
 static void CheckLocalOwnerCommitment(const CWallet& wallet, const slhdsa::PublicKey& commitment, std::optional<uint8_t> suite = {})
 {
     if (llmq::pq::IsNullOwnerPublicKey(commitment)) return;
@@ -509,6 +516,9 @@ static void CheckLocalOwnerCommitment(const CWallet& wallet, const slhdsa::Publi
         const auto master{wallet.KnownOwnerMaster(commitment)};
         if (master && (wallet.HasOwnerKey(*master) != (*suite == p2mr::SLH_LEAF_VERSION)))
             throw JSONRPCError(RPC_INVALID_PARAMETER, "Owner address suite mismatch; prefix a SHRINCS owner address with shrincs-sha256:");
+    }
+    if (IsLocalPaymentAddress(wallet, commitment)) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "A payment address cannot serve as the owner address");
     }
     if (wallet.HasIssuedOwnerCommitment(commitment)) {
         throw JSONRPCError(RPC_INVALID_PARAMETER, "This owner commitment was already used. Supply a fresh P2MR address from protx_generate_owner_key.");
@@ -524,7 +534,7 @@ static void CheckLocalOwnerCommitment(const CWallet& wallet, const slhdsa::Publi
 static void CheckLocalVotingAddress(const CWallet& wallet, const slhdsa::PublicKey& commitment)
 {
     if (llmq::pq::IsNullVotingPublicKey(commitment)) return;
-    if (wallet.KnownOwnerMaster(commitment) || LocalCollateralCommitment(wallet, uint256{commitment})) {
+    if (IsLocalPaymentAddress(wallet, commitment) || wallet.KnownOwnerMaster(commitment) || LocalCollateralCommitment(wallet, uint256{commitment})) {
         throw JSONRPCError(RPC_INVALID_PARAMETER, "Use a separate P2MR voting address from protx_generate_voting_key");
     }
 }
@@ -700,7 +710,11 @@ static int FundSpecialTx(wallet::CWallet& pwallet, CMutableTransaction& tx, cons
     // Make sure the results are valid at least up to the most recent block
     // the user could have gotten from another RPC command prior to now
     pwallet.BlockUntilSyncedToCurrentChain();
-    const bool selected_funding{funding.IsExplicit()};
+    // An internally funded registration has a principal output before SetTxPayload.
+    // Preserve its explicit funding policy. Fee-only inputs may use a PAYMENT address.
+    const bool payment_fee_source{(tx.nVersion != CProRegTx::SPECIALTX_TYPE || tx.vout.empty()) &&
+                                  p2mr::IsOutput(GetScriptForDestination(fundDest))};
+    const bool selected_funding{funding.IsExplicit() || payment_fee_source};
     const auto registered{selected_funding ? deterministicMNManager->GetListAtChainTip() : CDeterministicMNList{}};
     {
         LOCK(pwallet.cs_wallet);
@@ -710,6 +724,9 @@ static int FundSpecialTx(wallet::CWallet& pwallet, CMutableTransaction& tx, cons
             throw JSONRPCError(RPC_INTERNAL_ERROR, "No source of funds specified");
         }
 
+        if (payment_fee_source && !pwallet.IsPaymentP2MRScript(GetScriptForDestination(fundDest))) {
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "Use a wallet P2MR payment address for fees");
+        }
         SetTxPayload(tx, payload);
         std::vector<CRecipient> vecSend;
         for (const auto& txOut : tx.vout) {
@@ -749,7 +766,9 @@ static int FundSpecialTx(wallet::CWallet& pwallet, CMutableTransaction& tx, cons
                 continue;
             }
             if (collateral && out.outpoint == collateral->first) continue;
-            if (p2mr::IsOutput(out.txout.scriptPubKey) && (!funding.use_p2mr_address || registered.HasMNByCollateral(out.outpoint))) continue;
+            if (p2mr::IsOutput(out.txout.scriptPubKey) &&
+                ((!funding.use_p2mr_address && !payment_fee_source) || registered.HasMNByCollateral(out.outpoint) ||
+                 (payment_fee_source && (!out.spendable || out.depth < 1)))) continue;
             CTxDestination txDest;
             if (ExtractDestination(out.txout.scriptPubKey, txDest) && txDest == fundDest) {
                 coinControl.Select(COutPoint(out.outpoint.hash, out.outpoint.n));
@@ -910,7 +929,7 @@ static void SignHiddenGlobalOwner(CWallet& wallet, const CDeterministicMN& dmn,
     if (const char* error{llmq::pq::GlobalAuthorityError(genesis, payload, state)}) {
         throw JSONRPCError(RPC_INVALID_PARAMETER, error);
     }
-    if (llmq::pq::VotingAuthorityCommitment(genesis, signer.opening) == state.pqVotingKey.commitment) {
+    if (!shrincs && llmq::pq::VotingAuthorityCommitment(genesis, signer.opening) == state.pqVotingKey.commitment) {
         throw JSONRPCError(RPC_INVALID_PARAMETER, "Operator registration would reveal the registered voting key");
     }
     {
@@ -1209,10 +1228,19 @@ static std::vector<unsigned char> SignBoundRegistration(CWallet& wallet, const C
     return {sig.begin(), sig.end()};
 }
 
+static void CheckRegistrationCollateralSuite(const CProRegTx& ptx, const CScript& collateral)
+{
+    // Both SHRINCS registration modes commit to the cold P2MR policy.
+    if (ptx.HasShrincsOwner() && !p2mr::IsOutput(collateral)) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "SHRINCS owner registration requires P2MR collateral");
+    }
+}
+
 static CTxDestination ConfigureExternalCollateral(CWallet& wallet, CProRegTx& ptx, const UniValue& cold,
                                                  const UniValue& opening, const UniValue& nonce)
 {
     const auto coin{ExternalRegistrationCoin(wallet, ptx.collateralOutpoint)};
+    CheckRegistrationCollateralSuite(ptx, coin.out.scriptPubKey);
     CTxDestination dest;
     if (!ExtractDestination(coin.out.scriptPubKey, dest)) throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Unsupported collateral destination");
     if (p2mr::IsOutput(coin.out.scriptPubKey)) {
@@ -1483,6 +1511,7 @@ static RPCHelpMan protx_register_fund()
     ConfigureProviderVotingKey(ptx, request.params[paramIdx + 3].get_str());
     CheckLocalVotingAddress(*pwallet, ptx.pqVotingCommitment);
     CheckLocalOwnerCommitment(*pwallet, ptx.pqOwnerCommitment, ptx.OwnerSuite());
+    CheckRegistrationCollateralSuite(ptx, collateralScript);
 
     int64_t operatorReward;
     if (!ParseFixedPoint(request.params[paramIdx + 4].getValStr(), 2, &operatorReward)) {
@@ -2480,7 +2509,9 @@ static RPCHelpMan protx_update_owner()
             if (rollover) {
                 const auto& genesis{Params().GetConsensus().hashGenesisBlock};
                 const CScript replacement{p2mr::CollateralScript(genesis, payload.collateralKeyCommitment)};
-                if (replacement == state.scriptPayout || p2mr::IsOutput(GetScriptForDestination(fee_source))) {
+                const CScript fee_script{GetScriptForDestination(fee_source)};
+                if (replacement == state.scriptPayout ||
+                    (p2mr::IsOutput(fee_script) && !wallet->CanFundColdCollateral(fee_script, payload.collateralKeyCommitment))) {
                     throw JSONRPCError(RPC_INVALID_PARAMETER, "Use separate payout and fee addresses for cold collateral");
                 }
                 std::map<COutPoint, Coin> coins{{dmn->collateralOutpoint, Coin{}}};
