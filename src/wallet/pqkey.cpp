@@ -3,9 +3,6 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <wallet/pqkey.h>
-#ifdef HAVE_CONFIG_H
-#include <config/syscoin-config.h>
-#endif
 
 #include <hash.h>
 #include <evo/pq_owner_key.h>
@@ -20,14 +17,12 @@
 #include <array>
 
 namespace wallet {
-#ifdef ENABLE_SHRINCS_OWNER_WALLET
 extern "C" size_t syscoin_shrincs_owner_sign(const unsigned char*, const unsigned char*, uint8_t, unsigned char*, unsigned char*);
-#endif
+
 bool DeriveShrincsOwner(const CKeyingMaterial& master, const uint256* anchor, uint32_t version, const uint256& nonce,
                        shrincs_dev::PublicKey& public_key, ShrincsOwnerOperation operation, const uint256& digest,
                        std::vector<unsigned char>* signature)
 {
-#ifdef ENABLE_SHRINCS_OWNER_WALLET
     if (master.size() != 64 || (anchor == nullptr) != (version == 0) || (anchor == nullptr) != nonce.IsNull() ||
         (anchor && anchor->IsNull()) || (operation != ShrincsOwnerOperation::KEY && !signature)) return false;
     const std::string_view domain{version == 0 ? "SYS_OWNER_WALLET_INITIAL_SHRINCS_V1" :
@@ -51,9 +46,6 @@ bool DeriveShrincsOwner(const CKeyingMaterial& master, const uint256* anchor, ui
     if (!(spend ? shrincs_dev::VerifyOwnerSpend(public_key, message, proof) : shrincs_dev::VerifyOwner(public_key, message, proof))) return false;
     signature->assign(out.begin(), out.begin() + n);
     return true;
-#else
-    return false;
-#endif
 }
 
 slhdsa::PublicKey ShrincsOwnerIdentifier(const CKeyingMaterial& master)

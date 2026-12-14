@@ -35,10 +35,10 @@ SYSCOIN_INCLUDES+=-I$(srcdir)/immer
 LIBSYSCOIN_NODE=libsyscoin_node.a native/libsyscoin_native.a
 # Automake would otherwise infer a C source for this Cargo-built archive.
 native_libsyscoin_native_a_SOURCES =
-NATIVE_INPUTS = native/Cargo.toml native/Cargo.lock native/rust-toolchain.toml native/src/lib.rs native/build.sh
+NATIVE_INPUTS = native/Cargo.toml native/Cargo.lock native/rust-toolchain.toml native/src/lib.rs native/src/signer.rs native/build.sh
 native/libsyscoin_native.a: $(NATIVE_INPUTS)
 	$(AM_V_at)$(MKDIR_P) native
-	$(AM_V_at)CC="$(CC)" AR="$(AR)" $(SHELL) $(srcdir)/native/build.sh "$(abs_builddir)/native" "$(host)"
+	$(AM_V_at)$(SHELL) $(srcdir)/native/build.sh "$(abs_builddir)/native" "$(host)"
 LIBSYSCOIN_COMMON=libsyscoin_common.a
 LIBSYSCOIN_CONSENSUS=libsyscoin_consensus.a
 LIBSYSCOIN_CLI=libsyscoin_cli.a

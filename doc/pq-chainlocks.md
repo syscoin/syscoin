@@ -288,11 +288,8 @@ protx_generate_voting_key
 protx_update_owner "proTxHash" "ownerAddress" "feeSourceAddress" "votingAddress"
 ```
 
-Exercise SHA-256 SHRINCS Sentry owners on regtest. Build the native
-signer with `contrib/devtools/shrincs-owner-wallet/build.sh /tmp/shrincs-owner-build`
-and pass `--with-shrincs-owner-wallet=/tmp/shrincs-owner-build/wrapper/target/release/libsyscoin_shrincs_owner_wallet.a`
-to configure. The helper uses the verifier's pinned Rust toolchain. Rebuild
-older signer archives with this helper so Core links one Rust runtime.
+Core builds the SHA-256 SHRINCS signer and native verifier in a single Rust
+library. A descriptor wallet with SQLite can exercise Sentry owners on regtest.
 Use the ordinary PQ registry preparation profile
 (`-pqpreparationheight`, epoch, cutoff and horizon settings). The payment and
 Sentry-owner SHRINCS suites are available starting at preparation `P`, once

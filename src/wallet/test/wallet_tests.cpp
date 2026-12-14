@@ -67,7 +67,6 @@ static_assert(WALLET_INCREMENTAL_RELAY_FEE >= DEFAULT_INCREMENTAL_RELAY_FEE, "wa
 
 BOOST_FIXTURE_TEST_SUITE(wallet_tests, WalletTestingSetup)
 
-#ifdef ENABLE_SHRINCS_OWNER_WALLET
 BOOST_AUTO_TEST_CASE(shrincs_owner_conformance)
 {
     // Reference signatures use the SHA-256 Python implementation and its public test master.
@@ -90,7 +89,6 @@ BOOST_AUTO_TEST_CASE(shrincs_owner_conformance)
         BOOST_CHECK_EQUAL(HexStr(hash.GetSHA256()), expected);
     }
 }
-#endif
 
 #ifdef USE_SQLITE
 // SYSCOIN: Exercise the RPC result after encryption commits but the new P2MR pool cannot be saved.

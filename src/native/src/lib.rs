@@ -1,3 +1,5 @@
+mod signer;
+
 use full_statement_verifier::{native_count::Count, native_sidecar};
 use std::{panic::catch_unwind, slice, thread};
 

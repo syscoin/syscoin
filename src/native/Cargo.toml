@@ -8,6 +8,8 @@ publish = false
 crate-type = ["staticlib"]
 
 [dependencies]
+shrincs = { git = "https://github.com/AppliedPQC/shrincs-rs.git", rev = "e4b37e8c7536ae54f616f55d7e5f73970ad18918", default-features = false }
+sha2 = { version = "0.11.3", default-features = false }
 full_statement_verifier = { git = "https://github.com/syscoin/zksync-airbender.git", rev = "cec8f1567e3242776b6d63fa5d324750503583bb", default-features = false, features = ["unified_verifier_only"] }
 
 [profile.release]

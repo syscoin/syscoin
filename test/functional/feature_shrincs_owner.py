@@ -7,7 +7,6 @@
 from base64 import b64decode
 
 from feature_pq_owner_key import PQOwnerKeyTest
-from test_framework.test_framework import SkipTest
 from test_framework.util import Decimal, assert_equal, assert_raises_rpc_error, force_finish_mnsync
 
 
@@ -17,11 +16,6 @@ class ShrincsOwnerTest(PQOwnerKeyTest):
         # The general test configuration disables SQLite syncing for speed.
         # Compact reservations require the production durability policy.
         self.extra_args.append("-unsafesqlitesync=0")
-
-    def skip_test_if_missing_module(self):
-        super().skip_test_if_missing_module()
-        if not self.config["components"].getboolean("ENABLE_SHRINCS_OWNER_WALLET", fallback=False):
-            raise SkipTest("Native SHRINCS owner signer was not configured")
 
     def run_test(self):
         node = self.nodes[0]

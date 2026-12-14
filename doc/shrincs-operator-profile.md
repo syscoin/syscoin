@@ -27,10 +27,11 @@ unchanged. In particular the v1 governance envelope retains its legacy
 shared proof field. This is a compatibility-preserving preparatory split,
 not a new operator record format or negotiated protocol version.
 
-Run the offline native wrapper regression with
-`cargo test --locked --release --manifest-path BUILD/wrapper/Cargo.toml`
-after using the existing pinned build procedure. The isolated native ABI
-was also cross-checked from C++ against Core's optimized verifier.
+Run the native signer regressions with `cd src/native && cargo test --locked --release`.
+The same library supplies the Core wallet and operator signing functions.
+The SHA-256 engine retains the last padded public seed block per thread.
+It recomputes every address and node hash. Tests compare both the full signatures
+and alternating public seeds with the pinned upstream implementation.
 
 ## Versioned wire candidate (not selected by a live path)
 - Stored record: 140 bytes, version/profile 2, exact 48-byte public key. The stored-record decoder rejects v1, unknown profiles and height zero; height zero is reserved for a not-yet-admitted candidate in a transition.
@@ -42,8 +43,8 @@ To adopt these types, version the whole registry snapshot, registry disk header 
 
 To run the isolated exact-codec checks on Linux after building the native Rust archive:
 ```sh
-contrib/devtools/shrincs-owner-wallet/test-operator-v2.sh /path/to/pinned/signer.a
-SHRINCS_TEST_SHA_NI=1 contrib/devtools/shrincs-owner-wallet/test-operator-v2.sh /path/to/pinned/signer.a
+contrib/devtools/shrincs-owner-wallet/test-operator-v2.sh src/native/libsyscoin_native.a
+SHRINCS_TEST_SHA_NI=1 contrib/devtools/shrincs-owner-wallet/test-operator-v2.sh src/native/libsyscoin_native.a
 ```
 These checks are not a daemon or network handshake.
 

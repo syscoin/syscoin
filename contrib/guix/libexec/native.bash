@@ -1,12 +1,12 @@
-# The verifier uses nightly Rust. Fetch only locked sources and official
+# The verifier and signer share one nightly Rust build. Fetch only locked sources and official
 # components before isolation, then authenticate both again inside Guix.
 native_cache="${SOURCES_PATH:-$PWD/depends/sources}/native"
 native_build="$(uname -m)-unknown-linux-gnu"
 native_date=$(sed -n 's/^channel = "nightly-\([0-9-]*\)"$/\1/p' src/native/rust-toolchain.toml)
 native_sums="$PWD/contrib/guix/libexec/rustdist.sha256"
 native_cache="$native_cache/$native_date"
-# A verifier update can change the vendored Git sources without changing Rust.
-native_vendor_sha256=8d77ba8cad8e42ba44ca0e0805aaf59da531496b6b1dce4d73e8b5edc2a8a75a
+# A dependency update can change the vendored Git sources without changing Rust.
+native_vendor_sha256=58696b07902a304ba1b566b1317a95ee6ec284f79784c82651b4c72281e23581
 native_sources="$native_cache/$native_vendor_sha256"
 
 native_component() {
