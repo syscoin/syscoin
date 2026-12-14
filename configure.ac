@@ -873,6 +873,8 @@ case $host in
      ;;
    *linux*)
      TARGET_OS=linux
+     dnl The native Rust archive calls dlsym, in libdl before glibc 2.34.
+     AC_SEARCH_LIBS([dlsym], [dl], [], [AC_MSG_ERROR([dlsym is required by the native Rust library])])
      ;;
 esac
 
