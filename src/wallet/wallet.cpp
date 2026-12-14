@@ -4038,8 +4038,11 @@ TransactionError CWallet::FillPSBT(PartiallySignedTransaction& psbtx, bool& comp
     }
     if (!pq_inputs.empty()) {
         for (unsigned int i = 0; i < psbtx.inputs.size(); ++i) {
-            const auto& claimed{psbtx.inputs[i].witness_utxo};
-            if (!claimed.IsNull() && claimed != txdata.m_spent_outputs[i]) return TransactionError::INVALID_PSBT;
+            const auto& input{psbtx.inputs[i]};
+            if (!input.witness_utxo.IsNull() && input.witness_utxo != txdata.m_spent_outputs[i]) return TransactionError::INVALID_PSBT;
+            if (!PSBTInputSigned(input) && !PSBTSighashMatches(input, sighash_type, &txdata.m_spent_outputs[i])) {
+                return TransactionError::SIGHASH_MISMATCH;
+            }
         }
         for (const auto i : pq_inputs) {
             auto& input{psbtx.inputs[i]};

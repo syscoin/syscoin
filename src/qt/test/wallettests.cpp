@@ -680,6 +680,9 @@ void PQCoinControlTests::pqCoinControlSend()
     sign_psbt({first}, SIGHASH_ALL, false);
     sign_psbt({first}, std::nullopt, true);
     sign_psbt({legacy, second}, std::nullopt, true);
+    sign_psbt({legacy, second}, SIGHASH_ALL, true);
+    sign_psbt({legacy, second}, SIGHASH_NONE, false);
+    sign_psbt({second, legacy}, SIGHASH_ALL, false);
 
     for (const bool mixed : {false, true}) {
         SendCoinsDialog send{platform_style.get()};

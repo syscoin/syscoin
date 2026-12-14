@@ -55,6 +55,7 @@ public:
 static const unsigned int DEFAULT_KEYPOOL_SIZE = 1000;
 
 std::vector<CKeyID> GetAffectedKeys(const CScript& spk, const SigningProvider& provider);
+bool PSBTSighashMatches(const PSBTInput& input, int requested, const CTxOut* mixed_prevout);
 
 /** A key from a CWallet's keypool
  *

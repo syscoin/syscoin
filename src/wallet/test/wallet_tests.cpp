@@ -652,6 +652,17 @@ BOOST_FIXTURE_TEST_CASE(p2mr_owner_and_voting_psbt, ActivePQWalletSetup)
     wrong.inputs[1].sighash_type = SIGHASH_ALL;
     BOOST_CHECK(process(wrong, true, true) == TransactionError::SIGHASH_MISMATCH);
     BOOST_CHECK(process(proposal, true, true, SIGHASH_ALL) == TransactionError::SIGHASH_MISMATCH);
+    // A conflicting instruction on a different input must fail before the owner opening.
+    for (const int version : {0, 1, 2, 3}) {
+        wrong = proposal;
+        auto& other{wrong.inputs[1]};
+        other.non_witness_utxo.reset();
+        other.witness_utxo = CTxOut{COIN, CScript{} << version << std::vector<unsigned char>(32, 1)};
+        other.sighash_type = version == 0 ? SIGHASH_NONE : SIGHASH_ALL;
+        BOOST_CHECK(process(wrong, true, false) == TransactionError::SIGHASH_MISMATCH);
+        BOOST_CHECK(!wrong.inputs[0].HasP2MRPartialWitness());
+        BOOST_CHECK(!m_wallet.HasIssuedOwnerCommitment(root));
+    }
     wrong = proposal;
     wrong.inputs[1].witness_utxo = funding.vout[1];
     ++wrong.inputs[1].witness_utxo.nValue;
@@ -1369,6 +1380,42 @@ static void AddKey(CWallet& wallet, const CKey& key)
     assert(desc);
     WalletDescriptor w_desc(std::move(desc), 0, 0, 1, 1);
     if (!wallet.AddWalletDescriptor(w_desc, provider, "", false)) assert(false);
+}
+
+BOOST_FIXTURE_TEST_CASE(p2mr_mixed_sighash, ActivePQWalletSetup)
+{
+    WITH_LOCK(m_wallet.cs_wallet, m_wallet.SetWalletFlag(WALLET_FLAG_DESCRIPTORS));
+    CKey key;
+    key.MakeNewKey(true);
+    AddKey(m_wallet, key);
+    PQKeyId payment;
+    std::string error;
+    BOOST_REQUIRE(m_wallet.GeneratePaymentKey(payment, error));
+    CMutableTransaction funding;
+    funding.vin.emplace_back(uint256::ONEV, 0);
+    funding.vout.emplace_back(COIN, GetScriptForDestination(WitnessV0KeyHash{key.GetPubKey()}));
+    funding.vout.emplace_back(COIN, CScript{} << OP_2 << ToByteVector(payment));
+    const auto prev{MakeTransactionRef(funding)};
+    CMutableTransaction tx;
+    tx.vin.emplace_back(prev->GetHash(), 0);
+    tx.vout.emplace_back(COIN - 1000, CScript{} << OP_TRUE);
+    bool complete{false};
+    const auto sign = [&](PartiallySignedTransaction& psbt) {
+        for (auto& input : psbt.inputs) input.non_witness_utxo = prev;
+        psbt.inputs[0].sighash_type = SIGHASH_ALL;
+        return m_wallet.FillPSBT(psbt, complete, SIGHASH_DEFAULT, true, false, nullptr, false);
+    };
+    PartiallySignedTransaction ordinary{tx};
+    BOOST_CHECK(sign(ordinary) == TransactionError::SIGHASH_MISMATCH);
+    tx.vin.emplace_back(prev->GetHash(), 1);
+    PartiallySignedTransaction mixed{tx};
+    BOOST_REQUIRE(sign(mixed) == TransactionError::OK);
+    BOOST_CHECK(!complete && mixed.inputs[1].HasP2MRPartialWitness());
+    BOOST_REQUIRE_EQUAL(mixed.inputs[0].partial_sigs.size(), 1U);
+    const auto& sig{mixed.inputs[0].partial_sigs.begin()->second.second};
+    BOOST_CHECK(!sig.empty() && sig.back() == SIGHASH_ALL);
+    CMutableTransaction extracted;
+    BOOST_CHECK(FinalizeAndExtractPSBT(mixed, extracted, m_wallet.ExtraPaymentVerificationFlags()));
 }
 
 BOOST_FIXTURE_TEST_CASE(scan_for_wallet_transactions, TestChain100Setup)
