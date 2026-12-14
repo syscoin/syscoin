@@ -287,6 +287,9 @@ class CNEVMAddressEntry:
         self.address = deser_string(f)
         self.collateralHeight = struct.unpack("<I", f.read(4))[0]
 
+    def serialize(self):
+        return ser_string(self.address) + struct.pack("<I", self.collateralHeight)
+
     def __repr__(self):
         return "CNEVMAddressEntry(address=%s, collateralHeight=%d)" % (self.address.hex(), self.collateralHeight)
 
@@ -301,6 +304,10 @@ class CNEVMAddressUpdateEntry:
         self.newAddress = deser_string(f)
         self.collateralHeight = struct.unpack("<I", f.read(4))[0]
         
+    def serialize(self):
+        return (ser_string(self.oldAddress) + ser_string(self.newAddress) +
+                struct.pack("<I", self.collateralHeight))
+
     def __repr__(self):
         return "CNEVMAddressUpdateEntry(oldAddress=%s, newAddress=%s, collateralHeight=%d)" % (self.oldAddress.hex(), self.newAddress.hex(), self.collateralHeight)
 
@@ -311,6 +318,9 @@ class CNEVMRemoveEntry:
     def deserialize(self, f):
         self.address = deser_string(f)
         
+    def serialize(self):
+        return ser_string(self.address)
+
     def __repr__(self):
         return "CNEVMRemoveEntry(address=%s)" % (self.address.hex())
           
@@ -331,6 +341,10 @@ class CDeterministicMNListNEVMAddressDiff:
 
         # Deserialize removedMNNEVM as a list of addresses
         self.removedMNNEVM = deser_vector(f, CNEVMRemoveEntry)
+
+    def serialize(self):
+        return (ser_vector(self.addedMNNEVM) + ser_vector(self.updatedMNNEVM) +
+                ser_vector(self.removedMNNEVM))
 
     def __repr__(self):
         return "CDeterministicMNListNEVMAddressDiff(addedMNNEVM=%s, updatedMNNEVM=%s, removedMNNEVM=%s)" % (
@@ -2650,6 +2664,45 @@ class msg_sendtxrcncl:
             (self.version, self.salt)
 
 class TestFrameworkScript(unittest.TestCase):
+    def test_nevm_connect_serialization(self):
+        def string(raw):
+            n = len(raw)
+            return (bytes([n]) if n < 253 else b"\xfd" + struct.pack("<H", n)) + raw
+
+        def roundtrip(cls, raw):
+            stream = BytesIO(raw)
+            obj = cls()
+            obj.deserialize(stream)
+            self.assertEqual(stream.read(), b"")
+            self.assertEqual(obj.serialize(), raw)
+            return obj
+
+        a, b, c = bytes(range(20)), b"\x22" * 20, b"\x33" * 20
+        diff = (b"\x01" + string(a) + struct.pack("<I", 0xffffffff)
+                + b"\x01" + string(b) + string(c) + struct.pack("<I", 257)
+                + b"\x01" + string(c))
+        decoded = roundtrip(CDeterministicMNListNEVMAddressDiff, diff)
+        self.assertEqual(decoded.addedMNNEVM[0].collateralHeight, 0xffffffff)
+        self.assertEqual(decoded.updatedMNNEVM[0].oldAddress, b)
+        self.assertEqual(decoded.updatedMNNEVM[0].newAddress, c)
+        self.assertEqual(decoded.removedMNNEVM[0].address, c)
+        roundtrip(CDeterministicMNListNEVMAddressDiff, b"\x00" * 3)
+
+        blobs = [b"", b"abc", bytes(range(253))]
+        data = b"\x03" + b"".join(string(blob) for blob in blobs)
+        self.assertEqual(roundtrip(NEVMDataVec, data).data, blobs)
+        roundtrip(NEVMDataVec, b"\xfd\xfd\x00" + b"\x00" * 253)
+
+        # Synthetic wire data, not an execution-valid block.
+        execution = b"\x11" * 32 + b"\x22" * 32 + b"\x33" * 32 + string(b"\xc0")
+        sys_hash, btc_hash = b"\x44" * 32, b"\x55" * 32
+        payload = execution + sys_hash + data + diff + btc_hash
+        roundtrip(CNEVMBlockConnect, payload)
+        paired = roundtrip(CNEVMBlockConnectPair, struct.pack("<Q", 2) + b"\x66" * 32 + payload)
+        self.assertEqual(paired.number, 2)
+        self.assertEqual(paired.parent_syshash, int.from_bytes(b"\x66" * 32, "little"))
+        roundtrip(CNEVMBlockConnect, execution + sys_hash + b"\x00" * 4 + btc_hash)
+
     def test_getclsig_receive_dispatch(self):
         from test_framework.p2p import P2PInterface
 
