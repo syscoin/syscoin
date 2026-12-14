@@ -102,4 +102,17 @@ native_install() {
     export CARGO_HOME="$native_prefix/cargo" CARGO_NET_OFFLINE=true
     mkdir -p "$CARGO_HOME"
     sed "s|^directory = .*|directory = \"$native_sources/vendor\"|" "$native_sources/config.toml" > "$CARGO_HOME/config.toml"
+    if [[ $HOST == *darwin* || $HOST == *mingw* ]]; then
+        # Linux build scripts still need librt.a without adding Linux paths to the target linker.
+        local native_static
+        native_static=$(store_path gcc-toolchain static)
+        cat >> "$CARGO_HOME/config.toml" <<EOF
+
+[unstable]
+target-applies-to-host = true
+host-config = true
+[host]
+rustflags = ["-Lnative=$NATIVE_GCC/lib", "-Lnative=$native_static/lib"]
+EOF
+    fi
 }

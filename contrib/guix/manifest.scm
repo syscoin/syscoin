@@ -529,6 +529,7 @@ inspecting signatures in Mach-O binaries.")
         zlib
         ;; Build tools
         gcc-toolchain-12
+        (list gcc-toolchain-12 "static")
         cmake-minimal
         gnu-make
         libtool
@@ -550,7 +551,6 @@ inspecting signatures in Mach-O binaries.")
                  osslsigncode))
           ((string-contains target "-linux-")
            (list bison
-                 (list gcc-toolchain-12 "static")
                  (make-syscoin-cross-toolchain target)))
           ((string-contains target "darwin")
            (list clang-toolchain-18
