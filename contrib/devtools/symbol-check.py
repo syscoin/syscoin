@@ -164,6 +164,9 @@ PE_ALLOWED_LIBRARIES = {
 'SHELL32.dll', # shell API
 'WS2_32.dll', # sockets
 'bcrypt.dll',
+# SYSCOIN: The pinned Rust std imports these Windows system APIs directly.
+'api-ms-win-core-synch-l1-2-0.dll', # WaitOnAddress and WakeByAddress*
+'bcryptprimitives.dll', # ProcessPrng
 'ntdll.dll', # Windows native APIs used by Rust std
 'USERENV.dll', # user management
 # syscoin-qt only

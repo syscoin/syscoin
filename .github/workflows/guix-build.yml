@@ -191,12 +191,13 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: guix-artifacts-${{ matrix.build_target }}
-          # Upload main release archives/installers, source tarball, and checksum file
+          # SYSCOIN: Keep the Apple and Windows signing inputs alongside the release binaries.
           path: |
             ${{ github.workspace }}/syscoin/guix-build*/output/${{ matrix.build_target }}/syscoin-*${{ matrix.build_target }}.tar.gz
             ${{ github.workspace }}/syscoin/guix-build*/output/${{ matrix.build_target }}/syscoin-*-win64.zip
             ${{ github.workspace }}/syscoin/guix-build*/output/${{ matrix.build_target }}/syscoin-*-win64-setup-unsigned.exe
             ${{ github.workspace }}/syscoin/guix-build*/output/${{ matrix.build_target }}/syscoin-*${{ matrix.build_target }}-unsigned.zip
+            ${{ github.workspace }}/syscoin/guix-build*/output/${{ matrix.build_target }}/syscoin-*-unsigned.tar.gz
             ${{ github.workspace }}/syscoin/guix-build*/output/dist-archive/syscoin-*.tar.gz
             ${{ github.workspace }}/syscoin/guix-build*/output/${{ matrix.build_target }}/SHA256SUMS.part
           if-no-files-found: error
@@ -204,11 +205,12 @@ jobs:
       - name: Attest build provenance
         uses: actions/attest-build-provenance@v4
         with:
-          # Update subject-path to match the uploaded files
+          # SYSCOIN: Attest the same files, including both unsigned signing archives.
           subject-path: |
             ${{ github.workspace }}/syscoin/guix-build*/output/${{ matrix.build_target }}/syscoin-*${{ matrix.build_target }}.tar.gz
             ${{ github.workspace }}/syscoin/guix-build*/output/${{ matrix.build_target }}/syscoin-*-win64.zip
             ${{ github.workspace }}/syscoin/guix-build*/output/${{ matrix.build_target }}/syscoin-*-win64-setup-unsigned.exe
             ${{ github.workspace }}/syscoin/guix-build*/output/${{ matrix.build_target }}/syscoin-*${{ matrix.build_target }}-unsigned.zip
+            ${{ github.workspace }}/syscoin/guix-build*/output/${{ matrix.build_target }}/syscoin-*-unsigned.tar.gz
             ${{ github.workspace }}/syscoin/guix-build*/output/dist-archive/syscoin-*.tar.gz
             ${{ github.workspace }}/syscoin/guix-build*/output/${{ matrix.build_target }}/SHA256SUMS.part
