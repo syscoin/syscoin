@@ -6,6 +6,7 @@
 #define SYSCOIN_SERVICES_NEVMCONSENSUS_H
 #include <primitives/transaction.h>
 #include <dbwrapper.h>
+#include <kernel/cs_main.h>
 #include <consensus/params.h>
 #include <util/hasher.h>
 #include <sync.h>
@@ -17,6 +18,7 @@ class TxValidationState;
 class CCoinsViewCache;
 class CTxUndo;
 class CBlock;
+class CBlockIndex;
 class BlockValidationState;
 class CBlockIndexDB;
 class CNEVMData;
@@ -28,6 +30,7 @@ namespace node {
 enum class PoDAFlushSource {
     Mempool,
     Block,
+    ConnectedBlock,
     VerifiedRepair,
 };
 
@@ -67,7 +70,8 @@ public:
     bool FlushMempoolErase(const std::vector<uint8_t>& vchVersionHash, const uint256& txid) EXCLUSIVE_LOCKS_REQUIRED(!cs_cache);
     void ReleaseMempoolOwner(const std::vector<uint8_t>& version_hash, const uint256& txid) EXCLUSIVE_LOCKS_REQUIRED(!cs_cache);
     bool FlushCacheToDisk(const int64_t nMedianTime, bool fSync = true, bool allow_legacy_testnet_expiry = true) EXCLUSIVE_LOCKS_REQUIRED(!cs_cache);
-    void FlushDataToCache(const PoDAMAPMemory &mapPoDA, PoDAFlushSource source) EXCLUSIVE_LOCKS_REQUIRED(!cs_cache);
+    void FlushDataToCache(const PoDAMAPMemory& mapPoDA, PoDAFlushSource source,
+                          const CBlockIndex* active_tip = nullptr) EXCLUSIVE_LOCKS_REQUIRED(cs_main, !cs_cache);
     bool PruneStandalone(const int64_t nMedianTime, bool fSync = true) EXCLUSIVE_LOCKS_REQUIRED(!cs_cache);
     bool GetBlobMetaData(const std::vector<uint8_t>& vchVersionhash, MapPoDAPayloadMeta& meta) EXCLUSIVE_LOCKS_REQUIRED(!cs_cache);
     bool BlobExists(const std::vector<uint8_t>& vchVersionhash) EXCLUSIVE_LOCKS_REQUIRED(!cs_cache);

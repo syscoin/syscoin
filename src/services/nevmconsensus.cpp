@@ -84,7 +84,8 @@ bool CNEVMDataDB::SyncMetadata()
     return true;
 }
 
-void CNEVMDataDB::FlushDataToCache(const PoDAMAPMemory& mapPoDA, PoDAFlushSource source)
+void CNEVMDataDB::FlushDataToCache(const PoDAMAPMemory& mapPoDA, PoDAFlushSource source,
+                                   const CBlockIndex* active_tip)
 {
     LOCK(cs_cache);
     if (mapPoDA.empty()) return;
@@ -129,7 +130,21 @@ void CNEVMDataDB::FlushDataToCache(const PoDAMAPMemory& mapPoDA, PoDAFlushSource
 
         const auto& preferred_meta = source != PoDAFlushSource::Mempool && have_metadata &&
             !PreferBlockBlobMetadata(val, meta) ? meta : val;
-        cache_updates.try_emplace(key, preferred_meta.txid, have_metadata ? meta.nSize : val.nSize,
+        // Retention follows the maximum observed MTP, even on a losing fork.
+        // The receipt must keep a mined txid through duplicate announcements
+        // and renewals, and switch when that transaction has been disconnected.
+        auto receipt_txid = preferred_meta.txid;
+        if (active_tip && have_metadata && meta.txid != val.txid) {
+            AssertLockHeld(cs_main);
+            uint32_t height;
+            if (pblockindexdb && pblockindexdb->ReadBlockHeight(meta.txid, height) &&
+                height <= static_cast<uint32_t>(active_tip->nHeight)) {
+                receipt_txid = meta.txid;
+            } else if (source == PoDAFlushSource::ConnectedBlock) {
+                receipt_txid = val.txid;
+            }
+        }
+        cache_updates.try_emplace(key, receipt_txid, have_metadata ? meta.nSize : val.nSize,
                                   preferred_meta.nMedianTime);
         if (source != PoDAFlushSource::Mempool) {
             retained_keys.push_back(key);

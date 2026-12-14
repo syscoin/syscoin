@@ -534,6 +534,33 @@ BOOST_FIXTURE_TEST_CASE(poda_cold_download_outlives_base_sync, AuxiliaryRetrySet
     BOOST_CHECK(!chainman.IsInitialBlockDownload());
 }
 
+BOOST_FIXTURE_TEST_CASE(selected_unconnected_carrier_can_recover_its_missing_sidecar, AuxiliaryRetrySetup)
+{
+    auto& chainman = static_cast<TestChainstateManager&>(*m_node.chainman);
+    const auto complete = WITH_LOCK(cs_main, return ReadCandidate());
+    const auto missing = WITH_LOCK(cs_main, return ReadCandidate(false));
+    const auto key = CNEVMData(*complete->vtx.back()).vchVersionHash;
+    BOOST_REQUIRE(pnevmdatadb->FlushErase({key}));
+    const PoDAParams restore{chainman, index->nHeight};
+    BlockValidationState state;
+    BOOST_REQUIRE(!chainman.ActiveChainstate().ActivateBestChain(state));
+    {
+        LOCK(cs_main);
+        BOOST_REQUIRE(chainman.ActiveTip() == index->pprev);
+        BOOST_CHECK(index->nStatus & BLOCK_HAVE_DATA);
+        BOOST_CHECK_EQUAL(index->nStatus & (BLOCK_FAILED_MASK | BLOCK_PODA_INDEXED), 0U);
+        BOOST_REQUIRE(chainman.GetPendingPoDARepair() == index);
+    }
+    BOOST_CHECK(!chainman.ProcessNewBlock(missing, true, true, nullptr));
+    BOOST_CHECK(!pnevmdatadb->BlobExists(key));
+    BOOST_REQUIRE(chainman.ProcessNewBlock(complete, true, true, nullptr));
+    LOCK(cs_main);
+    BOOST_CHECK(chainman.ActiveTip() == index);
+    BOOST_CHECK(index->nStatus & BLOCK_PODA_CARRIER);
+    BOOST_CHECK(!(index->nStatus & BLOCK_PODA_UNCHECKED));
+    BOOST_CHECK(!chainman.GetPendingPoDARepair());
+}
+
 BOOST_FIXTURE_TEST_CASE(requested_sidecar_rechecks_only_the_pending_active_carrier, AuxiliaryRetrySetup)
 {
     auto& chainman = static_cast<TestChainstateManager&>(*m_node.chainman);

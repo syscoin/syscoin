@@ -1118,6 +1118,7 @@ BOOST_AUTO_TEST_CASE(nevm_blob_expiry_uses_active_tip_mtp)
 
 BOOST_FIXTURE_TEST_CASE(nevm_blob_sidecar_failures_are_auxiliary, RegTestingSetup)
 {
+    LOCK(cs_main);
     pnevmdatadb = std::make_unique<CNEVMDataDB>(DBParams{
         .path = "poda_meta",
         .cache_bytes = static_cast<size_t>(1 << 20),
@@ -1159,7 +1160,6 @@ BOOST_FIXTURE_TEST_CASE(nevm_blob_sidecar_failures_are_auxiliary, RegTestingSetu
     CBlock too_many_blobs;
     too_many_blobs.vtx = txs;
     mapPoDA.clear();
-    LOCK(cs_main);
     BOOST_CHECK_EQUAL(
         ProcessNEVMData(*m_node.chainman, too_many_blobs, *m_node.chainman->ActiveTip(), mapPoDA),
         ProcessNEVMDataResult::CONSENSUS_INVALID);
@@ -1167,6 +1167,7 @@ BOOST_FIXTURE_TEST_CASE(nevm_blob_sidecar_failures_are_auxiliary, RegTestingSetu
 
 BOOST_FIXTURE_TEST_CASE(nevm_duplicate_blob_metadata_refresh_rules, RegTestingSetup)
 {
+    LOCK(cs_main);
     pnevmdatadb = std::make_unique<CNEVMDataDB>(DBParams{
         .path = "poda_meta_duplicates",
         .cache_bytes = static_cast<size_t>(1 << 20),
@@ -1267,6 +1268,7 @@ BOOST_FIXTURE_TEST_CASE(nevm_duplicate_blob_metadata_refresh_rules, RegTestingSe
 
 BOOST_FIXTURE_TEST_CASE(nevm_blob_pruning_uses_cache_as_disk_overlay, RegTestingSetup)
 {
+    LOCK(cs_main);
     pnevmdatadb = std::make_unique<CNEVMDataDB>(DBParams{
         .path = "poda_meta_prune_overlay",
         .cache_bytes = static_cast<size_t>(1 << 20),

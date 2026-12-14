@@ -11,6 +11,7 @@
 #include <test/util/setup_common.h>
 #include <uint256.h>
 #include <util/fs.h>
+#include <validation.h>
 
 #include <boost/test/unit_test.hpp>
 
@@ -57,11 +58,13 @@ struct PoDAOwnershipSetup : BasicTestingSetup
     }
 
     void Store(const std::vector<uint8_t>& version_hash, const uint256& txid,
-               int64_t median_time, PoDAFlushSource source, uint32_t size = 4)
+               int64_t median_time, PoDAFlushSource source, uint32_t size = 4,
+               const CBlockIndex* active_tip = nullptr)
     {
         MapPoDAPayloadMeta meta{txid, size, median_time};
         meta.vchNEVMData = std::make_shared<const std::vector<uint8_t>>(size, uint8_t{1});
-        pnevmdatadb->FlushDataToCache({{version_hash, meta}}, source);
+        LOCK(cs_main);
+        pnevmdatadb->FlushDataToCache({{version_hash, meta}}, source, active_tip);
     }
 
     void StoreMetadataOnly(const std::vector<uint8_t>& version_hash, const uint256& txid,
@@ -69,6 +72,7 @@ struct PoDAOwnershipSetup : BasicTestingSetup
     {
         MapPoDAPayloadMeta meta{txid, 0, median_time};
         if (empty_payload) meta.vchNEVMData = std::make_shared<const std::vector<uint8_t>>();
+        LOCK(cs_main);
         pnevmdatadb->FlushDataToCache({{version_hash, meta}}, source);
     }
 
@@ -405,6 +409,61 @@ BOOST_AUTO_TEST_CASE(metadata_only_observations_do_not_fabricate_missing_payload
     CheckMetadata(missing_key, txid, 2000, /*size=*/4, /*expect_blob=*/false);
     BOOST_REQUIRE(pnevmdatadb->FlushCacheToDisk(2000));
     CheckMetadata(missing_key, txid, 2000, /*size=*/4, /*expect_blob=*/false);
+}
+
+BOOST_AUTO_TEST_CASE(connected_receipt_follows_the_active_branch_without_shortening_retention)
+{
+    std::vector<uint8_t> key(NEVM_DATA_VERSIONED_HASH_SIZE, 1);
+    key.front() = NEVM_DATA_NATIVE_PROOF_VERSION_BYTE;
+    const uint256 original{uint256S("01")};
+    const uint256 replacement{uint256S("02")};
+    LOCK(cs_main);
+    pblockindexdb = std::make_unique<CBlockIndexDB>(DBParams{
+        .path = m_path_root / "tx_heights", .cache_bytes = 1 << 20, .memory_only = true});
+    CBlockIndex tip;
+    tip.nHeight = 99;
+    Store(key, uint256S("03"), 1000, PoDAFlushSource::Mempool);
+    // ConnectTip stages blob metadata before adding the new transaction to the height index.
+    Store(key, original, 3000, PoDAFlushSource::ConnectedBlock, /*size=*/4, &tip);
+    pblockindexdb->FlushDataToCache({{original, 100}});
+    tip.nHeight = 100;
+    CheckMetadata(key, original, 3000);
+    BOOST_REQUIRE(pnevmdatadb->FlushCacheToDisk(3000));
+    BOOST_REQUIRE(pblockindexdb->FlushCacheToDisk(100));
+
+    BOOST_REQUIRE(pblockindexdb->FlushErase({{original, 100}}));
+    tip.nHeight = 99;
+    Store(key, replacement, 2000, PoDAFlushSource::Block, /*size=*/4, &tip);
+    CheckMetadata(key, original, 3000);
+    Store(key, replacement, 2000, PoDAFlushSource::ConnectedBlock, /*size=*/4, &tip);
+    pblockindexdb->FlushDataToCache({{replacement, 100}});
+    CheckMetadata(key, replacement, 3000);
+    BOOST_REQUIRE(pnevmdatadb->FlushCacheToDisk(2000));
+    BOOST_REQUIRE(pnevmdatadb->PruneStandalone(2001 + NEVM_DATA_EXPIRE_TIME));
+    CheckMetadata(key, replacement, 3000);
+}
+
+BOOST_AUTO_TEST_CASE(duplicate_observations_retain_the_mined_receipt_and_maximum_mtp)
+{
+    const std::vector<uint8_t> key(32, 1);
+    const uint256 mined{uint256S("01")};
+    LOCK(cs_main);
+    pblockindexdb = std::make_unique<CBlockIndexDB>(DBParams{
+        .path = m_path_root / "tx_heights", .cache_bytes = 1 << 20, .memory_only = true});
+    CBlockIndex tip;
+    tip.nHeight = 100;
+    Store(key, mined, 1000, PoDAFlushSource::Block);
+    pblockindexdb->FlushDataToCache({{mined, 100}});
+    Store(key, uint256S("02"), 3000, PoDAFlushSource::Block, /*size=*/4, &tip);
+    CheckMetadata(key, mined, 3000);
+    BOOST_REQUIRE(pnevmdatadb->FlushCacheToDisk(3000));
+    BOOST_REQUIRE(pblockindexdb->FlushCacheToDisk(100));
+    Store(key, uint256S("03"), 4000, PoDAFlushSource::VerifiedRepair, /*size=*/4, &tip);
+    CheckMetadata(key, mined, 4000);
+    Store(key, uint256S("04"), 5000, PoDAFlushSource::ConnectedBlock, /*size=*/4, &tip);
+    CheckMetadata(key, mined, 5000);
+    BOOST_REQUIRE(pnevmdatadb->FlushCacheToDisk(5000));
+    CheckMetadata(key, mined, 5000);
 }
 
 BOOST_AUTO_TEST_CASE(retained_block_expiry_is_monotone_across_timestamp_orders)

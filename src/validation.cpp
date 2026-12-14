@@ -3367,8 +3367,16 @@ const CBlockIndex* ChainstateManager::GetPendingPoDARepair() const
 {
     AssertLockHeld(cs_main);
     if (!m_poda_repair) return nullptr;
-    const auto* winner = m_blockman.LookupBlockIndex(m_poda_repair->winner);
     const auto* carrier = m_blockman.LookupBlockIndex(m_poda_repair->carrier);
+    if (m_poda_repair->winner.IsNull()) {
+        const auto& candidates = ActiveChainstate().setBlockIndexCandidates;
+        if (!carrier || carrier->pprev != ActiveTip() || candidates.empty() ||
+            !(carrier->nStatus & BLOCK_HAVE_DATA) || !carrier->IsValid(BLOCK_VALID_TRANSACTIONS) ||
+            (carrier->nStatus & BLOCK_CONFLICT_CHAINLOCK)) return nullptr;
+        const auto* selected = *candidates.rbegin();
+        return selected->GetAncestor(carrier->nHeight) == carrier ? carrier : nullptr;
+    }
+    const auto* winner = m_blockman.LookupBlockIndex(m_poda_repair->winner);
     const auto* current = llmq::chainLocksHandler ? llmq::chainLocksHandler->GetBestChainLockIndex() : nullptr;
     if (!winner || !carrier || (current && current != winner) || (winner->nStatus & BLOCK_FAILED_MASK) ||
         winner->GetAncestor(carrier->nHeight) != carrier || ActiveChain().Contains(carrier)) return nullptr;
@@ -6063,7 +6071,8 @@ bool Chainstate::ReplayDeferredBTCCNEVMLocked(
             return false;
         }
         if (pnevmdatadb) {
-            pnevmdatadb->FlushDataToCache(poda, PoDAFlushSource::Block);
+            LOCK(cs_main);
+            pnevmdatadb->FlushDataToCache(poda, PoDAFlushSource::ConnectedBlock, m_chainman.ActiveTip());
         }
         // External replay must not replace a later canonical alias's roots.
     }
@@ -8475,6 +8484,15 @@ bool Chainstate::ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew,
                 // Stored blocks acquire sidecars again when read. Stop this
                 // activation attempt without retiring its candidate or looping
                 // over the same replaceable representation as an invalid chain.
+                // BLOCK_HAVE_DATA suppresses ordinary downloads before this block
+                // has ever connected. Request only its sidecars, preserving any
+                // outstanding ChainLock winner repair.
+                if (this == &m_chainman.ActiveChainstate() && pindexNew->pprev == m_chain.Tip() &&
+                    (state.GetRejectReason() == "poda-aux-data-invalid" ||
+                     state.GetRejectReason() == "poda-uncovered-data-unavailable") &&
+                    !m_chainman.GetPendingPoDARepair()) {
+                    m_chainman.m_poda_repair = ChainstateManager::PoDARepair{{}, pindexNew->GetBlockHash()};
+                }
                 state.Error("Auxiliary block data requires refresh");
             }
             if (state.IsInvalid())
@@ -8510,7 +8528,9 @@ bool Chainstate::ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew,
         // cannot flush candidate coins without their consumed-proof markers.
         try {
             if (pnevmdatadb) {
-                pnevmdatadb->FlushDataToCache(connection.poda, PoDAFlushSource::Block);
+                const bool active = this == &m_chainman.ActiveChainstate();
+                pnevmdatadb->FlushDataToCache(connection.poda,
+                    active ? PoDAFlushSource::ConnectedBlock : PoDAFlushSource::Block, m_chainman.ActiveTip());
             }
             if (this == &m_chainman.ActiveChainstate() && pnevmtxrootsdb) {
                 NEVMRootUndo parent_undo;
@@ -11548,7 +11568,7 @@ void ChainstateManager::ReportHeadersPresync(const arith_uint256& work, int64_t 
 }
 
 /** Store block on disk. If dbp is non-nullptr, the file is known to already reside on disk */
-bool ChainstateManager::AcceptBlock(const std::shared_ptr<const CBlock>& pblock, BlockValidationState& state, CBlockIndex** ppindex, bool fRequested, const FlatFilePos* dbp, bool* fNewBlock, bool min_pow_checked)
+bool ChainstateManager::AcceptBlock(const std::shared_ptr<const CBlock>& pblock, BlockValidationState& state, CBlockIndex** ppindex, bool fRequested, const FlatFilePos* dbp, bool* fNewBlock, bool min_pow_checked, bool from_disk)
 {
     const CBlock& block = *pblock;
 
@@ -11589,8 +11609,8 @@ bool ChainstateManager::AcceptBlock(const std::shared_ptr<const CBlock>& pblock,
         // A requested copy can repair a pending carrier. Never replace the
         // stored block or cache a failure against it for a bad response.
         if (!fRequested || dbp || !pnevmdatadb) return true;
-        const bool winner_repair{GetPendingPoDARepair() == pindex};
-        if (!winner_repair && (!(pindex->nStatus & BLOCK_PODA_UNCHECKED) || !ActiveChain().Contains(pindex))) return true;
+        const bool pending_repair{GetPendingPoDARepair() == pindex};
+        if (!pending_repair && (!(pindex->nStatus & BLOCK_PODA_UNCHECKED) || !ActiveChain().Contains(pindex))) return true;
         if (!CheckBlock(block, state, GetConsensus(), true, true) ||
             !ContextualCheckBlock(block, state, *this, pindex->pprev)) return false;
 
@@ -11601,11 +11621,11 @@ bool ChainstateManager::AcceptBlock(const std::shared_ptr<const CBlock>& pblock,
             return state.Invalid(BlockValidationResult::BLOCK_AUX_DATA_INVALID, "poda-aux-data-invalid");
         }
         try {
-            pnevmdatadb->FlushDataToCache(mapPoDA, PoDAFlushSource::VerifiedRepair);
+            pnevmdatadb->FlushDataToCache(mapPoDA, PoDAFlushSource::VerifiedRepair, ActiveTip());
         } catch (const dbwrapper_error& e) {
             return state.Error(e.what());
         }
-        if (winner_repair) {
+        if (pending_repair) {
             // Only reconnecting the block may publish active-chain provenance.
             m_poda_repair.reset();
             return true;
@@ -11644,7 +11664,11 @@ bool ChainstateManager::AcceptBlock(const std::shared_ptr<const CBlock>& pblock,
     PoDAMAPMemory mapPoDA;
     bool missing_data{false};
     if(PODAContext) {
-        const auto poda_result = ProcessNEVMData(*this, block, *pindex, mapPoDA, &missing_data, /*disk_replay=*/dbp && fReindex);
+        // A sequential -loadblock import has no file position or future headers.
+        // Use the same cold replay rule as ConnectBlock, only for disk input.
+        const bool disk_replay = (dbp && fReindex) ||
+            (from_disk && m_blockman.LoadingBlocks() && !HasCompletedInitialBlockDownload());
+        const auto poda_result = ProcessNEVMData(*this, block, *pindex, mapPoDA, &missing_data, disk_replay);
         if(poda_result == ProcessNEVMDataResult::CONSENSUS_INVALID) {
             state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "poda-validation-failed");
             UpdateBlockFailureFlags(*pindex, BLOCK_FAILED_VALID);
@@ -11681,7 +11705,7 @@ bool ChainstateManager::AcceptBlock(const std::shared_ptr<const CBlock>& pblock,
         }
     }
     if(pnevmdatadb)
-        pnevmdatadb->FlushDataToCache(mapPoDA, PoDAFlushSource::Block);
+        pnevmdatadb->FlushDataToCache(mapPoDA, PoDAFlushSource::Block, ActiveTip());
 
     // Header is valid/has work, merkle tree and segwit merkle tree are good...RELAY NOW
     // (but if it does not build on our best tip, let the SendMessages loop relay it)
@@ -12640,7 +12664,7 @@ bool Chainstate::ReplayBlocks()
         return error("ReplayBlocks(): Failed to erase disconnected mint markers");
     }
     if(pnevmdatadb) {
-        pnevmdatadb->FlushDataToCache(mapPoDAConnect, PoDAFlushSource::Block);
+        pnevmdatadb->FlushDataToCache(mapPoDAConnect, PoDAFlushSource::ConnectedBlock, pindexNew);
     }
     if(pblockindexdb) {
         pblockindexdb->FlushDataToCache(vecTXIDPairs);
@@ -12933,7 +12957,7 @@ void ChainstateManager::LoadExternalBlockFile(
 
                         // Now proceed with AcceptBlock using the populated pblock
                         BlockValidationState state;
-                        if (AcceptBlock(pblock, state, nullptr, true, dbp, nullptr, true)) {
+                        if (AcceptBlock(pblock, state, nullptr, true, dbp, nullptr, true, /*from_disk=*/true)) {
                             nLoaded++;
                         }
                         if (state.IsError()) {
@@ -13025,7 +13049,7 @@ void ChainstateManager::LoadExternalBlockFile(
                                 }
                             }
                             // SYSCOIN END: Recover payload repairs from the import queue.
-                            if (AcceptBlock(pblockrecursive, dummy, nullptr, true, &it->second, nullptr, true)) {
+                            if (AcceptBlock(pblockrecursive, dummy, nullptr, true, &it->second, nullptr, true, /*from_disk=*/true)) {
                                 nLoaded++;
                                 queue.push_back(pblockrecursive->GetHash());
                             }

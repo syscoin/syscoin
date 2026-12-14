@@ -162,7 +162,7 @@ static RPCHelpMan getnevmblobdata()
     oNEVM.pushKVEnd("versionhash", HexStr(vchVH));
     oNEVM.pushKVEnd("mtp", meta.nMedianTime);
     oNEVM.pushKVEnd("datasize", meta.nSize);
-    oNEVM.pushKVEnd("txid", meta.txid.GetHex());
+    oNEVM.pushKVEnd("txid", tx && !hashBlock.IsNull() ? tx->GetHash().GetHex() : meta.txid.GetHex());
     if(pblockindex != nullptr) {
         oNEVM.pushKVEnd("blockhash", pblockindex->GetBlockHash().GetHex());
         oNEVM.pushKVEnd("height", pblockindex->nHeight);

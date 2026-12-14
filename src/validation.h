@@ -1400,6 +1400,7 @@ private:
         EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 
     enum class NEVMPayloadRepairStage { VERIFY_STORED, DOWNLOAD, REPLAY };
+    // A null winner denotes the next selected ordinary block awaiting sidecars.
     struct PoDARepair { uint256 winner; uint256 carrier; };
     std::optional<PoDARepair> m_poda_repair GUARDED_BY(::cs_main);
     bool CheckWinnerPoDA(const CBlockIndex& winner) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
@@ -1942,7 +1943,7 @@ public:
      *
      * @returns   False if the block or header is invalid, or if saving to disk fails (likely a fatal error); true otherwise.
      */
-    bool AcceptBlock(const std::shared_ptr<const CBlock>& pblock, BlockValidationState& state, CBlockIndex** ppindex, bool fRequested, const FlatFilePos* dbp, bool* fNewBlock, bool min_pow_checked) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    bool AcceptBlock(const std::shared_ptr<const CBlock>& pblock, BlockValidationState& state, CBlockIndex** ppindex, bool fRequested, const FlatFilePos* dbp, bool* fNewBlock, bool min_pow_checked, bool from_disk = false) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
     void ReceivedBlockTransactions(const CBlock& block, CBlockIndex* pindexNew, const FlatFilePos& pos) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Distributed under the MIT software license, see the accompanying
 # file COPYING or http://www.opensource.org/licenses/mit-license.php.
-"""Recover a missing PoDA sidecar from a limited peer after reindex."""
+"""Test PoDA sidecar handling during disk imports and recovery from a limited peer."""
 
 from unittest.mock import patch
 
@@ -68,10 +68,24 @@ class PoDARecoveryTest(NEVMDataTest):
             assert_equal(source.getblockcount() - source.getblockheader(carrier)["height"], 291)
             assert_equal(replay.getnevmblobdata(blob["versionhash"], True)["data"], payload)
 
-            # Leave only the limited source online. Rebuild from the original
-            # block files with both sidecar stores absent.
             for i in range(1, self.num_nodes):
                 self.stop_node(i)
+
+            # Only the miner is guaranteed to have written the blocks in order.
+            # A fresh -loadblock import has neither future headers nor sidecars.
+            self.log.info("Importing post-upgrade PoDA blocks on a fresh disconnected node")
+            assert source.getblockheader(carrier)["height"] >= self.pq_activation_height()
+            importer = self.nodes[4]
+            importer.chain_path.rename(importer.chain_path.with_suffix(".held"))
+            args = [arg for arg in self.extra_args[4] if not arg.startswith("-masternode")]
+            args.extend(f"-loadblock={path}" for path in sorted(source.blocks_path.glob("blk*.dat")))
+            self.start_node(4, extra_args=[f"-mocktime={self.mocktime}", "-networkactive=0", *args])
+            assert_equal(importer.getbestblockhash(), tip)
+            assert importer.getblockchaininfo()["initialblockdownload"]
+            assert_raises_rpc_error(-32602, "Could not find", importer.getnevmblobdata, blob["versionhash"], True)
+            self.stop_node(4)
+
+            # Rebuild from the original block files with both sidecar stores absent.
             for name in ("nevmblobdata", "nevmdata"):
                 (replay.chain_path / name).rename(replay.chain_path / (name + ".held"))
             self.start_node(1, extra_args=[f"-mocktime={self.mocktime}", "-reindex", *self.extra_args[1]])
