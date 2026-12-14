@@ -39,6 +39,23 @@ BOOST_AUTO_TEST_CASE(reopen_restore_and_concurrent_reservation)
     BOOST_CHECK(!UpdateShrincsSlot(path, exported_key, binding, ShrincsSlotOp::Consume));
 }
 
+BOOST_AUTO_TEST_CASE(successors_belong_only_to_their_creator)
+{
+    const auto path = fs::PathToString(m_args.GetDataDirNet() / "compact-rotated.sqlite");
+    const std::array<unsigned char, 32> master{1}, creator{2}, copy{3}, child{4}, next{5}, later{6};
+    BOOST_REQUIRE(UpdateShrincsSlot(path, child, creator, ShrincsSlotOp::Enroll, master));
+    BOOST_CHECK(!UpdateShrincsSlot(path, child, copy, ShrincsSlotOp::Consume, master));
+    BOOST_CHECK(!UpdateShrincsSlot(path, child, creator, ShrincsSlotOp::Consume, next));
+    BOOST_REQUIRE(UpdateShrincsSlot(path, child, creator, ShrincsSlotOp::Consume, master));
+    BOOST_CHECK(!UpdateShrincsSlot(path, child, creator, ShrincsSlotOp::Consume, master));
+    BOOST_REQUIRE(UpdateShrincsSlot(path, next, creator, ShrincsSlotOp::Enroll, master));
+    BOOST_REQUIRE(UpdateShrincsSlot(path, master, {}, ShrincsSlotOp::Retire));
+    BOOST_CHECK(!UpdateShrincsSlot(path, next, creator, ShrincsSlotOp::Consume, master));
+    BOOST_CHECK(!UpdateShrincsSlot(path, next, copy, ShrincsSlotOp::Enroll, master));
+    BOOST_REQUIRE(UpdateShrincsSlot(path, later, copy, ShrincsSlotOp::Enroll, master));
+    BOOST_REQUIRE(UpdateShrincsSlot(path, later, copy, ShrincsSlotOp::Consume, master));
+}
+
 BOOST_AUTO_TEST_CASE(journal_and_wallet_share_sqlite_lifetime)
 {
     const auto root = m_args.GetDataDirNet();

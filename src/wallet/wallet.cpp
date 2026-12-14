@@ -443,6 +443,32 @@ bool CWallet::MarkOwnerSpendOpening(const CScript& prevout_script, std::string& 
     return true;
 }
 
+#ifdef USE_SQLITE
+static fs::path ShrincsJournalPath()
+{
+    return gArgs.GetDataDirNet() / "shrincs-compact-slots-v2.sqlite";
+}
+
+static bool UseShrincsJournal(const CWallet& wallet)
+{
+    // SQLite wallet storage keeps SQLite's global runtime alive. Do not enable
+    // durable grants while running with wallet database sync disabled.
+    return wallet.GetDatabase().Format() == "sqlite" && !gArgs.GetBoolArg("-unsafesqlitesync", false);
+}
+
+static void EnrollShrincsSlot(WalletBatch& batch, const llmq::pq::RoleCommitment& master,
+                              const llmq::pq::RoleCommitment& key)
+{
+    uint256 binding;
+    if (!batch.ReadShrincsCompactBinding(binding)) {
+        binding = GetRandHash();
+        if (!batch.WriteShrincsCompactBinding(binding)) return;
+    }
+    UpdateShrincsSlot(fs::PathToString(ShrincsJournalPath()), key, {binding.begin(), binding.size()},
+                      ShrincsSlotOp::Enroll, master);
+}
+#endif
+
 bool CWallet::RecordOwnerAuthorization(const slhdsa::PublicKey& current, const slhdsa::PublicKey& next,
                                      const PreparedOwnerKey& signer, std::string& error)
 {
@@ -481,6 +507,14 @@ bool CWallet::RecordOwnerAuthorization(const slhdsa::PublicKey& current, const s
     if (add_successor) {
         m_owner_successors[next] = {signer.master_public_key, false};
         IndexOwnerScript(next, signer.master_public_key, signer.next_derivation);
+#ifdef USE_SQLITE
+        // Only PrepareOwnerKey chose this nonce locally. Version one can come
+        // from a bootstrap request. Restoring an observed path never enrolls it.
+        if (signer.next_derivation.version > 1 && HasPQKey(PQKeyRole::SHRINCS_OWNER, signer.master_public_key) &&
+            UseShrincsJournal(*this)) {
+            EnrollShrincsSlot(batch, signer.master_public_key, next);
+        }
+#endif
     }
     error.clear();
     return true;
@@ -767,20 +801,6 @@ bool CWallet::GenerateVotingKey(slhdsa::PublicKey& public_key, std::string& erro
     return GeneratePQKey(PQKeyRole::VOTING, public_key, error);
 }
 
-#ifdef USE_SQLITE
-static fs::path ShrincsJournalPath()
-{
-    return gArgs.GetDataDirNet() / "shrincs-compact-slots-v1.sqlite";
-}
-
-static bool UseShrincsJournal(const CWallet& wallet)
-{
-    // SQLite wallet storage keeps SQLite's global runtime alive. Do not enable
-    // durable grants while running with wallet database sync disabled.
-    return wallet.GetDatabase().Format() == "sqlite" && !gArgs.GetBoolArg("-unsafesqlitesync", false);
-}
-#endif
-
 bool CWallet::ResetShrincsCompactBinding()
 {
     LOCK(cs_wallet);
@@ -826,12 +846,14 @@ bool CWallet::SignShrincsOwner(const PreparedOwnerKey& signer, const uint256& di
     const uint256* anchor{path.nonce.IsNull() ? nullptr : &path.pro_tx_hash};
     bool short_sig{!anchor && m_fresh_shrincs_owners.erase(signer.master_public_key) != 0};
 #ifdef USE_SQLITE
-    if (!short_sig && !anchor && UseShrincsJournal(*this)) {
+    if (!short_sig && UseShrincsJournal(*this)) {
         uint256 binding;
         WalletBatch batch(GetDatabase());
         if (batch.ReadShrincsCompactBinding(binding)) {
-            short_sig = UpdateShrincsSlot(fs::PathToString(ShrincsJournalPath()), signer.master_public_key,
-                {binding.begin(), binding.size()}, ShrincsSlotOp::Consume);
+            const auto key{llmq::pq::OwnerOpeningCommitment(Params().GetConsensus().hashGenesisBlock,
+                shrincs_dev::OWNER_SUITE, {}, signer.shrincs_opening)};
+            short_sig = UpdateShrincsSlot(fs::PathToString(ShrincsJournalPath()), key,
+                {binding.begin(), binding.size()}, ShrincsSlotOp::Consume, signer.master_public_key);
         }
     }
 #endif
@@ -864,13 +886,7 @@ bool CWallet::GenerateShrincsOwner(slhdsa::PublicKey& identifier, std::string& e
 #ifdef USE_SQLITE
     if (UseShrincsJournal(*this)) {
         WalletBatch batch(GetDatabase());
-        uint256 binding;
-        if (!batch.ReadShrincsCompactBinding(binding)) {
-            binding = GetRandHash();
-            if (!batch.WriteShrincsCompactBinding(binding)) return true; // Safely usable stateless.
-        }
-        UpdateShrincsSlot(fs::PathToString(ShrincsJournalPath()), identifier,
-            {binding.begin(), binding.size()}, ShrincsSlotOp::Enroll);
+        EnrollShrincsSlot(batch, identifier, identifier);
         return true;
     }
 #endif

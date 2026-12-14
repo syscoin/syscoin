@@ -63,15 +63,41 @@ class ShrincsOwnerTest(PQOwnerKeyTest):
         assert_equal(restored.importpqkey(backup)["address"], owner)
         assert_equal(restored.dumppqkey(owner), backup)
         self.assert_key_association(restored, owner, "owner", mn, 2)
+        node.createwallet("copy", descriptors=True)
+        copy = node.get_wallet_rpc("copy")
+        copy.importpqkey(backup)
         restored_fee = restored.getnewaddress()
-        self.controller.sendtoaddress(restored_fee, Decimal("0.2"))
+        copy_fee = copy.getnewaddress()
+        for addr in (restored_fee, copy_fee):
+            self.controller.sendtoaddress(addr, Decimal("1"))
         self.generate(node, 1)
-        restored.protx_update_owner(mn["protx_hash"], "", restored_fee)
-        self.generate(node, 1)
+
+        def rotate(wallet, fee, size, submit=True):
+            raw = wallet.protx_update_owner(mn["protx_hash"], "", fee, "", "", False)
+            decoded = node.decoderawtransaction(raw)
+            script, = (bytes.fromhex(out["scriptPubKey"]["hex"]) for out in decoded["vout"]
+                       if out["scriptPubKey"]["type"] == "nulldata")
+            # The final field is the CompactSize-prefixed owner signature.
+            assert_equal(script[-size-3:-size], b"\xfd" + size.to_bytes(2, "little"))
+            assert_equal(script[-size], 0xfe if size == 548 else 0xff)
+            if submit:
+                node.sendrawtransaction(raw)
+                self.generate(node, 1)
+
+        rotate(restored, restored_fee, 5777)
         assert_equal(self.state(mn)["pqOwnerKeyVersion"], 3)
         assert_equal(self.state(mn)["pqOwnerSuite"], "shrincs-sha256")
-
+        node.unloadwallet("restored")
+        node.loadwallet("restored")
+        restored = node.get_wallet_rpc("restored")
+        # Both wallets derive v3, only its creator owns the first slot.
+        rotate(copy, copy_fee, 5777, submit=False)
+        rotate(restored, restored_fee, 548, submit=False)
+        rotate(restored, restored_fee, 5777)
+        assert_equal(self.state(mn)["pqOwnerKeyVersion"], 4)
         self.check_retired_owner(restored, active)
+        # Exporting a retired address also retires grants under the same master.
+        rotate(restored, restored_fee, 5777, submit=False)
         self.check_owner_spending()
         self.activate_pq()
         self.wallets()

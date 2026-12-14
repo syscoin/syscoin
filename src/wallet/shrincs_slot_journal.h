@@ -22,9 +22,12 @@ namespace wallet {
 enum class ShrincsSlotOp { Enroll, Consume, Retire };
 
 inline bool UpdateShrincsSlot(const std::string& filename, std::span<const unsigned char> key,
-                              std::span<const unsigned char> binding, ShrincsSlotOp op)
+                              std::span<const unsigned char> binding, ShrincsSlotOp op,
+                              std::span<const unsigned char> master = {})
 {
-    if (key.size() != 32 || (op != ShrincsSlotOp::Retire && binding.size() != 32)) return false;
+    if (master.empty()) master = key;
+    if (key.size() != 32 || master.size() != 32 ||
+        (op != ShrincsSlotOp::Retire && binding.size() != 32)) return false;
     const SQLiteConnectionGuard sqlite;
     if (sqlite.Result() != SQLITE_OK) return false;
     sqlite3* handle{nullptr};
@@ -51,14 +54,18 @@ inline bool UpdateShrincsSlot(const std::string& filename, std::span<const unsig
     if (enroll && !exec("CREATE TABLE IF NOT EXISTS compact_owner("
                         "key_id BLOB PRIMARY KEY NOT NULL CHECK(length(key_id)=32),"
                         "binding BLOB NOT NULL CHECK(length(binding)=32),"
+                        "master BLOB NOT NULL CHECK(length(master)=32),"
                         "used INTEGER NOT NULL CHECK(used IN (0,1))) WITHOUT ROWID")) return false;
 
-    const auto* sql = enroll ? "INSERT INTO compact_owner VALUES(?1,?2,0)" :
-        op == ShrincsSlotOp::Consume ? "UPDATE compact_owner SET used=1 WHERE key_id=?1 AND binding=?2 AND used=0" :
-        "UPDATE compact_owner SET used=1 WHERE key_id=?1 AND used=0";
+    // Exporting any address discloses the master, including all its existing children.
+    const auto* sql = enroll ? "INSERT INTO compact_owner VALUES(?1,?2,?3,0)" :
+        op == ShrincsSlotOp::Consume ? "UPDATE compact_owner SET used=1 WHERE key_id=?1 AND binding=?2 AND master=?3 AND used=0" :
+        "UPDATE compact_owner SET used=1 WHERE master=?1 AND used=0";
     auto stmt = statement(sql);
-    if (!stmt || sqlite3_bind_blob(stmt.get(), 1, key.data(), static_cast<int>(key.size()), SQLITE_STATIC) != SQLITE_OK ||
-        (op != ShrincsSlotOp::Retire && sqlite3_bind_blob(stmt.get(), 2, binding.data(), static_cast<int>(binding.size()), SQLITE_STATIC) != SQLITE_OK)) return false;
+    const auto bind = [&](int index, std::span<const unsigned char> value) {
+        return sqlite3_bind_blob(stmt.get(), index, value.data(), static_cast<int>(value.size()), SQLITE_STATIC) == SQLITE_OK;
+    };
+    if (!stmt || !bind(1, key) || (op != ShrincsSlotOp::Retire && (!bind(2, binding) || !bind(3, master)))) return false;
     // The autocommit UPDATE must finish before the caller computes a signature.
     // There is no undo for failed signing, cancellation, or a chain reorg.
     if (sqlite3_step(stmt.get()) != SQLITE_DONE || !sqlite3_get_autocommit(db.get())) return false;
