@@ -145,6 +145,35 @@ BOOST_AUTO_TEST_CASE(portable_record_binds_a_retired_owner_address_to_its_master
     BOOST_CHECK(!DecodePQKey(ChangePayloadByte(171, 9, *encoded), error));
 }
 
+BOOST_AUTO_TEST_CASE(shrincs_backup_restores_only_the_requested_owner_path)
+{
+    auto record{KnownKey()};
+    record.roles = static_cast<uint8_t>(PQKeyRole::SHRINCS_OWNER);
+    record.public_key = ShrincsOwnerIdentifier(record.secret);
+    std::string error;
+    const auto initial{EncodePQKey(record, error)};
+    BOOST_REQUIRE(initial);
+    BOOST_CHECK_EQUAL(initial->size(), PREFIX.size() + 2 * 123);
+    const OwnerKeyDerivation path{uint256{3}, 7, uint256{8}};
+    shrincs_dev::PublicKey opening;
+    BOOST_REQUIRE(DeriveShrincsOwner(record.secret, &path.pro_tx_hash, path.version, path.nonce, opening));
+    const auto root{llmq::pq::OwnerOpeningCommitment(uint256{Span{record.secret}.last(32)}, shrincs_dev::OWNER_SUITE, {}, opening)};
+    record.derived_owner = DerivedOwnerAddress{root, path};
+    const auto encoded{EncodePQKey(record, error)};
+    BOOST_REQUIRE(encoded);
+    BOOST_CHECK_EQUAL(encoded->size(), initial->size() + 2 * 100);
+    const auto restored{DecodePQKey(*encoded, error)};
+    BOOST_REQUIRE(restored && restored->derived_owner && restored->initial_owner_opened);
+    BOOST_CHECK(restored->derived_owner->root == root);
+    BOOST_CHECK(EncodePQKey(*restored, error) == encoded);
+    BOOST_CHECK(!DecodePQKey(ChangePayloadByte(119, root.front() ^ 1, *encoded), error));
+    BOOST_CHECK(!DecodePQKey(ChangePayloadByte(151, 4, *encoded), error));
+    BOOST_CHECK(!DecodePQKey(ChangePayloadByte(183, 6, *encoded), error));
+    BOOST_CHECK(!DecodePQKey(ChangePayloadByte(187, 9, *encoded), error));
+    record.derived_owner->path.nonce.SetNull();
+    BOOST_CHECK(!EncodePQKey(record, error));
+}
+
 BOOST_AUTO_TEST_CASE(portable_key_rejects_malformed_text_and_checksum)
 {
     std::string error;

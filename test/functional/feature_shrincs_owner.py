@@ -61,7 +61,7 @@ class ShrincsOwnerTest(PQOwnerKeyTest):
         node.createwallet("restored", descriptors=True)
         restored = node.get_wallet_rpc("restored")
         assert_equal(restored.importpqkey(backup)["address"], owner)
-        assert_equal(restored.dumppqkey(active), backup)
+        assert_equal(restored.dumppqkey(owner), backup)
         self.assert_key_association(restored, owner, "owner", mn, 2)
         restored_fee = restored.getnewaddress()
         self.controller.sendtoaddress(restored_fee, Decimal("0.2"))
@@ -71,11 +71,34 @@ class ShrincsOwnerTest(PQOwnerKeyTest):
         assert_equal(self.state(mn)["pqOwnerKeyVersion"], 3)
         assert_equal(self.state(mn)["pqOwnerSuite"], "shrincs-sha256")
 
+        self.check_retired_owner(restored, active)
         self.check_owner_spending()
         self.activate_pq()
         self.wallets()
         self.check_shrincs_bootstrap()
         self.check_funded_registration()
+
+    def check_retired_owner(self, source, address):
+        # Active registry discovery can no longer recover this version.
+        node = self.nodes[0]
+        record = source.dumppqkey(address)
+        node.createwallet("retired", descriptors=True)
+        assert_equal(node.get_wallet_rpc("retired").importpqkey(record)["address"], address)
+        node.unloadwallet("retired")
+        node.loadwallet("retired")
+        wallet = node.get_wallet_rpc("retired")
+        assert_equal(wallet.dumppqkey(address), record)
+        self.controller.sendtoaddress(address, Decimal("1"))
+        self.generate(node, 1)
+        coin, = wallet.listunspent(1, 10, [address])
+        tx = node.createrawtransaction([{"txid": coin["txid"], "vout": coin["vout"]}],
+                                       {self.controller.getnewaddress(): Decimal("0.99")})
+        signed = self.sign_owner_partial(wallet, tx)["hex"]
+        witness = node.decoderawtransaction(signed)["vin"][0]["txinwitness"]
+        assert_equal(witness[0][:2], "ff")
+        assert node.testmempoolaccept([signed])[0]["allowed"]
+        node.sendrawtransaction(signed)
+        self.generate(node, 1)
 
     def sign_owner_partial(self, wallet, tx):
         node = self.nodes[0]

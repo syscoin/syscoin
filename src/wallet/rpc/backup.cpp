@@ -377,9 +377,10 @@ RPCHelpMan dumppqkey()
             PQKeyExport key;
             std::string error;
             if (!wallet->ExportPQKey(*public_key, key, error)) throw JSONRPCError(RPC_WALLET_ERROR, error);
-            if (key.roles == static_cast<uint8_t>(PQKeyRole::OWNER)) {
-                const auto initial_root{llmq::pq::OwnerAuthorityCommitment(Params().GetConsensus().hashGenesisBlock, *public_key)};
-                key.initial_owner_opened = wallet->HasIssuedOwnerCommitment(initial_root);
+            const bool shrincs{key.roles == static_cast<uint8_t>(PQKeyRole::SHRINCS_OWNER)};
+            if (shrincs || key.roles == static_cast<uint8_t>(PQKeyRole::OWNER)) {
+                const auto initial_root{shrincs ? *public_key : llmq::pq::OwnerAuthorityCommitment(Params().GetConsensus().hashGenesisBlock, *public_key)};
+                key.initial_owner_opened = shrincs || wallet->HasIssuedOwnerCommitment(initial_root);
                 if (const auto path{wallet->GetOwnerDerivation(commitment)}; path && !path->nonce.IsNull()) {
                     key.derived_owner = DerivedOwnerAddress{commitment, *path};
                 } else if (initial_root != commitment) {
