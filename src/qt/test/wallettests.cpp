@@ -18,6 +18,7 @@
 #include <qt/optionsmodel.h>
 #include <qt/overviewpage.h>
 #include <qt/platformstyle.h>
+#include <qt/psbtoperationsdialog.h>
 #include <qt/qvalidatedlineedit.h>
 #include <qt/receivecoinsdialog.h>
 #include <qt/receiverequestdialog.h>
@@ -660,6 +661,25 @@ void PQCoinControlTests::pqCoinControlSend()
     QVERIFY(!first.IsNull() && !second.IsNull() && !legacy.IsNull());
     const CTxDestination recipient{PKHash{}};
     const std::vector<wallet::CRecipient> recipients{{recipient, COIN, false}};
+
+    const auto sign_psbt = [&](const std::vector<COutPoint>& prevouts, std::optional<int> sighash, bool expected) {
+        CMutableTransaction draft;
+        for (const auto& prevout : prevouts) draft.vin.emplace_back(prevout);
+        draft.vout.emplace_back(COIN, GetScriptForDestination(recipient));
+        PartiallySignedTransaction psbt{draft};
+        psbt.inputs.front().sighash_type = sighash;
+        PSBTOperationsDialog dialog{nullptr, &model, &client};
+        dialog.openWithPSBT(std::move(psbt));
+        auto* sign{dialog.findChild<QPushButton*>("signTransactionButton")};
+        auto* broadcast{dialog.findChild<QPushButton*>("broadcastTransactionButton")};
+        QVERIFY(sign && sign->isEnabled() && broadcast && !broadcast->isEnabled());
+        sign->click();
+        QCOMPARE(broadcast->isEnabled(), expected);
+    };
+    sign_psbt({legacy}, SIGHASH_ALL, true);
+    sign_psbt({first}, SIGHASH_ALL, false);
+    sign_psbt({first}, std::nullopt, true);
+    sign_psbt({legacy, second}, std::nullopt, true);
 
     for (const bool mixed : {false, true}) {
         SendCoinsDialog send{platform_style.get()};

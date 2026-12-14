@@ -88,7 +88,17 @@ void PSBTOperationsDialog::signTransaction()
 
     WalletModel::UnlockContext ctx(m_wallet_model->requestUnlock());
 
-    TransactionError err = m_wallet_model->wallet().fillPSBT(SIGHASH_ALL, /*sign=*/true, /*bip32derivs=*/true, &n_signed, m_transaction_data, complete);
+    // P2MR requires DEFAULT. Keep explicit ALL working on ordinary PSBTs.
+    int sighash{SIGHASH_ALL};
+    for (unsigned int i = 0; i < m_transaction_data.inputs.size(); ++i) {
+        CTxOut coin;
+        if (!PSBTInputSigned(m_transaction_data.inputs[i]) && m_transaction_data.GetInputUTXO(coin, i) &&
+            p2mr::IsOutput(coin.scriptPubKey) && m_wallet_model->wallet().isSpendable(coin.scriptPubKey)) {
+            sighash = SIGHASH_DEFAULT;
+            break;
+        }
+    }
+    TransactionError err = m_wallet_model->wallet().fillPSBT(sighash, /*sign=*/true, /*bip32derivs=*/true, &n_signed, m_transaction_data, complete);
 
     if (err != TransactionError::OK) {
         showStatus(tr("Failed to sign transaction: %1")
