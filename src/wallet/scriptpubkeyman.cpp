@@ -7,7 +7,6 @@
 #include <logging.h>
 #include <outputtype.h>
 #include <script/descriptor.h>
-#include <script/p2mr.h>
 #include <script/script.h>
 #include <script/sign.h>
 #include <script/solver.h>
@@ -642,40 +641,17 @@ SigningResult LegacyScriptPubKeyMan::SignMessage(const std::string& message, con
     return SigningResult::SIGNING_FAILED;
 }
 
-static bool HasP2MRInput(const PrecomputedTransactionData& txdata)
-{
-    return txdata.m_spent_outputs_ready && std::any_of(txdata.m_spent_outputs.begin(), txdata.m_spent_outputs.end(),
-        [](const CTxOut& coin) { return p2mr::IsOutput(coin.scriptPubKey); });
-}
-
-bool PSBTSighashMatches(const PSBTInput& input, int requested, const CTxOut* mixed_prevout)
-{
-    if (!input.sighash_type || *input.sighash_type == requested) return true;
-    // P2MR needs DEFAULT. CreateSig encodes that as ALL for BASE and WITNESS_V0.
-    if (!mixed_prevout || requested != SIGHASH_DEFAULT || *input.sighash_type != SIGHASH_ALL) return false;
-    if (!input.witness_utxo.IsNull() && input.witness_utxo != *mixed_prevout) return false;
-    std::vector<std::vector<unsigned char>> solutions;
-    const auto type{Solver(mixed_prevout->scriptPubKey, solutions)};
-    return type == TxoutType::PUBKEY || type == TxoutType::PUBKEYHASH || type == TxoutType::SCRIPTHASH ||
-           type == TxoutType::MULTISIG || type == TxoutType::WITNESS_V0_KEYHASH || type == TxoutType::WITNESS_V0_SCRIPTHASH;
-}
-
 TransactionError LegacyScriptPubKeyMan::FillPSBT(PartiallySignedTransaction& psbtx, const PrecomputedTransactionData& txdata, int sighash_type, bool sign, bool bip32derivs, int* n_signed, bool finalize) const
 {
     if (n_signed) {
         *n_signed = 0;
     }
-    const bool mixed{sign && sighash_type == SIGHASH_DEFAULT && HasP2MRInput(txdata)};
     for (unsigned int i = 0; i < psbtx.tx->vin.size(); ++i) {
         const CTxIn& txin = psbtx.tx->vin[i];
         PSBTInput& input = psbtx.inputs.at(i);
 
         if (PSBTInputSigned(input)) {
             continue;
-        }
-
-        if (sign && !PSBTSighashMatches(input, sighash_type, mixed ? &txdata.m_spent_outputs.at(i) : nullptr)) {
-            return TransactionError::SIGHASH_MISMATCH;
         }
 
         // Check non_witness_utxo has specified prevout
@@ -2578,17 +2554,12 @@ TransactionError DescriptorScriptPubKeyMan::FillPSBT(PartiallySignedTransaction&
     if (n_signed) {
         *n_signed = 0;
     }
-    const bool mixed{sign && sighash_type == SIGHASH_DEFAULT && HasP2MRInput(txdata)};
     for (unsigned int i = 0; i < psbtx.tx->vin.size(); ++i) {
         const CTxIn& txin = psbtx.tx->vin[i];
         PSBTInput& input = psbtx.inputs.at(i);
 
         if (PSBTInputSigned(input)) {
             continue;
-        }
-
-        if (sign && !PSBTSighashMatches(input, sighash_type, mixed ? &txdata.m_spent_outputs.at(i) : nullptr)) {
-            return TransactionError::SIGHASH_MISMATCH;
         }
 
         // Get the scriptPubKey to know which SigningProvider to use

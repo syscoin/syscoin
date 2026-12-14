@@ -38,12 +38,14 @@ static RPCHelpMan getnevmblockchaininfo()
             RPCResult::Type::OBJ, "", "",
             {
                 {RPCResult::Type::STR_HEX, "bestblockhash", "The tip of the NEVM blockchain"},
-                {RPCResult::Type::STR_HEX, "previousblockhash", "The hash of the previous block"},
                 {RPCResult::Type::STR_HEX, "txroot", "Transaction root of the current tip"},
                 {RPCResult::Type::STR_HEX, "receiptroot", "Receipt root of the current tip"},
                 {RPCResult::Type::NUM, "blocksize", "Serialized NEVM block size. 0 means it has been pruned."},
                 {RPCResult::Type::NUM, "height", "The current NEVM blockchain height"},
-                {RPCResult::Type::STR, "commandline", "The NEVM command line parameters used to pass through to sysgeth"},
+                {RPCResult::Type::ARR, "commandline", "Arguments passed to sysgeth",
+                {
+                    {RPCResult::Type::STR, "", ""},
+                }},
                 {RPCResult::Type::STR, "status", "The NEVM status, online or offline"},
             }},
         RPCExamples{
@@ -76,22 +78,16 @@ static RPCHelpMan getnevmblockchaininfo()
             throw JSONRPCError(RPC_DESERIALIZATION_ERROR, state.ToString());
         }
     }
-    const std::vector<std::string> cmdLine = chainman.GethCommandLine();
-    std::vector<UniValue> vec;
-    for(auto& cmd: cmdLine) {
-        UniValue v;
-        v.setStr(cmd);
-        vec.push_back(v);
-    }
     std::reverse (evmBlock.nBlockHash.begin (), evmBlock.nBlockHash.end ()); // correct endian
     oNEVM.pushKVEnd("bestblockhash", "0x" + evmBlock.nBlockHash.ToString());
     oNEVM.pushKVEnd("txroot", "0x" + evmBlock.nTxRoot.GetHex());
     oNEVM.pushKVEnd("receiptroot", "0x" + evmBlock.nReceiptRoot.GetHex());
     oNEVM.pushKVEnd("height", (nHeight - Params().GetConsensus().nNEVMStartBlock) + 1);
     oNEVM.pushKVEnd("blocksize", (int)block.vchNEVMBlockData.size());
-    UniValue arrVec(UniValue::VARR);
-    arrVec.push_backV(vec);
-    oNEVM.pushKVEnd("commandline", arrVec);
+    const auto args{chainman.GethCommandLine()};
+    UniValue command_line{UniValue::VARR};
+    command_line.push_backV(args.begin(), args.end());
+    oNEVM.pushKVEnd("commandline", std::move(command_line));
     bool bResponse = false;
     GetMainSignals().NotifyNEVMComms("status", bResponse);
     oNEVM.pushKVEnd("status", bResponse? "online": "offline");

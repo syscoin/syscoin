@@ -15,6 +15,7 @@
 #include <rpc/server.h>
 #include <rpc/util.h>
 #include <services/assetconsensus.h>
+#include <test/util/nevm_mint.h>
 #include <test/util/setup_common.h>
 #include <univalue.h>
 #include <util/time.h>
@@ -110,6 +111,24 @@ public:
 
 
 BOOST_FIXTURE_TEST_SUITE(rpc_tests, RPCTestingSetup)
+
+BOOST_AUTO_TEST_CASE(rpc_nevm_mint_proof)
+{
+    gArgs.ForceSetArg("-rpcdoccheck", "1");
+    auto fixture{MakeValidNEVMMintFixture(Params().GetConsensus(), 1, WitnessV0KeyHash{}, uint256::ONEV)};
+    fixture.tx.vin.emplace_back(uint256::ONEV, 0);
+    const auto& mint{fixture.mint};
+    const auto tx{CallRPC("decoderawtransaction " + EncodeHexTx(CTransaction{fixture.tx}))};
+    const auto& proof{tx["systx"]["spv_proof"]};
+    BOOST_CHECK_EQUAL(proof["postx"].getInt<int>(), mint.posTx);
+    BOOST_CHECK_EQUAL(proof["posReceipt"].getInt<int>(), mint.posReceipt);
+    BOOST_REQUIRE(pnevmtxrootsdb);
+    pnevmtxrootsdb->FlushDataToCache({{mint.nBlockHash, NEVMTxRoot{mint.nTxRoot, mint.nReceiptRoot}}});
+    const auto roots{CallRPC("syscoingettxroots 0x" + mint.nBlockHash.GetHex())};
+    for (const auto* field : {"blockhash", "txroot", "receiptroot"}) {
+        BOOST_CHECK_EQUAL(roots[field].get_str(), proof[field].get_str());
+    }
+}
 
 // SYSCOIN: mint status follows the consumed-proof cache and durable markers.
 BOOST_AUTO_TEST_CASE(rpc_syscoincheckmint_cache_disk_and_reopen)

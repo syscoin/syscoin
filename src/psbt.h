@@ -218,6 +218,7 @@ struct PSBTInput
     // SYSCOIN: a non-finalized fixed-policy SHRINCS opening has no BIP371 signature encoding.
     bool HasP2MRPartialWitness() const;
     void SetP2MRPartialWitness(const CScriptWitness& witness);
+    bool WitnessUTXOMatches(const CTxOut& prevout) const;
     bool IsNull() const;
     void FillSignatureData(SignatureData& sigdata) const;
     void FromSignatureData(const SignatureData& sigdata);
@@ -1220,6 +1221,9 @@ std::string PSBTRoleName(PSBTRole role);
 
 /** Compute a PrecomputedTransactionData object from a psbt. */
 PrecomputedTransactionData PrecomputePSBTData(const PartiallySignedTransaction& psbt);
+
+/** Check every unsigned input before invoking any signer. */
+bool PSBTSighashesMatch(const PartiallySignedTransaction& psbt, int requested, bool allow_legacy_all);
 
 /** Checks whether a PSBTInput is already signed by checking for non-null finalized fields. */
 bool PSBTInputSigned(const PSBTInput& input);

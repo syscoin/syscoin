@@ -4002,6 +4002,13 @@ TransactionError CWallet::FillPSBT(PartiallySignedTransaction& psbtx, bool& comp
     }
 
     const PrecomputedTransactionData txdata = PrecomputePSBTData(psbtx);
+    if (sign) {
+        // Preserve the wallet's explicit mode requirement unless P2MR forces DEFAULT.
+        const auto& coins{txdata.m_spent_outputs};
+        const bool mixed{sighash_type == SIGHASH_DEFAULT && txdata.m_spent_outputs_ready &&
+            std::any_of(coins.begin(), coins.end(), [](const CTxOut& coin) { return p2mr::IsOutput(coin.scriptPubKey); })};
+        if (!PSBTSighashesMatch(psbtx, sighash_type, mixed)) return TransactionError::SIGHASH_MISMATCH;
+    }
 
     // SYSCOIN: validate the prevout claims before producing any new P2MR opening.
     // Signing discloses a hidden owner key. For that role require the matching full
@@ -4018,7 +4025,7 @@ TransactionError CWallet::FillPSBT(PartiallySignedTransaction& psbtx, bool& comp
             continue;
         }
         if (!owned && (input.witness_utxo.IsNull() || !m_pq_scripts.contains(input.witness_utxo.scriptPubKey))) continue;
-        if (!found || (!input.witness_utxo.IsNull() && input.witness_utxo != utxo)) return TransactionError::INVALID_PSBT;
+        if (!found || !input.WitnessUTXOMatches(utxo)) return TransactionError::INVALID_PSBT;
         if (PSBTInputSigned(input)) {
             if (!PSBTInputSignedAndVerified(psbtx, i, &txdata, ExtraPaymentVerificationFlags())) return TransactionError::INVALID_PSBT;
             continue;
@@ -4039,10 +4046,7 @@ TransactionError CWallet::FillPSBT(PartiallySignedTransaction& psbtx, bool& comp
     if (!pq_inputs.empty()) {
         for (unsigned int i = 0; i < psbtx.inputs.size(); ++i) {
             const auto& input{psbtx.inputs[i]};
-            if (!input.witness_utxo.IsNull() && input.witness_utxo != txdata.m_spent_outputs[i]) return TransactionError::INVALID_PSBT;
-            if (!PSBTInputSigned(input) && !PSBTSighashMatches(input, sighash_type, &txdata.m_spent_outputs[i])) {
-                return TransactionError::SIGHASH_MISMATCH;
-            }
+            if (!input.WitnessUTXOMatches(txdata.m_spent_outputs[i])) return TransactionError::INVALID_PSBT;
         }
         for (const auto i : pq_inputs) {
             auto& input{psbtx.inputs[i]};
@@ -4079,8 +4083,7 @@ TransactionError CWallet::FillPSBT(PartiallySignedTransaction& psbtx, bool& comp
         const auto& input{psbtx.inputs[i]};
         if (input.non_witness_utxo && !input.witness_utxo.IsNull()) {
             CTxOut previous;
-            if (!psbtx.GetInputUTXO(previous, i) || previous.nValue != input.witness_utxo.nValue ||
-                previous.scriptPubKey != input.witness_utxo.scriptPubKey) return TransactionError::INVALID_PSBT;
+            if (!psbtx.GetInputUTXO(previous, i) || !input.WitnessUTXOMatches(previous)) return TransactionError::INVALID_PSBT;
         }
     }
     RemoveUnnecessaryTransactions(psbtx, sighash_type);

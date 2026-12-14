@@ -154,11 +154,11 @@ static std::vector<RPCResult> DecodeTxDoc(const std::string& txid_field_doc)
             {
                 {RPCResult::Type::STR_HEX, "txhash", "Transaction Hash"},
                 {RPCResult::Type::STR_HEX, "blockhash", "Block Hash"},
-                {RPCResult::Type::STR_HEX, "postx", "postx"},
+                {RPCResult::Type::NUM, "postx", "Byte offset of the transaction in the proof"},
                 {RPCResult::Type::STR_HEX, "txroot", "txroot"},
                 {RPCResult::Type::STR, "txparentnodes", "txparentsnode"},
                 {RPCResult::Type::STR, "txpath", "txpath"},
-                {RPCResult::Type::STR, "posReceipt", "pos receipt"},
+                {RPCResult::Type::NUM, "posReceipt", "Byte offset of the receipt in the proof"},
                 {RPCResult::Type::STR, "receiptroot", "receipt root"},
                 {RPCResult::Type::STR, "receiptparentnodes", "Receipt parent nodes"}
             }},
@@ -296,7 +296,9 @@ static std::vector<RPCArg> CreateTxDoc()
 
 // Update PSBT with information from the mempool, the UTXO set, the txindex, and the provided descriptors.
 // Optionally, sign the inputs that we can using information from the descriptors.
-PartiallySignedTransaction ProcessPSBT(const std::string& psbt_string, const std::any& context, const HidingSigningProvider& provider, int sighash_type, bool finalize)
+PartiallySignedTransaction ProcessPSBT(const std::string& psbt_string, const std::any& context,
+                                      const HidingSigningProvider& provider, std::optional<int> sign_sighash,
+                                      bool finalize, unsigned extra_flags = 0)
 {
     // Unserialize the transactions
     PartiallySignedTransaction psbtx;
@@ -358,6 +360,10 @@ PartiallySignedTransaction ProcessPSBT(const std::string& psbt_string, const std
     }
 
     const PrecomputedTransactionData& txdata = PrecomputePSBTData(psbtx);
+    if (sign_sighash && !PSBTSighashesMatch(psbtx, *sign_sighash, /*allow_legacy_all=*/true)) {
+        throw JSONRPCTransactionError(TransactionError::SIGHASH_MISMATCH);
+    }
+    const int sighash_type{sign_sighash.value_or(SIGHASH_ALL)};
 
     for (unsigned int i = 0; i < psbtx.tx->vin.size(); ++i) {
         if (PSBTInputSigned(psbtx.inputs.at(i))) {
@@ -368,7 +374,7 @@ PartiallySignedTransaction ProcessPSBT(const std::string& psbt_string, const std
         // Note that SignPSBTInput does a lot more than just constructing ECDSA signatures.
         // We only actually care about those if our signing provider doesn't hide private
         // information, as is the case with `descriptorprocesspsbt`
-        SignPSBTInput(provider, psbtx, /*index=*/i, &txdata, sighash_type, /*out_sigdata=*/nullptr, finalize);
+        SignPSBTInput(provider, psbtx, /*index=*/i, &txdata, sighash_type, /*out_sigdata=*/nullptr, finalize, extra_flags);
     }
 
     // Update script/keypath information using descriptor data.
@@ -376,7 +382,7 @@ PartiallySignedTransaction ProcessPSBT(const std::string& psbt_string, const std
         UpdatePSBTOutput(provider, psbtx, i);
     }
 
-    RemoveUnnecessaryTransactions(psbtx, /*sighash_type=*/1);
+    RemoveUnnecessaryTransactions(psbtx, sighash_type);
 
     return psbtx;
 }
@@ -1831,7 +1837,7 @@ static RPCHelpMan utxoupdatepsbt()
         request.params[0].get_str(),
         request.context,
         HidingSigningProvider(&provider, /*hide_secret=*/true, /*hide_origin=*/false),
-        /*sighash_type=*/SIGHASH_ALL,
+        /*sign_sighash=*/std::nullopt,
         /*finalize=*/false);
 
     CDataStream ssTx(SER_NETWORK, PROTOCOL_VERSION);
@@ -2065,7 +2071,7 @@ RPCHelpMan descriptorprocesspsbt()
                              {"range", RPCArg::Type::RANGE, RPCArg::Default{1000}, "Up to what index HD chains should be explored (either end or [begin,end])"},
                         }},
                     }},
-                    {"sighashtype", RPCArg::Type::STR, RPCArg::Default{"DEFAULT for Taproot, ALL otherwise"}, "The signature hash type to sign with if not specified by the PSBT. Must be one of\n"
+                    {"sighashtype", RPCArg::Type::STR, RPCArg::Default{"DEFAULT"}, "P2MR requires DEFAULT. For legacy and witness v0 inputs DEFAULT signs with ALL. Explicit input types must match the resulting signature. Must be one of\n"
             "       \"DEFAULT\"\n"
             "       \"ALL\"\n"
             "       \"NONE\"\n"
@@ -2101,20 +2107,22 @@ RPCHelpMan descriptorprocesspsbt()
     int sighash_type = ParseSighashString(request.params[2]);
     bool bip32derivs = request.params[3].isNull() ? true : request.params[3].get_bool();
     bool finalize = request.params[4].isNull() ? true : request.params[4].get_bool();
+    const unsigned extra_flags{ExtraPaymentVerificationFlags(request.context)};
 
     const PartiallySignedTransaction& psbtx = ProcessPSBT(
         request.params[0].get_str(),
         request.context,
         HidingSigningProvider(&provider, /*hide_secret=*/false, !bip32derivs),
         sighash_type,
-        finalize);
+        finalize,
+        extra_flags);
 
     // Check whether or not all of the inputs are now signed
     CMutableTransaction mtx;
     bool complete{std::all_of(psbtx.inputs.begin(), psbtx.inputs.end(), PSBTInputSigned)};
     if (complete) {
         PartiallySignedTransaction final_psbt{psbtx};
-        complete = FinalizeAndExtractPSBT(final_psbt, mtx, ExtraPaymentVerificationFlags(request.context));
+        complete = FinalizeAndExtractPSBT(final_psbt, mtx, extra_flags);
     }
 
     CDataStream ssTx(SER_NETWORK, PROTOCOL_VERSION);

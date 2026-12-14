@@ -799,6 +799,12 @@ class PQOwnerKeyTest(PQOperatorLifecycleTest):
         assert not partial["complete"]
         finalized = node.finalizepsbt(partial["psbt"])
         assert finalized["complete"] and node.testmempoolaccept([finalized["hex"]])[0]["allowed"]
+        # An owner opening already carried by the PSBT needs verification, not another signing key.
+        held = node.descriptorprocesspsbt(partial["psbt"], [], finalize=False)
+        assert not held["complete"] and "hex" not in held
+        processed = node.descriptorprocesspsbt(held["psbt"], [])
+        assert processed["complete"]
+        assert_equal(processed["hex"], finalized["hex"])
         assert history.signrawtransactionwithwallet(single)["complete"]
         owner_only = restored_owner.signrawtransactionwithwallet(raw)
         assert not owner_only["complete"]

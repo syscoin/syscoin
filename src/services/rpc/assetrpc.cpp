@@ -180,6 +180,7 @@ static RPCHelpMan syscoingettxroots()
     RPCResult{
         RPCResult::Type::OBJ, "", "",
         {
+            {RPCResult::Type::STR_HEX, "blockhash", "The NEVM block hash"},
             {RPCResult::Type::STR_HEX, "txroot", "The transaction merkle root"},
             {RPCResult::Type::STR_HEX, "receiptroot", "The receipt merkle root"},
         }},

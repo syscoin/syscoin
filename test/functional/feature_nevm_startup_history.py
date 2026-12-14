@@ -29,6 +29,9 @@ class NEVMStartupHistoryTest(FeatureNEVMConnectAfterConsensus):
             self.generate(node, 4)
             retained = [int(node.getblockhash(height), 16) for height in range(2, 5)]
             assert_equal(self._applied_syshashes, retained)
+            info = node.getnevmblockchaininfo()
+            assert_equal(info["height"], len(retained))
+            assert isinstance(info["commandline"], list)
 
             self.log.info("With retained history, an empty engine replays to the exact Core tip")
             self.stop_node(0)

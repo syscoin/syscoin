@@ -9,9 +9,11 @@
 #include <policy/policy.h>
 #include <script/p2mr.h> // SYSCOIN: verify pending P2MR witnesses on finalization.
 #include <script/signingprovider.h>
+#include <script/solver.h>
 #include <util/check.h>
 #include <util/strencodings.h>
 
+#include <algorithm>
 
 namespace {
 // SYSCOIN: BIP174 proprietary input key, identifier "syscoin", subtype 1, no key data.
@@ -131,6 +133,15 @@ bool PartiallySignedTransaction::GetInputUTXO(CTxOut& utxo, int input_index) con
         return false;
     }
     return true;
+}
+
+bool PSBTInput::WitnessUTXOMatches(const CTxOut& prevout) const
+{
+    // Spendable witness UTXOs encode only value and script. The full parent
+    // reconstructs asset balances from a separate allocation output.
+    return witness_utxo.IsNull() || (witness_utxo.nValue == prevout.nValue &&
+           witness_utxo.scriptPubKey == prevout.scriptPubKey && witness_utxo.vchNEVMData == prevout.vchNEVMData &&
+           (witness_utxo.assetInfo.IsNull() || witness_utxo.assetInfo == prevout.assetInfo));
 }
 
 bool PSBTInput::IsNull() const
@@ -423,6 +434,35 @@ PrecomputedTransactionData PrecomputePSBTData(const PartiallySignedTransaction& 
     return txdata;
 }
 
+bool PSBTSighashesMatch(const PartiallySignedTransaction& psbt, int requested, bool allow_legacy_all)
+{
+    for (size_t i = 0; i < psbt.inputs.size(); ++i) {
+        const auto& input{psbt.inputs[i]};
+        if (!input.sighash_type || PSBTInputSigned(input)) continue;
+        // An offline cosigner can lack the other signer's UTXO. Only a known
+        // script can justify treating DEFAULT as a different explicit type.
+        if (requested != SIGHASH_DEFAULT || (!input.non_witness_utxo && input.witness_utxo.IsNull())) {
+            if (*input.sighash_type != requested) return false;
+            continue;
+        }
+
+        // DEFAULT is an RPC choice. Only Taproot and P2MR actually sign with
+        // zero. BASE and WITNESS_V0 signatures always encode a nonzero mode.
+        CTxOut prevout;
+        if (!psbt.GetInputUTXO(prevout, i) || !input.WitnessUTXOMatches(prevout)) return false;
+        std::vector<std::vector<unsigned char>> solutions;
+        const auto type{Solver(prevout.scriptPubKey, solutions)};
+        if (type == TxoutType::WITNESS_V1_TAPROOT || p2mr::IsOutput(prevout.scriptPubKey)) {
+            if (*input.sighash_type != SIGHASH_DEFAULT) return false;
+        } else if (!allow_legacy_all || *input.sighash_type != SIGHASH_ALL ||
+                   (type != TxoutType::PUBKEY && type != TxoutType::PUBKEYHASH && type != TxoutType::SCRIPTHASH &&
+                    type != TxoutType::MULTISIG && type != TxoutType::WITNESS_V0_KEYHASH && type != TxoutType::WITNESS_V0_SCRIPTHASH)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool SignPSBTInput(const SigningProvider& provider, PartiallySignedTransaction& psbt, int index, const PrecomputedTransactionData* txdata, int sighash,  SignatureData* out_sigdata, bool finalize, unsigned extra_flags)
 {
     PSBTInput& input = psbt.inputs.at(index);
@@ -443,7 +483,7 @@ bool SignPSBTInput(const SigningProvider& provider, PartiallySignedTransaction& 
         if (psbt.GetInputUTXO(utxo, index) && p2mr::IsOutput(utxo.scriptPubKey)) {
             CScriptWitness witness;
             if (!txdata || !txdata->m_spent_outputs_ready || input.sighash_type.value_or(SIGHASH_DEFAULT) != SIGHASH_DEFAULT ||
-                (!input.witness_utxo.IsNull() && input.witness_utxo != utxo) ||
+                !input.WitnessUTXOMatches(utxo) ||
                 !VerifyPendingP2MRWitness(*pending, tx, index, utxo, *txdata, witness, extra_flags)) return false;
             if (finalize) {
                 input.final_script_sig.clear();
