@@ -817,6 +817,7 @@ crypto_libsyscoin_crypto_base_la_SOURCES = \
   crypto/sha1.h \
   crypto/sha256.cpp \
   crypto/sha256.h \
+  crypto/sha256_wots.h \
   crypto/sha3.cpp \
   crypto/sha3.h \
   crypto/sha512.cpp \

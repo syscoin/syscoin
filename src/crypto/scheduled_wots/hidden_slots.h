@@ -12,8 +12,8 @@
 
 namespace scheduled_wots::hidden {
 
-inline constexpr char PROFILE[]{"SYS-HIDDEN-SLOT-WOTS-SHAKE-OUTER-V1"};
-inline constexpr uint16_t PROFILE_ID{2};
+inline constexpr char PROFILE[]{"SYS-HIDDEN-SLOT-WOTS-SHA256-OUTER-V1"};
+inline constexpr uint16_t PROFILE_ID{3};
 inline constexpr std::size_t CHAINLOCK_SLOTS{231};
 inline constexpr std::size_t AUTHORIZED_SLOTS{235};
 inline constexpr std::size_t TREE_HEIGHT{8};

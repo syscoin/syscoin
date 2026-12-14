@@ -3,6 +3,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <crypto/scheduled_wots/hidden_slots.h>
+#include <crypto/sha256.h>
 #include <llmq/pq_chainlock_verify.h>
 #include <llmq/pq_child_key_tree.h>
 #include <llmq/pq_hidden_slot_certificate.h>
@@ -237,15 +238,31 @@ BOOST_AUTO_TEST_SUITE(pq_hidden_slot_tests)
 
 BOOST_AUTO_TEST_CASE(canonical_padding_and_pair_vectors)
 {
-    crypto::Context context{{}, {}, {}, 7, 42};
-    std::iota(context.genesis.begin(), context.genesis.end(), uint8_t{0});
-    std::iota(context.operator_id.begin(), context.operator_id.end(), uint8_t{32});
-    std::iota(context.tree_id.begin(), context.tree_id.end(), uint8_t{64});
-    const auto padding{crypto::PaddingLeaf(context, 235)};
-    // Independent hashlib SHAKE256 vectors for the profile's fixed byte encoding.
-    BOOST_CHECK_EQUAL(HexStr(padding), "06730b88c3cb59db4f2917588cf437099f815fe2f1dd82465308ee8c537e506b");
-    BOOST_CHECK_EQUAL(HexStr(crypto::PairRoot(context, 117, context.genesis, padding)),
-                      "1ad623324977304620425e643f74e071e0291efbf8a62e5ccf526ce803cd1afc");
+    // Independent Python hashlib and hmac vectors for the SHA-256 profile.
+    crypto::Hash master, outer, message;
+    crypto::Context context{{}, {}, {}, 7, 860};
+    master.fill(0x11);
+    context.genesis.fill(0x22);
+    context.operator_id.fill(0x33);
+    context.tree_id.fill(0x44);
+    outer.fill(0x55);
+    message.fill(0x66);
+    const auto tree{crypto::EpochTree::Build(master, context)};
+    BOOST_REQUIRE(tree);
+    BOOST_CHECK_EQUAL(HexStr(tree->Root()), "4a92720fd6e4d52b91b2b28341dd137a37fc0d343e0086b734e50b62f424fa20");
+    const auto leaf{crypto::PublicLeaf(master, context, 234)};
+    BOOST_REQUIRE(leaf);
+    BOOST_CHECK_EQUAL(HexStr(*leaf), "ab8e0f58d8e58300b5f279fc2fec7b0bfb0cbe4f5857b13a7c78befd1941ca08");
+    const auto proof{crypto::Sign(master, context, 233, outer, message)};
+    BOOST_REQUIRE(proof);
+    crypto::Hash digest;
+    CSHA256().Write(proof->data(), proof->size()).Finalize(digest.data());
+    BOOST_CHECK_EQUAL(HexStr(digest), "c4746ce59d77ef4828836801e5f9dff47b581f840a93c82133592c350e7bcf2b");
+    const auto recovered{crypto::RecoverLeaf(context, 233, outer, message, *proof)};
+    BOOST_REQUIRE(recovered);
+    const auto path{tree->Path(233)};
+    BOOST_REQUIRE(path);
+    BOOST_CHECK(crypto::RootFromPath(context, 233, *recovered, *path) == tree->Root());
 }
 
 BOOST_FIXTURE_TEST_CASE(registration_tree_derives_each_epoch_and_authenticates_its_profile, BasicTestingSetup)
@@ -384,7 +401,7 @@ BOOST_AUTO_TEST_CASE(last_slot_and_invalid_authority)
     BOOST_CHECK(decoded_descriptor.pairs == descriptor.pairs);
     BOOST_CHECK(decoded_descriptor.outer == descriptor.outer);
     BOOST_CHECK(!profile::PairCache::Build(different_root, descriptor));
-    for (uint16_t old_profile : {uint16_t{0}, CHILD_SCHEDULED_WOTS_SHAKE_128_V1}) {
+    for (uint16_t old_profile : {uint16_t{0}, CHILD_SCHEDULED_WOTS_SHAKE_128_V1, uint16_t{2}, uint16_t{0x8003}}) {
         auto wrong_profile{fixture.authority};
         wrong_profile.profile = old_profile;
         BOOST_CHECK(!profile::MakeBinding(wrong_profile, fixture.audit, vote));

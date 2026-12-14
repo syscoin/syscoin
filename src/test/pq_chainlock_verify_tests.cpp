@@ -3,8 +3,8 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <llmq/pq_chainlock_verify.h>
-#include <crypto/slhdsa/vendor/sha3_api.h>
-#include <crypto/slhdsa/vendor/slh_wots_internal.h>
+#include <crypto/hmac_sha256.h>
+#include <crypto/sha256_wots.h>
 #include <streams.h>
 
 #include <support/cleanse.h>
@@ -1067,10 +1067,9 @@ struct HiddenCheckFixture {
             return stream;
         };
         auto seed_input{tagged(1)};
-        seed_input << master;
         slot_fields(seed_input);
-        std::array<unsigned char, 16> secret_seed;
-        shake256(secret_seed.data(), secret_seed.size(), seed_input.data(), seed_input.size());
+        hidden_slot::crypto::Hash secret_seed;
+        CHMAC_SHA256(master.data(), master.size()).Write(UCharCast(seed_input.data()), seed_input.size()).Finalize(secret_seed.data());
 
         auto randomizer{std::span{proof.body}.first<16>()};
         randomizer.front() ^= r;
@@ -1081,10 +1080,24 @@ struct HiddenCheckFixture {
         digest_input.write(AsBytes(Span{public_seed.data(), public_seed.size()}));
         digest_input.write(AsBytes(Span{randomizer.data(), randomizer.size()}));
         digest_input << binding.Message();
-        std::array<unsigned char, 16> digest;
-        shake256(digest.data(), digest.size(), digest_input.data(), digest_input.size());
-        BOOST_REQUIRE_EQUAL(syscoin_slhdsa_vendor_wots_128s_sign(proof.body.data() + 16, digest.data(),
-                                                                  secret_seed.data(), public_seed.data(), slot), 1);
+        hidden_slot::crypto::Hash digest;
+        CSHA256().Write(UCharCast(digest_input.data()), digest_input.size()).Finalize(digest.data());
+        sha256_wots::Node message;
+        std::copy_n(digest.begin(), message.size(), message.begin());
+        const auto digits{sha256_wots::CheckedDigits(message)};
+        const std::array<uint8_t, 48> padding{};
+        CSHA256 prefix;
+        prefix.Write(public_seed.data(), public_seed.size()).Write(padding.data(), padding.size());
+        for (size_t chain = 0; chain < digits.size(); ++chain) {
+            const auto hash = [&](const auto& addr, const auto& input) {
+                CSHA256{prefix}.Write(addr.data(), addr.size()).Write(input.data(), message.size()).Finalize(digest.data());
+            };
+            hash(sha256_wots::Addr(0, 0, 5, slot, chain), secret_seed);
+            for (uint8_t step = 0; step < digits[chain]; ++step) {
+                hash(sha256_wots::Addr(0, 0, 0, slot, chain, step), digest);
+            }
+            std::copy_n(digest.begin(), message.size(), proof.body.begin() + message.size() * (chain + 1));
+        }
         return proof;
     }
 };

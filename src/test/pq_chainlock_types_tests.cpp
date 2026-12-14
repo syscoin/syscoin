@@ -364,10 +364,10 @@ BOOST_AUTO_TEST_CASE(chainlock_share_transcript_canonical_vector)
 
     BOOST_CHECK_EQUAL(
         Hash(encoded).ToString(),
-        "96d68c6a2d83636345f26d571a20bc54fd4209f701a2d0cc48ea80e83575c392");
+        "2be049f959573d98a55cb9332bc79c52f6c6b32a99d9dd00c1e2528dd3772a69");
     BOOST_CHECK_EQUAL(
         GetChainLockShareHash(genesis_hash, transcript).ToString(),
-        "e1972c617f06368d3c3d70a7116943d42e5c5327f49fd35b2d55e9743462bee6");
+        "2289647e762f67f1ad319c77ba2e5fa9552f7e9b208516ff69342a924399b6c3");
 }
 
 BOOST_AUTO_TEST_CASE(final_chainlock_exact_geometry_and_roundtrip)

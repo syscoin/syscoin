@@ -614,7 +614,7 @@ enrollment. Updating a registered delegate requires authorization by the current
 
 ### 3.3 Hidden-slot Merkle-WOTS+ child key
 
-The registered child profile is 2, `SYS-HIDDEN-SLOT-WOTS-SHAKE-OUTER-V1`.
+The registered child profile is 3, `SYS-HIDDEN-SLOT-WOTS-SHA256-OUTER-V1`.
 Each member authorizes 235 scheduled slots per epoch under a height-8 Merkle
 tree. A depth-16 commitment covers 65,536 consecutive epoch roots. ChainLock
 and payment-audit verification obtain the authorized outer root and each
@@ -644,7 +644,7 @@ and comparing the canonical full witness ID to the requested ID.
 
 The journal reserves a physical slot under its genesis, profile, operator, tree ID, epoch and
 slot index. A changed outer root changes the replay digest without creating another slot.
-Audit signing requires the exact recorded seal. The journal binds its schema to profile 2 and preserves the exact 592-byte signed body for retransmission after a restart.
+Audit signing requires the exact recorded seal. The journal binds its schema to profile 3 and preserves the exact 592-byte signed body for retransmission after a restart.
 
 The test suite can be run with `src/test/test_syscoin --run_test=pq_hidden_slot_tests`. The
 full-sized certificate fixture generates each selected slot's WOTS key and signature. The
@@ -653,11 +653,6 @@ epoch trees and exercise the ChainLock/audit boundary and padding. These checks 
 wire and verification behavior. Independent cryptographic analysis is needed for the estimated
 single unopened-slot quantum work factor. The exposed 128-bit digest still has a generic
 roughly 2^64 quantum-query target.
-
-A separate local arm64 run built the complete 65,536-epoch registration tree in 190.818 seconds
-with 10 workers. It generated 15,400,960 real slot commitments and independently regenerated
-the first and last epoch to check both outer proofs. This timing covers tree construction.
-Live relay latency and network activation require separate qualification.
 
 ### 3.4 Separation requirements
 
@@ -675,7 +670,12 @@ never sign:
 
 The reference signer imports an independent 32-byte `chainlockSeed`. Consensus
 derives `treeId` by hashing `SYS_PQ_CHILD_TREE_ID_V1`, the network genesis
-hash, `proTxHash`, tree generation, and first covered epoch. For each authorized slot, SHAKE256 derives its 16-byte WOTS secret seed, randomizer key and public seed from the full master. Each derivation starts with the hidden profile string and a distinct one-byte tag, followed by the master, genesis hash, operator ID, tree ID, generation, epoch, slot and purpose.
+hash, `proTxHash`, tree generation, and first covered epoch. Each slot's WOTS secret seed, randomizer key and public
+seed are the first 16 bytes of separate HMAC-SHA256 outputs keyed by the full
+master. The input is the profile string without a NUL, a distinct one-byte
+tag, genesis hash, operator ID, tree ID, generation, epoch, slot and purpose.
+The randomizer uses HMAC-SHA256 keyed by the slot's randomizer key. The message
+digest and tree commitments use SHA-256 under separate tags.
 
 ```text
 treeId = SHA256d(raw("SYS_PQ_CHILD_TREE_ID_V1") || genesisHash ||
@@ -723,7 +723,7 @@ SYS_PQ_PROVIDER_REVOKE_V1
 SYS_PQ_GOV_TRIGGER_V1
 SYS_PQ_GOV_VOTE_V1
 SYS_PQ_CHILD_TREE_ID_V1
-SYS-HIDDEN-SLOT-WOTS-SHAKE-OUTER-V1 (SHAKE256, operation-specific one-byte tag)
+SYS-HIDDEN-SLOT-WOTS-SHA256-OUTER-V1 (SHA-256 or HMAC-SHA256, operation-specific one-byte tag)
 SYS_PQ_CHILD_TREE_LEAF_V1
 SYS_PQ_CHILD_TREE_NODE_V1
 SYS_PQ_CHILD_ROOT_LEAF_V1
@@ -3605,8 +3605,8 @@ The following must be resolved in code and release artifacts before activation:
 - official FIPS 205 SLH-DSA-SHAKE-128s ACVP/KAT evidence for key generation,
   signature generation, and signature verification using the exact pinned,
   minimized implementation on every supported platform;
-- independent review of the exact scheduled-WOTS+ construction, its vendored
-  FIPS 205 SHAKE primitive boundary, 32-byte slot commitment, 592-byte body,
+- independent review of the exact scheduled-WOTS+ construction, its SHA-256
+  and HMAC-SHA256 domains, 32-byte slot commitment, 592-byte body,
   explicit 235-leaf schedule, KAT hashes, source revision, bounded-use argument,
   and audit results;
 - production resource targets for the fixed protocol-70018 share/CLSIG relay,
@@ -3683,8 +3683,8 @@ alone is not cryptographic validation.
 - Dash, [DIP-0008: ChainLocks](https://github.com/dashpay/dips/blob/master/dip-0008.md), for the ancestry-finality model from which the existing Syscoin flow derives.
 
 FIPS 205 standardizes the global SLH-DSA-SHAKE-128s profile. The scheduled
-Merkle-WOTS+ child construction reuses vendored FIPS 205 SHAKE primitives but
-is not itself a standardized FIPS 205 parameter set; its explicit-index,
+Merkle-WOTS+ child construction uses SHA-256 with compressed WOTS+ addresses.
+It is a custom profile. Its explicit-index,
 bounded-use composition and this raw multi-quorum protocol still require
 independent review. This document is an engineering design to make assumptions,
 state, wire behavior, and failure modes reviewable; it is not a
