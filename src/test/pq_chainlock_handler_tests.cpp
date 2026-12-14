@@ -12771,7 +12771,7 @@ BOOST_FIXTURE_TEST_CASE(chainlock_fallback_relays_only_local_cached_shares_after
     // re-read its actual verified row and use the peer's current descriptor.
     const ChainLockShareRef remote_ref{context->StatementLogicalId(), 1};
     normal_peer->fPauseSend = true;
-    remote.authenticated_signature.body[3] = 1;
+    remote.authenticated_signature.body[1] = 1;
     Access::RelayCollectedShare(*handler, remote);
     BOOST_CHECK(normal_peer->HasDeferredShares(SteadyClock::now()));
     BOOST_CHECK(!normal_peer->HasShareRepair(remote_ref));
@@ -12801,7 +12801,7 @@ BOOST_FIXTURE_TEST_CASE(chainlock_fallback_relays_only_local_cached_shares_after
     normal_peer->fPauseSend = true;
     auto next_remote{remote};
     next_remote.transcript = BuildChainLockShareTranscript(certificate, roster.descriptor, 2, roster.members[2].pro_tx_hash);
-    next_remote.authenticated_signature.body[3] = 2;
+    next_remote.authenticated_signature.body[1] = 2;
     Access::RelayCollectedShare(*handler, next_remote);
     BOOST_CHECK(!normal_peer->HasDeferredShares(SteadyClock::now()));
     BOOST_CHECK(drain(normal_peer).empty());

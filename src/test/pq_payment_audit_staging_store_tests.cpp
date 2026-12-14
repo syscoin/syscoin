@@ -5,6 +5,7 @@
 #include <llmq/pq_payment_audit_staging_store.h>
 
 #include <dbwrapper.h>
+#include <test/pq_test_util.h>
 #include <test/util/setup_common.h>
 
 #include <cstddef>
@@ -155,7 +156,8 @@ ChainLockShare ResponseShare(int32_t height,
     statement.btcc_advance = BTCCAdvance::ADVANCE;
     statement.payment_probation_state_hash = NonNullHash(branch_salt + 7);
 
-    share.authenticated_signature.body[0] =
+    share.authenticated_signature = llmq::pq::test::PlaceholderShare();
+    share.authenticated_signature.body[1] =
         static_cast<uint8_t>(member % 255 + 1);
     BOOST_REQUIRE(share.IsStructurallyValid());
     return share;

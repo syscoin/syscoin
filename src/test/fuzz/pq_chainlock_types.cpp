@@ -96,10 +96,9 @@ void InitializeFinalChainLockFixture()
     SetFirstMembers(chainlock.signer_bitmaps[3], QUORUM_THRESHOLD);
     chainlock.signatures.resize(FINAL_SIGNATURE_COUNT, llmq::pq::test::PlaceholderShare());
     for (std::size_t index{0}; index < chainlock.signatures.size(); ++index) {
-
-        chainlock.signatures[index].body[0] =
-            static_cast<std::uint8_t>(index);
         chainlock.signatures[index].body[1] =
+            static_cast<std::uint8_t>(index);
+        chainlock.signatures[index].body[2] =
             static_cast<std::uint8_t>(index >> 8);
     }
     Assert(chainlock.IsStructurallyValid());
@@ -215,9 +214,10 @@ void InitializeFinalPaymentAuditFixture()
         auto& witness{audit.report_witnesses[index]};
         SetFirstMembers(witness.observed_members, QUORUM_MIN_VALID);
 
-        witness.authenticated_signature.body[0] =
-            static_cast<std::uint8_t>(index);
+        witness.authenticated_signature = llmq::pq::test::PlaceholderShare();
         witness.authenticated_signature.body[1] =
+            static_cast<std::uint8_t>(index);
+        witness.authenticated_signature.body[2] =
             static_cast<std::uint8_t>(index >> 8);
     }
     Assert(audit.IsStructurallyValid());
