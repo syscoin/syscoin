@@ -21,6 +21,7 @@ TEST_UTIL_H = \
   test/util/poolresourcetester.h \
   test/util/pq_active_child_cache.h \
   test/util/pq_crypto_batch.h \
+  test/util/pq_role_key.h \
   test/util/pq_crypto_worker.h \
   test/util/pq_registry_read_error.h \
   test/util/random.h \

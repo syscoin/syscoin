@@ -14,5 +14,12 @@ case "$2" in
 esac
 if [ "$out" = --print-target ]; then echo "$target"; exit 0; fi
 if [ -n "${CI:-}" ] && [ "${CARGO_NET_OFFLINE:-}" != true ]; then rustup target add "$target"; fi
-cargo build --locked --release --target-dir "$out/target" --target "$target"
+set -- --locked --release --target-dir "$out/target" --target "$target"
+if [ "${USE_MEMORY_SANITIZER:-}" = true ]; then
+    # Rust and its allocator must propagate the same shadow state as the Clang caller.
+    if [ "${CARGO_NET_OFFLINE:-}" != true ]; then rustup component add rust-src; fi
+    export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-Zsanitizer=memory -Zsanitizer-memory-track-origins=2 -Zexternal-clangrt"
+    set -- "$@" -Zbuild-std
+fi
+cargo build "$@"
 cp "$out/target/$target/release/libsyscoin_native.a" "$out/libsyscoin_native.a"

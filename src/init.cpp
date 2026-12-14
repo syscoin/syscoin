@@ -628,7 +628,7 @@ void SetupServerArgs(ArgsManager& argsman)
     // SYSCOIN: Keep decoded masternode PQ secret inputs out of ordinary help.
     // Hidden Options
     std::vector<std::string> hidden_args = {
-        "-masternodeslhprivkey", "-masternodechainlockseed", "-dbcrashratio",
+        "-masternodeoperatorseed", "-masternodechainlockseed", "-dbcrashratio",
         "-forcecompactdb",
         // GUI args. These will be overwritten by SetupUIArgs for the GUI
         "-choosedatadir", "-lang=<lang>", "-min", "-resetguisettings", "-splash", "-uiplatform"};
@@ -680,7 +680,7 @@ void SetupServerArgs(ArgsManager& argsman)
     argsman.AddArg("-sporkaddr=<hex>", strprintf("Override spork address. Only useful for regtest. Using this on mainnet or testnet will ban you."), ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
     argsman.AddArg("-mnconf=<file>", strprintf("Specify masternode configuration file (default: %s)", "masternode.conf"), ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
     argsman.AddArg("-mnconflock=<n>", strprintf("Lock masternodes from masternode configuration file (default: %u)", 1), ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
-    argsman.AddArg("-masternodeslhprivkey=<hex>", "Set the canonical 64-byte SLH-DSA-SHAKE-128s masternode global secret key", ArgsManager::ALLOW_ANY | ArgsManager::SENSITIVE, OptionsCategory::OPTIONS);
+    argsman.AddArg("-masternodeoperatorseed=<hex>", "Set the 48-byte SHRINCS masternode operator seed", ArgsManager::ALLOW_ANY | ArgsManager::SENSITIVE, OptionsCategory::OPTIONS);
     argsman.AddArg("-masternodechainlockseed=<hex>", "Set the independent 32-byte master seed for scheduled SHRINCS ChainLock child keys", ArgsManager::ALLOW_ANY | ArgsManager::SENSITIVE, OptionsCategory::OPTIONS);
     argsman.AddArg("-minsporkkeys=<n>", "Overrides minimum spork signers to change spork value. Only useful for regtest. Using this on mainnet or testnet will ban you.", ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
     argsman.AddArg("-assetindex=<n>", strprintf("Wallet is Asset aware, won't spend assets when sending only Syscoin (0-1, default: 0)"), ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
@@ -985,21 +985,21 @@ void InitParameterInteraction(ArgsManager& args)
             LogPrintf("%s: parameter interaction: -whitebind set -> setting -listen=1\n", __func__);
     }
     // SYSCOIN
-    if (args.IsArgSet("-masternodeslhprivkey")) {
+    if (args.IsArgSet("-masternodeoperatorseed")) {
         // masternodes MUST accept connections from outside
         if(!args.GetBoolArg("-regtest", false)) {
             args.SoftSetBoolArg("-listen", true);
-            LogPrintf("%s: parameter interaction: -masternodeslhprivkey=... -> setting -listen=1\n", __func__);
+            LogPrintf("%s: parameter interaction: -masternodeoperatorseed=... -> setting -listen=1\n", __func__);
         }
         #ifdef ENABLE_WALLET
         // masternode should not have wallet enabled
         args.SoftSetBoolArg("-disablewallet", true);
-        LogPrintf("%s: parameter interaction: -masternodeslhprivkey=... -> setting -disablewallet=1\n", __func__);
+        LogPrintf("%s: parameter interaction: -masternodeoperatorseed=... -> setting -disablewallet=1\n", __func__);
         #endif // ENABLE_WALLET
         if (args.GetIntArg("-maxconnections", DEFAULT_MAX_PEER_CONNECTIONS) < DEFAULT_MAX_PEER_CONNECTIONS) {
             // masternodes MUST be able to handle at least DEFAULT_MAX_PEER_CONNECTIONS connections
             args.SoftSetArg("-maxconnections", ToString(DEFAULT_MAX_PEER_CONNECTIONS));
-            LogPrintf("%s: parameter interaction: -masternodeslhprivkey=... -> setting -maxconnections=%d\n", __func__, DEFAULT_MAX_PEER_CONNECTIONS);
+            LogPrintf("%s: parameter interaction: -masternodeoperatorseed=... -> setting -maxconnections=%d\n", __func__, DEFAULT_MAX_PEER_CONNECTIONS);
         }
     }
     if (args.IsArgSet("-connect") || args.GetIntArg("-maxconnections", DEFAULT_MAX_PEER_CONNECTIONS) <= 0) {
@@ -1352,13 +1352,13 @@ bool AppInitParameterInteraction(const ArgsManager& args)
 
     // SYSCOIN: Global identity and ChainLock child keys are independent.
     if (args.IsArgSet("-masternodechainlockseed") !=
-        args.IsArgSet("-masternodeslhprivkey")) {
+        args.IsArgSet("-masternodeoperatorseed")) {
         return InitError(Untranslated(
-            "Masternodes require both -masternodeslhprivkey and "
+            "Masternodes require both -masternodeoperatorseed and "
             "-masternodechainlockseed; the independent ChainLock seed must not be "
-            "derived from the global SLH-DSA key"));
+            "derived from the global operator seed"));
     }
-    if (args.IsArgSet("-masternodeslhprivkey")) {
+    if (args.IsArgSet("-masternodeoperatorseed")) {
         if (!args.GetBoolArg("-listen", DEFAULT_LISTEN) && Params().RequireRoutableExternalIP()) {
             return InitError(Untranslated("Masternode must accept connections from outside, set -listen=1"));
         }
@@ -1666,16 +1666,16 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
         fMasternodeMode = false;
     }
     std::string encoded_operator_key =
-        args.GetArg("-masternodeslhprivkey", "");
+        args.GetArg("-masternodeoperatorseed", "");
     std::string encoded_chainlock_seed =
         args.GetArg("-masternodechainlockseed", "");
     SensitiveBytesGuard encoded_operator_key_guard{
         encoded_operator_key.data(), encoded_operator_key.size()};
     SensitiveBytesGuard encoded_chainlock_seed_guard{
         encoded_chainlock_seed.data(), encoded_chainlock_seed.size()};
-    if (args.IsArgSet("-masternodeslhprivkey") &&
+    if (args.IsArgSet("-masternodeoperatorseed") &&
         encoded_operator_key.empty()) {
-        return InitError(_("Invalid masternodeslhprivkey: key is empty."));
+        return InitError(_("Invalid masternodeoperatorseed: key is empty."));
     }
     if (!encoded_operator_key.empty()) {
         auto chainlock_seed_bytes =
@@ -1703,23 +1703,23 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
                        chainlock_seed_bytes->size());
 
         auto key_bytes = TryParseHex<uint8_t>(encoded_operator_key);
-        if (!key_bytes || key_bytes->size() != slhdsa::SECRET_KEY_SIZE) {
+        if (!key_bytes || key_bytes->size() != llmq::pq::OperatorCredential::SEED_SIZE) {
             if (key_bytes) {
                 memory_cleanse(key_bytes->data(), key_bytes->size());
             }
-            return InitError(_("Invalid masternodeslhprivkey: expected a canonical 64-byte SLH-DSA secret key."));
+            return InitError(_("Invalid masternodeoperatorseed: expected a 48-byte SHRINCS operator seed."));
         }
-        auto secret_key = slhdsa::ImportSecretKey(*key_bytes);
+        auto secret_key = llmq::pq::OperatorCredential::FromSeed(Params().GetConsensus().hashGenesisBlock, *key_bytes);
         memory_cleanse(key_bytes->data(), key_bytes->size());
         if (!secret_key) {
-            return InitError(_("Invalid masternodeslhprivkey: public root validation failed."));
+            return InitError(_("Invalid masternodeoperatorseed: expected a nonzero operator seed."));
         }
 
         auto key_manager =
             std::make_shared<llmq::pq::LocalOperatorKeyManager>(
                 std::move(*secret_key), std::move(chainlock_seed));
         if (!key_manager->IsValid()) {
-            return InitError(_("Invalid masternodeslhprivkey."));
+            return InitError(_("Invalid masternodeoperatorseed."));
         }
         const llmq::pq::GlobalPublicKey public_key =
             key_manager->GetGlobalPublicKey();
@@ -1729,7 +1729,7 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
             ++activeMasternodeInfo.identityGeneration;
             fMasternodeMode = true;
         }
-        LogPrintf("MASTERNODE:\n  globalSLHDSAPublicKey: %s\n",
+        LogPrintf("MASTERNODE:\n  globalShrincsPublicKey: %s\n",
                   HexStr(public_key));
     }
 

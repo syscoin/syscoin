@@ -11466,7 +11466,7 @@ BOOST_FIXTURE_TEST_CASE(pq_reservation_read_failure_finishes_forward_tip,
     commitment.root = GetRandHash();
     BOOST_REQUIRE(commitment.IsStructurallyValid());
     payload.transaction_inputs_hash = CalcTxInputsHash(CTransaction{global});
-    payload.authorization[0] = 1;
+    payload.authorization[0] = payload.candidate_pop[0] = 0xff;
     SetTxPayload(global, payload);
     CMutableTransaction child;
     child.vin.emplace_back(COutPoint{global.GetHash(), 0});
@@ -16787,7 +16787,7 @@ BOOST_FIXTURE_TEST_CASE(coins_replay_restores_external_registration_height_from_
     rollover.vin.emplace_back(COutPoint{id, 0});
     CProUpRegTx update;
     update.nVersion = CProUpRegTx::PQ_VERSION;
-    update.nMode = CProUpRegTx::COLLATERAL_ROLLOVER;
+    update.nMode = CProUpRegTx::COLLATERAL_ROLLOVER | CProUpRegTx::SHRINCS_SUCCESSOR;
     update.proTxHash = id;
     update.keyIDVoting = reg.keyIDVoting;
     update.scriptPayout = reg.scriptPayout;

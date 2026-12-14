@@ -726,7 +726,7 @@ private:
                      CGovernanceException& exception, CConnman& connman,
                      bool* orphan_vote_retained = nullptr);
 
-    // SYSCOIN: performs SLH verification without chain/governance/object locks.
+    // SYSCOIN: performs SHRINCS verification without chain/governance/object locks.
     void CheckOrphanVotes(const uint256& object_hash, PeerManager& peerman);
     void DrainReadyOrphanVotes(PeerManager& peerman)
         EXCLUSIVE_LOCKS_REQUIRED(!cs_main, !cs);

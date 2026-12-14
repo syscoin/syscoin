@@ -41,16 +41,16 @@ uint256 TaggedHash(std::string_view domain,
     return writer.GetHash();
 }
 
-inline constexpr uint16_t GLOBAL_KEY_RECORD_VERSION{1};
+inline constexpr uint16_t GLOBAL_KEY_RECORD_VERSION{2};
 inline constexpr uint16_t CHILD_KEY_TREE_COMMITMENT_VERSION{1};
 inline constexpr uint16_t QUORUM_DESCRIPTOR_VERSION{1};
 inline constexpr uint16_t CHAINLOCK_VERSION{1};
 
-inline constexpr uint16_t GLOBAL_SLH_DSA_SHAKE_128S_V1{1};
+inline constexpr uint16_t GLOBAL_SHA256_SHRINCS_V1{1};
 inline constexpr uint16_t CHILD_SHRINCS_V1{2};
 
-inline constexpr std::size_t GLOBAL_PUBLIC_KEY_SIZE{32};
-inline constexpr std::size_t GLOBAL_SIGNATURE_SIZE{7856};
+inline constexpr std::size_t GLOBAL_PUBLIC_KEY_SIZE{sizeof(shrincs_dev::PublicKey)};
+inline constexpr std::size_t GLOBAL_SIGNATURE_SIZE{shrincs_dev::STATELESS_SIGNATURE_BYTES};
 inline constexpr std::size_t CHILD_PUBLIC_KEY_SIZE{sizeof(shrincs_dev::PublicKey)};
 inline constexpr std::size_t CHILD_SIGNATURE_SIZE{shrincs_dev::SCHEDULED_SHARE_BYTES};
 inline constexpr uint16_t CHILD_KEY_TREE_DEPTH{16};
@@ -125,8 +125,7 @@ static_assert(ACTIVE_QUORUMS * QUORUM_SIZE <=
     uint32_t generation,
     uint32_t first_epoch) noexcept;
 
-// Experimental v1 operator record/proof. Never use these constants to size
-// an owner/voter commitment or a role opening.
+// A public key and a commitment to it have different wire lengths.
 using GlobalPublicKey = std::array<uint8_t, GLOBAL_PUBLIC_KEY_SIZE>;
 using GlobalSignature = std::array<uint8_t, GLOBAL_SIGNATURE_SIZE>;
 using ChildPublicKey = shrincs_dev::PublicKey;
@@ -205,8 +204,10 @@ enum class BTCCAdvance : uint8_t {
 };
 
 struct GlobalKeyRecord {
+    static constexpr std::size_t WIRE_SIZE{2 * sizeof(uint16_t) + 2 * sizeof(uint32_t) +
+                                           GLOBAL_PUBLIC_KEY_SIZE + ChildKeyTreeCommitment::WIRE_SIZE};
     uint16_t version{GLOBAL_KEY_RECORD_VERSION};
-    uint16_t profile{GLOBAL_SLH_DSA_SHAKE_128S_V1};
+    uint16_t profile{GLOBAL_SHA256_SHRINCS_V1};
     uint32_t key_version{0};
     GlobalPublicKey public_key{};
     ChildKeyTreeCommitment child_key_commitment;
@@ -221,6 +222,8 @@ struct GlobalKeyRecord {
     [[nodiscard]] bool IsStructurallyValid() const;
     friend bool operator==(const GlobalKeyRecord&, const GlobalKeyRecord&) = default;
 };
+
+static_assert(GlobalKeyRecord::WIRE_SIZE == 140);
 
 /** Root metadata frozen for one operator at one quorum-registration cutoff. */
 struct FrozenChildRootRecord {

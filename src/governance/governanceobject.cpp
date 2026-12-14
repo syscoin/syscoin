@@ -145,14 +145,14 @@ bool CGovernanceObject::ProcessVote(const CBlockIndex& validation_branch,
         return false;
     }
 
-    // SLH verification happens without chain, governance, or object locks.
+    // SHRINCS verification happens without chain, governance, or object locks.
     // This method may only repeat the cheap branch/authority binding before
     // mutating a PQ-authorized vote.
     const auto pq_purpose{GetGovernanceVoteAuthPurpose(
         GetObjectType(), vote.GetSignal(), validation_branch.nHeight)};
     if (pq_purpose && !pq_signature_preverified) {
         const std::string error{
-            "CGovernanceObject::ProcessVote -- PQ vote requires preverified SLH authorization"};
+            "CGovernanceObject::ProcessVote -- PQ vote requires preverified SHRINCS authorization"};
         exception = CGovernanceException(
             error, GOVERNANCE_EXCEPTION_PERMANENT_ERROR);
         LogPrint(BCLog::GOBJECT, "%s\n", error);
@@ -570,7 +570,7 @@ bool CGovernanceObject::SignPQ(const CBlockIndex& signing_block,
                                const uint256& pro_tx_hash,
                                uint32_t global_key_version)
 {
-    // SYSCOIN: SLH signing must never inherit consensus/governance locks.
+    // SYSCOIN: SHRINCS signing must never inherit consensus/governance locks.
     AssertLockNotHeld(cs_main);
     if (governance) AssertLockNotHeld(governance->cs);
     AssertLockNotHeld(cs);
@@ -610,7 +610,7 @@ llmq::pq::GovernanceAuthResult CGovernanceObject::CheckPQSignature(
     const CDeterministicMNList& validation_mn_list,
     std::string& error) const
 {
-    // SYSCOIN: SLH verification must never inherit consensus/governance locks.
+    // SYSCOIN: SHRINCS verification must never inherit consensus/governance locks.
     AssertLockNotHeld(cs_main);
     if (governance) AssertLockNotHeld(governance->cs);
     AssertLockNotHeld(cs);
@@ -814,10 +814,10 @@ llmq::pq::GovernanceAuthResult CGovernanceObject::IsValidLocally(
             return llmq::pq::GovernanceAuthResult::INVALID;
         }
 
-        // SYSCOIN: callers holding cs_main may only commit a trigger whose SLH
+        // SYSCOIN: callers holding cs_main may only commit a trigger whose SHRINCS
         // proof was verified before taking state locks.
         if (fCheckCollateral && !fPQSignaturePreverified) {
-            strError = "trigger requires preverified SLH authorization";
+            strError = "trigger requires preverified SHRINCS authorization";
             return llmq::pq::GovernanceAuthResult::INVALID;
         }
         const CBlockIndex* validation_tip{chainman.ActiveTip()};
@@ -828,7 +828,7 @@ llmq::pq::GovernanceAuthResult CGovernanceObject::IsValidLocally(
         const auto result{CheckPQAuthorizationContext(
             *validation_tip, tip_mn_list, strError)};
         if (result == llmq::pq::GovernanceAuthResult::INVALID) {
-            strError = "Invalid post-activation SLH trigger authorization for " +
+            strError = "Invalid post-activation SHRINCS trigger authorization for " +
                        strOutpoint + ": " + strError;
         }
         return result;

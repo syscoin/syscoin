@@ -23,7 +23,7 @@ static const int INIT_PROTO_VERSION = 209;
 // SYSCOIN: All block peers must support the PQ release's blocknopoda request.
 static const int MIN_PEER_PROTO_VERSION = 70018;
 
-//! SYSCOIN: Fixed-width SLH-DSA MNAUTH and the authenticated VERSION transcript.
+//! SYSCOIN: Fixed-width SHRINCS MNAUTH and the authenticated VERSION transcript.
 static const int PQ_MNAUTH_PROTO_VERSION = 70018;
 
 //! BIP 0031, pong message, is enabled for all versions AFTER this one

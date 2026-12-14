@@ -3,7 +3,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <evo/mnauth.h>
-#include <crypto/slhdsa/slhdsa.h>
+#include <masternode/pq_operatorkeys.h>
 #include <llmq/pq_chainlock_schedule.h>
 #include <llmq/pq_quorum_overlay.h>
 #include <netbase.h>
@@ -39,8 +39,7 @@ uint256 Identity(uint32_t value)
 
 GlobalKeyRecord Key()
 {
-    slhdsa::KeyGenerationSeed seed{};
-    const auto secret{slhdsa::GenerateSecretKey(seed)};
+    const auto secret{OperatorCredential::FromSeed(Identity(1), std::array<uint8_t, OperatorCredential::SEED_SIZE>{1})};
     BOOST_REQUIRE(secret);
     GlobalKeyRecord key;
     key.key_version = 1;
@@ -55,7 +54,7 @@ GlobalKeyRecord Key()
 
 // The test executes the real asynchronous queues and admission managers with
 // production defaults. Crypto is substituted with an explicit service model:
-// eight seconds per SLH signature (slower than the nine/minute reference rate)
+// eight seconds per SHRINCS signature
 // and ten milliseconds per verification. No elapsed-time sleeps are needed.
 struct Authentication {
     static constexpr int64_t SIGN_MICROS{8'000'000};
@@ -71,7 +70,7 @@ struct Authentication {
             hooks.now_micros = [&owner] { return owner.now.load(); };
             hooks.sign = [&owner](const uint256&, uint32_t, const uint256&, GlobalSignature& signature) {
                 owner.now.fetch_add(SIGN_MICROS);
-                signature[0] = 1;
+                signature[0] = 0xff;
                 return true;
             };
             hooks.verify = [&owner](MNAUTHVerificationTask&) {

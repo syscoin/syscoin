@@ -7,7 +7,8 @@
 #include <coins.h>
 #include <consensus/pq_migration_config.h> // SYSCOIN: Exercise PQ activation boundaries.
 #include <consensus/validation.h>
-#include <crypto/slhdsa/slhdsa.h>
+#include <masternode/pq_operatorkeys.h>
+#include <test/util/pq_role_key.h>
 #include <evo/providertx.h>
 #include <evo/specialtx.h>
 #include <evo/deterministicmns.h>
@@ -906,19 +907,19 @@ BOOST_AUTO_TEST_CASE(payment_probation_is_reflected_in_projected_payees)
     BOOST_CHECK_EQUAL(list.GetProjectedMNPayees().size(), 3U);
     for (size_t i = 0; i < members.size(); ++i) {
         auto state = std::make_shared<CDeterministicMNState>(*members[i]->pdmnState);
-        llmq::pq::GlobalPublicKey owner{};
+        llmq::pq::RoleCommitment owner{};
         owner.fill(static_cast<uint8_t>(i + 1));
         BOOST_REQUIRE(state->pqOwnerKey.UpdateCommitment(owner, list.GetHeight()));
         list.UpdateMN(members[i]->proTxHash, state);
     }
-    // An SLH owner without independent PQ voting authority remains excluded,
+    // A SHRINCS owner without independent PQ voting authority remains excluded,
     // including from the fallback when every member is on probation.
     BOOST_CHECK(!list.GetMNPayee(&all_view, &pq_payment_eligible));
     BOOST_CHECK(list.GetProjectedMNPayees(
         std::numeric_limits<int>::max(), &all_view, &pq_payment_eligible).empty());
     for (const auto& member : members) {
         auto state = std::make_shared<CDeterministicMNState>(*list.GetMN(member->proTxHash)->pdmnState);
-        llmq::pq::GlobalPublicKey voting = state->pqOwnerKey.commitment;
+        llmq::pq::RoleCommitment voting = state->pqOwnerKey.commitment;
         voting.back() = 1;
         BOOST_REQUIRE(state->pqVotingKey.UpdateCommitment(voting, list.GetHeight()));
         list.UpdateMN(member->proTxHash, state);
@@ -1428,7 +1429,7 @@ BOOST_AUTO_TEST_CASE(payment_projection_stops_at_frozen_epoch_boundary)
     for (std::size_t index = 0; index < members.size(); ++index) {
         auto member = std::make_shared<CDeterministicMN>(*members[index]);
         auto state = std::make_shared<CDeterministicMNState>(*member->pdmnState);
-        llmq::pq::GlobalPublicKey owner{};
+        llmq::pq::RoleCommitment owner{};
         owner.fill(static_cast<uint8_t>(index + 0x60));
         BOOST_REQUIRE(state->pqOwnerKey.UpdateCommitment(owner, preparation_height));
         owner.back() = 1;
@@ -1452,7 +1453,7 @@ BOOST_AUTO_TEST_CASE(payment_projection_stops_at_frozen_epoch_boundary)
         key.child_key_commitment.root =
             MakeSnapshotKey(92'000 + static_cast<int>(index));
         llmq::pq::GlobalSignature proof{};
-        proof[0] = 1;
+        proof[0] = 255;
         auto state{llmq::pq::OperatorKeyState::ForOperator(
             members[index]->proTxHash)};
         BOOST_REQUIRE(state.Advance(*preparation_view) ==
@@ -1720,19 +1721,8 @@ static void CheckEmptyPQPaymentRegistration(bool start_empty)
     auto& manager{*deterministicMNManager};
     CKey owner_key;
     owner_key.MakeNewKey(/*fCompressed=*/true);
-    slhdsa::KeyGenerationSeed owner_seed{};
-    owner_seed.fill(0x5a);
-    auto pq_owner_key = slhdsa::GenerateSecretKey(owner_seed);
-    BOOST_REQUIRE(pq_owner_key);
-    llmq::pq::GlobalPublicKey pq_owner_public{};
-    BOOST_REQUIRE(pq_owner_key->GetPublicKey(pq_owner_public));
-    const auto sign_owner = [&](const uint256& digest, std::string_view context,
-                                llmq::pq::GlobalSignature& signature) {
-        return slhdsa::SignDeterministic(*pq_owner_key,
-            std::span<const uint8_t>{digest.begin(), digest.size()},
-            std::span<const uint8_t>{reinterpret_cast<const uint8_t*>(context.data()), context.size()},
-            signature);
-    };
+    const llmq::pq::test::OwnerKey pq_owner_key{0x5a};
+    const auto& pq_owner_public = pq_owner_key.public_key;
     const uint256 base_hash{MakeSnapshotKey(preparation_height - 1)};
     CDeterministicMNList base_list{base_hash, preparation_height - 1, 0};
     uint256 pro_tx_hash;
@@ -1778,6 +1768,7 @@ static void CheckEmptyPQPaymentRegistration(bool start_empty)
         update.proTxHash = pro_tx_hash;
         update.keyIDVoting = member->pdmnState->keyIDVoting;
         update.scriptPayout = member->pdmnState->scriptPayout;
+        update.nMode = CProUpRegTx::SHRINCS_SUCCESSOR;
         update.pqOwnerCommitment = llmq::pq::OwnerAuthorityCommitment(consensus.hashGenesisBlock, pq_owner_public);
         update.pqVotingCommitment.fill(0x77);
         update.inputsHash = CalcTxInputsHash(CTransaction{enrollment});
@@ -1791,11 +1782,11 @@ static void CheckEmptyPQPaymentRegistration(bool start_empty)
     BOOST_REQUIRE(manager.m_evoDb->WriteThrough(
         base_hash, base_list, /*fSync=*/true));
 
-    slhdsa::KeyGenerationSeed seed;
+    std::array<uint8_t, llmq::pq::OperatorCredential::SEED_SIZE> seed;
     for (std::size_t i{0}; i < seed.size(); ++i) {
         seed[i] = static_cast<uint8_t>(i + 91);
     }
-    auto operator_key{slhdsa::GenerateSecretKey(seed)};
+    auto operator_key{llmq::pq::OperatorCredential::FromSeed(consensus.hashGenesisBlock, seed)};
     BOOST_REQUIRE(operator_key);
     llmq::pq::ChildKeyTreeCommitment commitment;
     commitment.generation = 1;
@@ -1817,8 +1808,8 @@ static void CheckEmptyPQPaymentRegistration(bool start_empty)
     llmq::pq::GlobalKeyTxPayload payload;
     payload.owner_type = llmq::pq::GlobalKeyOwner::P2MR;
     payload.owner_key_version = 1;
-    payload.owner_leaf_version = p2mr::SLH_LEAF_VERSION;
-    payload.owner_opening = pq_owner_public;
+    payload.owner_leaf_version = shrincs_dev::OWNER_SUITE;
+    payload.shrincs_owner_opening = pq_owner_public;
     payload.next_owner_commitment.fill(0x76);
     payload.operation = llmq::pq::GlobalKeyOperation::INITIAL;
     payload.pro_tx_hash = pro_tx_hash;
@@ -1833,20 +1824,13 @@ static void CheckEmptyPQPaymentRegistration(bool start_empty)
         llmq::pq::GetGlobalOwnerRegistrationAuthorizationHash(
             consensus.hashGenesisBlock, payload)};
     BOOST_REQUIRE(owner_digest);
-    BOOST_REQUIRE(sign_owner(*owner_digest,
-        llmq::pq::PQ_GLOBAL_OWNER_REGISTER_CONTEXT, payload.pq_owner_authorization));
+    payload.shrincs_owner_authorization = pq_owner_key.Sign(*owner_digest);
     const auto registration_digest{
         llmq::pq::GetGlobalRegistrationAuthorizationHash(
             consensus.hashGenesisBlock, pro_tx_hash,
             payload.candidate, payload.transaction_inputs_hash)};
     BOOST_REQUIRE(registration_digest);
-    BOOST_REQUIRE(slhdsa::SignDeterministic(
-        *operator_key,
-        std::span<const uint8_t>{registration_digest->begin(),
-                                 registration_digest->size()},
-        llmq::pq::GetGlobalAuthContext(
-            llmq::pq::GlobalAuthPurpose::GLOBAL_REGISTRATION),
-        payload.authorization));
+    BOOST_REQUIRE(operator_key->Sign(llmq::pq::GlobalAuthPurpose::GLOBAL_REGISTRATION, *registration_digest, payload.authorization));
     SetTxPayload(registration, payload);
     const auto registration_tx{MakeTransactionRef(std::move(registration))};
 
@@ -1924,13 +1908,7 @@ static void CheckEmptyPQPaymentRegistration(bool start_empty)
                     consensus.hashGenesisBlock, registered->global_key,
                     authorization)};
             BOOST_REQUIRE(service_digest);
-            BOOST_REQUIRE(slhdsa::SignDeterministic(
-                *operator_key,
-                std::span<const uint8_t>{service_digest->begin(),
-                                         service_digest->size()},
-                llmq::pq::GetGlobalAuthContext(
-                    llmq::pq::GlobalAuthPurpose::PROVIDER_SERVICE),
-                update.pqSig));
+            BOOST_REQUIRE(operator_key->Sign(llmq::pq::GlobalAuthPurpose::PROVIDER_SERVICE, *service_digest, update.pqSig));
             SetTxPayload(service, update);
             const auto service_tx{MakeTransactionRef(std::move(service))};
             TxValidationState service_state;
@@ -2186,7 +2164,7 @@ BOOST_AUTO_TEST_CASE(
                 expected);
 
     auto enrolled{std::make_shared<CDeterministicMNState>(*paid_state)};
-    llmq::pq::GlobalPublicKey owner{};
+    llmq::pq::RoleCommitment owner{};
     owner.fill(0x29);
     BOOST_REQUIRE(enrolled->pqOwnerKey.UpdateCommitment(owner, list.GetHeight()));
     list.UpdateMN(member->proTxHash, enrolled);
@@ -2239,7 +2217,7 @@ BOOST_AUTO_TEST_CASE(pq_voting_authority_commits_rotation_revocation_and_undo)
     const auto member{list.GetMNByInternalId(9)};
     BOOST_REQUIRE(member);
     auto first{std::make_shared<CDeterministicMNState>(*member->pdmnState)};
-    llmq::pq::GlobalPublicKey key{};
+    llmq::pq::RoleCommitment key{};
     key.fill(0x81);
     BOOST_REQUIRE(first->pqVotingKey.UpdateCommitment(key, list.GetHeight()));
     list.UpdateMN(member->proTxHash, first);
@@ -2292,7 +2270,7 @@ BOOST_AUTO_TEST_CASE(pq_owner_authority_commits_rotation_and_restores_exact_undo
     const auto member = list.GetMNByInternalId(9);
     BOOST_REQUIRE(member);
     auto migrated = std::make_shared<CDeterministicMNState>(*member->pdmnState);
-    llmq::pq::GlobalPublicKey key{};
+    llmq::pq::RoleCommitment key{};
     key.fill(0x85);
     BOOST_REQUIRE(migrated->pqOwnerKey.UpdateCommitment(key, list.GetHeight()));
     list.UpdateMN(member->proTxHash, migrated);
@@ -2381,7 +2359,7 @@ BOOST_AUTO_TEST_CASE(inverse_journal_v1_rejects_unknown_versions_and_fields)
     auto owner_record = inverse;
     auto& owner_diff = owner_record.inverse_diff.updatedMNs.at(0);
     owner_diff.fields |= CDeterministicMNStateDiff::Field_pqOwnerKey;
-    llmq::pq::GlobalPublicKey owner_key{};
+    llmq::pq::RoleCommitment owner_key{};
     owner_key.fill(0x92);
     BOOST_REQUIRE(owner_diff.state.pqOwnerKey.UpdateCommitment(owner_key, 10));
     seal(owner_record);
@@ -2480,7 +2458,7 @@ BOOST_FIXTURE_TEST_CASE(
         .memory_only = false,
         .wipe_data = true,
     };
-    llmq::pq::GlobalPublicKey first_key{};
+    llmq::pq::RoleCommitment first_key{};
     first_key.fill(0x91);
     const std::array<uint32_t, 6> versions{1, 1, 2, 3, 4, 0};
     {

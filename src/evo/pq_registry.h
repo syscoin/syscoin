@@ -47,8 +47,8 @@ using PQPaymentEligibleProTxHashes = std::vector<uint256>;
 using PQPaymentEligibleProTxHashesPtr =
     std::shared_ptr<const PQPaymentEligibleProTxHashes>;
 
-inline constexpr uint16_t PQ_REGISTRY_SNAPSHOT_VERSION{1};
-inline constexpr uint16_t PQ_REGISTRY_DISK_VERSION{1};
+inline constexpr uint16_t PQ_REGISTRY_SNAPSHOT_VERSION{2};
+inline constexpr uint16_t PQ_REGISTRY_DISK_VERSION{2};
 inline constexpr int32_t PQ_REGISTRY_CHECKPOINT_INTERVAL{288};
 inline constexpr std::size_t PQ_REGISTRY_SNAPSHOT_CACHE_SIZE{64};
 inline constexpr std::size_t
@@ -70,7 +70,7 @@ inline constexpr std::size_t PQ_OPERATOR_KEY_STATE_MAX_SERIALIZED_SIZE{
         (uint256::size() + 2 * sizeof(uint32_t) +
         ChildKeyTreeCommitment::WIRE_SIZE) + sizeof(uint8_t) +
     RecoveryReadinessRecord::WIRE_SIZE};
-static_assert(PQ_OPERATOR_KEY_STATE_MAX_SERIALIZED_SIZE == 4'073);
+static_assert(PQ_OPERATOR_KEY_STATE_MAX_SERIALIZED_SIZE == 4'089);
 /** Active reservations plus one standard package, without an unbounded copy. */
 inline constexpr std::size_t MAX_PQ_MEMPOOL_OPERATOR_REQUESTS{
     MAX_PQ_OPERATOR_STATES + 64};
@@ -156,7 +156,7 @@ struct PQRegistryDiskSnapshot {
         sizeof(uint16_t) +
         MAX_PQ_OPERATOR_STATES *
             PQ_OPERATOR_KEY_STATE_MAX_SERIALIZED_SIZE + uint256::size()};
-    static_assert(MAX_SERIALIZED_SIZE == 535'945'371);
+    static_assert(MAX_SERIALIZED_SIZE == 538'042'491);
 
     uint16_t version{PQ_REGISTRY_DISK_VERSION};
     uint8_t is_checkpoint{0};

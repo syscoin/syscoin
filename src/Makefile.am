@@ -567,10 +567,6 @@ libsyscoin_node_a_SOURCES = \
   llmq/pq_chainlock_verify.h \
   llmq/pq_global_auth.cpp \
   llmq/pq_global_auth.h \
-  llmq/pq_operator_shrincs.cpp \
-  llmq/pq_operator_shrincs.h \
-  evo/pq_operator_provider_v3.cpp \
-  evo/pq_operator_provider_v3.h \
   llmq/pq_mnauth.cpp \
   llmq/pq_mnauth.h \
   llmq/pq_operator_key_state.cpp \
@@ -819,26 +815,8 @@ crypto_libsyscoin_crypto_base_la_SOURCES = \
   crypto/sha512.h \
   crypto/siphash.cpp \
   crypto/siphash.h \
-  crypto/slhdsa/secure.cpp \
-  crypto/slhdsa/secure.h \
-  crypto/slhdsa/selftest.cpp \
-  crypto/slhdsa/selftest.h \
   crypto/shrincs_dev.cpp \
-  crypto/shrincs_dev.h \
-  crypto/slhdsa/slhdsa.cpp \
-  crypto/slhdsa/slhdsa.h \
-  crypto/slhdsa/vendor/cbmc.h \
-  crypto/slhdsa/vendor/plat_local.h \
-  crypto/slhdsa/vendor/sha3_api.c \
-  crypto/slhdsa/vendor/sha3_api.h \
-  crypto/slhdsa/vendor/sha3_f1600.c \
-  crypto/slhdsa/vendor/slh_adrs.h \
-  crypto/slhdsa/vendor/slh_dsa.c \
-  crypto/slhdsa/vendor/slh_dsa.h \
-  crypto/slhdsa/vendor/slh_param.h \
-  crypto/slhdsa/vendor/slh_shake.c \
-  crypto/slhdsa/vendor/slh_sys.h \
-  crypto/slhdsa/vendor/slh_var.h
+  crypto/shrincs_dev.h
 
 if USE_ASM
 crypto_libsyscoin_crypto_base_la_SOURCES += crypto/sha256_sse4.cpp
@@ -1166,7 +1144,7 @@ lib_LTLIBRARIES += $(LIBSYSCOINCONSENSUS)
 
 include_HEADERS = script/syscoinconsensus.h
 # SYSCOIN: Keep the public script-verification library crypto closure explicit.
-# Witness v2 requires the SLH verifier but no quorum or transport algorithms.
+# Witness v2 requires the SHRINCS verifier but no quorum or transport algorithms.
 libsyscoinconsensus_la_SOURCES = \
   support/cleanse.cpp \
   crypto/hmac_sha512.cpp \
@@ -1176,12 +1154,6 @@ libsyscoinconsensus_la_SOURCES = \
   crypto/sha512.cpp \
   crypto/shrincs_dev.cpp \
   crypto/shrincs_dev.h \
-  crypto/slhdsa/slhdsa.cpp \
-  crypto/slhdsa/secure.cpp \
-  crypto/slhdsa/vendor/slh_dsa.c \
-  crypto/slhdsa/vendor/slh_shake.c \
-  crypto/slhdsa/vendor/sha3_api.c \
-  crypto/slhdsa/vendor/sha3_f1600.c \
   $(libsyscoin_consensus_a_SOURCES)
 
 if USE_ASM
@@ -1250,13 +1222,9 @@ CTAES_DIST += crypto/ctaes/ctaes.h
 CTAES_DIST += crypto/ctaes/README.md
 CTAES_DIST += crypto/ctaes/test.c
 
-# SYSCOIN: Keep the exact vendored primitive provenance in source distributions.
-PQ_CRYPTO_DIST = \
-  crypto/slhdsa/README.md
-
-# SYSCOIN: Binary packages carry the exact third-party primitive notice.
-slhdsadocdir = $(docdir)/pq-crypto/slhdsa
-dist_slhdsadoc_DATA = crypto/slhdsa/LICENSE.upstream
+# The native signer uses the same pinned implementation on every supported host.
+shrincsdocdir = $(docdir)/pq-crypto/shrincs
+dist_shrincsdoc_DATA = native/LICENSE.shrincs
 
 CLEANFILES = $(EXTRA_LIBRARIES)
 if ENABLE_BTCHEADERNODE_BUILD
@@ -1286,8 +1254,7 @@ CLEANFILES += obj/build.h
 IMMER_DIST = immer/immer immer/LICENSE immer/README.syscoin
 EXTRA_DIST = $(NATIVE_INPUTS) native/proof.h \
   $(CTAES_DIST)   \
-  $(IMMER_DIST)   \
-  $(PQ_CRYPTO_DIST)
+  $(IMMER_DIST)
 
 config/syscoin-config.h: config/stamp-h1
 	@$(MAKE) -C $(top_builddir) $(subdir)/$(@)

@@ -178,7 +178,7 @@ static std::vector<RPCResult> DecodeTxDoc(const std::string& txid_field_doc)
             {RPCResult::Type::STR_HEX, "pqOwnerCommitment", /*optional=*/true, "Raw P2MR owner address witness program"},
             {RPCResult::Type::STR, "collateralMode", /*optional=*/true, "P2MR registration policy: funded-p2mr or owner-bound-external"},
             {RPCResult::Type::STR_HEX, "collateralKeyCommitment", /*optional=*/true, "Collateral-role key commitment (uint256 hex)"},
-            {RPCResult::Type::STR_HEX, "bootstrapOwnerOpening", /*optional=*/true, "Public SLH bootstrap owner key"},
+            {RPCResult::Type::STR_HEX, "bootstrapOwnerOpening", /*optional=*/true, "Public SHRINCS bootstrap owner key"},
             {RPCResult::Type::STR, "bootstrapOwnerAddress", /*optional=*/true, "P2MR bootstrap owner address"},
             {RPCResult::Type::STR_HEX, "bootstrapOwnerNonce", /*optional=*/true, "Live owner derivation nonce (uint256 hex)"},
             // SYSCOIN END: Provider JSON separates historical and PQ keys.
@@ -213,7 +213,7 @@ static std::vector<RPCResult> DecodeTxDoc(const std::string& txid_field_doc)
             {RPCResult::Type::NUM, "ownerKeyVersion", /*optional=*/true, "Authorizing PQ owner key version, or zero for the legacy owner"},
             // SYSCOIN END: Registrar JSON has voting keys, not an NEVM address.
             {RPCResult::Type::NUM, "collateralOutputIndex", /*optional=*/true, "SYSCOIN replacement collateral output index"},
-            {RPCResult::Type::STR_HEX, "collateralKeyCommitment", /*optional=*/true, "Dedicated cold collateral SLH key commitment"},
+            {RPCResult::Type::STR_HEX, "collateralKeyCommitment", /*optional=*/true, "Dedicated cold collateral SHRINCS key commitment"},
             {RPCResult::Type::STR_HEX, "inputsHash", "Inputs Hash"}
         }},
         {RPCResult::Type::OBJ, "proUpRevTx", /*optional=*/true, "",

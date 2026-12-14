@@ -37,6 +37,12 @@ The interface is defined in the C header `syscoinconsensus.h` located in `src/sc
 - `unsigned int flags` - The script validation flags *(see below)*.
 - `syscoinconsensus_error* err` - Will have the error/success code for the operation *(see below)*.
 
+###### syscoinconsensus_verify_script_with_genesis
+
+API version 4 accepts the same inputs as the spent-output function below, with the 32-byte genesis block hash in serialized order and its length before `nIn`. Use it for voting and cold collateral spends. Supply the genesis from the selected network. Missing, zero or incorrectly sized hashes report `syscoinconsensus_ERR_INVALID_GENESIS`.
+
+`syscoinconsensus_SCRIPT_FLAGS_VERIFY_ALL` includes the SHRINCS payment, owner and typed Sentry checks. For historical replay, select the flags for the height being validated. Witness v2 starts at PQ preparation. The three SHRINCS flags activate together once SegWit and DIP3 are also active.
+
 ###### syscoinconsensus_verify_script_with_spent_outputs
 - `const unsigned char *scriptPubKey` - The previous output script that encumbers spending.
 - `unsigned int scriptPubKeyLen` - The number of bytes for the `scriptPubKey`.

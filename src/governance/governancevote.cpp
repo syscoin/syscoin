@@ -268,7 +268,7 @@ bool CGovernanceVote::SignPQ(const CBlockIndex& signing_block,
                              uint32_t global_key_version,
                              llmq::pq::GovernanceAuthPurpose purpose)
 {
-    // SYSCOIN: SLH signing must never inherit consensus/governance locks.
+    // SYSCOIN: SHRINCS signing must never inherit consensus/governance locks.
     AssertLockNotHeld(cs_main);
     AssertGovernanceLockNotHeld();
 
@@ -312,7 +312,7 @@ llmq::pq::GovernanceAuthResult CGovernanceVote::CheckPQSignature(
     llmq::pq::GovernanceAuthPurpose purpose,
     std::string& error) const
 {
-    // SYSCOIN: SLH verification must never inherit consensus/governance locks.
+    // SYSCOIN: SHRINCS verification must never inherit consensus/governance locks.
     AssertLockNotHeld(cs_main);
     AssertGovernanceLockNotHeld();
 

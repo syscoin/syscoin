@@ -68,12 +68,10 @@ const std::string WATCHS{"watchs"};
 const std::string GOBJECT{"gobject"};
 const std::string PQ_VOTING_KEY{"pqvotingkey"};
 const std::string PQ_VOTING_CRYPTED_KEY{"pqvotingckey"};
-const std::string SHRINCS_OWNER_KEY{"shrincsownerkey"};
-const std::string SHRINCS_OWNER_CRYPTED_KEY{"shrincsownerckey"};
-const std::string PQ_OWNER_KEY{"pqownerkey"};
+const std::string PQ_OWNER_KEY{"shrincsownerkey"};
+const std::string PQ_OWNER_CRYPTED_KEY{"shrincsownerckey"};
 const std::string PQ_BOUND_COLLATERAL{"pqboundcollateral"};
 const std::string PQ_OWNER_SUCCESSOR{"pqownersuccessor"};
-const std::string PQ_OWNER_CRYPTED_KEY{"pqownerckey"};
 const std::string PQ_COLLATERAL_KEY{"pqcollateralkey"};
 const std::string PQ_COLLATERAL_CRYPTED_KEY{"pqcollateralckey"};
 const std::string PQ_PAYMENT_KEY{"pqpaymentkey"};
@@ -179,7 +177,6 @@ static const std::string& PQRecordType(PQKeyRole role, bool encrypted)
 {
     switch (role) {
     case PQKeyRole::VOTING: return encrypted ? DBKeys::PQ_VOTING_CRYPTED_KEY : DBKeys::PQ_VOTING_KEY;
-    case PQKeyRole::SHRINCS_OWNER: return encrypted ? DBKeys::SHRINCS_OWNER_CRYPTED_KEY : DBKeys::SHRINCS_OWNER_KEY;
     case PQKeyRole::OWNER: return encrypted ? DBKeys::PQ_OWNER_CRYPTED_KEY : DBKeys::PQ_OWNER_KEY;
     case PQKeyRole::COLLATERAL: return encrypted ? DBKeys::PQ_COLLATERAL_CRYPTED_KEY : DBKeys::PQ_COLLATERAL_KEY;
     case PQKeyRole::PAYMENT: return encrypted ? DBKeys::PQ_PAYMENT_CRYPTED_KEY : DBKeys::PQ_PAYMENT_KEY;
@@ -187,14 +184,14 @@ static const std::string& PQRecordType(PQKeyRole role, bool encrypted)
     assert(false);
 }
 
-bool WalletBatch::RememberBootstrapPolicy(const slhdsa::PublicKey& live_root, const uint256& digest)
+bool WalletBatch::RememberBootstrapPolicy(const PQKeyId& live_root, const uint256& digest)
 {
     const auto key{std::make_pair(std::string{"pqbootstrappolicy"}, live_root)};
     uint256 existing;
     return m_batch->Read(key, existing) ? existing == digest : WriteIC(key, digest, false);
 }
 
-bool WalletBatch::WriteBoundCollateral(const slhdsa::PublicKey& cold_key, const uint256& bootstrap_owner)
+bool WalletBatch::WriteBoundCollateral(const PQKeyId& cold_key, const uint256& bootstrap_owner)
 {
     return WriteIC(std::make_pair(DBKeys::PQ_BOUND_COLLATERAL, cold_key), bootstrap_owner, true);
 }
@@ -210,17 +207,17 @@ bool WalletBatch::WriteShrincsCompactBinding(const uint256& binding)
     return WriteIC(std::string{"shrincscompactbinding"}, binding);
 }
 
-bool WalletBatch::WriteOwnerSuccessor(const slhdsa::PublicKey& commitment, const slhdsa::PublicKey& master_public_key, bool opened, const OwnerKeyDerivation& derivation)
+bool WalletBatch::WriteOwnerSuccessor(const PQKeyId& commitment, const PQKeyId& master_public_key, bool opened, const OwnerKeyDerivation& derivation)
 {
     return WriteIC(std::make_pair(DBKeys::PQ_OWNER_SUCCESSOR, commitment), std::make_pair(master_public_key, std::make_pair(opened, derivation)), true);
 }
 
-bool WalletBatch::WritePQKey(PQKeyRole role, const slhdsa::PublicKey& public_key, const CKeyingMaterial& secret)
+bool WalletBatch::WritePQKey(PQKeyRole role, const PQKeyId& public_key, const CKeyingMaterial& secret)
 {
     return WriteIC(std::make_pair(PQRecordType(role, false), public_key), secret, false);
 }
 
-bool WalletBatch::WriteCryptedPQKey(PQKeyRole role, const slhdsa::PublicKey& public_key,
+bool WalletBatch::WriteCryptedPQKey(PQKeyRole role, const PQKeyId& public_key,
                                    const std::vector<unsigned char>& secret, bool erase_plaintext)
 {
     if (!WriteIC(std::make_pair(PQRecordType(role, true), public_key),
@@ -248,7 +245,7 @@ bool WalletBatch::WriteRetiredPQPaymentSeed(const uint256& id, const std::vector
     return WriteIC(DBKeys::PQ_PAYMENT_RETIRED_SEED, std::tie(id, ciphertext, checksum), false);
 }
 
-bool WalletBatch::WritePQPaymentChild(uint8_t branch, uint32_t index, const slhdsa::PublicKey& public_key)
+bool WalletBatch::WritePQPaymentChild(uint8_t branch, uint32_t index, const PQKeyId& public_key)
 {
     return WriteIC(std::make_tuple(DBKeys::PQ_PAYMENT_CHILD, branch, index), public_key, false);
 }
@@ -1287,7 +1284,7 @@ static DBErrors LoadPQKeys(CWallet* pwallet, DatabaseBatch& batch, PQKeyRole rol
 {
     const auto plain = LoadRecords(pwallet, batch, PQRecordType(role, false),
         [role](CWallet* wallet, DataStream& key, CDataStream& value, std::string& error) EXCLUSIVE_LOCKS_REQUIRED(wallet->cs_wallet) {
-            slhdsa::PublicKey public_key;
+            PQKeyId public_key;
             CKeyingMaterial secret;
             key >> public_key;
             value >> secret;
@@ -1299,7 +1296,7 @@ static DBErrors LoadPQKeys(CWallet* pwallet, DatabaseBatch& batch, PQKeyRole rol
         });
     const auto encrypted = LoadRecords(pwallet, batch, PQRecordType(role, true),
         [role](CWallet* wallet, DataStream& key, CDataStream& value, std::string& error) EXCLUSIVE_LOCKS_REQUIRED(wallet->cs_wallet) {
-            slhdsa::PublicKey public_key;
+            PQKeyId public_key;
             std::vector<unsigned char> secret;
             uint256 checksum;
             key >> public_key;
@@ -1363,7 +1360,7 @@ static DBErrors LoadPQPaymentChain(CWallet* pwallet, DatabaseBatch& batch) EXCLU
         [](CWallet* wallet, DataStream& key, CDataStream& value, std::string& error) EXCLUSIVE_LOCKS_REQUIRED(wallet->cs_wallet) {
             uint8_t branch;
             uint32_t index;
-            slhdsa::PublicKey pubkey;
+            PQKeyId pubkey;
             key >> branch >> index;
             value >> pubkey;
             if (!key.empty() || !value.empty() || branch > 3 || !wallet->LoadPQPaymentChild(branch, index, pubkey)) {
@@ -1458,13 +1455,13 @@ DBErrors WalletBatch::LoadWallet(CWallet* pwallet)
         // Load decryption keys
         result = std::max(LoadDecryptionKeys(pwallet, *m_batch), result);
 
-        for (const auto role : {PQKeyRole::VOTING, PQKeyRole::OWNER, PQKeyRole::COLLATERAL, PQKeyRole::PAYMENT, PQKeyRole::SHRINCS_OWNER}) {
+        for (const auto role : {PQKeyRole::VOTING, PQKeyRole::OWNER, PQKeyRole::COLLATERAL, PQKeyRole::PAYMENT}) {
             result = std::max(LoadPQKeys(pwallet, *m_batch, role), result);
         }
         result = std::max(LoadPQPaymentChain(pwallet, *m_batch), result);
         const auto bindings{LoadRecords(pwallet, *m_batch, DBKeys::PQ_BOUND_COLLATERAL,
             [](CWallet* wallet, DataStream& key, CDataStream& value, std::string& error) EXCLUSIVE_LOCKS_REQUIRED(wallet->cs_wallet) {
-                slhdsa::PublicKey cold_key;
+                PQKeyId cold_key;
                 uint256 bootstrap_owner;
                 key >> cold_key;
                 value >> bootstrap_owner;
@@ -1477,7 +1474,7 @@ DBErrors WalletBatch::LoadWallet(CWallet* pwallet)
         result = std::max(result, bindings.m_result);
         const auto successors{LoadRecords(pwallet, *m_batch, DBKeys::PQ_OWNER_SUCCESSOR,
             [](CWallet* wallet, DataStream& key, CDataStream& value, std::string& error) EXCLUSIVE_LOCKS_REQUIRED(wallet->cs_wallet) {
-                slhdsa::PublicKey commitment, master_public_key;
+                PQKeyId commitment, master_public_key;
                 bool opened;
                 OwnerKeyDerivation derivation;
                 key >> commitment;

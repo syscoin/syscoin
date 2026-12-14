@@ -453,7 +453,7 @@ bool CheckSyscoinMint(
         return FormatSyscoinErrorMessage(state, "mint-payment-commitment-required", fJustCheck);
     }
     const CScript payment_script{payment_commitment ?
-        p2mr::AuthorityScript(consensus.hashGenesisBlock, *payment_commitment, p2mr::Role::PAYMENT) : CScript{}};
+        CScript{} << OP_2 << ToByteVector(p2mr::ShrincsPaymentRootFromCommitment(consensus.hashGenesisBlock, *payment_commitment)) : CScript{}};
     bool bFoundDest = false;
     for (const auto &vout : tx.vout) {
         if (vout.scriptPubKey.IsUnspendable()) {

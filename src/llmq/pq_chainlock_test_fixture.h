@@ -19,14 +19,14 @@ class ChainstateManager;
 
 namespace llmq::pq::test {
 
-inline constexpr uint16_t QUORUM_SNAPSHOT_FIXTURE_VERSION{1};
+inline constexpr uint16_t QUORUM_SNAPSHOT_FIXTURE_VERSION{2};
 inline constexpr std::size_t MAX_QUORUM_SNAPSHOT_FIXTURE_BYTES{8U << 20};
 inline constexpr std::size_t MAX_QUORUM_SNAPSHOT_FIXTURE_POINTS{16};
 
 /** Positive roster fixtures model an already enrolled, distinct owner for each member. */
 inline OwnerKeyRecord FixtureEnrolledOwner(const uint256& member, int32_t enrollment_height)
 {
-    GlobalPublicKey commitment{};
+    RoleCommitment commitment{};
     std::copy(member.begin(), member.end(), commitment.begin());
     return {.commitment = commitment, .key_version = 1, .activated_height = enrollment_height,
             .enrolled_height = enrollment_height, .derivation_nonce = {}};

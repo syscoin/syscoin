@@ -5,7 +5,7 @@
 #ifndef SYSCOIN_TEST_UTIL_PQ_CRYPTO_WORKER_H
 #define SYSCOIN_TEST_UTIL_PQ_CRYPTO_WORKER_H
 
-#include <crypto/slhdsa/slhdsa.h>
+#include <masternode/pq_operatorkeys.h>
 
 #include <array>
 #include <cstddef>
@@ -21,24 +21,24 @@ inline constexpr std::size_t MAX_JOBS{801};
 inline constexpr std::uint32_t MAX_MEMBER{800};
 inline constexpr char WORKER_FLAG[]{"--pq-test-crypto-worker"};
 
-enum class Operation : std::uint32_t { Keygen = 1, Sign = 2 };
+enum class Operation : std::uint32_t { Keygen = 1, Register = 2, Readiness = 3 };
 
 struct Job {
     std::uint32_t member{};
-    slhdsa::KeyGenerationSeed seed{};
+    std::array<std::uint8_t, llmq::pq::OperatorCredential::SEED_SIZE> seed{};
     std::array<std::uint8_t, 32> digest{};
 };
 
 struct Request {
     Operation operation{Operation::Keygen};
-    std::vector<std::uint8_t> context;
+    uint256 genesis;
     std::vector<Job> jobs;
 };
 
 struct Result {
     std::uint32_t member{};
-    slhdsa::PublicKey public_key{};
-    slhdsa::Signature signature{};
+    llmq::pq::GlobalPublicKey public_key{};
+    llmq::pq::GlobalSignature signature{};
 };
 
 /** All protocol and crypto failures throw std::runtime_error. */

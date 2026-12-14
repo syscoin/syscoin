@@ -164,7 +164,7 @@ static RPCHelpMan mnauth()
             {
                 {"nodeId", RPCArg::Type::NUM, RPCArg::Optional::NO, "Internal peer id of the node the mock data gets added to"},
                 {"proTxHash", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The authenticated proTxHash as hex string"},
-                {"globalPublicKey", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The authenticated 32-byte SLH-DSA public key as hex"},
+                {"globalPublicKey", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The authenticated 48-byte SHRINCS public key as hex"},
                 {"globalKeyVersion", RPCArg::Type::NUM, RPCArg::Optional::NO, "The authenticated nonzero global key version"},
             },
             RPCResult{
@@ -193,7 +193,7 @@ static RPCHelpMan mnauth()
         std::all_of(public_key_bytes->begin(), public_key_bytes->end(),
                     [](uint8_t byte) { return byte == 0; })) {
         throw JSONRPCError(RPC_INVALID_PARAMETER,
-                           "globalPublicKey must be a nonzero 32-byte key");
+                           "globalPublicKey must be a nonzero 48-byte key");
     }
     llmq::pq::GlobalPublicKey public_key{};
     std::copy(public_key_bytes->begin(), public_key_bytes->end(),

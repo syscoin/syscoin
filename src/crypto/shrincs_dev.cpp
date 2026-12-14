@@ -222,15 +222,19 @@ bool Stateless(Bytes pk, Bytes sig, const CSHA256& seed, Bytes message)
 
 bool HasStatelessSignatureEncoding(Bytes signature)
 {
-    return signature.size() == 5777 && signature.front() == 255;
+    return signature.size() == STATELESS_SIGNATURE_BYTES && signature.front() == 255;
+}
+
+size_t SignatureSize(uint8_t header)
+{
+    if (header == 255) return STATELESS_SIGNATURE_BYTES;
+    const unsigned depth{255U - header};
+    return 17 + (std::min(depth, 64U) + 7) / 8 + 514 + 16 * depth;
 }
 
 bool HasValidSignatureSize(Bytes signature)
 {
-    if (signature.empty()) return false;
-    if (signature.front() == 255) return HasStatelessSignatureEncoding(signature);
-    const unsigned depth{255U - signature.front()};
-    return signature.size() == 17 + (std::min(depth, 64U) + 7) / 8 + 514 + 16 * depth;
+    return !signature.empty() && signature.size() == SignatureSize(signature.front());
 }
 
 template <size_t N>
@@ -266,6 +270,16 @@ bool VerifyOwnerSpend(Bytes key, Bytes digest, Bytes signature)
 bool VerifyStatelessOperator(Bytes key, Bytes digest, Bytes signature)
 {
     return HasStatelessSignatureEncoding(signature) && Verify("SYS_SENTRY_SHRINCS_OPERATOR_V1", key, digest, signature);
+}
+
+bool VerifyFundingVote(Bytes key, Bytes digest, Bytes signature)
+{
+    return HasStatelessSignatureEncoding(signature) && Verify("SYS_SENTRY_SHRINCS_FUNDING_VOTE_V1", key, digest, signature);
+}
+
+bool VerifyVotingSpend(Bytes key, Bytes digest, Bytes signature)
+{
+    return HasStatelessSignatureEncoding(signature) && Verify("SYS_P2MR_SHRINCS_VOTING_SPEND_V1", key, digest, signature);
 }
 
 bool VerifyColdCollateralSpend(Bytes key, Bytes digest, Bytes signature)

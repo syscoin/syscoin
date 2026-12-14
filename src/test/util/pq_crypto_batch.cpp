@@ -154,7 +154,7 @@ std::vector<Result> RunBatches(const std::filesystem::path& executable,
     // Validate the complete request, including duplicate IDs across partitions.
     WriteRequest(new_directory / "manifest", request);
     const std::size_t count = std::min(workers, request.jobs.size());
-    std::vector<Request> partitions(count, Request{request.operation, request.context, {}});
+    std::vector<Request> partitions(count, Request{request.operation, request.genesis, {}});
     for (std::size_t index{0}; index < request.jobs.size(); ++index) {
         partitions[index % count].jobs.push_back(request.jobs[index]);
     }

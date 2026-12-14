@@ -26,9 +26,6 @@ EXCLUDE_FILES_WITH_PREFIX = ['contrib/devtools/syscoin-tidy',
                              'src/tinyformat.h',
                              'src/bench/nanobench.h',
                              'src/test/fuzz/FuzzedDataProvider.h',
-                             # SYSCOIN: Preserve the pinned SLH-DSA reference
-                             # implementation's upstream header layout.
-                             'src/crypto/slhdsa/vendor',
                              'src/immer']
 
 

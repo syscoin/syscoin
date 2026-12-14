@@ -7,7 +7,7 @@
 #include <addresstype.h>
 #include <chainparams.h>
 #include <coins.h>
-#include <crypto/slhdsa/slhdsa.h>
+#include <masternode/pq_operatorkeys.h>
 #include <dsnotificationinterface.h>
 #include <evo/deterministicmns.h>
 #include <governance/governance.h>
@@ -84,18 +84,18 @@ uint256 NonNullHash(uint32_t value)
     return hash;
 }
 
-slhdsa::SecretKey DeterministicKey(uint8_t offset)
+OperatorCredential DeterministicKey(uint8_t offset)
 {
-    slhdsa::KeyGenerationSeed seed;
+    std::array<uint8_t, OperatorCredential::SEED_SIZE> seed;
     for (std::size_t i{0}; i < seed.size(); ++i) {
         seed[i] = static_cast<uint8_t>(i + offset);
     }
-    auto key = slhdsa::GenerateSecretKey(seed);
+    auto key = OperatorCredential::FromSeed(NonNullHash(1), seed);
     BOOST_REQUIRE(key);
     return std::move(*key);
 }
 
-GlobalKeyRecord StoredKey(const slhdsa::SecretKey& key,
+GlobalKeyRecord StoredKey(const OperatorCredential& key,
                           uint32_t key_version,
                           uint32_t height)
 {
@@ -152,7 +152,7 @@ MNAUTHTranscript Transcript(const GlobalKeyRecord& initiator_key,
 }
 
 PQMNAUTHMessage SignMessage(const uint256& genesis,
-                            const slhdsa::SecretKey& signer,
+                            const OperatorCredential& signer,
                             const GlobalKeyRecord& initiator_key,
                             const GlobalKeyRecord& responder_key,
                             const MNAUTHTranscript& transcript)
@@ -170,9 +170,7 @@ PQMNAUTHMessage SignMessage(const uint256& genesis,
         message.signer_pro_tx_hash = transcript.responder_pro_tx_hash;
         message.signer_global_key_version = transcript.responder_global_key_version;
     }
-    BOOST_REQUIRE(slhdsa::SignDeterministic(
-        signer, std::span<const uint8_t>{digest->begin(), digest->size()},
-        GetGlobalAuthContext(GlobalAuthPurpose::MNAUTH), message.signature));
+    BOOST_REQUIRE(signer.Sign(GlobalAuthPurpose::MNAUTH, *digest, message.signature));
     return message;
 }
 
@@ -309,7 +307,7 @@ CMNAuth::VerifyRequest AsyncVerifyRequest(
     request.message.signer_global_key_version =
         request.context.connection.remote.global_key_version;
     request.message.signer_role = request.expected_signer_role;
-    request.message.signature[0] = 1;
+    request.message.signature[0] = 0xff;
     BOOST_REQUIRE(request.message.IsStructurallyValid());
     return request;
 }
@@ -565,7 +563,7 @@ public:
                 member->collateralOutpoint = COutPoint{NonNullHash(local ? 300 : 301), 0};
                 auto state{std::make_shared<CDeterministicMNState>()};
                 state->keyIDOwner.begin()[0] = local ? 1 : 2;
-                GlobalPublicKey owner{};
+                RoleCommitment owner{};
                 owner.front() = local ? 1 : 2;
                 BOOST_REQUIRE(state->pqOwnerKey.UpdateCommitment(owner, PREPARATION_HEIGHT));
                 state->addr = local ? context.local_service
@@ -634,7 +632,7 @@ public:
         // publication ordering while retaining production admission/completions.
         hooks.verify = [](MNAUTHVerificationTask&) { return true; };
         hooks.sign = [](const uint256&, uint32_t, const uint256&, GlobalSignature& signature) {
-            signature[0] = 1;
+            signature[0] = 0xff;
             return true;
         };
         hooks.wake = [this] {
@@ -672,7 +670,7 @@ public:
         request.message.signer_role = request.expected_signer_role;
         request.message.signer_pro_tx_hash = context.connection.remote.pro_tx_hash;
         request.message.signer_global_key_version = context.remote_key.key_version;
-        request.message.signature[0] = 1;
+        request.message.signature[0] = 0xff;
         const auto result{async.EnqueueVerify(std::move(request))};
         BOOST_REQUIRE(result.Accepted());
         node.SetMNAuthPending(CMNAuthPendingPhase::VERIFY_PENDING, result.deadline_micros);
@@ -927,7 +925,7 @@ public:
                     auto state{std::make_shared<CDeterministicMNState>()};
                     state->keyIDOwner.begin()[0] = member + 1;
                     if (height >= preparation_height) {
-                        GlobalPublicKey owner{};
+                        RoleCommitment owner{};
                         owner.front() = member + 1;
                         BOOST_REQUIRE(state->pqOwnerKey.UpdateCommitment(owner, preparation_height));
                     }
@@ -1194,7 +1192,7 @@ public:
         CService service;
         BOOST_CHECK(!GetActiveMasternodeIdentity(provider, version, public_key, service));
         GlobalSignature signature;
-        signature.fill(1);
+        signature.fill(0xff);
         BOOST_CHECK(!SignActiveMasternodeMNAUTH(
             publication.context.connection.local.pro_tx_hash,
             publication.context.local_key.key_version, NonNullHash(70'006), signature));
@@ -1332,7 +1330,7 @@ public:
         BOOST_CHECK(!GetActiveMasternodeIdentity(
             actual_provider, version, public_key, service));
         GlobalSignature signature;
-        signature.fill(1);
+        signature.fill(0xff);
         BOOST_CHECK(!SignActiveMasternodeMNAUTH(
             provider, chain.Key(m_member, m_parent_key).key_version,
             NonNullHash(70'007), signature));
@@ -2525,7 +2523,7 @@ BOOST_AUTO_TEST_CASE(wire_encoding_is_fixed_and_strict)
     PQMNAUTHMessage message;
     message.signer_pro_tx_hash = NonNullHash(1);
     message.signer_global_key_version = 2;
-    message.signature[0] = 3;
+    message.signature[0] = 0xff;
 
     const auto encoded = Encode(message);
     BOOST_CHECK_EQUAL(encoded.size(), PQMNAUTHMessage::WIRE_SIZE);
@@ -2556,6 +2554,8 @@ BOOST_AUTO_TEST_CASE(wire_encoding_is_fixed_and_strict)
     unknown_role[sizeof(uint16_t) + 32 + sizeof(uint32_t)] = 0xff;
     BOOST_CHECK(!DecodePQMNAUTHMessage(unknown_role, decoded));
 
+    message.signature[0] = 0xfe;
+    BOOST_CHECK(!message.IsStructurallyValid());
     message.signature.fill(0);
     BOOST_CHECK(!message.IsStructurallyValid());
     DataStream output;
@@ -3228,7 +3228,7 @@ BOOST_AUTO_TEST_CASE(shared_netgroup_admits_small_quorum_verification_burst)
         message.signer_global_key_version =
             transcript.initiator_global_key_version;
         message.signer_role = MNAUTHSignerRole::INITIATOR;
-        message.signature[0] = 1;
+        message.signature[0] = 0xff;
         MNAUTHVerificationError error;
         auto task = manager.Prepare(
             peer_id, shared_source, genesis, initiator_key, responder_key,
@@ -3287,7 +3287,7 @@ BOOST_AUTO_TEST_CASE(async_deadline_skips_queued_crypto_and_expires_late_result)
     };
     hooks.sign = [](const uint256&, uint32_t, const uint256&,
                     GlobalSignature& signature) {
-        signature[0] = 1;
+        signature[0] = 0xff;
         return true;
     };
     CMNAuth::AsyncProcessor async{config, std::move(hooks)};
@@ -3362,7 +3362,7 @@ BOOST_AUTO_TEST_CASE(async_cancel_and_nodeid_reuse_do_not_leak_verifier_session)
     };
     hooks.sign = [](const uint256&, uint32_t, const uint256&,
                     GlobalSignature& signature) {
-        signature[0] = 1;
+        signature[0] = 0xff;
         return true;
     };
     CMNAuth::AsyncProcessor async{CMNAuth::AsyncConfig{},
@@ -3406,7 +3406,7 @@ BOOST_AUTO_TEST_CASE(async_responder_identity_limit_preserves_capacity_and_expir
     CMNAuth::AsyncHooks hooks;
     hooks.now_micros = [&] { return now.load(); };
     hooks.sign = [](const uint256&, uint32_t, const uint256&, GlobalSignature& signature) {
-        signature[0] = 1;
+        signature[0] = 0xff;
         return true;
     };
     CMNAuth::AsyncProcessor async{CMNAuth::AsyncConfig{}, std::move(hooks)};
@@ -3493,7 +3493,7 @@ BOOST_AUTO_TEST_CASE(async_sign_lanes_reserve_and_prioritize_local_initiator)
             entered_cv.notify_all();
             release_cv.wait(lock, [&] { return release_first; });
         }
-        signature[0] = 1;
+        signature[0] = 0xff;
         return true;
     };
     CMNAuth::AsyncProcessor async{CMNAuth::AsyncConfig{},
@@ -3711,7 +3711,7 @@ BOOST_AUTO_TEST_CASE(async_runnable_signing_has_priority_and_governance_uses_ack
     }
     hook_release_cv.notify_all();
 
-    // The injected clock isolates expiry, but the hook still signs with SLH.
+    // The injected clock isolates expiry, but the hook still signs with SHRINCS.
     // Use the live signer's wall-clock budget for the actual crypto waits.
     const auto signing_timeout{std::chrono::duration_cast<std::chrono::milliseconds>(
         CMNAuth::AsyncConfig{}.sign_timeout)};
@@ -3815,7 +3815,7 @@ BOOST_AUTO_TEST_CASE(async_ack_and_cancel_restore_both_lanes_and_expired_work_st
                     return false;
                 }
             }
-            signature[0] = 1;
+            signature[0] = 0xff;
             return true;
         };
         CMNAuth::AsyncConfig config;
@@ -3951,7 +3951,7 @@ BOOST_AUTO_TEST_CASE(async_sign_demand_releases_on_cancel_and_stop)
         entered = true;
         entered_cv.notify_all();
         release_cv.wait(lock, [&] { return release; });
-        signature[0] = 1;
+        signature[0] = 0xff;
         return true;
     };
     CMNAuth::AsyncProcessor async{CMNAuth::AsyncConfig{},
@@ -4078,7 +4078,7 @@ BOOST_AUTO_TEST_CASE(async_interrupt_cancels_queues_without_joining_active_hooks
     hooks.sign = [&](const uint256&, uint32_t, const uint256&,
                      GlobalSignature& signature) {
         if (!enter_hook(sign_calls)) return false;
-        signature[0] = 1;
+        signature[0] = 0xff;
         return true;
     };
     CMNAuth::AsyncConfig config;
@@ -4235,7 +4235,7 @@ BOOST_FIXTURE_TEST_CASE(live_validation_backpressure_progresses_before_mnauth_ac
         return true;
     };
     // This test uses the live signer, not CompletionPublicationFixture::Hooks().
-    // Give real SLH operations the executor's signing budget, including under
+    // Give real SHRINCS operations the executor's signing budget, including under
     // sanitizers. Keep the shorter waits for non-crypto synchronization below.
     const auto signing_timeout{CMNAuth::AsyncConfig{}.sign_timeout};
     const auto wait_for_sign_completion = [&](uint64_t expected_completed) {
@@ -4394,9 +4394,8 @@ BOOST_FIXTURE_TEST_CASE(live_validation_backpressure_progresses_before_mnauth_ac
     broadcaster.join();
     BOOST_REQUIRE(governance_result.wait_for(std::chrono::milliseconds{0}) == std::future_status::ready);
     BOOST_CHECK(governance_result.get());
-    BOOST_CHECK(slhdsa::Verify(fixture.context.local_key.public_key,
-        std::span<const uint8_t>{governance_digest.begin(), governance_digest.size()},
-        GetGlobalAuthContext(GlobalAuthPurpose::GOVERNANCE_TRIGGER), governance_signature));
+    BOOST_CHECK(VerifyOperatorSignature(fixture.context.local_key.public_key,
+        GlobalAuthPurpose::GOVERNANCE_TRIGGER, governance_digest, governance_signature));
     // The first acknowledgement was supplied by the ordinary pump, after
     // live validation finished. Let its successor finish, then retain the
     // existing early-interruption control for the remaining completion.
@@ -4426,7 +4425,7 @@ BOOST_AUTO_TEST_CASE(stale_sign_ack_cannot_release_reused_node_generation)
     hooks.sign = [&](const uint256&, uint32_t, const uint256&,
                      GlobalSignature& signature) {
         ++sign_calls;
-        signature[0] = 1;
+        signature[0] = 0xff;
         return true;
     };
     CMNAuth::AsyncProcessor async{CMNAuth::AsyncConfig{},

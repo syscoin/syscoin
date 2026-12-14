@@ -23,7 +23,7 @@
 #include <index/txindex.h>
 #include <variant>
 using namespace wallet;
-using WalletVotingKey = std::variant<CKeyID, slhdsa::PublicKey>;
+using WalletVotingKey = std::variant<CKeyID, PQKeyId>;
 
 UniValue VoteWithMasternodes(const std::map<uint256, WalletVotingKey>& keys,
                              const uint256& hash, vote_signal_enum_t eVoteSignal,
@@ -42,7 +42,7 @@ UniValue VoteWithMasternodes(const std::map<uint256, WalletVotingKey>& keys,
     if (object_type != GOVERNANCE_OBJECT_PROPOSAL || eVoteSignal != VOTE_SIGNAL_FUNDING) {
         throw JSONRPCError(
             RPC_INVALID_PARAMETER,
-            "This vote signal requires the online masternode SLH operator key; the wallet voting key is authorized only for proposal funding");
+            "This vote signal requires the online masternode SHRINCS operator key; the wallet voting key is authorized only for proposal funding");
     }
 
     int nSuccessful = 0;
@@ -68,13 +68,13 @@ UniValue VoteWithMasternodes(const std::map<uint256, WalletVotingKey>& keys,
             const bool pq{tip && IsPQGovernanceEnabledAtHeight(tip->nHeight)};
             if (!dmn) {
                 error = "Can't find masternode by proTxHash";
-            } else if (pq != std::holds_alternative<slhdsa::PublicKey>(selected_key)) {
+            } else if (pq != std::holds_alternative<PQKeyId>(selected_key)) {
                 error = "Voting rules changed; retry with the current voting key";
             } else if (pq) {
                 const auto& key{dmn->pdmnState->pqVotingKey};
                 // Match the online governance signer's six-block relay floor.
                 const auto* signing_block{tip->nHeight >= 6 ? tip->GetAncestor(tip->nHeight - 6) : nullptr};
-                if (!key.HasActiveKey() || key.commitment != llmq::pq::VotingAuthorityCommitment(Params().GetConsensus().hashGenesisBlock, std::get<slhdsa::PublicKey>(selected_key))) {
+                if (!key.HasActiveKey() || key.commitment != std::get<PQKeyId>(selected_key)) {
                     error = "Masternode voting key was rotated or revoked";
                 } else if (!signing_block || !IsPQGovernanceEnabledAtHeight(signing_block->nHeight) ||
                            key.activated_height > signing_block->nHeight ||
@@ -97,10 +97,13 @@ UniValue VoteWithMasternodes(const std::map<uint256, WalletVotingKey>& keys,
 
         CGovernanceVote vote(dmn->collateralOutpoint, hash, eVoteSignal, eVoteOutcome);
         std::vector<unsigned char> vchSig;
-        if (const auto* public_key{std::get_if<slhdsa::PublicKey>(&selected_key)}) {
+        if (const auto* public_key{std::get_if<PQKeyId>(&selected_key)}) {
             authorization.signer_type = llmq::pq::GovernanceSigner::FUNDING_VOTER;
-            authorization.voting_leaf_version = p2mr::SLH_LEAF_VERSION;
-            authorization.voting_public_key = *public_key;
+            authorization.voting_leaf_version = p2mr::SHRINCS_PAYMENT_LEAF;
+            if (!wallet.GetVotingOpening(*public_key, authorization.voting_public_key, error)) {
+                fail(error.empty() ? "Unable to open voting key" : error);
+                continue;
+            }
             const auto digest{llmq::pq::GetGovernanceFundingAuthorizationHash(
                 Params().GetConsensus().hashGenesisBlock, dmn->pdmnState->pqVotingKey,
                 authorization, vote.GetSignatureHash())};
@@ -127,7 +130,7 @@ UniValue VoteWithMasternodes(const std::map<uint256, WalletVotingKey>& keys,
             const auto current{mnList.GetValidMN(proTxHash)};
             if (!tip || !current || current->collateralOutpoint != dmn->collateralOutpoint) {
                 error = "Masternode changed while signing; retry";
-            } else if (std::holds_alternative<slhdsa::PublicKey>(selected_key)) {
+            } else if (std::holds_alternative<PQKeyId>(selected_key)) {
                 const auto* anchor{tip->GetAncestor(authorization.signed_height)};
                 if (!IsPQGovernanceEnabledAtHeight(tip->nHeight) || !anchor ||
                     anchor->GetBlockHash() != authorization.signed_block_hash ||
@@ -378,7 +381,7 @@ static RPCHelpMan gobject_vote_many()
     }
     if (eVoteSignal != VOTE_SIGNAL_FUNDING) {
         throw JSONRPCError(RPC_INVALID_PARAMETER,
-            "This vote signal requires the online masternode SLH operator key; the wallet voting key is authorized only for proposal funding");
+            "This vote signal requires the online masternode SHRINCS operator key; the wallet voting key is authorized only for proposal funding");
     }
 
     EnsureWalletIsUnlocked(*pwallet);
@@ -449,7 +452,7 @@ static RPCHelpMan gobject_vote_alias()
     }
     if (eVoteSignal != VOTE_SIGNAL_FUNDING) {
         throw JSONRPCError(RPC_INVALID_PARAMETER,
-            "This vote signal requires the online masternode SLH operator key; the wallet voting key is authorized only for proposal funding");
+            "This vote signal requires the online masternode SHRINCS operator key; the wallet voting key is authorized only for proposal funding");
     }
 
     EnsureWalletIsUnlocked(*pwallet);
@@ -468,11 +471,11 @@ static RPCHelpMan gobject_vote_alias()
             throw JSONRPCError(RPC_INVALID_PARAMETER, "Masternode must enroll its PQ owner before voting");
         }
         if (!key.HasActiveKey()) {
-            throw JSONRPCError(RPC_INVALID_PARAMETER, "Masternode has no active SLH voting key");
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "Masternode has no active SHRINCS voting key");
         }
         const auto opening{pwallet->FindAuthorityOpening(PQKeyRole::VOTING, key.commitment)};
         if (!opening) {
-            throw JSONRPCError(RPC_INVALID_PARAMETER, "Private SLH voting key not known by wallet");
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "Private SHRINCS voting key not known by wallet");
         }
         voting_keys.emplace(proTxHash, *opening);
     } else {

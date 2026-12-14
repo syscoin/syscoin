@@ -581,7 +581,7 @@ static RPCHelpMan voteraw()
             {"voteSignal", RPCArg::Type::STR, RPCArg::Optional::NO, "One of following (funding|valid|delete|endorsed)."}, 
             {"voteOutcome", RPCArg::Type::STR, RPCArg::Optional::NO, "One of following (yes|no|abstain)."},
             {"time", RPCArg::Type::NUM, RPCArg::Optional::NO, "Time of vote."},
-            {"voteSig", RPCArg::Type::STR, RPCArg::Optional::NO, "Base64 fixed SLH authorization envelope: delegated voting key for proposal funding, operator key for trigger votes and other proposal signals. Legacy proposal-funding ECDSA is accepted only before PQ activation."},
+            {"voteSig", RPCArg::Type::STR, RPCArg::Optional::NO, "Base64 fixed SHRINCS authorization envelope: delegated voting key for proposal funding, operator key for trigger votes and other proposal signals. Legacy proposal-funding ECDSA is accepted only before PQ activation."},
         },
         RPCResult{RPCResult::Type::ANY, "", ""},
         RPCExamples{

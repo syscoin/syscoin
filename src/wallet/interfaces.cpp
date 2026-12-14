@@ -673,7 +673,7 @@ public:
         const auto discard_rate{GetDiscardRate(*m_wallet)};
         CAmount minimum_change{GetDustThreshold(tx.vout.back(), discard_rate)};
         if (p2mr::IsOutput(change_script)) {
-            // The wallet's generated P2MR payment output uses the authority-size SLH opening.
+            // The wallet's generated P2MR payment output uses the authority-size SHRINCS opening.
             const auto weight{custom_change ? m_wallet->PQInputWeight(change_script) : p2mr::AUTHORITY_INPUT_WEIGHT};
             if (!weight) return {};
             minimum_change = std::max(minimum_change, discard_rate.GetFee(GetVirtualTransactionSize(*weight, 0, 0)) + 1);

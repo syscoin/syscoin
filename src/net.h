@@ -258,7 +258,7 @@ public:
     uint32_t m_mapped_as;
     // SYSCOIN In case this is a verified MN, this value is the proTx of the MN
     uint256 verifiedProRegTxHash;
-    // In case this is a verified MN, these identify the exact global SLH-DSA key.
+    // In case this is a verified MN, these identify the exact global SHRINCS key.
     uint256 verifiedGlobalKeyHash;
     uint32_t verifiedGlobalKeyVersion{0};
     bool m_masternode_connection;

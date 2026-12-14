@@ -37,13 +37,13 @@ uint256 NonNullHash(uint8_t value)
     return hash;
 }
 
-slhdsa::SecretKey DeterministicGlobalKey()
+OperatorCredential DeterministicGlobalKey()
 {
-    slhdsa::KeyGenerationSeed seed{};
+    std::array<uint8_t, OperatorCredential::SEED_SIZE> seed{};
     for (std::size_t i{0}; i < seed.size(); ++i) {
         seed[i] = static_cast<uint8_t>(0x40 + i);
     }
-    auto key = slhdsa::GenerateSecretKey(seed);
+    auto key = OperatorCredential::FromSeed(NonNullHash(1), seed);
     BOOST_REQUIRE(key);
     return std::move(*key);
 }
@@ -185,49 +185,28 @@ BOOST_AUTO_TEST_CASE(global_key_is_private_and_signing_is_purpose_scoped)
     const uint256 digest = NonNullHash(7);
     GlobalSignature signature{};
     BOOST_REQUIRE(manager.SignMNAUTH(digest, signature));
-    BOOST_CHECK(slhdsa::Verify(
-        manager.GetGlobalPublicKey(),
-        std::span<const uint8_t>{digest.begin(), digest.size()},
-        GetGlobalAuthContext(GlobalAuthPurpose::MNAUTH), signature));
-    BOOST_CHECK(!slhdsa::Verify(
-        manager.GetGlobalPublicKey(),
-        std::span<const uint8_t>{digest.begin(), digest.size()},
-        GetGlobalAuthContext(GlobalAuthPurpose::GLOBAL_ROTATION), signature));
+    BOOST_CHECK(VerifyOperatorSignature(manager.GetGlobalPublicKey(),
+        GlobalAuthPurpose::MNAUTH, digest, signature));
+    BOOST_CHECK(!VerifyOperatorSignature(manager.GetGlobalPublicKey(),
+        GlobalAuthPurpose::GLOBAL_ROTATION, digest, signature));
 
     BOOST_REQUIRE(manager.SignGovernanceTrigger(digest, signature));
-    BOOST_CHECK(slhdsa::Verify(
-        manager.GetGlobalPublicKey(),
-        std::span<const uint8_t>{digest.begin(), digest.size()},
-        GetGlobalAuthContext(GlobalAuthPurpose::GOVERNANCE_TRIGGER),
-        signature));
-    BOOST_CHECK(!slhdsa::Verify(
-        manager.GetGlobalPublicKey(),
-        std::span<const uint8_t>{digest.begin(), digest.size()},
-        GetGlobalAuthContext(GlobalAuthPurpose::GOVERNANCE_VOTE), signature));
+    BOOST_CHECK(VerifyOperatorSignature(manager.GetGlobalPublicKey(),
+        GlobalAuthPurpose::GOVERNANCE_TRIGGER, digest, signature));
+    BOOST_CHECK(!VerifyOperatorSignature(manager.GetGlobalPublicKey(),
+        GlobalAuthPurpose::GOVERNANCE_VOTE, digest, signature));
 
     BOOST_REQUIRE(manager.SignGovernanceVote(digest, signature));
-    BOOST_CHECK(slhdsa::Verify(
-        manager.GetGlobalPublicKey(),
-        std::span<const uint8_t>{digest.begin(), digest.size()},
-        GetGlobalAuthContext(GlobalAuthPurpose::GOVERNANCE_VOTE), signature));
-    BOOST_CHECK(!slhdsa::Verify(
-        manager.GetGlobalPublicKey(),
-        std::span<const uint8_t>{digest.begin(), digest.size()},
-        GetGlobalAuthContext(GlobalAuthPurpose::GOVERNANCE_TRIGGER),
-        signature));
+    BOOST_CHECK(VerifyOperatorSignature(manager.GetGlobalPublicKey(),
+        GlobalAuthPurpose::GOVERNANCE_VOTE, digest, signature));
+    BOOST_CHECK(!VerifyOperatorSignature(manager.GetGlobalPublicKey(),
+        GlobalAuthPurpose::GOVERNANCE_TRIGGER, digest, signature));
 
     BOOST_REQUIRE(manager.SignGovernanceProposalVote(digest, signature));
-    BOOST_CHECK(slhdsa::Verify(
-        manager.GetGlobalPublicKey(),
-        std::span<const uint8_t>{digest.begin(), digest.size()},
-        GetGlobalAuthContext(
-            GlobalAuthPurpose::GOVERNANCE_PROPOSAL_VOTE),
-        signature));
-    BOOST_CHECK(!slhdsa::Verify(
-        manager.GetGlobalPublicKey(),
-        std::span<const uint8_t>{digest.begin(), digest.size()},
-        GetGlobalAuthContext(GlobalAuthPurpose::GOVERNANCE_VOTE),
-        signature));
+    BOOST_CHECK(VerifyOperatorSignature(manager.GetGlobalPublicKey(),
+        GlobalAuthPurpose::GOVERNANCE_PROPOSAL_VOTE, digest, signature));
+    BOOST_CHECK(!VerifyOperatorSignature(manager.GetGlobalPublicKey(),
+        GlobalAuthPurpose::GOVERNANCE_VOTE, digest, signature));
 
     uint256 null_digest;
     BOOST_CHECK(!manager.SignMNAUTH(null_digest, signature));

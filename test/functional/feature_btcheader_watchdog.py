@@ -459,7 +459,7 @@ class BTCHeaderWatchdogTest(SyscoinTestFramework):
         self.extra_args[0] = [
             "-disablewallet=1",
             f"-mocktime={self.now}",
-            f'-masternodeslhprivkey={operator["operatorKey"]}',
+            f'-masternodeoperatorseed={operator["operatorKey"]}',
             f'-masternodechainlockseed={operator["chainlockSeed"]}',
             "-dip3params=1:1",
             "-pqpreparationheight=1",

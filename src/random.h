@@ -123,8 +123,8 @@ void GetStrongRandBytes(Span<unsigned char> bytes) noexcept;
 /**
  * Fill an arbitrarily sized span using bounded strong-randomness requests.
  *
- * SYSCOIN: ProcRand accepts at most 32 bytes per extraction, while SLH-DSA
- * key generation requires a 48-byte seed.
+ * SYSCOIN: ProcRand accepts at most 32 bytes per extraction, while the SHRINCS
+ * operator seed is 48 bytes.
  */
 void GetStrongRandBytesChunked(Span<unsigned char> bytes) noexcept;
 

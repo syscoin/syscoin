@@ -859,7 +859,7 @@ bool ApplyDecodedUpdate(
     }
     if (const auto* global{
             std::get_if<GlobalKeyTxPayload>(&update.payload)}) {
-        if (global->version == 2 && !p2mr::IsActive(config.shrincs_preparation_start, schedule_view.block_height)) {
+        if (global->owner_type == GlobalKeyOwner::P2MR && !p2mr::IsActive(config.shrincs_preparation_start, schedule_view.block_height)) {
             return SetError(error, PQRegistryResult::INVALID_GLOBAL_KEY_PAYLOAD, update.transaction_index, update.pro_tx_hash);
         }
         if (global->transaction_inputs_hash !=
@@ -917,7 +917,7 @@ bool ApplyDecodedUpdate(
             transition = state.ApplyGlobalKeyRotation(
                 schedule_view, genesis_hash, global->candidate,
                 global->transaction_inputs_hash, global->authorization,
-                check_sigs);
+                global->candidate_pop, check_sigs);
         }
     } else if (const auto* ready{std::get_if<RecoveryReadinessTxPayload>(&update.payload)}) {
         const auto& authorization{ready->readiness};

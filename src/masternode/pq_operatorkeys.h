@@ -5,26 +5,48 @@
 #ifndef SYSCOIN_MASTERNODE_PQ_OPERATORKEYS_H
 #define SYSCOIN_MASTERNODE_PQ_OPERATORKEYS_H
 
-#include <crypto/slhdsa/slhdsa.h>
+#include <support/allocators/secure.h>
 #include <llmq/pq_child_key_derivation.h>
 #include <llmq/pq_child_key_tree.h>
+#include <llmq/pq_global_auth.h>
 
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <utility>
+#include <vector>
 
 namespace llmq::pq {
 
-/**
- * Process-local owner of the operator's long-lived SLH-DSA key.
- *
- * The secret is never exposed by this API. Only narrowly domain-separated
- * authorization signing and the independent-seed ChainLock child KDF are
- * available.
- */
+/** An operator credential derives a network-specific, stateless-only key.
+ * It never shares seed material with a wallet or the scheduled signing tree. */
+class OperatorCredential final {
+    std::vector<uint8_t, secure_allocator<uint8_t>> m_seed;
+    uint256 m_genesis;
+    GlobalPublicKey m_public_key{};
+
+    OperatorCredential() = default;
+
+public:
+    static constexpr std::size_t SEED_SIZE{48};
+    OperatorCredential(OperatorCredential&&) noexcept = default;
+    OperatorCredential& operator=(OperatorCredential&&) noexcept = default;
+
+    static std::optional<OperatorCredential> FromSeed(const uint256& genesis, std::span<const uint8_t> seed);
+    [[nodiscard]] bool IsValid() const noexcept { return m_seed.size() == SEED_SIZE; }
+    [[nodiscard]] bool GetPublicKey(GlobalPublicKey& out) const noexcept
+    {
+        if (!IsValid()) return false;
+        out = m_public_key;
+        return true;
+    }
+    [[nodiscard]] bool Sign(GlobalAuthPurpose purpose, const uint256& authorization_hash,
+                            GlobalSignature& signature) const noexcept;
+};
+
 class LocalOperatorKeyManager final {
 public:
-    LocalOperatorKeyManager(slhdsa::SecretKey&& global_secret_key,
+    LocalOperatorKeyManager(OperatorCredential&& global_secret_key,
                             ChainLockMasterSeed&& chainlock_master_seed);
     ~LocalOperatorKeyManager();
 
@@ -70,7 +92,7 @@ private:
     // Only prepared, journal-backed signers may use the long-lived master.
     friend class ChainLockShareSigner;
     friend class PaymentAuditShareSigner;
-    slhdsa::SecretKey m_global_secret_key;
+    OperatorCredential m_global_secret_key;
     GlobalPublicKey m_global_public_key{};
     ChainLockMasterSeed m_chainlock_master_seed{};
 };

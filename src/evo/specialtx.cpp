@@ -80,7 +80,7 @@ bool ProcessSpecialTxsInBlock(ChainstateManager &chainman, const CBlock& block, 
             TxValidationState txstate;
             // The registry below owns the consensus authorization and state
             // transition for tx86/87 and post-PQ provider revocations. Its first
-            // pass remains structural so an SLH signature is verified once.
+            // pass remains structural so a SHRINCS signature is verified once.
             const bool registry_owned{
                 ptr_tx->nVersion == SYSCOIN_TX_VERSION_PQ_GLOBAL_KEY ||
                 ptr_tx->nVersion == SYSCOIN_TX_VERSION_PQ_RECOVERY_READINESS ||

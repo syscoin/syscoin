@@ -20,9 +20,6 @@ EXCLUDED_DIRS = ["contrib/devtools/syscoin-tidy/",
                  "src/crc32c/",
                  "src/secp256k1/",
                  "src/minisketch/",
-                 # SYSCOIN: Preserve the pinned SLH-DSA reference sources;
-                 # local wrappers remain subject to the repository rules.
-                 "src/crypto/slhdsa/vendor/",
                  "src/immer/"]
 
 EXPECTED_BOOST_INCLUDES = ["boost/date_time/posix_time/posix_time.hpp",

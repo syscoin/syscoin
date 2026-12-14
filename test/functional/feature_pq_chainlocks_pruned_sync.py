@@ -615,7 +615,7 @@ class PQPrunedSyncTest(PQChainLocksTest):
         cache_dir.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(self.operator["cache_path"], cache_dir / self.operator["cache_filename"])
         operator_args = receiver_args + self.btc_backend_args + [
-            "-masternodeslhprivkey=%s" % self.operator["global_secret_key"],
+            "-masternodeoperatorseed=%s" % self.operator["global_seed"],
             "-masternodechainlockseed=%s" % self.operator["chainlock_seed"],
         ]
         self.prepare_equal_base_outage(receiver_args, latest_id)
@@ -763,8 +763,9 @@ class PQPrunedSyncTest(PQChainLocksTest):
     def certificate_provider(self, node, marker, identity, peer=None):
         peer = node.add_p2p_connection(peer if peer is not None else P2PInterface(), uacomment=marker)
         peer.wait_for_verack()
+        node.syncwithvalidationinterfacequeue()
         assert node.mnauth(self.peer_id(node, marker), "%064x" % identity,
-                           "%064x" % 0x22, 1)
+                           "%096x" % 0x22, 1)
         return peer
 
     def send_requested_certificate(self, peer, certificate):

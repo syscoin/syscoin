@@ -8,12 +8,16 @@
 #include <optional>
 namespace shrincs_dev {
 using PublicKey = std::array<unsigned char, 48>;
+inline constexpr size_t STATELESS_SIGNATURE_BYTES{5777};
 inline constexpr uint8_t OWNER_SUITE{0xc6};
 bool VerifyOwner(Span<const unsigned char> key, Span<const unsigned char> digest, Span<const unsigned char> signature);
 bool VerifyOwnerSpend(Span<const unsigned char> key, Span<const unsigned char> digest, Span<const unsigned char> signature);
+bool VerifyFundingVote(Span<const unsigned char> key, Span<const unsigned char> digest, Span<const unsigned char> signature);
 bool VerifyColdCollateralSpend(Span<const unsigned char> key, Span<const unsigned char> digest, Span<const unsigned char> signature);
+bool VerifyVotingSpend(Span<const unsigned char> key, Span<const unsigned char> digest, Span<const unsigned char> signature);
 bool HasStatelessSignatureEncoding(Span<const unsigned char> signature);
 /** SHRINCS implementation pinned to SHRINCS/shrincs-bip 0dc3bf328c2e20527e726a8b09f76b4613740c7e. */
+size_t SignatureSize(uint8_t header);
 bool HasValidSignatureSize(Span<const unsigned char> signature);
 bool VerifyPayment(Span<const unsigned char> key, Span<const unsigned char> digest, Span<const unsigned char> signature);
 /** Operator-only signature primitive. The 32-byte digest must already bind the

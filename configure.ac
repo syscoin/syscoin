@@ -449,8 +449,7 @@ if test "$use_sanitizers" != ""; then
     [SANITIZER_CXXFLAGS="-fsanitize=$use_sanitizers"],
     [AC_MSG_ERROR([compiler did not accept requested flags])])
 
-  dnl The vendored SLH-DSA sources are compiled as C, using CC rather than CXX.
-  dnl Check that compiler separately and keep C++-only flags out of CFLAGS.
+  dnl Check the C compiler separately and keep C++-only flags out of CFLAGS.
   AC_LANG_PUSH([C])
   AX_CHECK_COMPILE_FLAG(
     [-fsanitize=$use_sanitizers],

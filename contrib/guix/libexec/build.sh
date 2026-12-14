@@ -315,8 +315,8 @@ mkdir -p "$DISTSRC"
             test -x "${INSTALLPATH}/bin/bitcoin-cli"
             cmp contrib/btcheadernode/COPYING.bitcoin-core \
                 "${INSTALLPATH}/share/doc/syscoin/btcheadernode/COPYING.bitcoin-core"
-            cmp src/crypto/slhdsa/LICENSE.upstream \
-                "${INSTALLPATH}/share/doc/syscoin/pq-crypto/slhdsa/LICENSE.upstream"
+            cmp src/native/LICENSE.shrincs \
+                "${INSTALLPATH}/share/doc/syscoin/pq-crypto/shrincs/LICENSE.shrincs"
             ;;
     esac
 
@@ -329,8 +329,8 @@ mkdir -p "$DISTSRC"
             test -x "dist/Syscoin-Qt.app/Contents/Resources/btcheadernode/bin/bitcoin-cli"
             cmp contrib/btcheadernode/COPYING.bitcoin-core \
                 "dist/Syscoin-Qt.app/Contents/Resources/btcheadernode/COPYING.bitcoin-core"
-            cmp src/crypto/slhdsa/LICENSE.upstream \
-                "dist/Syscoin-Qt.app/Contents/Resources/licenses/pq-crypto/slhdsa/LICENSE.upstream"
+            cmp src/native/LICENSE.shrincs \
+                "dist/Syscoin-Qt.app/Contents/Resources/licenses/pq-crypto/shrincs/LICENSE.shrincs"
             mkdir -p "unsigned-app-${HOST}"
             cp  --target-directory="unsigned-app-${HOST}" \
                 contrib/macdeploy/detached-sig-create.sh

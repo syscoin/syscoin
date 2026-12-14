@@ -132,7 +132,8 @@ CMutableTransaction PQGlobalKeyTransaction(const uint256& pro_tx_hash,
     payload.candidate.child_key_commitment =
         PQMempoolCommitment(tree_tag == 0 ? key_tag : tree_tag);
     payload.transaction_inputs_hash = PQMempoolHash(2);
-    payload.authorization[0] = 1;
+    payload.authorization[0] = 255;
+    payload.candidate_pop[0] = 255;
     SetTxPayload(tx, payload);
     return tx;
 }
@@ -161,7 +162,7 @@ CMutableTransaction PQReadinessTransaction(const uint256& pro_tx_hash)
     payload.readiness.reference_height = 1000;
     payload.readiness.reference_hash = PQMempoolHash(88);
     payload.readiness.transaction_inputs_hash = CalcTxInputsHash(CTransaction(tx));
-    payload.signature[0] = 1;
+    payload.signature[0] = 255;
     SetTxPayload(tx, payload);
     return tx;
 }
@@ -223,9 +224,9 @@ CMutableTransaction PQRegisterTransaction(
 
 // Reservation fixtures deliberately use structural proofs: these tests exercise
 // admission/index lifecycle after the independent consensus signature checks.
-llmq::pq::GlobalPublicKey PQMempoolOwnerKey(uint8_t tag)
+llmq::pq::RoleCommitment PQMempoolOwnerKey(uint8_t tag)
 {
-    llmq::pq::GlobalPublicKey key{};
+    llmq::pq::RoleCommitment key{};
     key[0] = tag;
     return key;
 }
@@ -251,12 +252,13 @@ CMutableTransaction PQOwnerRegistrar(const uint256& pro_tx_hash,
     CProUpRegTx payload;
     CHECK_NONFATAL(GetTxPayload(tx, payload));
     payload.ownerKeyVersion = replacement_owner == 0 ? 0 : 1;
-    payload.pqOwnerLeafVersion = replacement_owner == 0 ? 0 : p2mr::SLH_LEAF_VERSION;
-    if (replacement_owner != 0) payload.pqOwnerOpening = PQMempoolOwnerKey(tag);
+    payload.pqOwnerLeafVersion = replacement_owner == 0 ? 0 : shrincs_dev::OWNER_SUITE;
     payload.inputsHash = CalcTxInputsHash(CTransaction{tx});
     payload.pqVotingCommitment[0] = 1;
     payload.vchSig.assign(llmq::pq::GLOBAL_SIGNATURE_SIZE, 1);
     if (replacement_owner != 0) {
+        payload.nMode = CProUpRegTx::SHRINCS_SUCCESSOR;
+        payload.shrincsOwnerOpening.fill(tag);
         payload.pqOwnerCommitment = PQMempoolOwnerKey(replacement_owner);
     }
     SetTxPayload(tx, payload);
@@ -274,11 +276,12 @@ CMutableTransaction PQOwnerInitialOperator(const uint256& pro_tx_hash,
     payload.operation = llmq::pq::GlobalKeyOperation::INITIAL;
     payload.candidate.key_version = 1;
     payload.owner_key_version = 1;
-    payload.owner_leaf_version = p2mr::SLH_LEAF_VERSION;
-    payload.owner_opening = PQMempoolOwnerKey(0xe1);
+    payload.candidate_pop = {};
+    payload.owner_leaf_version = shrincs_dev::OWNER_SUITE;
+    payload.shrincs_owner_opening.fill(0xe1);
     payload.next_owner_commitment = PQMempoolOwnerKey(0xe2);
     payload.owner_authorization = {};
-    payload.pq_owner_authorization[0] = 1;
+    payload.shrincs_owner_authorization.resize(shrincs_dev::STATELESS_SIGNATURE_BYTES, 255);
     payload.transaction_inputs_hash = CalcTxInputsHash(CTransaction{tx});
     SetTxPayload(tx, payload);
     return tx;
@@ -867,7 +870,7 @@ BOOST_AUTO_TEST_CASE(PQOperatorUpdateConflicts)
     BOOST_CHECK_EQUAL(pool.size(), 0U);
 
     // A reorg changes branch-bound provider membership and signing keys. Drop
-    // those transactions and descendants without scanning/verifying SLH under
+    // those transactions and descendants without scanning/verifying SHRINCS under
     // the global locks; unrelated ordinary transactions must survive.
     const auto stale_service{
         PQServiceTransaction(PQMempoolHash(80'001))};
@@ -1109,13 +1112,14 @@ BOOST_AUTO_TEST_CASE(PQCollateralRolloverReservesProviderAcrossPackageAndMempool
     const auto* tip = m_node.chainman->ActiveTip();
     const auto provider = PQMempoolHash(818);
     const COutPoint collateral{PQMempoolHash(819), 0};
-    auto rollover = PQRegistrarTransaction(provider);
+    auto rollover = PQOwnerRegistrar(provider, 1, 2);
     CProUpRegTx payload;
     BOOST_REQUIRE(GetTxPayload(CTransaction{rollover}, payload));
     payload.nVersion = CProUpRegTx::PQ_VERSION;
-    payload.nMode = CProUpRegTx::COLLATERAL_ROLLOVER;
+    payload.nMode |= CProUpRegTx::COLLATERAL_ROLLOVER;
     payload.collateralKeyCommitment = PQMempoolHash(820);
     rollover.vin[0].prevout = collateral;
+    payload.inputsHash = CalcTxInputsHash(CTransaction{rollover});
     SetTxPayload(rollover, payload);
     const auto service = PQServiceTransaction(provider);
     const auto mn_list = PQMempoolMNList(provider, collateral);

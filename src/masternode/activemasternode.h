@@ -156,7 +156,7 @@ struct ActiveMasternodeGlobalSigningStats {
     uint32_t mnauth_demands{0};
 };
 
-/** Number of global-SLH operations currently inside the serialized signer. */
+/** Number of global operator operations currently inside the serialized signer. */
 uint32_t GetActiveMasternodeGlobalSigningCount() noexcept;
 
 /** Snapshot the cross-purpose signer gate without waiting for active crypto. */

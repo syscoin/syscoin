@@ -5,7 +5,7 @@
 #include <chain.h>
 #include <chainparams.h>
 #include <coins.h>
-#include <crypto/slhdsa/slhdsa.h>
+#include <masternode/pq_operatorkeys.h>
 #include <evo/deterministicmns.h>
 #include <evo/providertx.h>
 #include <evo/specialtx.h>
@@ -21,6 +21,7 @@
 #include <script/p2mr.h>
 #include <script/script.h>
 #include <test/util/pq_registry_read_error.h>
+#include <test/util/pq_role_key.h>
 #include <test/util/setup_common.h>
 #include <timedata.h>
 #include <validation.h>
@@ -157,7 +158,7 @@ public:
         auto state{std::make_shared<CDeterministicMNState>(*list.GetMN(pro_tx_hash)->pdmnState)};
         state->pqOwnerKey = {};
         if (enrolled) {
-            llmq::pq::GlobalPublicKey opening{};
+            shrincs_dev::PublicKey opening{};
             opening.fill(0x31);
             BOOST_REQUIRE(state->pqOwnerKey.UpdateCommitment(
                 llmq::pq::OwnerAuthorityCommitment(m_consensus.hashGenesisBlock, opening), parent_index.nHeight));
@@ -212,7 +213,7 @@ public:
         payload.addr = replacement_service;
         payload.inputsHash = CalcTxInputsHash(CTransaction{transaction});
         payload.globalKeyVersion = 1;
-        payload.pqSig[0] = 1;
+        payload.pqSig[0] = 255;
         SetTxPayload(transaction, payload);
         return CTransaction{transaction};
     }
@@ -230,7 +231,7 @@ public:
         payload.nReason = CProUpRevTx::REASON_COMPROMISED_KEYS;
         payload.inputsHash = CalcTxInputsHash(CTransaction{transaction});
         payload.globalKeyVersion = 1;
-        payload.pqSig[0] = 1;
+        payload.pqSig[0] = 255;
         SetTxPayload(transaction, payload);
         return CTransaction{transaction};
     }
@@ -334,9 +335,11 @@ public:
         if (!legacy) {
             CProUpRegTx payload;
             BOOST_REQUIRE(GetTxPayload(CTransaction{registrar}, payload));
-            payload.pqOwnerOpening.fill(0x31);
+            payload.shrincsOwnerOpening.fill(0x31);
+            payload.nMode = CProUpRegTx::SHRINCS_SUCCESSOR;
+            payload.vchSig.assign(shrincs_dev::STATELESS_SIGNATURE_BYTES, 255);
             payload.ownerKeyVersion = 1;
-            payload.pqOwnerLeafVersion = p2mr::SLH_LEAF_VERSION;
+            payload.pqOwnerLeafVersion = shrincs_dev::OWNER_SUITE;
             payload.pqOwnerCommitment.fill(0x32);
             SetTxPayload(registrar, payload);
         }
@@ -378,7 +381,7 @@ public:
         key.owner_authorization[0] = 27;
         key.owner_authorization[1] = 1;
         key.owner_authorization.back() = 1;
-        key.authorization[0] = 1;
+        key.authorization[0] = 255;
         SetTxPayload(global, key);
 
         CMutableTransaction recovery;
@@ -392,7 +395,7 @@ public:
         readiness.readiness.reference_hash = parent_hash;
         readiness.readiness.transaction_inputs_hash =
             CalcTxInputsHash(CTransaction{recovery});
-        readiness.signature[0] = 1;
+        readiness.signature[0] = 255;
         SetTxPayload(recovery, readiness);
         return {CTransaction{global}, CTransaction{recovery}};
     }
@@ -838,7 +841,7 @@ BOOST_AUTO_TEST_CASE(legacy_owner_can_only_migrate_after_activation)
     auto current{std::make_shared<CDeterministicMNState>(*member->pdmnState)};
     current->keyIDOwner = owner.GetPubKey().GetID();
     current->scriptPayout = GetScriptForDestination(WitnessV0KeyHash{NonNullKeyID(72)});
-    llmq::pq::GlobalPublicKey voter{};
+    llmq::pq::RoleCommitment voter{};
     voter.fill(0x31);
     BOOST_REQUIRE(current->pqVotingKey.UpdateCommitment(voter, parent_index.nHeight));
     list.UpdateMN(pro_tx_hash, current);
@@ -850,6 +853,7 @@ BOOST_AUTO_TEST_CASE(legacy_owner_can_only_migrate_after_activation)
     BOOST_REQUIRE(GetTxPayload(CTransaction{tx}, enrollment));
     enrollment.keyIDVoting = current->keyIDVoting;
     enrollment.pqVotingCommitment = voter;
+    enrollment.nMode = CProUpRegTx::SHRINCS_SUCCESSOR;
     enrollment.pqOwnerCommitment.fill(0x41);
     enrollment.scriptPayout = current->scriptPayout;
     const auto check = [&](CProUpRegTx payload, bool allowed) EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
@@ -863,6 +867,7 @@ BOOST_AUTO_TEST_CASE(legacy_owner_can_only_migrate_after_activation)
     };
     check(enrollment, true);
     auto changed{enrollment};
+    changed.nMode = 0;
     changed.pqOwnerCommitment = {};
     check(changed, false);
     changed = enrollment;
@@ -899,13 +904,10 @@ BOOST_AUTO_TEST_CASE(pq_collateral_rollover_authenticates_and_rebinds_exact_outp
     original->scriptPayout = GetScriptForDestination(WitnessV0KeyHash{NonNullKeyID(72)});
     original->nPoSePenalty = 13;
     original->BanIfNotBanned(parent_index.nHeight - 5);
-    slhdsa::KeyGenerationSeed seed{};
-    seed.fill(0x61);
-    auto owner = slhdsa::GenerateSecretKey(seed);
-    BOOST_REQUIRE(owner);
-    llmq::pq::GlobalPublicKey owner_public{};
-    BOOST_REQUIRE(owner->GetPublicKey(owner_public));
-    BOOST_REQUIRE(original->pqOwnerKey.UpdateCommitment(llmq::pq::OwnerAuthorityCommitment(genesis, owner_public), parent_index.nHeight));
+    const llmq::pq::test::OwnerKey owner{0x61};
+    const auto& owner_public{owner.public_key};
+    BOOST_REQUIRE(original->pqOwnerKey.UpdateCommitment(llmq::pq::OwnerAuthorityCommitment(genesis, owner_public),
+                                                      parent_index.nHeight));
     parent.UpdateMN(pro_tx_hash, original);
     deterministicMNManager->m_evoDb->WriteCache(parent_hash, parent);
 
@@ -916,18 +918,18 @@ BOOST_AUTO_TEST_CASE(pq_collateral_rollover_authenticates_and_rebinds_exact_outp
 
     CProUpRegTx payload;
     payload.nVersion = CProUpRegTx::PQ_VERSION;
-    payload.nMode = CProUpRegTx::COLLATERAL_ROLLOVER;
+    payload.nMode = CProUpRegTx::COLLATERAL_ROLLOVER | CProUpRegTx::SHRINCS_SUCCESSOR;
     payload.proTxHash = pro_tx_hash;
     payload.ownerKeyVersion = original->pqOwnerKey.key_version;
-    payload.pqOwnerLeafVersion = p2mr::SLH_LEAF_VERSION;
-    payload.pqOwnerOpening = owner_public;
+    payload.pqOwnerLeafVersion = shrincs_dev::OWNER_SUITE;
+    payload.shrincsOwnerOpening = owner_public;
     payload.pqOwnerCommitment.fill(0x70);
     payload.keyIDVoting = original->keyIDVoting;
     payload.scriptPayout = original->scriptPayout;
     payload.collateralOutputIndex = 1;
-    llmq::pq::GlobalPublicKey cold_key{};
+    shrincs_dev::PublicKey cold_key{};
     cold_key.fill(0x90);
-    payload.collateralKeyCommitment = p2mr::KeyCommitment(genesis, cold_key);
+    payload.collateralKeyCommitment = p2mr::ShrincsColdCollateralKeyCommitment(genesis, cold_key);
     CMutableTransaction tx;
     tx.nVersion = SYSCOIN_TX_VERSION_MN_UPDATE_REGISTRAR;
     tx.vin.emplace_back(member->collateralOutpoint);
@@ -935,11 +937,7 @@ BOOST_AUTO_TEST_CASE(pq_collateral_rollover_authenticates_and_rebinds_exact_outp
     tx.vout.emplace_back(nMNCollateralRequired, p2mr::CollateralScript(genesis, payload.collateralKeyCommitment));
     payload.inputsHash = CalcTxInputsHash(CTransaction{tx});
     const auto digest = GetProUpRegOwnerAuthorizationHash(genesis, payload);
-    llmq::pq::GlobalSignature signature{};
-    const auto context = llmq::pq::PQ_OWNER_UPDATE_CONTEXT;
-    BOOST_REQUIRE(slhdsa::SignDeterministic(*owner, {digest.begin(), digest.size()},
-        {reinterpret_cast<const uint8_t*>(context.data()), context.size()}, signature));
-    payload.vchSig.assign(signature.begin(), signature.end());
+    payload.vchSig = owner.Sign(digest);
 
     const auto check = [&](CMutableTransaction tx_copy, const CProUpRegTx& candidate, const std::string& reason,
                            SpecialTxValidationContext validation_context = SpecialTxValidationContext::NORMAL) EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
@@ -966,14 +964,12 @@ BOOST_AUTO_TEST_CASE(pq_collateral_rollover_authenticates_and_rebinds_exact_outp
         ordinary_tx.vin.front().prevout = COutPoint{NonNullHash(942), 0};
         ordinary_tx.vout.resize(1);
         auto ordinary = payload;
-        ordinary.nMode = 0;
+        ordinary.nMode = CProUpRegTx::SHRINCS_SUCCESSOR;
         ordinary.collateralOutputIndex = 0;
         ordinary.collateralKeyCommitment.SetNull();
         ordinary.inputsHash = CalcTxInputsHash(CTransaction{ordinary_tx});
         const auto ordinary_digest{GetProUpRegOwnerAuthorizationHash(genesis, ordinary)};
-        BOOST_REQUIRE(slhdsa::SignDeterministic(*owner, {ordinary_digest.begin(), ordinary_digest.size()},
-            {reinterpret_cast<const uint8_t*>(context.data()), context.size()}, signature));
-        ordinary.vchSig.assign(signature.begin(), signature.end());
+        ordinary.vchSig = owner.Sign(ordinary_digest);
         check(ordinary_tx, ordinary, "bad-protx-collateral");
         check(ordinary_tx, ordinary, "", SpecialTxValidationContext::ALREADY_VALIDATED_ROLLFORWARD);
         view.AddCoin(member->collateralOutpoint, std::move(funded), false);
@@ -999,7 +995,7 @@ BOOST_AUTO_TEST_CASE(pq_collateral_rollover_authenticates_and_rebinds_exact_outp
     replacement = tx;
     replacement.vout[1].scriptPubKey = p2mr::CollateralScript(genesis, changed.collateralKeyCommitment);
     check(replacement, changed, "bad-protx-pq-owner-sig");
-    changed.collateralKeyCommitment = p2mr::KeyCommitment(genesis, owner_public);
+    changed.collateralKeyCommitment = p2mr::ShrincsColdCollateralKeyCommitment(genesis, owner_public);
     replacement.vout[1].scriptPubKey = p2mr::CollateralScript(genesis, changed.collateralKeyCommitment);
     check(replacement, changed, "bad-protx-collateral-reuse");
     changed = payload;
@@ -1018,11 +1014,11 @@ BOOST_AUTO_TEST_CASE(pq_collateral_rollover_authenticates_and_rebinds_exact_outp
     const int preparation_activation = consensus.nPQActivationHeight;
     consensus.nPQActivationHeight = parent_index.nHeight + 1;
     changed = payload;
-    changed.nMode = 0;
+    changed.nMode = CProUpRegTx::SHRINCS_SUCCESSOR;
     changed.scriptPayout = tx.vout[1].scriptPubKey;
     check(tx, changed, "bad-protx-collateral-reuse");
     changed.scriptPayout = original->scriptPayout;
-    changed.pqOwnerOpening = cold_key;
+    changed.shrincsOwnerOpening = cold_key;
     check(tx, changed, "bad-protx-collateral-reuse");
     consensus.nPQActivationHeight = preparation_activation;
     // A bound script differs from an ordinary collateral script even when they hide the same cold key.
@@ -1119,16 +1115,9 @@ BOOST_AUTO_TEST_CASE(pq_owner_migration_and_rotation_require_current_authority)
     LoadEmptyParentRegistry();
     CKey legacy_owner;
     legacy_owner.MakeNewKey(true);
-    slhdsa::KeyGenerationSeed seed{};
-    seed.fill(0x61);
-    auto owner = slhdsa::GenerateSecretKey(seed);
-    seed.front() ^= 1;
-    auto successor = slhdsa::GenerateSecretKey(seed);
-    BOOST_REQUIRE(owner);
-    BOOST_REQUIRE(successor);
-    llmq::pq::GlobalPublicKey owner_public{}, successor_public{};
-    BOOST_REQUIRE(owner->GetPublicKey(owner_public));
-    BOOST_REQUIRE(successor->GetPublicKey(successor_public));
+    const llmq::pq::test::OwnerKey owner{0x61}, successor{0x62};
+    const auto& owner_public{owner.public_key};
+    const auto& successor_public{successor.public_key};
 
     auto parent_list = deterministicMNManager->GetListForBlock(&parent_index);
     const auto member = parent_list.GetMN(pro_tx_hash);
@@ -1159,13 +1148,7 @@ BOOST_AUTO_TEST_CASE(pq_owner_migration_and_rotation_require_current_authority)
     payload.scriptPayout = GetScriptForDestination(WitnessV0KeyHash{NonNullKeyID(72)});
     payload.inputsHash = CalcTxInputsHash(CTransaction{transaction});
     payload.pqOwnerCommitment = llmq::pq::OwnerAuthorityCommitment(genesis, owner_public);
-    const auto sign_slh = [](const slhdsa::SecretKey& secret, const uint256& digest,
-                             std::string_view context, auto& signature) {
-        return slhdsa::SignDeterministic(secret,
-            std::span<const uint8_t>{digest.begin(), digest.size()},
-            std::span<const uint8_t>{reinterpret_cast<const uint8_t*>(context.data()), context.size()},
-            signature);
-    };
+    payload.nMode = CProUpRegTx::SHRINCS_SUCCESSOR;
     const auto check = [&](const CProUpRegTx& update, bool expected,
                            const char* reason = "") {
         LOCK(cs_main);
@@ -1217,13 +1200,11 @@ BOOST_AUTO_TEST_CASE(pq_owner_migration_and_rotation_require_current_authority)
     parent_list.UpdateMN(pro_tx_hash, owner_state);
     deterministicMNManager->m_evoDb->WriteCache(parent_hash, parent_list);
     payload.ownerKeyVersion = 1;
-    payload.pqOwnerLeafVersion = p2mr::SLH_LEAF_VERSION;
-    payload.pqOwnerOpening = owner_public;
+    payload.pqOwnerLeafVersion = shrincs_dev::OWNER_SUITE;
+    payload.shrincsOwnerOpening = owner_public;
     payload.pqOwnerCommitment = llmq::pq::OwnerAuthorityCommitment(genesis, successor_public);
     digest = GetProUpRegOwnerAuthorizationHash(Params().GetConsensus().hashGenesisBlock, payload);
-    llmq::pq::GlobalSignature signature{};
-    BOOST_REQUIRE(sign_slh(*owner, digest, llmq::pq::PQ_OWNER_UPDATE_CONTEXT, signature));
-    payload.vchSig.assign(signature.begin(), signature.end());
+    payload.vchSig = owner.Sign(digest);
     check(payload, true);
 
     // A different collateral holder can register the announced successor before this
@@ -1252,15 +1233,14 @@ BOOST_AUTO_TEST_CASE(pq_owner_migration_and_rotation_require_current_authority)
     check(changed, false, "bad-protx-pq-owner-sig");
     changed = payload;
     BOOST_REQUIRE(CHashSigner::SignHash(::SerializeHash(changed), legacy_owner, changed.vchSig));
-    check(changed, false, "bad-protx-pq-owner-sig");
+    check(changed, false, "bad-protx-pq-owner-opening");
     changed = payload;
-    BOOST_REQUIRE(sign_slh(*successor, digest, llmq::pq::PQ_OWNER_UPDATE_CONTEXT, signature));
-    changed.vchSig.assign(signature.begin(), signature.end());
+    changed.vchSig = successor.Sign(digest);
     check(changed, false, "bad-protx-pq-owner-sig");
     changed = payload;
     changed.ownerKeyVersion = 2;
     check(changed, false, "bad-protx-pq-owner-version");
-    for (const uint8_t version : {0x00, 0xc0, 0xc3, 0xc4}) {
+    for (const uint8_t version : {0x00, 0xc0, 0xc2, 0xc3, 0xc4}) {
         changed = payload;
         changed.pqOwnerLeafVersion = version;
         BOOST_CHECK(GetProUpRegOwnerAuthorizationHash(genesis, changed) != digest);
@@ -1272,21 +1252,23 @@ BOOST_AUTO_TEST_CASE(pq_owner_migration_and_rotation_require_current_authority)
 
     changed = payload;
     changed.pqOwnerCommitment = {};
+    check(changed, false, "bad-protx-mode");
+    changed.nMode = 0;
     check(changed, false, "bad-protx-pq-owner-key");
+    changed = payload;
     changed.pqOwnerCommitment = owner_state->pqOwnerKey.commitment;
     check(changed, false, "bad-protx-pq-owner-key");
     changed = payload;
-    changed.pqOwnerOpening = successor_public;
+    changed.shrincsOwnerOpening = successor_public;
     check(changed, false, "bad-protx-pq-owner-opening");
     changed = payload;
     changed.pqVotingCommitment = changed.pqOwnerCommitment;
     check(changed, false, "bad-protx-pq-authority-reuse");
     changed = payload;
-    changed.scriptPayout = p2mr::AuthorityScript(genesis, p2mr::KeyCommitment(genesis, successor_public, p2mr::Role::OWNER), p2mr::Role::OWNER);
+    changed.scriptPayout = successor.Output(genesis, p2mr::Role::OWNER);
     check(changed, false, "bad-protx-payee-reuse");
     changed = payload;
-    changed.scriptPayout = p2mr::AuthorityScript(genesis,
-        p2mr::KeyCommitment(genesis, owner_public, p2mr::Role::PAYMENT), p2mr::Role::PAYMENT);
+    changed.scriptPayout = owner.Output(genesis, p2mr::Role::PAYMENT);
     check(changed, false, "bad-protx-payee-reuse");
     changed = payload;
     changed.pqVotingCommitment = llmq::pq::VotingAuthorityCommitment(genesis, owner_public);
@@ -1301,8 +1283,7 @@ BOOST_AUTO_TEST_CASE(pq_owner_migration_and_rotation_require_current_authority)
     check(changed, false, "bad-protx-pq-voting-reuse");
     changed.pqVotingCommitment = {};
     digest = GetProUpRegOwnerAuthorizationHash(genesis, changed);
-    BOOST_REQUIRE(sign_slh(*owner, digest, llmq::pq::PQ_OWNER_UPDATE_CONTEXT, signature));
-    changed.vchSig.assign(signature.begin(), signature.end());
+    changed.vchSig = owner.Sign(digest);
     check(changed, true);
 
 }
@@ -1318,7 +1299,7 @@ BOOST_AUTO_TEST_CASE(global_and_registrar_cannot_consume_the_same_owner_in_one_b
     const auto dmn = parent.GetMN(pro_tx_hash);
     BOOST_REQUIRE(dmn);
     auto state = std::make_shared<CDeterministicMNState>(*dmn->pdmnState);
-    GlobalPublicKey incumbent{};
+    shrincs_dev::PublicKey incumbent{};
     incumbent.fill(0x41);
     BOOST_REQUIRE(state->pqOwnerKey.UpdateCommitment(OwnerAuthorityCommitment(genesis, incumbent), parent_index.nHeight));
     parent.UpdateMN(pro_tx_hash, state);
@@ -1327,9 +1308,11 @@ BOOST_AUTO_TEST_CASE(global_and_registrar_cannot_consume_the_same_owner_in_one_b
     CMutableTransaction registrar{RegistrarMutation(false)};
     CProUpRegTx update;
     BOOST_REQUIRE(GetTxPayload(CTransaction{registrar}, update));
-    update.pqOwnerOpening = incumbent;
+    update.shrincsOwnerOpening = incumbent;
     update.ownerKeyVersion = 1;
-    update.pqOwnerLeafVersion = p2mr::SLH_LEAF_VERSION;
+    update.nMode = CProUpRegTx::SHRINCS_SUCCESSOR;
+    update.vchSig.assign(shrincs_dev::STATELESS_SIGNATURE_BYTES, 255);
+    update.pqOwnerLeafVersion = shrincs_dev::OWNER_SUITE;
     update.pqOwnerCommitment.fill(0x53);
     SetTxPayload(registrar, update);
     const auto registrar_tx = MakeTransactionRef(registrar);
@@ -1338,18 +1321,19 @@ BOOST_AUTO_TEST_CASE(global_and_registrar_cannot_consume_the_same_owner_in_one_b
     BOOST_REQUIRE(GetTxPayload(CTransaction{global}, install));
     install.owner_type = GlobalKeyOwner::P2MR;
     install.owner_key_version = 1;
-    install.owner_leaf_version = p2mr::SLH_LEAF_VERSION;
-    install.owner_opening = incumbent;
+    install.owner_leaf_version = shrincs_dev::OWNER_SUITE;
+    install.shrincs_owner_opening = incumbent;
     install.next_owner_commitment.fill(0x52);
     install.next_owner_nonce = uint256{52};
     install.owner_authorization = {};
-    install.pq_owner_authorization.front() = 1;
+    install.shrincs_owner_authorization.resize(shrincs_dev::STATELESS_SIGNATURE_BYTES, 255);
     CCoinsView base_view;
     CCoinsViewCache view{&base_view};
     view.AddCoin(dmn->collateralOutpoint, Coin{CTxOut{nMNCollateralRequired, CScript{} << OP_TRUE}, 1, false}, false);
     const llmq::CFinalCommitmentTxPayload no_legacy;
     for (const auto operation : {GlobalKeyOperation::INITIAL, GlobalKeyOperation::ROTATE}) {
         install.operation = operation;
+        if (operation == GlobalKeyOperation::ROTATE) install.candidate_pop = install.authorization;
         install.candidate.key_version = operation == GlobalKeyOperation::INITIAL ? 1 : 2;
         SetTxPayload(global, install);
         const auto global_tx = MakeTransactionRef(global);
@@ -1373,16 +1357,17 @@ BOOST_AUTO_TEST_CASE(global_and_registrar_cannot_consume_the_same_owner_in_one_b
     legacy_install.owner_type = GlobalKeyOwner::ECDSA;
     legacy_install.owner_key_version = 0;
     legacy_install.owner_leaf_version = 0;
-    legacy_install.owner_opening = {};
+    legacy_install.shrincs_owner_opening = {};
     legacy_install.next_owner_commitment = {};
     legacy_install.next_owner_nonce.SetNull();
-    legacy_install.pq_owner_authorization = {};
+    legacy_install.shrincs_owner_authorization.clear();
     CMutableTransaction legacy_tx{global};
     SetTxPayload(legacy_tx, legacy_install);
     auto enrollment = registrar;
     update.ownerKeyVersion = 0;
     update.pqOwnerLeafVersion = 0;
-    update.pqOwnerOpening = {};
+    update.shrincsOwnerOpening = {};
+    update.vchSig.clear();
     SetTxPayload(enrollment, update);
     CBlock legacy_block;
     legacy_block.vtx = {MakeTransactionRef(CMutableTransaction{}), MakeTransactionRef(legacy_tx)};
@@ -1437,19 +1422,18 @@ BOOST_AUTO_TEST_CASE(same_block_operator_registration_cannot_set_its_payment_pay
     BOOST_REQUIRE(GetTxPayload(CTransaction{global}, install));
     install.owner_type = GlobalKeyOwner::P2MR;
     install.owner_key_version = 1;
-    install.owner_leaf_version = p2mr::SLH_LEAF_VERSION;
-    install.owner_opening.fill(0x31);
+    install.owner_leaf_version = shrincs_dev::OWNER_SUITE;
+    install.shrincs_owner_opening.fill(0x31);
     install.next_owner_commitment.fill(0x52);
     install.next_owner_nonce = uint256{52};
     install.owner_authorization = {};
-    install.pq_owner_authorization.front() = 1;
+    install.shrincs_owner_authorization.resize(shrincs_dev::STATELESS_SIGNATURE_BYTES, 255);
     SetTxPayload(global, install);
     CMutableTransaction service{ServiceMutation()};
     CProUpServTx update;
     BOOST_REQUIRE(GetTxPayload(CTransaction{service}, update));
     const auto& genesis{Params().GetConsensus().hashGenesisBlock};
-    update.scriptOperatorPayout = p2mr::AuthorityScript(genesis,
-        p2mr::KeyCommitment(genesis, install.candidate.public_key, p2mr::Role::PAYMENT), p2mr::Role::PAYMENT);
+    update.scriptOperatorPayout = OwnerOpeningPaymentScript(genesis, install.candidate.public_key);
     SetTxPayload(service, update);
 
     CCoinsView base;
@@ -1473,12 +1457,13 @@ BOOST_AUTO_TEST_CASE(same_block_operator_registration_cannot_set_its_payment_pay
     CProUpRegTx rotation;
     BOOST_REQUIRE(GetTxPayload(CTransaction{registrar}, rotation));
     rotation.ownerKeyVersion = 1;
-    rotation.pqOwnerLeafVersion = p2mr::SLH_LEAF_VERSION;
-    rotation.pqOwnerOpening = install.owner_opening;
+    rotation.nMode = CProUpRegTx::SHRINCS_SUCCESSOR;
+    rotation.vchSig.assign(shrincs_dev::STATELESS_SIGNATURE_BYTES, 255);
+    rotation.pqOwnerLeafVersion = shrincs_dev::OWNER_SUITE;
+    rotation.shrincsOwnerOpening = install.shrincs_owner_opening;
     rotation.pqOwnerCommitment.fill(0x53);
     SetTxPayload(registrar, rotation);
-    update.scriptOperatorPayout = p2mr::AuthorityScript(genesis,
-        p2mr::KeyCommitment(genesis, rotation.pqOwnerOpening, p2mr::Role::PAYMENT), p2mr::Role::PAYMENT);
+    update.scriptOperatorPayout = OwnerOpeningPaymentScript(genesis, rotation.shrincsOwnerOpening);
     SetTxPayload(service, update);
     for (const bool registrar_first : {false, true}) {
         CBlock block;
@@ -1535,13 +1520,13 @@ BOOST_AUTO_TEST_CASE(global_update_rejects_publishing_the_collateral_key)
     const auto legacy_payload{payload};
     payload.owner_type = GlobalKeyOwner::P2MR;
     payload.owner_key_version = 1;
-    payload.owner_leaf_version = p2mr::SLH_LEAF_VERSION;
-    payload.owner_opening.fill(0x41);
+    payload.owner_leaf_version = shrincs_dev::OWNER_SUITE;
+    payload.shrincs_owner_opening.fill(0x41);
     payload.next_owner_commitment.fill(0x42);
     payload.owner_authorization = {};
-    payload.pq_owner_authorization.front() = 1;
+    payload.shrincs_owner_authorization.resize(shrincs_dev::STATELESS_SIGNATURE_BYTES, 255);
     auto enrolled{std::make_shared<CDeterministicMNState>(*member->pdmnState)};
-    BOOST_REQUIRE(enrolled->pqOwnerKey.UpdateCommitment(OwnerAuthorityCommitment(genesis, payload.owner_opening), parent_index.nHeight));
+    BOOST_REQUIRE(enrolled->pqOwnerKey.UpdateCommitment(OwnerAuthorityCommitment(genesis, payload.shrincs_owner_opening), parent_index.nHeight));
     parent.UpdateMN(pro_tx_hash, enrolled);
     deterministicMNManager->m_evoDb->WriteCache(parent_hash, parent);
     const auto check = [&](const GlobalKeyTxPayload& candidate, const GlobalPublicKey& cold, bool expected,
@@ -1549,9 +1534,9 @@ BOOST_AUTO_TEST_CASE(global_update_rejects_publishing_the_collateral_key)
         LOCK(cs_main);
         CCoinsView base_view;
         CCoinsViewCache view{&base_view};
-        const auto cold_key{p2mr::KeyCommitment(genesis, cold)};
-        const auto script{bootstrap.IsNull() ? p2mr::CollateralScript(genesis, cold_key)
-            : p2mr::BoundCollateralScript(genesis, cold_key, bootstrap)};
+        const auto cold_key{p2mr::ShrincsColdCollateralKeyCommitment(genesis, cold)};
+        const auto script{bootstrap.IsNull() ? OwnerOpeningPaymentScript(genesis, cold)
+            : CScript{} << OP_2 << ToByteVector(p2mr::BoundCollateralRoot(genesis, cold_key, bootstrap))};
         view.AddCoin(member->collateralOutpoint, Coin{CTxOut{nMNCollateralRequired, script}, 1, false}, false);
         SetTxPayload(tx, candidate);
         TxValidationState admission;
@@ -1571,14 +1556,14 @@ BOOST_AUTO_TEST_CASE(global_update_rejects_publishing_the_collateral_key)
     GlobalPublicKey independent{};
     independent.fill(0x64);
     check(payload, independent, true);
-    check(payload, payload.owner_opening, false);
+    check(payload, payload.shrincs_owner_opening, false);
     check(payload, payload.candidate.public_key, false);
     const uint256 bootstrap{Span{payload.next_owner_commitment}};
     auto bound{std::make_shared<CDeterministicMNState>(*enrolled)};
     bound->pqOwnerKey.derivation_nonce = NonNullHash(908);
     bound->boundCollateralOwnerRoot = bootstrap;
-    for (const auto& cold : {independent, payload.owner_opening, payload.candidate.public_key}) {
-        bound->boundCollateralKeyCommitment = p2mr::KeyCommitment(genesis, cold);
+    for (const auto& cold : {independent, payload.shrincs_owner_opening, payload.candidate.public_key}) {
+        bound->boundCollateralKeyCommitment = p2mr::ShrincsColdCollateralKeyCommitment(genesis, cold);
         parent.UpdateMN(pro_tx_hash, std::make_shared<CDeterministicMNState>(*bound));
         deterministicMNManager->m_evoDb->WriteCache(parent_hash, parent);
         auto fresh{payload};
@@ -1586,8 +1571,7 @@ BOOST_AUTO_TEST_CASE(global_update_rejects_publishing_the_collateral_key)
         check(fresh, cold, cold == independent, "bad-protx-collateral-reuse", bootstrap);
         if (cold == independent) check(payload, cold, false, "bad-protx-bootstrap-owner-reuse", bootstrap);
     }
-    const auto reused_payment_script{p2mr::AuthorityScript(genesis,
-        p2mr::KeyCommitment(genesis, payload.candidate.public_key, p2mr::Role::PAYMENT), p2mr::Role::PAYMENT)};
+    const auto reused_payment_script{OwnerOpeningPaymentScript(genesis, payload.candidate.public_key)};
     auto reused_payee{std::make_shared<CDeterministicMNState>(*enrolled)};
     reused_payee->scriptPayout = reused_payment_script;
     parent.UpdateMN(pro_tx_hash, reused_payee);
@@ -1599,15 +1583,14 @@ BOOST_AUTO_TEST_CASE(global_update_rejects_publishing_the_collateral_key)
     deterministicMNManager->m_evoDb->WriteCache(parent_hash, parent);
     check(payload, independent, false, "bad-protx-payee-reuse");
     reused_payee = std::make_shared<CDeterministicMNState>(*enrolled);
-    reused_payee->scriptPayout = p2mr::AuthorityScript(genesis,
-        p2mr::KeyCommitment(genesis, payload.owner_opening, p2mr::Role::PAYMENT), p2mr::Role::PAYMENT);
+    reused_payee->scriptPayout = OwnerOpeningPaymentScript(genesis, payload.shrincs_owner_opening);
     parent.UpdateMN(pro_tx_hash, reused_payee);
     deterministicMNManager->m_evoDb->WriteCache(parent_hash, parent);
     check(payload, independent, false, "bad-protx-payee-reuse");
     parent.UpdateMN(pro_tx_hash, enrolled);
     deterministicMNManager->m_evoDb->WriteCache(parent_hash, parent);
     auto displaced{payload};
-    const auto cold_root{p2mr::CollateralRoot(genesis, p2mr::KeyCommitment(genesis, independent))};
+    const auto cold_root{p2mr::ShrincsPaymentRoot(genesis, independent)};
     std::copy(cold_root.begin(), cold_root.end(), displaced.next_owner_commitment.begin());
     check(displaced, independent, false);
     auto reused_voter{std::make_shared<CDeterministicMNState>(*enrolled)};
@@ -1645,15 +1628,14 @@ BOOST_AUTO_TEST_CASE(verified_global_update_replays_after_a_later_collateral_spe
     CMutableTransaction tx{RegistryTransactions().front()};
     GlobalKeyTxPayload payload;
     BOOST_REQUIRE(GetTxPayload(CTransaction{tx}, payload));
-    slhdsa::KeyGenerationSeed seed{};
+    std::array<uint8_t, OperatorCredential::SEED_SIZE> seed{};
     seed.fill(0x37);
-    const auto signer{slhdsa::GenerateSecretKey(seed)};
+    const auto signer{OperatorCredential::FromSeed(consensus.hashGenesisBlock, seed)};
     BOOST_REQUIRE(signer && signer->GetPublicKey(payload.candidate.public_key));
     const auto operator_digest{GetGlobalRegistrationAuthorizationHash(consensus.hashGenesisBlock, pro_tx_hash,
         payload.candidate, payload.transaction_inputs_hash)};
     BOOST_REQUIRE(operator_digest);
-    BOOST_REQUIRE(slhdsa::SignDeterministic(*signer, {operator_digest->begin(), operator_digest->size()},
-        GetGlobalAuthContext(GlobalAuthPurpose::GLOBAL_REGISTRATION), payload.authorization));
+    BOOST_REQUIRE(signer->Sign(GlobalAuthPurpose::GLOBAL_REGISTRATION, *operator_digest, payload.authorization));
     const auto owner_digest{GetGlobalOwnerRegistrationAuthorizationHash(consensus.hashGenesisBlock, payload)};
     BOOST_REQUIRE(owner_digest);
     std::vector<unsigned char> signature;
@@ -1692,7 +1674,7 @@ BOOST_AUTO_TEST_CASE(verified_global_update_replays_after_a_later_collateral_spe
                          SpecialTxValidationContext::PQ_REGISTRY_PRECHECK}) check(context, false, "bad-protx-collateral");
     check(SpecialTxValidationContext::ALREADY_VALIDATED_ROLLFORWARD, true);
     view.AddCoin(member->collateralOutpoint, Coin{CTxOut{nMNCollateralRequired,
-        p2mr::CollateralScript(consensus.hashGenesisBlock, p2mr::KeyCommitment(consensus.hashGenesisBlock, payload.candidate.public_key))}, 1, false}, false);
+        OwnerOpeningPaymentScript(consensus.hashGenesisBlock, payload.candidate.public_key)}, 1, false}, false);
     check(SpecialTxValidationContext::ALREADY_VALIDATED_ROLLFORWARD, false, "bad-protx-collateral-reuse");
 
     // Exercise the dispatcher used by ConnectBlock and RollforwardBlock.
@@ -1782,7 +1764,7 @@ BOOST_AUTO_TEST_CASE(funded_pq_collateral_requires_the_canonical_cold_policy)
     check(ordinary, nullptr);
     check(unbound, "bad-protx-funded-collateral");
     check(bound, "bad-protx-funded-collateral");
-    registration.nMode = CProRegTx::FUNDED_P2MR_COLLATERAL;
+    registration.nMode = CProRegTx::SHRINCS_FUNDED_COLLATERAL;
     check(unbound, "bad-protx-funded-collateral");
     registration.collateralKeyCommitment = cold;
     check(unbound, nullptr);
@@ -1824,21 +1806,18 @@ BOOST_AUTO_TEST_CASE(owner_bound_external_registration_authenticates_the_transac
     BOOST_REQUIRE_MESSAGE(deterministicMNManager->ProcessBlock(cutoff, &registration_parent,
         cutoff_state, view, no_legacy, diff, /*fJustCheck=*/false, /*ibd=*/true), cutoff_state.ToString());
     const auto& genesis{Params().GetConsensus().hashGenesisBlock};
-    slhdsa::KeyGenerationSeed seed{};
-    seed.fill(0x91);
-    const auto owner{slhdsa::GenerateSecretKey(seed)};
-    BOOST_REQUIRE(owner);
+    const llmq::pq::test::OwnerKey owner{0x91};
     CMutableTransaction tx{Registration(false)};
     CProRegTx payload;
     BOOST_REQUIRE(GetTxPayload(tx, payload));
-    payload.nMode = CProRegTx::OWNER_BOUND_EXTERNAL_COLLATERAL;
+    payload.nMode = CProRegTx::SHRINCS_BOUND_EXTERNAL_COLLATERAL;
     payload.keyIDOwner.SetNull();
     payload.keyIDVoting.SetNull();
     payload.collateralOutpoint = COutPoint{NonNullHash(910), 2};
     payload.collateralKeyCommitment = NonNullHash(911);
     payload.bootstrapOwnerNonce = NonNullHash(912);
-    BOOST_REQUIRE(owner->GetPublicKey(payload.bootstrapOwnerOpening));
-    const auto bootstrap{llmq::pq::OwnerAuthorityCommitment(genesis, payload.bootstrapOwnerOpening)};
+    payload.shrincsBootstrapOpening = owner.public_key;
+    const auto bootstrap{llmq::pq::OwnerAuthorityCommitment(genesis, payload.shrincsBootstrapOpening)};
     const uint256 root{Span{bootstrap}};
     const CScript cold{p2mr::BoundCollateralScript(genesis, payload.collateralKeyCommitment, root)};
     const unsigned int coin_height{85};
@@ -1848,10 +1827,7 @@ BOOST_AUTO_TEST_CASE(owner_bound_external_registration_authenticates_the_transac
         SetTxPayload(registration, payload);
         auto digest{GetProRegCollateralOwnerAuthorizationHash(genesis, registration, payload)};
         BOOST_REQUIRE(digest);
-        llmq::pq::GlobalSignature signature{};
-        BOOST_REQUIRE(slhdsa::SignDeterministic(*owner, {digest->begin(), digest->size()},
-            {reinterpret_cast<const uint8_t*>(PQ_BOUND_COLLATERAL_REGISTER_CONTEXT.data()), PQ_BOUND_COLLATERAL_REGISTER_CONTEXT.size()}, signature));
-        payload.vchSig.assign(signature.begin(), signature.end());
+        payload.vchSig = owner.Sign(*digest);
         SetTxPayload(registration, payload);
     };
     sign(tx);
@@ -1898,12 +1874,11 @@ BOOST_AUTO_TEST_CASE(owner_bound_external_registration_authenticates_the_transac
     SetTxPayload(changed, payload);
     check(changed, registration_parent, "bad-protx-bound-key-reuse");
     payload = valid_payload;
-    payload.pqVotingCommitment = llmq::pq::VotingAuthorityCommitment(genesis, payload.bootstrapOwnerOpening);
+    payload.pqVotingCommitment = llmq::pq::VotingAuthorityCommitment(genesis, payload.shrincsBootstrapOpening);
     SetTxPayload(changed, payload);
     check(changed, registration_parent, "bad-protx-bound-key-reuse");
     payload = valid_payload;
-    payload.scriptPayout = p2mr::AuthorityScript(genesis,
-        p2mr::KeyCommitment(genesis, payload.bootstrapOwnerOpening, p2mr::Role::PAYMENT), p2mr::Role::PAYMENT);
+    payload.scriptPayout = owner.Output(genesis, p2mr::Role::PAYMENT);
     SetTxPayload(changed, payload);
     check(changed, registration_parent, "bad-protx-bound-key-reuse");
     payload = valid_payload;
@@ -1961,12 +1936,8 @@ BOOST_AUTO_TEST_CASE(new_pq_registration_keeps_the_owner_unopened_and_requires_a
     CProRegTx payload;
     BOOST_REQUIRE(GetTxPayload(CTransaction{transaction}, payload));
     payload.keyIDOwner.SetNull();
-    slhdsa::KeyGenerationSeed seed{};
-    seed.fill(0x63);
-    auto owner = slhdsa::GenerateSecretKey(seed);
-    BOOST_REQUIRE(owner);
-    llmq::pq::GlobalPublicKey opening{};
-    BOOST_REQUIRE(owner->GetPublicKey(opening));
+    const llmq::pq::test::OwnerKey owner{0x63};
+    const auto& opening{owner.public_key};
     payload.pqOwnerCommitment = llmq::pq::OwnerAuthorityCommitment(Params().GetConsensus().hashGenesisBlock, opening);
     SetTxPayload(transaction, payload);
     TxValidationState valid;
@@ -1974,8 +1945,7 @@ BOOST_AUTO_TEST_CASE(new_pq_registration_keeps_the_owner_unopened_and_requires_a
         valid, false, false, SpecialTxValidationContext::NORMAL), valid.ToString());
     const auto valid_payload{payload};
     const auto valid_output{transaction.vout[0]};
-    const CScript owner_output{p2mr::AuthorityScript(Params().GetConsensus().hashGenesisBlock,
-        p2mr::KeyCommitment(Params().GetConsensus().hashGenesisBlock, opening, p2mr::Role::OWNER), p2mr::Role::OWNER)};
+    const CScript owner_output{owner.Output(Params().GetConsensus().hashGenesisBlock, p2mr::Role::OWNER)};
     const auto reject = [&](const char* reason) EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
         SetTxPayload(transaction, payload);
         TxValidationState state;

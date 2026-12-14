@@ -6,6 +6,7 @@
 
 #include <hash.h>
 #include <evo/pq_owner_key.h>
+#include <evo/pq_voting_key.h>
 #include <streams.h>
 #include <crypto/common.h>
 #include <crypto/hmac_sha512.h>
@@ -17,13 +18,13 @@
 #include <array>
 
 namespace wallet {
-extern "C" size_t syscoin_shrincs_owner_sign(const unsigned char*, const unsigned char*, uint8_t, unsigned char*, unsigned char*);
+extern "C" size_t syscoin_shrincs_wallet_sign(const unsigned char*, const unsigned char*, uint8_t, unsigned char*, unsigned char*);
 
 bool DeriveShrincsOwner(const CKeyingMaterial& master, const uint256* anchor, uint32_t version, const uint256& nonce,
                        shrincs_dev::PublicKey& public_key, ShrincsOwnerOperation operation, const uint256& digest,
                        std::vector<unsigned char>* signature)
 {
-    if (master.size() != 64 || (anchor == nullptr) != (version == 0) || (anchor == nullptr) != nonce.IsNull() ||
+    if (master.size() != PQ_MASTER_BYTES || (anchor == nullptr) != (version == 0) || (anchor == nullptr) != nonce.IsNull() ||
         (anchor && anchor->IsNull()) || (operation != ShrincsOwnerOperation::KEY && !signature)) return false;
     const std::string_view domain{version == 0 ? "SYS_OWNER_WALLET_INITIAL_SHRINCS_V1" :
                                   version == 1 ? "SYS_OWNER_WALLET_BOOTSTRAP_SHRINCS_V1" : "SYS_OWNER_WALLET_SUCCESSOR_SHRINCS_V1"};
@@ -37,8 +38,9 @@ bool DeriveShrincsOwner(const CKeyingMaterial& master, const uint256* anchor, ui
     CKeyingMaterial seed(64);
     hmac.Finalize(seed.data());
     memory_cleanse(&hmac, sizeof(hmac));
-    std::array<unsigned char, 5777> out{};
-    const auto n{syscoin_shrincs_owner_sign(seed.data(), digest.begin(), static_cast<uint8_t>(operation), public_key.data(), out.data())};
+    public_key.fill(0);
+    PQStatelessSignature out{};
+    const auto n{syscoin_shrincs_wallet_sign(seed.data(), digest.begin(), static_cast<uint8_t>(operation), public_key.data(), out.data())};
     if (operation == ShrincsOwnerOperation::KEY) return n == 1;
     if (!n || n > out.size()) return false;
     const bool spend{operation == ShrincsOwnerOperation::SPEND || operation == ShrincsOwnerOperation::SPEND_SHORT};
@@ -48,107 +50,105 @@ bool DeriveShrincsOwner(const CKeyingMaterial& master, const uint256* anchor, ui
     return true;
 }
 
-slhdsa::PublicKey ShrincsOwnerIdentifier(const CKeyingMaterial& master)
+bool MatchesOwnerDerivation(const CKeyingMaterial& master, const DerivedOwnerAddress& address)
 {
-    shrincs_dev::PublicKey key;
-    if (!DeriveShrincsOwner(master, nullptr, 0, {}, key)) return {};
-    return llmq::pq::OwnerOpeningCommitment(uint256{Span{master}.last(32)}, shrincs_dev::OWNER_SUITE, {}, key);
-}
-std::optional<slhdsa::SecretKey> DeriveOwnerSigningKey(
-    const CKeyingMaterial& master, const uint256* pro_tx_hash, uint32_t version, const uint256& nonce)
-{
-    if (master.size() != 64 || (pro_tx_hash == nullptr) != (version == 0) ||
-        (pro_tx_hash == nullptr) != nonce.IsNull()) return std::nullopt;
-    constexpr std::string_view INITIAL{"SYS_OWNER_WALLET_INITIAL_SLH_V1"};
-    constexpr std::string_view SUCCESSOR{"SYS_OWNER_WALLET_SUCCESSOR_SLH_V1"};
-    constexpr std::string_view BOOTSTRAP{"SYS_OWNER_WALLET_BOOTSTRAP_SLH_V1"};
-    const auto domain{version == 1 ? BOOTSTRAP : pro_tx_hash ? SUCCESSOR : INITIAL};
-    CHMAC_SHA512 kdf(master.data(), 32);
-    kdf.Write(reinterpret_cast<const unsigned char*>(domain.data()), domain.size());
-    kdf.Write(master.data() + 32, 32);
-    if (pro_tx_hash) {
-        uint8_t counter[4];
-        WriteLE32(counter, version);
-        kdf.Write(pro_tx_hash->begin(), pro_tx_hash->size()).Write(counter, sizeof(counter)).Write(nonce.begin(), nonce.size());
-    }
-    CKeyingMaterial seed(CHMAC_SHA512::OUTPUT_SIZE);
-    kdf.Finalize(seed.data());
-    memory_cleanse(&kdf, sizeof(kdf));
-    return slhdsa::GenerateSecretKey(std::span{seed.data(), slhdsa::KEY_GENERATION_SEED_SIZE});
-}
-
-bool MatchesOwnerDerivation(const CKeyingMaterial& master, const DerivedOwnerAddress& address, bool shrincs)
-{
-    if (master.size() != 64 || !address.path.IsValid() || address.path.nonce.IsNull()) return false;
-    if (shrincs) {
-        shrincs_dev::PublicKey opening{};
-        return DeriveShrincsOwner(master, &address.path.pro_tx_hash, address.path.version, address.path.nonce, opening) &&
-               llmq::pq::OwnerOpeningCommitment(uint256{Span{master}.last(32)}, shrincs_dev::OWNER_SUITE, {}, opening) == address.root;
-    }
-    const auto signer{DeriveOwnerSigningKey(master, &address.path.pro_tx_hash, address.path.version, address.path.nonce)};
-    slhdsa::PublicKey opening{};
-    const uint256 genesis{Span{master}.subspan(32)};
-    return signer && signer->GetPublicKey(opening) && !genesis.IsNull() &&
-           llmq::pq::OwnerAuthorityCommitment(genesis, opening) == address.root;
+    if (!address.path.IsValid() || address.path.nonce.IsNull()) return false;
+    shrincs_dev::PublicKey opening;
+    return DeriveShrincsOwner(master, &address.path.pro_tx_hash, address.path.version, address.path.nonce, opening) &&
+           llmq::pq::OwnerAuthorityCommitment(uint256{Span{master}.last(32)}, opening) == address.root;
 }
 
 namespace {
 
-constexpr std::string_view PREFIX{"syspqkey1:"};
-constexpr std::string_view SHRINCS_PREFIX{"syspqkey2:"};
-constexpr std::array<unsigned char, 7> SHRINCS_HEADER{'S', 'P', 'Q', 'K', 2, 2, 2};
-constexpr std::string_view HEX_DIGITS{"0123456789abcdef"};
-constexpr std::array<unsigned char, 4> MAGIC{'S', 'P', 'Q', 'K'};
-constexpr unsigned char FORMAT_VERSION{1};
-constexpr unsigned char ALGORITHM_SLH_DSA_SHAKE_128S{1};
-constexpr uint8_t VALID_ROLES{static_cast<uint8_t>(PQKeyRole::VOTING) |
-                              static_cast<uint8_t>(PQKeyRole::OWNER) |
-                              static_cast<uint8_t>(PQKeyRole::COLLATERAL) |
-                              static_cast<uint8_t>(PQKeyRole::PAYMENT)};
-constexpr size_t HEADER_SIZE{MAGIC.size() + 3};
-constexpr size_t PAYLOAD_SIZE{HEADER_SIZE + slhdsa::PUBLIC_KEY_SIZE + slhdsa::SECRET_KEY_SIZE};
-constexpr size_t SHRINCS_MASTER_SIZE{2 * uint256::size()};
-constexpr size_t SHRINCS_PAYLOAD_SIZE{SHRINCS_HEADER.size() + sizeof(shrincs_dev::PublicKey) + SHRINCS_MASTER_SIZE};
-constexpr size_t DERIVED_OWNER_SIZE{slhdsa::PUBLIC_KEY_SIZE + 2 * uint256::size() + sizeof(uint32_t)};
-
-bool IsValidRecord(const PQKeyExport& record)
+bool DeriveRoleKey(PQKeyRole role, const CKeyingMaterial& master, shrincs_dev::PublicKey& opening,
+                   const uint256* digest = nullptr, PQStatelessSignature* signature = nullptr, PQKeyUse use = PQKeyUse::SPEND)
 {
-    if (record.roles == 0 || (record.roles & ~VALID_ROLES) != 0 ||
-        (record.roles & (record.roles - 1)) ||
-        record.secret.size() != slhdsa::SECRET_KEY_SIZE ||
-        (record.collateral_bootstrap_owner && (record.roles != static_cast<uint8_t>(PQKeyRole::COLLATERAL) || record.collateral_bootstrap_owner->IsNull())) ||
-        (record.initial_owner_opened && record.roles != static_cast<uint8_t>(PQKeyRole::OWNER))) return false;
-    const auto key{record.roles == static_cast<uint8_t>(PQKeyRole::OWNER) ? DeriveOwnerSigningKey(record.secret) : slhdsa::ImportSecretKey(record.secret)};
-    slhdsa::PublicKey derived{};
-    return key && key->GetPublicKey(derived) && derived == record.public_key &&
-        (!record.derived_owner || (record.roles == static_cast<uint8_t>(PQKeyRole::OWNER) && MatchesOwnerDerivation(record.secret, *record.derived_owner)));
+    if (use == PQKeyUse::FUNDING_VOTE && role != PQKeyRole::VOTING) return false;
+    if (master.size() != PQ_MASTER_BYTES || bool(digest) != bool(signature)) return false;
+    std::string_view domain;
+    uint8_t operation;
+    switch (role) {
+    case PQKeyRole::VOTING: domain = "SYS_WALLET_SHRINCS_VOTE_V1"; operation = use == PQKeyUse::FUNDING_VOTE ? 5 : 8; break;
+    case PQKeyRole::COLLATERAL: domain = "SYS_WALLET_SHRINCS_COLD_V1"; operation = 6; break;
+    case PQKeyRole::PAYMENT: domain = "SYS_WALLET_SHRINCS_PAYMENT_V1"; operation = 7; break;
+    default: return false;
+    }
+    CKeyingMaterial seed(CHMAC_SHA512::OUTPUT_SIZE);
+    CHMAC_SHA512 kdf{master.data(), 32};
+    kdf.Write(reinterpret_cast<const unsigned char*>(domain.data()), domain.size())
+       .Write(master.data() + 32, 32).Finalize(seed.data());
+    memory_cleanse(&kdf, sizeof(kdf));
+    opening.fill(0);
+    if (signature) signature->fill(0);
+    const auto size{syscoin_shrincs_wallet_sign(seed.data(), digest ? digest->begin() : nullptr,
+        digest ? operation : 0, opening.data(), signature ? signature->data() : nullptr)};
+    return signature ? size == signature->size() : size == 1;
+}
+
+constexpr std::string_view PREFIX{"syspqkey2:"};
+constexpr std::string_view HEX_DIGITS{"0123456789abcdef"};
+constexpr std::array<unsigned char, 6> HEADER{'S', 'P', 'Q', 'K', 2, 2};
+constexpr size_t HEADER_SIZE{HEADER.size() + 1};
+constexpr size_t PAYLOAD_SIZE{HEADER_SIZE + sizeof(shrincs_dev::PublicKey) + PQ_MASTER_BYTES};
+constexpr size_t DERIVED_OWNER_SIZE{3 * uint256::size() + sizeof(uint32_t)};
+
+bool IsValidRecord(const PQKeyExport& record, shrincs_dev::PublicKey& opening)
+{
+    const auto role{static_cast<PQKeyRole>(record.roles)};
+    if (llmq::pq::IsNullOwnerPublicKey(record.public_key) ||
+        (record.collateral_bootstrap_owner && (role != PQKeyRole::COLLATERAL || record.collateral_bootstrap_owner->IsNull())) ||
+        (record.initial_owner_opened && role != PQKeyRole::OWNER) ||
+        (record.derived_owner && (role != PQKeyRole::OWNER ||
+         !MatchesOwnerDerivation(record.secret, *record.derived_owner)))) return false;
+    return ShrincsKeyId(role, record.secret, opening) == record.public_key;
 }
 
 } // namespace
 
+PQKeyId ShrincsKeyId(PQKeyRole role, const CKeyingMaterial& master, shrincs_dev::PublicKey& opening)
+{
+    if (master.size() != PQ_MASTER_BYTES) return {};
+    const uint256 genesis{Span{master}.last(32)};
+    if (genesis.IsNull()) return {};
+    if (role == PQKeyRole::OWNER) {
+        if (!DeriveShrincsOwner(master, nullptr, 0, {}, opening)) return {};
+        return llmq::pq::OwnerAuthorityCommitment(genesis, opening);
+    }
+    if (!DeriveRoleKey(role, master, opening)) return {};
+    if (role == PQKeyRole::VOTING) return llmq::pq::VotingAuthorityCommitment(genesis, opening);
+    const uint256 commitment{role == PQKeyRole::PAYMENT ? p2mr::ShrincsPaymentRoot(genesis, opening) :
+                                                        p2mr::ShrincsColdCollateralKeyCommitment(genesis, opening)};
+    PQKeyId id;
+    std::copy(commitment.begin(), commitment.end(), id.begin());
+    return id;
+}
+
+bool SignShrincsRole(PQKeyRole role, PQKeyUse use, const CKeyingMaterial& master, const shrincs_dev::PublicKey& opening,
+                     const uint256& digest, PQStatelessSignature& signature)
+{
+    shrincs_dev::PublicKey derived;
+    if (!DeriveRoleKey(role, master, derived, &digest, &signature, use) || derived != opening) return false;
+    const Span<const unsigned char> message{digest.begin(), digest.size()};
+    switch (role) {
+    case PQKeyRole::VOTING:
+        return use == PQKeyUse::FUNDING_VOTE ? shrincs_dev::VerifyFundingVote(opening, message, signature)
+                                             : shrincs_dev::VerifyVotingSpend(opening, message, signature);
+    case PQKeyRole::COLLATERAL: return shrincs_dev::VerifyColdCollateralSpend(opening, message, signature);
+    case PQKeyRole::PAYMENT: return shrincs_dev::VerifyPayment(opening, message, signature);
+    default: return false;
+    }
+}
+
 std::optional<std::string> EncodePQKey(const PQKeyExport& record, std::string& error)
 {
     error = "Invalid PQ key record";
-    const bool shrincs{record.roles == static_cast<uint8_t>(PQKeyRole::SHRINCS_OWNER)};
-    const auto prefix{shrincs ? SHRINCS_PREFIX : PREFIX};
+    shrincs_dev::PublicKey opening;
+    if (!IsValidRecord(record, opening)) return std::nullopt;
     CKeyingMaterial payload;
-    payload.reserve((shrincs ? SHRINCS_PAYLOAD_SIZE : PAYLOAD_SIZE) + 4 +
-                    (record.derived_owner ? DERIVED_OWNER_SIZE : 0) + record.initial_owner_opened);
-    if (shrincs) {
-        shrincs_dev::PublicKey opening;
-        if (record.collateral_bootstrap_owner || !DeriveShrincsOwner(record.secret, nullptr, 0, {}, opening) ||
-            llmq::pq::OwnerOpeningCommitment(uint256{Span{record.secret}.last(32)}, shrincs_dev::OWNER_SUITE, {}, opening) != record.public_key ||
-            (record.derived_owner && !MatchesOwnerDerivation(record.secret, *record.derived_owner, true))) return std::nullopt;
-        payload.insert(payload.end(), SHRINCS_HEADER.begin(), SHRINCS_HEADER.end());
-        payload.insert(payload.end(), opening.begin(), opening.end());
-    } else {
-        if (!IsValidRecord(record)) return std::nullopt;
-        payload.insert(payload.end(), MAGIC.begin(), MAGIC.end());
-        payload.push_back(FORMAT_VERSION);
-        payload.push_back(ALGORITHM_SLH_DSA_SHAKE_128S);
-        payload.push_back(record.roles);
-        payload.insert(payload.end(), record.public_key.begin(), record.public_key.end());
-    }
+    payload.reserve(PAYLOAD_SIZE + DERIVED_OWNER_SIZE + 4);
+    payload.insert(payload.end(), HEADER.begin(), HEADER.end());
+    payload.push_back(record.roles);
+    payload.insert(payload.end(), opening.begin(), opening.end());
     payload.insert(payload.end(), record.secret.begin(), record.secret.end());
     if (record.collateral_bootstrap_owner) payload.insert(payload.end(), record.collateral_bootstrap_owner->begin(), record.collateral_bootstrap_owner->end());
     if (record.derived_owner) {
@@ -157,15 +157,11 @@ std::optional<std::string> EncodePQKey(const PQKeyExport& record, std::string& e
         const auto bytes{MakeUCharSpan(path)};
         payload.insert(payload.end(), bytes.begin(), bytes.end());
     }
-    if (!shrincs && record.initial_owner_opened) payload.push_back(1);
     const uint256 checksum{Hash(Span{payload})};
-    // The secure buffer also owns the checksum suffix. No ordinary temporary
-    // vector contains secret bytes; only the explicit export string is public
-    // memory, as required for returning it over RPC.
     payload.insert(payload.end(), checksum.begin(), checksum.begin() + 4);
     std::string encoded;
-    encoded.reserve(prefix.size() + payload.size() * 2);
-    encoded.append(prefix);
+    encoded.reserve(PREFIX.size() + payload.size() * 2);
+    encoded.append(PREFIX);
     for (const unsigned char byte : payload) {
         encoded.push_back(HEX_DIGITS[byte >> 4]);
         encoded.push_back(HEX_DIGITS[byte & 15]);
@@ -177,58 +173,40 @@ std::optional<std::string> EncodePQKey(const PQKeyExport& record, std::string& e
 std::optional<PQKeyExport> DecodePQKey(std::string_view encoded, std::string& error)
 {
     error = "Invalid PQ key encoding";
-    // Reject unbounded input and foreign formats before allocating. Decode
-    // directly into locked, cleansing storage instead of a ParseHex vector.
-    const bool shrincs{encoded.starts_with(SHRINCS_PREFIX)};
-    if (!shrincs && !encoded.starts_with(PREFIX)) return std::nullopt;
-    encoded.remove_prefix(shrincs ? SHRINCS_PREFIX.size() : PREFIX.size());
-    const size_t base{shrincs ? SHRINCS_PAYLOAD_SIZE : PAYLOAD_SIZE};
-    const size_t checked_size{base + 4};
-    const bool opened{!shrincs && (encoded.size() == 2 * (checked_size + 1) ||
-                                   encoded.size() == 2 * (checked_size + DERIVED_OWNER_SIZE + 1))};
-    const bool has_path{encoded.size() == 2 * (checked_size + DERIVED_OWNER_SIZE + opened)};
-    const bool bound{!shrincs && encoded.size() == 2 * (checked_size + uint256::size())};
-    if (encoded.size() != 2 * checked_size && !opened && !has_path && !bound) return std::nullopt;
+    if (!encoded.starts_with(PREFIX)) return std::nullopt;
+    encoded.remove_prefix(PREFIX.size());
+    constexpr size_t checked_size{PAYLOAD_SIZE + 4};
+    const bool has_path{encoded.size() == 2 * (checked_size + DERIVED_OWNER_SIZE)};
+    const bool bound{encoded.size() == 2 * (checked_size + uint256::size())};
+    if (encoded.size() != 2 * checked_size && !has_path && !bound) return std::nullopt;
+    // Decode into locked storage without a transient plaintext byte vector.
     CKeyingMaterial checked(encoded.size() / 2, 0);
-    const size_t payload_size{checked.size() - 4};
     for (size_t i{0}; i < checked.size(); ++i) {
         const int high{HexDigit(encoded[2 * i])};
         const int low{HexDigit(encoded[2 * i + 1])};
-        if (high < 0 || low < 0 ||
-            (shrincs && (encoded[2 * i] != HEX_DIGITS[high] || encoded[2 * i + 1] != HEX_DIGITS[low]))) return std::nullopt;
+        if (high < 0 || low < 0 || encoded[2 * i] != HEX_DIGITS[high] || encoded[2 * i + 1] != HEX_DIGITS[low]) return std::nullopt;
         checked[i] = (high << 4) | low;
     }
-    const uint256 checksum{Hash(Span{checked}.first(payload_size))};
-    if (!std::equal(checksum.begin(), checksum.begin() + 4, checked.begin() + payload_size)) return std::nullopt;
+    const uint256 checksum{Hash(Span{checked}.first(checked.size() - 4))};
+    if (!std::equal(checksum.begin(), checksum.begin() + 4, checked.end() - 4) ||
+        !std::equal(HEADER.begin(), HEADER.end(), checked.begin())) return std::nullopt;
     PQKeyExport record;
-    const size_t secret_size{shrincs ? SHRINCS_MASTER_SIZE : slhdsa::SECRET_KEY_SIZE};
-    record.secret.assign(checked.begin() + base - secret_size, checked.begin() + base);
+    const auto role{checked[HEADER.size()]};
+    if (role != 1 && role != 2 && role != 4 && role != 8) return std::nullopt;
+    record.roles = role;
+    record.initial_owner_opened = role == 2;
+    record.secret.assign(checked.begin() + PAYLOAD_SIZE - PQ_MASTER_BYTES, checked.begin() + PAYLOAD_SIZE);
     if (has_path) {
-        CDataStream path{Span{checked}.subspan(base, DERIVED_OWNER_SIZE), SER_NETWORK, 0};
+        CDataStream path{Span{checked}.subspan(PAYLOAD_SIZE, DERIVED_OWNER_SIZE), SER_NETWORK, 0};
         path >> record.derived_owner.emplace();
     }
-    if (shrincs) {
-        shrincs_dev::PublicKey opening;
-        if (!std::equal(SHRINCS_HEADER.begin(), SHRINCS_HEADER.end(), checked.begin()) ||
-            !DeriveShrincsOwner(record.secret, nullptr, 0, {}, opening) ||
-            !std::equal(opening.begin(), opening.end(), checked.begin() + SHRINCS_HEADER.size()) ||
-            (has_path && !MatchesOwnerDerivation(record.secret, *record.derived_owner, true))) return std::nullopt;
-        record.public_key = llmq::pq::OwnerOpeningCommitment(uint256{Span{record.secret}.last(32)}, shrincs_dev::OWNER_SUITE, {}, opening);
-        record.roles = static_cast<uint8_t>(PQKeyRole::SHRINCS_OWNER);
-        // A portable copy never inherits a local compact signing grant.
-        record.initial_owner_opened = true;
-    } else {
-        if (!std::equal(MAGIC.begin(), MAGIC.end(), checked.begin()) ||
-            checked[MAGIC.size()] != FORMAT_VERSION || checked[MAGIC.size() + 1] != ALGORITHM_SLH_DSA_SHAKE_128S) return std::nullopt;
-        record.roles = checked[MAGIC.size() + 2];
-        std::copy_n(checked.begin() + HEADER_SIZE, record.public_key.size(), record.public_key.begin());
-        if (bound) record.collateral_bootstrap_owner.emplace(Span{checked}.subspan(base, uint256::size()));
-        if (opened) {
-            if (checked[payload_size - 1] != 1) return std::nullopt;
-            record.initial_owner_opened = true;
-        }
-        if (!IsValidRecord(record)) return std::nullopt;
-    }
+    if (bound) record.collateral_bootstrap_owner.emplace(Span{checked}.subspan(PAYLOAD_SIZE, uint256::size()));
+    shrincs_dev::PublicKey opening;
+    record.public_key = ShrincsKeyId(static_cast<PQKeyRole>(record.roles), record.secret, opening);
+    if (llmq::pq::IsNullOwnerPublicKey(record.public_key) ||
+        !std::equal(opening.begin(), opening.end(), checked.begin() + HEADER_SIZE) ||
+        (has_path && (role != 2 || !MatchesOwnerDerivation(record.secret, *record.derived_owner))) ||
+        (bound && (role != 4 || record.collateral_bootstrap_owner->IsNull()))) return std::nullopt;
     error.clear();
     return record;
 }

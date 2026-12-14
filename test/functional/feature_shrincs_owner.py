@@ -24,7 +24,11 @@ class ShrincsOwnerTest(PQOwnerKeyTest):
         node.createwallet("provider", descriptors=True)
         self.wallets()
         assert not node.protx_capabilities()["shrincsOwnerActive"]
-        assert_raises_rpc_error(-8, "inactive", self.customer.protx_generate_owner_key, "shrincs-sha256")
+        # Backups can be prepared offline. Enrollment and spends require the active rules.
+        offline = self.customer.protx_generate_owner_key()
+        assert self.customer.dumppqkey(offline).startswith("syspqkey2:5350514b020202")
+        assert not node.protx_capabilities()["shrincsOwnerActive"]
+        assert_raises_rpc_error(-8, "Unsupported owner scheme", self.customer.protx_generate_owner_key, "slh-shake-128s")
         while self.controller.getbalance() < Decimal("210"):
             self.generatetoaddress(node, 10, self.controller.getnewaddress())
         preparation_height = node.getblockcount() + 1
@@ -47,19 +51,17 @@ class ShrincsOwnerTest(PQOwnerKeyTest):
         fee = self.customer.getnewaddress(address_type="p2mr")
         mn["fee_address"] = self.provider.getnewaddress(address_type="p2mr")
         funding = self.controller.sendmany("", {fee: 1, mn["fee_address"]: 1})
-        enrolled = "shrincs-sha256:" + owner
         assert_raises_rpc_error(-32603, "No funds at specified address", self.customer.protx_update_owner,
-                                mn["protx_hash"], enrolled, fee)
+                                mn["protx_hash"], owner, fee)
         self.generate(node, 1)
-        assert_raises_rpc_error(-8, "suite mismatch", self.customer.protx_update_owner, mn["protx_hash"], owner, fee)
         assert_raises_rpc_error(-8, "payment address cannot serve as the owner", self.customer.protx_update_owner,
                                 mn["protx_hash"], fee, fee)
         assert_raises_rpc_error(-8, "separate P2MR voting address", self.customer.protx_update_owner,
-                                mn["protx_hash"], enrolled, fee, fee)
+                                mn["protx_hash"], owner, fee, fee)
         assert_raises_rpc_error(-8, "P2MR payment address for fees", self.customer.protx_update_owner,
-                                mn["protx_hash"], enrolled, owner)
+                                mn["protx_hash"], owner, owner)
         # The owner can authorize the operator before separately enrolling a voter.
-        migration = self.customer.protx_update_owner(mn["protx_hash"], enrolled, fee)
+        migration = self.customer.protx_update_owner(mn["protx_hash"], owner, fee)
         self.generate(node, 1)
         assert_equal(self.state(mn)["pqOwnerSuite"], "shrincs-sha256")
         assert "pqVotingCommitment" not in self.state(mn)

@@ -29,8 +29,39 @@ bool ImportChainLockMasterSeed(std::span<const uint8_t> encoded,
     return true;
 }
 
+extern "C" std::size_t syscoin_shrincs_operator_sign(const uint8_t*, const uint8_t*, const uint8_t*,
+                                                       uint8_t, uint8_t*, uint8_t*);
+
+std::optional<OperatorCredential> OperatorCredential::FromSeed(const uint256& genesis, std::span<const uint8_t> seed)
+{
+    if (seed.size() != SEED_SIZE || genesis.IsNull()) return std::nullopt;
+    OperatorCredential key;
+    if (syscoin_shrincs_operator_sign(seed.data(), genesis.begin(), nullptr, 0,
+                                      key.m_public_key.data(), nullptr) != 1) return std::nullopt;
+    key.m_seed.assign(seed.begin(), seed.end());
+    key.m_genesis = genesis;
+    return key;
+}
+
+bool OperatorCredential::Sign(GlobalAuthPurpose purpose, const uint256& authorization_hash,
+                              GlobalSignature& signature) const noexcept
+{
+    if (IsValid() && !authorization_hash.IsNull()) {
+        GlobalPublicKey public_key{};
+        signature.fill(0);
+        const auto digest{OperatorSignatureDigest(purpose, authorization_hash)};
+        if (syscoin_shrincs_operator_sign(m_seed.data(), m_genesis.begin(), digest.begin(), 1,
+                                         public_key.data(), signature.data()) == signature.size() &&
+            public_key == m_public_key && VerifyOperatorSignature(public_key, purpose, authorization_hash, signature)) {
+            return true;
+        }
+    }
+    signature.fill(0);
+    return false;
+}
+
 LocalOperatorKeyManager::LocalOperatorKeyManager(
-    slhdsa::SecretKey&& global_secret_key,
+    OperatorCredential&& global_secret_key,
     ChainLockMasterSeed&& chainlock_master_seed)
     : m_global_secret_key{std::move(global_secret_key)},
       m_chainlock_master_seed{chainlock_master_seed}
@@ -93,63 +124,44 @@ bool LocalOperatorKeyManager::SignMNAUTH(
     const uint256& authorization_hash,
     GlobalSignature& signature) const noexcept
 {
-    if (!IsValid() || authorization_hash.IsNull()) {
+    if (!IsValid()) {
         signature.fill(0);
         return false;
     }
-    return slhdsa::SignDeterministic(
-        m_global_secret_key,
-        std::span<const uint8_t>{authorization_hash.begin(),
-                                 authorization_hash.size()},
-        GetGlobalAuthContext(GlobalAuthPurpose::MNAUTH), signature);
+    return m_global_secret_key.Sign(GlobalAuthPurpose::MNAUTH, authorization_hash, signature);
 }
 
 bool LocalOperatorKeyManager::SignGovernanceTrigger(
     const uint256& authorization_hash,
     GlobalSignature& signature) const noexcept
 {
-    if (!IsValid() || authorization_hash.IsNull()) {
+    if (!IsValid()) {
         signature.fill(0);
         return false;
     }
-    return slhdsa::SignDeterministic(
-        m_global_secret_key,
-        std::span<const uint8_t>{authorization_hash.begin(),
-                                 authorization_hash.size()},
-        GetGlobalAuthContext(GlobalAuthPurpose::GOVERNANCE_TRIGGER),
-        signature);
+    return m_global_secret_key.Sign(GlobalAuthPurpose::GOVERNANCE_TRIGGER, authorization_hash, signature);
 }
 
 bool LocalOperatorKeyManager::SignGovernanceVote(
     const uint256& authorization_hash,
     GlobalSignature& signature) const noexcept
 {
-    if (!IsValid() || authorization_hash.IsNull()) {
+    if (!IsValid()) {
         signature.fill(0);
         return false;
     }
-    return slhdsa::SignDeterministic(
-        m_global_secret_key,
-        std::span<const uint8_t>{authorization_hash.begin(),
-                                 authorization_hash.size()},
-        GetGlobalAuthContext(GlobalAuthPurpose::GOVERNANCE_VOTE), signature);
+    return m_global_secret_key.Sign(GlobalAuthPurpose::GOVERNANCE_VOTE, authorization_hash, signature);
 }
 
 bool LocalOperatorKeyManager::SignGovernanceProposalVote(
     const uint256& authorization_hash,
     GlobalSignature& signature) const noexcept
 {
-    if (!IsValid() || authorization_hash.IsNull()) {
+    if (!IsValid()) {
         signature.fill(0);
         return false;
     }
-    return slhdsa::SignDeterministic(
-        m_global_secret_key,
-        std::span<const uint8_t>{authorization_hash.begin(),
-                                 authorization_hash.size()},
-        GetGlobalAuthContext(
-            GlobalAuthPurpose::GOVERNANCE_PROPOSAL_VOTE),
-        signature);
+    return m_global_secret_key.Sign(GlobalAuthPurpose::GOVERNANCE_PROPOSAL_VOTE, authorization_hash, signature);
 }
 
 std::optional<ChildPublicKey> LocalOperatorKeyManager::DeriveEpochPublicKey(

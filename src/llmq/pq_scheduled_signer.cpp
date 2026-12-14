@@ -15,7 +15,7 @@ std::optional<ChildPublicKey> DeriveCommittedChildPublicKey(
     std::span<const uint8_t> master, const uint256& genesis, const uint256& tree_id,
     uint32_t generation, uint32_t epoch) noexcept
 {
-    ChildPublicKey key;
+    ChildPublicKey key{};
     if (master.size() != CHAINLOCK_MASTER_SEED_SIZE || !IsValidChildKeyTreeGeneration(generation) ||
         !syscoin_shrincs_epoch(master.data(), genesis.data(), tree_id.data(), generation,
                                epoch, 0, nullptr, key.data(), nullptr)) return std::nullopt;
@@ -56,8 +56,8 @@ SignResult SignBoundShare(CPQSignerJournal& journal, const ChainLockMasterSeed& 
         return {Outcome::REPLAY, reservation.signature};
     }
     if (reservation.outcome != Outcome::RESERVED) return {reservation.outcome, std::nullopt};
-    ChildPublicKey key_out;
-    ChildSignature body;
+    ChildPublicKey key_out{};
+    ChildSignature body{};
     if (!syscoin_shrincs_epoch(master.data(), tree.genesis_hash.data(), tree.tree_id.data(),
                                tree.generation, authority.epoch, slot, replay_hash.data(),
                                key_out.data(), body.data()) || key_out != proof.public_key ||

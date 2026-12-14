@@ -1437,7 +1437,7 @@ class DashTestFramework(AuxPoWMiningMixin, SyscoinTestFramework):
 
     def start_masternode(self, mninfo, extra_args=None):
         key_args = [
-            '-masternodeslhprivkey=%s' % mninfo.operatorKey,
+            '-masternodeoperatorseed=%s' % mninfo.operatorKey,
             '-masternodechainlockseed=%s' % mninfo.chainlockSeed,
         ]
         for arg in key_args:
@@ -1498,7 +1498,7 @@ class DashTestFramework(AuxPoWMiningMixin, SyscoinTestFramework):
         self.generate(self.nodes[0], 1)
         # Enable ChainLocks by default
         self.nodes[0].spork("SPORK_19_CHAINLOCKS_ENABLED", 0)
-        # SYSCOIN: several PQ-authenticated peers can perform global SLH-DSA
+        # SYSCOIN: several PQ-authenticated peers can perform global SHRINCS
         # work concurrently on constrained CI hosts. Keep convergence bounded
         # without inheriting the ordinary short spork deadline.
         self.wait_for_sporks_same(timeout=600)

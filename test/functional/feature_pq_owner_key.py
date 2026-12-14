@@ -92,7 +92,7 @@ class PQOwnerKeyTest(PQOperatorLifecycleTest):
         assert_equal(decoded["genesisHash"], self.nodes[0].getblockhash(0))
         assert_equal(decoded["ownerType"], self.state(mn)["ownerKeyType"])
         assert_equal(decoded["ownerKeyVersion"], self.state(mn).get("pqOwnerKeyVersion", 0))
-        assert_equal(len(decoded["operatorPublicKey"]), 64)
+        assert_equal(len(decoded["operatorPublicKey"]), 96)
         assert_equal(len(decoded["chainlockRoot"]), 64)
         return request
 
@@ -125,7 +125,7 @@ class PQOwnerKeyTest(PQOperatorLifecycleTest):
             None, None, self.customer.protx_register_operator_sign,
             changed_output_request)
         signature = self.customer.protx_register_operator_sign(request)
-        if self.state(mn)["ownerKeyType"] == "slh-dsa":
+        if self.state(mn)["ownerKeyType"] == "shrincs-sha256":
             self.assert_owner_nonce_bound(request, signature)
         corrupt_signature = ("00" if signature[:2] != "00" else "01") + signature[2:]
         assert_raises_rpc_error(
@@ -141,15 +141,15 @@ class PQOwnerKeyTest(PQOperatorLifecycleTest):
         assert_equal(node.protx_operator_key_info(mn["protx_hash"])["keyVersion"], 1)
 
     def assert_owner_nonce_bound(self, request, signature):
-        # Hosted owner approval encodes the leaf version, opening, successor commitment, derivation nonce, and signature.
+        # Hosted owner approval encodes both suites, opening, successor commitment, derivation nonce, and signature.
         changed = bytearray.fromhex(signature)
-        assert_equal(len(changed), 1 + 32 * 3 + 7856)
-        assert_equal(changed[0], 0xc2)
+        assert_equal(len(changed), 2 + 48 + 32 * 2 + 5777)
+        assert_equal(changed[:2], bytes([0xc6, 0xc6]))
         changed[0] = 0xc4
         assert_raises_rpc_error(-8, "Invalid owner authorization",
                                 self.provider.protx_register_operator_submit, request, changed.hex(), False)
-        changed[0] = 0xc2
-        changed[65] ^= 1
+        changed[0] = 0xc6
+        changed[82] ^= 1
         assert_raises_rpc_error(-8, "Invalid owner authorization",
                                 self.provider.protx_register_operator_submit, request, changed.hex(), False)
 
@@ -292,10 +292,10 @@ class PQOwnerKeyTest(PQOperatorLifecycleTest):
         raw = self.nodes[0].getrawtransaction(enrollment)
         # The export header is 7 bytes, followed by the locally stored initial
         # signing public key. The enrollment transaction carries only its commitment.
-        initial_opening = bytes.fromhex(self.customer.dumppqkey(new_owner).split(":")[1])[7:39].hex()
+        initial_opening = bytes.fromhex(self.customer.dumppqkey(new_owner).split(":")[1])[7:55].hex()
         assert initial_opening not in raw
         if enroll_voting:
-            voting_opening = bytes.fromhex(self.customer.dumppqkey(voting_only).split(":")[1])[7:39].hex()
+            voting_opening = bytes.fromhex(self.customer.dumppqkey(voting_only).split(":")[1])[7:55].hex()
             assert voting_opening not in raw
         self.generate(self.nodes[0], 1)
         migration_block = self.nodes[0].getbestblockhash()
@@ -389,7 +389,7 @@ class PQOwnerKeyTest(PQOperatorLifecycleTest):
         restored_owner = node.get_wallet_rpc("boundownerrestore")
         restored_owner.importpqkey(original_owner_record)
         derived_backup = restored_owner.dumppqkey(fields["ownerAddress"])
-        assert_equal(len(bytes.fromhex(derived_backup.split(":")[1])), 208)
+        assert_equal(len(bytes.fromhex(derived_backup.split(":")[1])), 123 + 100)
         fee2 = restored_owner.getnewaddress()
         fee_wallet.sendtoaddress(fee2, Decimal("0.01"))
         self.generate(node, 1)
@@ -526,7 +526,7 @@ class PQOwnerKeyTest(PQOperatorLifecycleTest):
         assert_equal(self.state(pq_mn)["ownerAddress"], pq_owner)
         assert_equal(self.state(pq_mn), expected)
 
-        self.log.info("A migrated owner authorizes the same hosted workflow with SLH")
+        self.log.info("A migrated owner authorizes the same hosted workflow with SHRINCS")
         owner_backup = self.customer.dumppqkey(pq_owner)
         node.createwallet("backup_observer", blank=True, descriptors=True)
         observer = node.get_wallet_rpc("backup_observer")
@@ -543,7 +543,7 @@ class PQOwnerKeyTest(PQOperatorLifecycleTest):
         # master bytes in a fresh export remain the same across that change.
         observed_master = bytes.fromhex(observer.dumppqkey(pq_owner).split(":")[1])
         original_master = bytes.fromhex(owner_backup.split(":")[1])
-        assert_equal(observed_master[7:103], original_master[7:103])
+        assert_equal(observed_master[7:119], original_master[7:119])
         self.assert_key_association(observer, pq_owner, "owner", pq_mn, 2)
         assert_raises_rpc_error(-8, "P2MR address", observer.dumppqkey, "00")
         assert_raises_rpc_error(-4, "Unknown P2MR address", observer.dumppqkey,
@@ -608,7 +608,7 @@ class PQOwnerKeyTest(PQOperatorLifecycleTest):
         self.assert_key_association(self.customer, owner_before, "owner", legacy_mn, 2)
         assert_equal(enrolled["votingAddress"], voting_public)
         assert_equal(node.masternode_current()["proTxHash"], legacy_mn["protx_hash"])
-        self.log.info("An ordinary SLH registrar update rotates voting and payout independently")
+        self.log.info("An ordinary SHRINCS registrar update rotates voting and payout independently")
         fee_address = self.fund_customer()
         voting_public = self.customer.protx_generate_voting_key()
         payout_address = self.controller.getnewaddress()
@@ -658,7 +658,7 @@ class PQOwnerKeyTest(PQOperatorLifecycleTest):
         # This payment predates the public registrar record that supplies the
         # successor nonce. An original-master rescan must also recover it.
         pending_owner_address = prepared["proUpRegTx"]["ownerAddress"]
-        assert_equal(prepared["proUpRegTx"]["pqOwnerLeafVersion"], 0xc2)
+        assert_equal(prepared["proUpRegTx"]["pqOwnerLeafVersion"], 0xc6)
         early = self.controller.sendtoaddress(pending_owner_address, Decimal("0.5"))
         self.generate(node, 1)
         signed = self.controller.signrawtransactionwithwallet(partial)
@@ -729,7 +729,7 @@ class PQOwnerKeyTest(PQOperatorLifecycleTest):
         signed = restored_owner.protx_register_operator_sign(request, next_owner)
         # The provider cannot substitute its own successor in the returned authorization.
         response = bytearray.fromhex(signed)
-        response[1 + 32] ^= 1
+        response[2 + 48] ^= 1
         assert_raises_rpc_error(None, None, self.provider.protx_register_operator_submit, request, response.hex(), False)
         # Another sentry installs the announced successor before the hosted
         # approval is submitted. Each owner's signature binds its own sentry.

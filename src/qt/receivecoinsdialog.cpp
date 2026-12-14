@@ -99,7 +99,7 @@ void ReceiveCoinsDialog::setModel(WalletModel *_model)
         if (model->wallet().taprootEnabled()) {
             add_address_type(OutputType::BECH32M, tr("Bech32m (Taproot)"), tr("Bech32m (BIP-350) is an upgrade to Bech32, wallet support is still limited."));
         }
-        add_address_type(OutputType::P2MR, tr("P2MR (SLH-DSA)"), tr("Creates an SLH-DSA receiving address only. This does not change the wallet's default address or change type. P2MR must be active on this network and the wallet must be unlocked."));
+        add_address_type(OutputType::P2MR, tr("P2MR (SHRINCS)"), tr("Creates a SHRINCS receiving address only. This does not change the wallet's default address or change type. P2MR must be active on this network and the wallet must be unlocked."));
 
         // Set the button to be enabled or disabled based on whether the wallet can give out new addresses.
         ui->receiveButton->setEnabled(model->wallet().canGetAddresses());

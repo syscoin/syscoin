@@ -17,10 +17,10 @@ namespace {
 
 constexpr std::array<std::uint8_t, 8> REQUEST_MAGIC{'P', 'Q', 'T', 'R', 'E', 'Q', '0', '1'};
 constexpr std::array<std::uint8_t, 8> RESPONSE_MAGIC{'P', 'Q', 'T', 'R', 'S', 'P', '0', '1'};
-constexpr std::uint32_t VERSION{1};
+constexpr std::uint32_t VERSION{2};
 // All integers are little-endian uint32_t. No native struct representation is sent.
-constexpr std::size_t MAX_REQUEST_BYTES{8 + 4 * 4 + slhdsa::MAX_CONTEXT_SIZE + MAX_JOBS * (4 + slhdsa::KEY_GENERATION_SEED_SIZE + 32)};
-constexpr std::size_t MAX_RESPONSE_BYTES{8 + 4 + MAX_REQUEST_BYTES + 4 + MAX_JOBS * (4 + slhdsa::PUBLIC_KEY_SIZE + slhdsa::SIGNATURE_SIZE)};
+constexpr std::size_t MAX_REQUEST_BYTES{8 + 4 * 3 + uint256::size() + MAX_JOBS * (4 + llmq::pq::OperatorCredential::SEED_SIZE + 32)};
+constexpr std::size_t MAX_RESPONSE_BYTES{8 + 4 + MAX_REQUEST_BYTES + 4 + MAX_JOBS * (4 + llmq::pq::GLOBAL_PUBLIC_KEY_SIZE + llmq::pq::GLOBAL_SIGNATURE_SIZE)};
 
 [[noreturn]] void Fail(const char* message)
 {
@@ -34,10 +34,9 @@ bool IsZero(std::span<const std::uint8_t> bytes)
 
 void ValidateRequest(const Request& request)
 {
-    if (request.operation != Operation::Keygen && request.operation != Operation::Sign) Fail("unknown crypto operation");
-    if (request.context.size() > slhdsa::MAX_CONTEXT_SIZE) Fail("crypto context too large");
+    if (request.operation != Operation::Keygen && request.operation != Operation::Register && request.operation != Operation::Readiness) Fail("unknown crypto operation");
+    if (request.genesis.IsNull()) Fail("missing crypto test genesis");
     if (request.jobs.empty() || request.jobs.size() > MAX_JOBS) Fail("invalid crypto job count");
-    if (request.operation == Operation::Keygen && !request.context.empty()) Fail("keygen context must be empty");
     std::array<bool, MAX_JOBS> seen{};
     for (const auto& job : request.jobs) {
         if (job.member > MAX_MEMBER) Fail("crypto member out of range");
@@ -139,8 +138,7 @@ void WriteRequestBody(Writer& writer, const Request& request)
     writer.Header(REQUEST_MAGIC);
     writer.U32(static_cast<std::uint32_t>(request.operation));
     writer.U32(static_cast<std::uint32_t>(request.jobs.size()));
-    writer.U32(static_cast<std::uint32_t>(request.context.size()));
-    writer.Bytes(request.context);
+    writer.Bytes({request.genesis.begin(), request.genesis.size()});
     for (const auto& job : request.jobs) {
         writer.U32(job.member);
         writer.Bytes(job.seed);
@@ -153,14 +151,10 @@ Request ReadRequestBody(Reader& reader)
     reader.Header(REQUEST_MAGIC);
     Request request;
     request.operation = static_cast<Operation>(reader.U32());
-    if (request.operation != Operation::Keygen && request.operation != Operation::Sign) Fail("unknown crypto operation");
+    if (request.operation != Operation::Keygen && request.operation != Operation::Register && request.operation != Operation::Readiness) Fail("unknown crypto operation");
     const auto count = reader.U32();
-    const auto context_size = reader.U32();
     if (count == 0 || count > MAX_JOBS) Fail("invalid crypto job count");
-    if (context_size > slhdsa::MAX_CONTEXT_SIZE) Fail("crypto context too large");
-    if (request.operation == Operation::Keygen && context_size != 0) Fail("keygen context must be empty");
-    request.context.resize(context_size);
-    reader.Bytes(request.context);
+    reader.Bytes({request.genesis.begin(), request.genesis.size()});
     request.jobs.resize(count);
     for (auto& job : request.jobs) {
         job.member = reader.U32();
@@ -173,7 +167,7 @@ Request ReadRequestBody(Reader& reader)
 
 bool SameRequest(const Request& left, const Request& right)
 {
-    if (left.operation != right.operation || left.context != right.context || left.jobs.size() != right.jobs.size()) return false;
+    if (left.operation != right.operation || left.genesis != right.genesis || left.jobs.size() != right.jobs.size()) return false;
     for (std::size_t i = 0; i < left.jobs.size(); ++i) {
         if (left.jobs[i].member != right.jobs[i].member || left.jobs[i].seed != right.jobs[i].seed || left.jobs[i].digest != right.jobs[i].digest) return false;
     }
@@ -204,14 +198,16 @@ std::vector<Result> Execute(const Request& request)
     std::vector<Result> results;
     results.reserve(request.jobs.size());
     for (const auto& job : request.jobs) {
-        auto secret = slhdsa::GenerateSecretKey(job.seed);
+        auto secret = llmq::pq::OperatorCredential::FromSeed(request.genesis, job.seed);
         if (!secret) Fail("crypto worker key generation failed");
         Result result;
         result.member = job.member;
         if (!secret->GetPublicKey(result.public_key)) Fail("crypto worker public key extraction failed");
-        if (request.operation == Operation::Sign) {
-            if (!slhdsa::SignDeterministic(*secret, job.digest, request.context, result.signature)) Fail("crypto worker signing failed");
-            if (!slhdsa::Verify(result.public_key, job.digest, request.context, result.signature)) Fail("crypto worker verification failed");
+        if (request.operation != Operation::Keygen) {
+            const auto purpose = request.operation == Operation::Register
+                ? llmq::pq::GlobalAuthPurpose::GLOBAL_REGISTRATION
+                : llmq::pq::GlobalAuthPurpose::RECOVERY_READINESS;
+            if (!secret->Sign(purpose, uint256{job.digest}, result.signature)) Fail("crypto worker signing failed");
         }
         results.push_back(result);
         if (results.size() % 32 == 0 || results.size() == request.jobs.size()) {

@@ -90,14 +90,23 @@ BOOST_AUTO_TEST_CASE(shrincs_owner_conformance)
     }
 }
 
-#ifdef USE_SQLITE
-// SYSCOIN: Exercise the RPC result after encryption commits but the new P2MR pool cannot be saved.
-struct PQPaymentEncryptionSetup : TestingSetup {
-    PQPaymentEncryptionSetup() : TestingSetup{ChainType::REGTEST,
+struct PQPaymentSetup : TestingSetup {
+    PQPaymentSetup() : TestingSetup{ChainType::REGTEST,
         {"-pqpreparationheight=103", "-pqchainlockepochorigin=1440", "-pqregistrationcutoffblocks=288", "-pqfuturehorizonepochs=8"}} {}
 };
 
-BOOST_FIXTURE_TEST_CASE(pq_payment_encryption_reports_pending_refill, PQPaymentEncryptionSetup)
+struct ActivePQWalletSetup : PQPaymentSetup {
+    CWallet m_wallet{m_node.chain.get(), "", CreateMockableWalletDatabase()};
+    ActivePQWalletSetup()
+    {
+        BOOST_REQUIRE_EQUAL(m_wallet.LoadWallet(), DBErrors::LOAD_OK);
+        WITH_LOCK(m_wallet.cs_wallet, m_wallet.SetLastBlockProcessed(p2mr::ShrincsPreparationStart(Params().GetConsensus()) - 1, uint256{1}));
+    }
+};
+
+#ifdef USE_SQLITE
+// Exercise the RPC result after encryption commits but the new P2MR pool cannot be saved.
+BOOST_FIXTURE_TEST_CASE(pq_payment_encryption_reports_pending_refill, PQPaymentSetup)
 {
     DatabaseOptions options;
     DatabaseStatus status;
@@ -110,7 +119,7 @@ BOOST_FIXTURE_TEST_CASE(pq_payment_encryption_reports_pending_refill, PQPaymentE
     BOOST_REQUIRE_MESSAGE(wallet->TopUpPQPaymentKeys(error, 1), error);
 
     const auto first_child = std::make_tuple(DBKeys::PQ_PAYMENT_CHILD, uint8_t{0}, uint32_t{0});
-    slhdsa::PublicKey old_child;
+    PQKeyId old_child;
     BOOST_REQUIRE(wallet->GetDatabase().MakeBatch()->Read(first_child, old_child));
     CDataStream key{SER_DISK, CLIENT_VERSION};
     key << first_child;
@@ -137,7 +146,7 @@ BOOST_FIXTURE_TEST_CASE(pq_payment_encryption_reports_pending_refill, PQPaymentE
     BOOST_REQUIRE_EQUAL(sqlite3_exec(conn, "DROP TRIGGER refuse_refill", nullptr, nullptr, nullptr), SQLITE_OK);
     BOOST_REQUIRE(wallet->Unlock(SecureString{"payment-encryption-test"}));
     BOOST_REQUIRE_MESSAGE(wallet->TopUpPQPaymentKeys(error, 1), error);
-    slhdsa::PublicKey new_child, retired_child;
+    PQKeyId new_child, retired_child;
     BOOST_REQUIRE(wallet->GetDatabase().MakeBatch()->Read(first_child, new_child));
     BOOST_REQUIRE(wallet->GetDatabase().MakeBatch()->Read(std::make_tuple(DBKeys::PQ_PAYMENT_CHILD, uint8_t{2}, uint32_t{0}), retired_child));
     BOOST_CHECK(retired_child == old_child);
@@ -167,23 +176,23 @@ BOOST_AUTO_TEST_CASE(pq_payment_seed_derivation_vectors)
 
     // Independent HMAC-SHA512 vectors on mainnet for the synthetic 00..1f seed.
     const auto check_child = [&](uint8_t branch, uint32_t index, const char* expected) {
-        slhdsa::PublicKey pubkey;
+        PQKeyId pubkey;
         BOOST_REQUIRE(wallet.GetDatabase().MakeBatch()->Read(std::make_tuple(DBKeys::PQ_PAYMENT_CHILD, branch, index), pubkey));
         PQKeyExport key;
         BOOST_REQUIRE_MESSAGE(wallet.ExportPQKey(pubkey, key, error), error);
-        BOOST_REQUIRE_EQUAL(key.secret.size(), slhdsa::SECRET_KEY_SIZE);
-        BOOST_CHECK_EQUAL(HexStr(Span{key.secret}.first(slhdsa::KEY_GENERATION_SEED_SIZE)), expected);
+        BOOST_REQUIRE_EQUAL(key.secret.size(), PQ_MASTER_BYTES);
+        BOOST_CHECK_EQUAL(HexStr(key.secret), expected);
     };
-    check_child(0, 0, "84dc099aaa658ace50c3df450659951c20f6624a48619f7decfeb8469b84c1c8a05bfeedc8aed72e88dd6a8c595f6492");
-    check_child(0, 1, "3e5eb3d6e17418a6957d655648e2871bf15a2827c4149c316578e7cb03f9f5f2c1db4f420790de5da6728763047f7a3b");
-    check_child(1, 0, "6e2e3a96c6c6d5c1c0e56285ab1165bba9cbc1afddeec06f1e37d075c8e9468789eff208819738ecf441a370cced3516");
-    check_child(1, 1, "b37e9bb9db092b54c83b845ae210630377a0c53b01ae994c44174edf1443067153f3d564447b7a6e1cb757a95ab646eb");
+    check_child(0, 0, "92d43e7df9e2d45a60be912aa9c46ba3ca3a2c15560e8818fdc47faa51207cf5aba7617a36851f6cc91e25f4d4652ef1f47174392a1ce0b64603db4226020000");
+    check_child(0, 1, "8a13fafcc9995aae4a5b6cb411e7c79b8597eca679157055b162db65fe380af4aba7617a36851f6cc91e25f4d4652ef1f47174392a1ce0b64603db4226020000");
+    check_child(1, 0, "179a1fcf28f8f45fae7d673ada51cdfce9251d7680e97e217517aa797ec069eeaba7617a36851f6cc91e25f4d4652ef1f47174392a1ce0b64603db4226020000");
+    check_child(1, 1, "8e5e9b0c4d87413e523e84f3e560f551805ed3cee8e3f92ca02dc230eeabcde9aba7617a36851f6cc91e25f4d4652ef1f47174392a1ce0b64603db4226020000");
 }
 
 // SYSCOIN: Dropped or mismatched payment derivation records must never restart an address sequence.
 BOOST_AUTO_TEST_CASE(pq_payment_derivation_records_reject_corruption)
 {
-    slhdsa::PublicKey first;
+    PQKeyId first;
     std::string error;
     BOOST_REQUIRE_MESSAGE(m_wallet.GeneratePaymentKey(first, error), error);
     const auto receive_cursor{std::make_pair(DBKeys::PQ_PAYMENT_CURSOR, false)};
@@ -242,7 +251,7 @@ BOOST_AUTO_TEST_CASE(pq_payment_derivation_records_reject_corruption)
         BOOST_CHECK(id == old_seed.first);
         BOOST_REQUIRE(batch->Read(DBKeys::PQ_PAYMENT_CRYPTED_SEED, record));
         BOOST_CHECK(id != old_seed.first);
-        slhdsa::PublicKey retired_receive;
+        PQKeyId retired_receive;
         BOOST_REQUIRE(batch->Read(std::make_tuple(DBKeys::PQ_PAYMENT_CHILD, uint8_t{2}, uint32_t{0}), retired_receive));
         BOOST_CHECK(retired_receive == first);
     }
@@ -294,7 +303,7 @@ BOOST_FIXTURE_TEST_CASE(pq_payment_pruned_wallet_reopen, TestChain100Setup)
     std::vector<bilingual_str> warnings;
     auto original{CWallet::Create(context, "pruned-payment", CreateMockableWalletDatabase(), WALLET_FLAG_DESCRIPTORS, load_error, warnings)};
     BOOST_REQUIRE_MESSAGE(original, load_error.original);
-    slhdsa::PublicKey key;
+    PQKeyId key;
     std::string error;
     BOOST_REQUIRE_MESSAGE(original->GeneratePaymentKey(key, error), error);
     const auto receive{original->GetNewDestination(OutputType::BECH32, "")};
@@ -327,7 +336,7 @@ BOOST_FIXTURE_TEST_CASE(pq_payment_pruned_wallet_reopen, TestChain100Setup)
         BOOST_CHECK(WITH_LOCK(restored->cs_wallet, return restored->GetWalletTx(payment_block.vtx[0]->GetHash()) != nullptr));
         PQKeyExport exported;
         BOOST_REQUIRE_MESSAGE(restored->ExportPQKey(key, exported, error), error);
-        slhdsa::PublicKey fresh;
+        PQKeyId fresh;
         BOOST_CHECK(!restored->GeneratePaymentKey(fresh, error));
         BOOST_CHECK(error.find("P2MR payment recovery is pending") != std::string::npos);
         if (reopen == 0) recent = DuplicateMockDatabase(restored->GetDatabase());
@@ -360,7 +369,7 @@ BOOST_FIXTURE_TEST_CASE(pq_payment_unlock_concurrent_balance, TestChain100Setup)
     const auto* tip{WITH_LOCK(cs_main, return m_node.chainman->ActiveChain().Tip())};
     WITH_LOCK(wallet->cs_wallet, wallet->SetLastBlockProcessed(tip->nHeight, tip->GetBlockHash()));
     std::string error;
-    slhdsa::PublicKey key;
+    PQKeyId key;
     BOOST_REQUIRE_MESSAGE(wallet->GeneratePaymentKey(key, error), error);
     const SecureString passphrase{"concurrent-balance"};
     BOOST_REQUIRE(wallet->EncryptWallet(passphrase));
@@ -410,7 +419,7 @@ BOOST_FIXTURE_TEST_CASE(pq_payment_unlock_recovery_errors, TestChain100Setup)
     BOOST_REQUIRE(WITH_LOCK(cs_main, return tip->GetBlockPos().nFile != old_block_file));
     WITH_LOCK(wallet->cs_wallet, wallet->SetLastBlockProcessed(tip->nHeight, tip->GetBlockHash()));
     std::string error;
-    slhdsa::PublicKey key;
+    PQKeyId key;
     BOOST_REQUIRE_MESSAGE(wallet->GeneratePaymentKey(key, error), error);
     PQKeyExport expected;
     BOOST_REQUIRE_MESSAGE(wallet->ExportPQKey(key, expected, error), error);
@@ -496,8 +505,7 @@ BOOST_FIXTURE_TEST_CASE(pq_payment_unlock_recovery_errors, TestChain100Setup)
     BOOST_CHECK(!wallet->IsLocked());
     BOOST_CHECK_EQUAL(WITH_LOCK(wallet->cs_wallet, return wallet->nRelockTime), deadline);
     BOOST_CHECK(wallet->PQPaymentRescanHeight() == checkpoint->nHeight);
-    const auto& genesis{Params().GetConsensus().hashGenesisBlock};
-    const auto root{p2mr::AuthorityRoot(genesis, p2mr::KeyCommitment(genesis, key, p2mr::Role::PAYMENT), p2mr::Role::PAYMENT)};
+    const uint256 root{Span{key}};
     request.params.setArray();
     request.params.push_back(EncodeP2MRAddress(root));
     const auto record{EncodePQKey(expected, error)};
@@ -510,11 +518,10 @@ BOOST_FIXTURE_TEST_CASE(pq_payment_unlock_recovery_errors, TestChain100Setup)
 // SYSCOIN: Older wallet files can already contain the receipt without its address-book entry.
 BOOST_AUTO_TEST_CASE(pq_payment_receipt_backfilled_on_load)
 {
-    slhdsa::PublicKey key;
+    PQKeyId key;
     std::string error;
     BOOST_REQUIRE_MESSAGE(m_wallet.GeneratePaymentKey(key, error), error);
-    const auto& genesis{Params().GetConsensus().hashGenesisBlock};
-    const auto script{p2mr::AuthorityScript(genesis, p2mr::KeyCommitment(genesis, key, p2mr::Role::PAYMENT), p2mr::Role::PAYMENT)};
+    const auto script{CScript{} << OP_2 << ToByteVector(key)};
     CTxDestination dest;
     BOOST_REQUIRE(ExtractDestination(script, dest));
     CMutableTransaction payment;
@@ -540,18 +547,21 @@ BOOST_AUTO_TEST_CASE(pq_payment_receipt_backfilled_on_load)
     BOOST_CHECK(label.empty());
 }
 
-BOOST_AUTO_TEST_CASE(p2mr_payment_fee_keeps_bound_registration_collateral_key_hidden)
+BOOST_FIXTURE_TEST_CASE(p2mr_payment_fee_keeps_bound_registration_collateral_key_hidden, ActivePQWalletSetup)
 {
     const auto& genesis{Params().GetConsensus().hashGenesisBlock};
-    slhdsa::PublicKey payment, independent;
+    PQKeyId payment, independent;
     std::string error;
     BOOST_REQUIRE(m_wallet.GeneratePaymentKey(payment, error));
     BOOST_REQUIRE(m_wallet.GenerateCollateralKey(independent, error));
 
     CMutableTransaction funding;
     funding.vin.emplace_back(uint256::ONEV, 8);
-    funding.vout.emplace_back(COIN, p2mr::AuthorityScript(genesis,
-        p2mr::KeyCommitment(genesis, payment, p2mr::Role::PAYMENT), p2mr::Role::PAYMENT));
+    funding.vout.emplace_back(COIN, CScript{} << OP_2 << ToByteVector(payment));
+    PQKeyExport record;
+    BOOST_REQUIRE(m_wallet.ExportPQKey(payment, record, error));
+    shrincs_dev::PublicKey opening;
+    BOOST_REQUIRE(ShrincsKeyId(PQKeyRole::PAYMENT, record.secret, opening) == payment);
     const auto prior{MakeTransactionRef(funding)};
     CMutableTransaction tx;
     tx.vin.emplace_back(prior->GetHash(), 0);
@@ -584,23 +594,23 @@ BOOST_AUTO_TEST_CASE(p2mr_payment_fee_keeps_bound_registration_collateral_key_hi
     check(tx, "Cannot decode the registration before signing the P2MR payment input");
     CProRegTx registration;
     registration.nVersion = CProRegTx::PQ_VERSION;
-    registration.nMode = CProRegTx::OWNER_BOUND_EXTERNAL_COLLATERAL;
+    registration.nMode = CProRegTx::SHRINCS_BOUND_EXTERNAL_COLLATERAL;
     registration.collateralOutpoint = COutPoint{uint256{4}, 0};
-    registration.collateralKeyCommitment = p2mr::KeyCommitment(genesis, payment);
+    registration.collateralKeyCommitment = p2mr::ShrincsColdCollateralKeyCommitment(genesis, opening);
     SetTxPayload(tx, registration);
     check(tx, "Signing this P2MR payment input would expose the collateral key");
-    registration.collateralKeyCommitment = p2mr::KeyCommitment(genesis, independent);
+    registration.collateralKeyCommitment = uint256{Span{independent}};
     SetTxPayload(tx, registration);
     check(tx);
     registration.nMode = 0;
     SetTxPayload(tx, registration);
     check(tx);
-    registration.nMode = CProRegTx::FUNDED_P2MR_COLLATERAL;
+    registration.nMode = CProRegTx::SHRINCS_FUNDED_COLLATERAL;
     registration.collateralOutpoint = COutPoint{uint256{}, 0};
     tx.vout[0].scriptPubKey = p2mr::CollateralScript(genesis, registration.collateralKeyCommitment);
     SetTxPayload(tx, registration);
     check(tx);
-    registration.collateralKeyCommitment = p2mr::KeyCommitment(genesis, payment);
+    registration.collateralKeyCommitment = p2mr::ShrincsColdCollateralKeyCommitment(genesis, opening);
     SetTxPayload(tx, registration);
     check(tx, "Cannot verify the funded collateral policy before signing the P2MR payment input");
     tx.vout[0].scriptPubKey = p2mr::CollateralScript(genesis, registration.collateralKeyCommitment);
@@ -610,17 +620,16 @@ BOOST_AUTO_TEST_CASE(p2mr_payment_fee_keeps_bound_registration_collateral_key_hi
     check(tx, "Cannot verify the funded collateral policy before signing the P2MR payment input");
 }
 
-BOOST_AUTO_TEST_CASE(p2mr_owner_and_voting_psbt)
+BOOST_FIXTURE_TEST_CASE(p2mr_owner_and_voting_psbt, ActivePQWalletSetup)
 {
-    const auto& genesis{Params().GetConsensus().hashGenesisBlock};
-    slhdsa::PublicKey owner, voter;
+    PQKeyId owner, voter;
     std::string error;
     BOOST_REQUIRE(m_wallet.GenerateOwnerKey(owner, error));
     BOOST_REQUIRE(m_wallet.GenerateVotingKey(voter, error));
     CMutableTransaction funding;
     funding.vin.emplace_back(uint256::ONEV, 8);
-    funding.vout.emplace_back(COIN, p2mr::AuthorityScript(genesis, p2mr::KeyCommitment(genesis, owner, p2mr::Role::OWNER), p2mr::Role::OWNER));
-    funding.vout.emplace_back(COIN, p2mr::AuthorityScript(genesis, p2mr::KeyCommitment(genesis, voter, p2mr::Role::VOTING), p2mr::Role::VOTING));
+    funding.vout.emplace_back(COIN, CScript{} << OP_2 << ToByteVector(owner));
+    funding.vout.emplace_back(COIN, CScript{} << OP_2 << ToByteVector(voter));
     const auto prior{MakeTransactionRef(funding)};
     CMutableTransaction tx;
     tx.vin.emplace_back(prior->GetHash(), 0);
@@ -637,7 +646,7 @@ BOOST_AUTO_TEST_CASE(p2mr_owner_and_voting_psbt)
     BOOST_CHECK(process(unsigned_psbt, false, false) == TransactionError::OK);
     BOOST_CHECK(!complete && !unsigned_psbt.inputs[0].HasP2MRPartialWitness());
     BOOST_CHECK(unsigned_psbt.inputs[0].non_witness_utxo);
-    const auto root{llmq::pq::OwnerAuthorityCommitment(genesis, owner)};
+    const auto& root{owner};
     BOOST_CHECK(!m_wallet.HasIssuedOwnerCommitment(root));
     auto wrong{proposal};
     wrong.inputs[1].sighash_type = SIGHASH_ALL;
@@ -674,9 +683,9 @@ BOOST_AUTO_TEST_CASE(p2mr_owner_and_voting_psbt)
     records.clear();
     records.insert(changed);
     CMutableTransaction extracted;
-    BOOST_CHECK(!FinalizeAndExtractPSBT(corrupt, extracted));
+    BOOST_CHECK(!FinalizeAndExtractPSBT(corrupt, extracted, m_wallet.ExtraPaymentVerificationFlags()));
     BOOST_CHECK(corrupt.inputs[0].final_script_witness.IsNull());
-    BOOST_REQUIRE(FinalizeAndExtractPSBT(combined, extracted));
+    BOOST_REQUIRE(FinalizeAndExtractPSBT(combined, extracted, m_wallet.ExtraPaymentVerificationFlags()));
     for (const auto& input : combined.inputs) {
         BOOST_CHECK(!input.HasP2MRPartialWitness());
         BOOST_CHECK(!input.final_script_witness.IsNull());
@@ -685,12 +694,12 @@ BOOST_AUTO_TEST_CASE(p2mr_owner_and_voting_psbt)
     BOOST_CHECK(complete);
     BOOST_REQUIRE(process(proposal, true, true) == TransactionError::OK);
     BOOST_CHECK(complete);
-    BOOST_REQUIRE(FinalizeAndExtractPSBT(proposal, extracted));
+    BOOST_REQUIRE(FinalizeAndExtractPSBT(proposal, extracted, m_wallet.ExtraPaymentVerificationFlags()));
 }
 
 BOOST_AUTO_TEST_CASE(pq_voting_keys_generation_and_domain)
 {
-    slhdsa::PublicKey first, second;
+    PQKeyId first, second;
     std::string error;
     BOOST_REQUIRE(m_wallet.GenerateVotingKey(first, error));
     BOOST_REQUIRE(m_wallet.GenerateVotingKey(second, error));
@@ -700,17 +709,17 @@ BOOST_AUTO_TEST_CASE(pq_voting_keys_generation_and_domain)
     BOOST_CHECK(m_wallet.IsWalletFlagSet(WALLET_FLAG_PQ_VOTING_KEYS));
     BOOST_CHECK((WALLET_FLAG_PQ_VOTING_KEYS >> 32) != 0);
     const uint256 digest{GetRandHash()};
-    const auto context{llmq::pq::GetGlobalAuthContext(llmq::pq::GlobalAuthPurpose::GOVERNANCE_PROPOSAL_FUNDING_VOTE)};
-    slhdsa::Signature signature, repeated;
+    shrincs_dev::PublicKey opening, other;
+    BOOST_REQUIRE(m_wallet.GetVotingOpening(first, opening, error));
+    BOOST_REQUIRE(m_wallet.GetVotingOpening(second, other, error));
+    PQStatelessSignature signature, repeated;
     BOOST_REQUIRE(m_wallet.SignVotingAuthorization(first, digest, signature, error));
     BOOST_REQUIRE(m_wallet.SignVotingAuthorization(first, digest, repeated, error));
     BOOST_CHECK(signature == repeated);
-    BOOST_CHECK(slhdsa::Verify(first, std::span{digest.begin(), digest.size()}, context, signature));
-    BOOST_CHECK(!slhdsa::Verify(second, std::span{digest.begin(), digest.size()}, context, signature));
-    const uint256 changed{GetRandHash()};
-    BOOST_CHECK(!slhdsa::Verify(first, std::span{changed.begin(), changed.size()}, context, signature));
-    BOOST_CHECK(!slhdsa::Verify(first, std::span{digest.begin(), digest.size()},
-        llmq::pq::GetGlobalAuthContext(llmq::pq::GlobalAuthPurpose::GOVERNANCE_PROPOSAL_VOTE), signature));
+    BOOST_CHECK(shrincs_dev::VerifyFundingVote(opening, digest, signature));
+    BOOST_CHECK(!shrincs_dev::VerifyFundingVote(other, digest, signature));
+    BOOST_CHECK(!shrincs_dev::VerifyFundingVote(opening, GetRandHash(), signature));
+    BOOST_CHECK(!shrincs_dev::VerifyVotingSpend(opening, digest, signature));
     BOOST_CHECK(!m_wallet.SignVotingAuthorization({}, digest, signature, error));
     BOOST_CHECK(!m_wallet.SignVotingAuthorization(first, {}, signature, error));
 
@@ -722,12 +731,12 @@ BOOST_AUTO_TEST_CASE(pq_voting_keys_generation_and_domain)
     GetMockableDatabase(failed).m_pass = false;
     BOOST_CHECK(!failed.GenerateVotingKey(second, error));
     BOOST_CHECK(!failed.IsWalletFlagSet(WALLET_FLAG_PQ_VOTING_KEYS));
-    BOOST_CHECK(second == slhdsa::PublicKey{});
+    BOOST_CHECK(second == PQKeyId{});
 }
 
 BOOST_AUTO_TEST_CASE(pq_voting_keys_encryption_reload)
 {
-    slhdsa::PublicKey first, second;
+    PQKeyId first, second;
     std::string error;
     BOOST_REQUIRE(m_wallet.GenerateVotingKey(first, error));
     const auto plain_record{std::make_pair(DBKeys::PQ_VOTING_KEY, first)};
@@ -735,7 +744,7 @@ BOOST_AUTO_TEST_CASE(pq_voting_keys_encryption_reload)
     BOOST_CHECK(m_wallet.GetDatabase().MakeBatch()->Exists(plain_record));
     BOOST_CHECK(!m_wallet.GetDatabase().MakeBatch()->Exists(encrypted_record));
     const uint256 digest{GetRandHash()};
-    slhdsa::Signature original, restored;
+    PQStatelessSignature original, restored;
     BOOST_REQUIRE(m_wallet.SignVotingAuthorization(first, digest, original, error));
     BOOST_REQUIRE(m_wallet.EncryptWallet(SecureString{"pq-wallet-test"}));
     BOOST_CHECK(m_wallet.IsLocked());
@@ -766,7 +775,7 @@ BOOST_AUTO_TEST_CASE(pq_voting_keys_encryption_reload)
 
 BOOST_AUTO_TEST_CASE(pq_voting_keys_reject_corruption)
 {
-    slhdsa::PublicKey public_key;
+    PQKeyId public_key;
     std::string error;
     BOOST_REQUIRE(m_wallet.GenerateVotingKey(public_key, error));
     {
@@ -778,7 +787,7 @@ BOOST_AUTO_TEST_CASE(pq_voting_keys_reject_corruption)
     {
         auto database{DuplicateMockDatabase(m_wallet.GetDatabase())};
         BOOST_REQUIRE(database->MakeBatch()->Write(std::make_pair(DBKeys::PQ_VOTING_KEY, public_key),
-                                                 CKeyingMaterial(slhdsa::SECRET_KEY_SIZE, 0)));
+                                                 CKeyingMaterial(PQ_MASTER_BYTES, 0)));
         CWallet corrupted(m_node.chain.get(), "", std::move(database));
         BOOST_CHECK_EQUAL(corrupted.LoadWallet(), DBErrors::CORRUPT);
     }
@@ -811,11 +820,11 @@ BOOST_AUTO_TEST_CASE(pq_voting_keys_reject_corruption)
 // SYSCOIN BEGIN: Independent PQ voting-key import validation and persistence.
 BOOST_AUTO_TEST_CASE(pq_voting_keys_import_validation)
 {
-    slhdsa::PublicKey first, second;
+    PQKeyId first, second;
     std::string error;
     BOOST_REQUIRE(m_wallet.GenerateVotingKey(first, error));
     BOOST_REQUIRE(m_wallet.GenerateVotingKey(second, error));
-    std::map<slhdsa::PublicKey, CKeyingMaterial> keys;
+    std::map<PQKeyId, CKeyingMaterial> keys;
     BOOST_REQUIRE(m_wallet.ExportVotingKeys(keys, error));
     BOOST_REQUIRE_EQUAL(keys.size(), 2U);
 
@@ -868,11 +877,11 @@ BOOST_AUTO_TEST_CASE(pq_voting_keys_import_validation)
 BOOST_AUTO_TEST_CASE(owner_import_rolls_back_key_and_openings_together)
 {
     std::string error;
-    slhdsa::PublicKey master;
+    PQKeyId master;
     BOOST_REQUIRE(m_wallet.GenerateOwnerKey(master, error));
     PQKeyExport portable;
     BOOST_REQUIRE(m_wallet.ExportPQKey(master, portable, error));
-    const auto initial{llmq::pq::OwnerAuthorityCommitment(Params().GetConsensus().hashGenesisBlock, master)};
+    const auto& initial{master};
     PreparedOwnerKey successor;
     BOOST_REQUIRE(m_wallet.PrepareOwnerKey(initial, GetRandHash(), 1, {}, successor, error));
     const DerivedOwnerAddress derived{successor.successor_commitment, successor.next_derivation};
@@ -886,7 +895,7 @@ BOOST_AUTO_TEST_CASE(owner_import_rolls_back_key_and_openings_together)
     auto db{MakeSQLiteDatabase(db_path, options, status, database_error)};
     BOOST_REQUIRE_MESSAGE(db, database_error.original);
     auto* conn{db->m_db};
-    const auto fail_opening = [&](const slhdsa::PublicKey& root) {
+    const auto fail_opening = [&](const PQKeyId& root) {
         CDataStream key{SER_DISK, CLIENT_VERSION};
         key << std::make_pair(DBKeys::PQ_OWNER_SUCCESSOR, root);
         const auto sql{"CREATE TEMP TRIGGER refuse_opening BEFORE INSERT ON main WHEN NEW.key=X'" +
@@ -930,14 +939,13 @@ BOOST_AUTO_TEST_CASE(owner_import_rolls_back_key_and_openings_together)
 }
 #endif
 
-BOOST_AUTO_TEST_CASE(offline_owner_output_signature_is_journaled_before_release)
+BOOST_FIXTURE_TEST_CASE(offline_owner_output_signature_is_journaled_before_release, ActivePQWalletSetup)
 {
-    slhdsa::PublicKey owner;
+    PQKeyId owner;
     std::string error;
     BOOST_REQUIRE(m_wallet.GenerateOwnerKey(owner, error));
-    const auto& genesis{Params().GetConsensus().hashGenesisBlock};
-    const auto root{llmq::pq::OwnerAuthorityCommitment(genesis, owner)};
-    const auto script{p2mr::AuthorityScript(genesis, p2mr::KeyCommitment(genesis, owner, p2mr::Role::OWNER), p2mr::Role::OWNER)};
+    const auto& root{owner};
+    const auto script{CScript{} << OP_2 << ToByteVector(root)};
     BOOST_REQUIRE(!m_wallet.HasIssuedOwnerCommitment(root));
     const COutPoint prevout{GetRandHash(), 0};
     CMutableTransaction tx;
@@ -962,7 +970,7 @@ BOOST_AUTO_TEST_CASE(offline_owner_output_signature_is_journaled_before_release)
 
 BOOST_AUTO_TEST_CASE(pq_owner_keys_roles_and_domains)
 {
-    slhdsa::PublicKey owner, voting, replacement;
+    PQKeyId owner, voting, replacement;
     std::string error;
     BOOST_REQUIRE(m_wallet.GenerateOwnerKey(owner, error));
     BOOST_REQUIRE(m_wallet.GenerateVotingKey(voting, error));
@@ -973,38 +981,36 @@ BOOST_AUTO_TEST_CASE(pq_owner_keys_roles_and_domains)
     BOOST_CHECK(m_wallet.IsWalletFlagSet(WALLET_FLAG_PQ_OWNER_KEYS));
     BOOST_CHECK((WALLET_FLAG_PQ_OWNER_KEYS >> 32) != 0);
     const uint256 digest{GetRandHash()};
-    slhdsa::Signature signature;
-    for (const std::string_view context : {"SYS_PQ_OWNER_UPDATE_V1", "SYS_PQ_GLOBAL_P2MR_OWNER_REGISTER_V1"}) {
-        BOOST_REQUIRE(m_wallet.SignOwnerAuthorization(owner, digest, context, signature, error));
-        const std::span<const uint8_t> context_bytes{reinterpret_cast<const uint8_t*>(context.data()), context.size()};
-        BOOST_CHECK(slhdsa::Verify(owner, std::span{digest.begin(), digest.size()}, context_bytes, signature));
-        BOOST_CHECK(!slhdsa::Verify(voting, std::span{digest.begin(), digest.size()}, context_bytes, signature));
-        BOOST_CHECK(!slhdsa::Verify(owner, std::span{digest.begin(), digest.size()},
-            llmq::pq::GetGlobalAuthContext(llmq::pq::GlobalAuthPurpose::GOVERNANCE_PROPOSAL_FUNDING_VOTE), signature));
-        BOOST_CHECK(!m_wallet.SignOwnerAuthorization(voting, digest, context, signature, error));
-        BOOST_CHECK(!m_wallet.SignOwnerAuthorization(owner, {}, context, signature, error));
-    }
-    BOOST_CHECK(!m_wallet.SignOwnerAuthorization(owner, digest, "", signature, error));
-    BOOST_CHECK(!m_wallet.SignOwnerAuthorization(owner, digest, "SYS_PQ_OWNER_UPDATE_V1-suffix", signature, error));
-    BOOST_CHECK(!m_wallet.SignOwnerAuthorization(owner, digest, "SYS_PQ_GOV_PROPOSAL_FUNDING_VOTE_V1", signature, error));
-    BOOST_CHECK(!m_wallet.SignVotingAuthorization(owner, digest, signature, error));
+    PreparedOwnerKey signer;
+    BOOST_CHECK(!m_wallet.PrepareOwnerKey(voting, uint256{1}, 1, {}, signer, error));
+    BOOST_REQUIRE(m_wallet.PrepareOwnerKey(owner, uint256{1}, 1, {}, signer, error));
+    std::vector<unsigned char> signature;
+    BOOST_CHECK(!m_wallet.SignShrincsOwner(signer, {}, false, signature, error));
+    BOOST_REQUIRE(m_wallet.SignShrincsOwner(signer, digest, false, signature, error));
+    BOOST_CHECK_EQUAL(signature.size(), 548U);
+    BOOST_CHECK(shrincs_dev::VerifyOwner(signer.shrincs_opening, digest, signature));
+    BOOST_CHECK(!shrincs_dev::VerifyOwner(signer.shrincs_opening, GetRandHash(), signature));
+    BOOST_CHECK(!shrincs_dev::VerifyOwnerSpend(signer.shrincs_opening, digest, signature));
+    BOOST_CHECK(!shrincs_dev::VerifyFundingVote(signer.shrincs_opening, digest, signature));
+    PQStatelessSignature vote;
+    BOOST_CHECK(!m_wallet.SignVotingAuthorization(owner, digest, vote, error));
     for (const auto flag : {WALLET_FLAG_DISABLE_PRIVATE_KEYS, WALLET_FLAG_EXTERNAL_SIGNER}) {
         CWallet disabled(m_node.chain.get(), "", CreateMockableWalletDatabase());
         disabled.SetWalletFlag(flag);
         BOOST_CHECK(!disabled.GenerateOwnerKey(replacement, error));
         BOOST_CHECK(!disabled.IsWalletFlagSet(WALLET_FLAG_PQ_OWNER_KEYS));
-        BOOST_CHECK(replacement == slhdsa::PublicKey{});
+        BOOST_CHECK(replacement == PQKeyId{});
     }
 }
 
 BOOST_AUTO_TEST_CASE(pq_owner_reorg_retains_exposure_and_allows_fresh_transfer)
 {
     std::string error;
-    slhdsa::PublicKey master, fresh;
+    PQKeyId master, fresh;
     BOOST_REQUIRE(m_wallet.GenerateOwnerKey(master, error));
     BOOST_REQUIRE(m_wallet.GenerateOwnerKey(fresh, error));
     const auto& genesis{Params().GetConsensus().hashGenesisBlock};
-    const auto initial{llmq::pq::OwnerAuthorityCommitment(genesis, master)};
+    const auto& initial{master};
     const uint256 pro_tx_hash{GetRandHash()};
     CWallet restored(m_node.chain.get(), "", DuplicateMockDatabase(m_wallet.GetDatabase()));
     BOOST_REQUIRE_EQUAL(restored.LoadWallet(), DBErrors::LOAD_OK);
@@ -1019,40 +1025,53 @@ BOOST_AUTO_TEST_CASE(pq_owner_reorg_retains_exposure_and_allows_fresh_transfer)
     BOOST_REQUIRE_EQUAL(reloaded.LoadWallet(), DBErrors::LOAD_OK);
     BOOST_CHECK(!reloaded.RecordOwnerAuthorization(initial, first.successor_commitment, first, error));
     BOOST_CHECK(error.find("already used") != std::string::npos);
-    BOOST_REQUIRE(reloaded.RecordOwnerAuthorization(initial, llmq::pq::OwnerAuthorityCommitment(genesis, fresh), first, error));
+    BOOST_REQUIRE(reloaded.RecordOwnerAuthorization(initial, fresh, first, error));
 
     // This copy predates the orphaned first -> second rotation and has no local exposure history.
     PreparedOwnerKey replacement, recovered;
     BOOST_REQUIRE(restored.PrepareOwnerKey(initial, pro_tx_hash, 1, {}, replacement, error));
-    BOOST_CHECK(replacement.opening == first.opening);
+    BOOST_CHECK(replacement.shrincs_opening == first.shrincs_opening);
     BOOST_CHECK(!replacement.successor_nonce.IsNull() && replacement.successor_nonce != first.successor_nonce);
     BOOST_CHECK(replacement.successor_commitment != first.successor_commitment);
     BOOST_REQUIRE(restored.PrepareOwnerKey(replacement.successor_commitment, pro_tx_hash, 2,
                                          replacement.successor_nonce, recovered, error));
-    BOOST_CHECK(llmq::pq::OwnerAuthorityCommitment(genesis, recovered.opening) == replacement.successor_commitment);
+    BOOST_CHECK(llmq::pq::OwnerAuthorityCommitment(genesis, recovered.shrincs_opening) == replacement.successor_commitment);
     BOOST_CHECK(!restored.PrepareOwnerKey(replacement.successor_commitment, pro_tx_hash, 2,
                                         first.successor_nonce, recovered, error));
 }
 
+// Force the same stateless mode on the source and on the re-imported copy.
+static bool SignRestoredOwner(CWallet& wallet, const PQKeyId& id, const uint256& digest, PQStatelessSignature& out, std::string& error)
+{
+    PQKeyExport key;
+    PreparedOwnerKey signer;
+    std::vector<unsigned char> signature;
+    if (!wallet.ExportPQKey(id, key, error) ||
+        !wallet.PrepareOwnerKey(id, uint256{1}, 1, {}, signer, error) ||
+        !wallet.SignShrincsOwner(signer, digest, false, signature, error) ||
+        signature.size() != out.size()) return false;
+    std::copy(signature.begin(), signature.end(), out.begin());
+    return true;
+}
+
 BOOST_AUTO_TEST_CASE(pq_owner_keys_encryption_reload)
 {
-    slhdsa::PublicKey first, second;
+    PQKeyId first, second;
     std::string error;
     BOOST_REQUIRE(m_wallet.GenerateOwnerKey(first, error));
     const auto plain_record{std::make_pair(DBKeys::PQ_OWNER_KEY, first)};
     const auto encrypted_record{std::make_pair(DBKeys::PQ_OWNER_CRYPTED_KEY, first)};
     BOOST_CHECK(m_wallet.GetDatabase().MakeBatch()->Exists(plain_record));
     const uint256 digest{GetRandHash()};
-    slhdsa::Signature original, restored;
-    constexpr std::string_view context{"SYS_PQ_OWNER_UPDATE_V1"};
-    BOOST_REQUIRE(m_wallet.SignOwnerAuthorization(first, digest, context, original, error));
+    PQStatelessSignature original, restored;
+    BOOST_REQUIRE(SignRestoredOwner(m_wallet, first, digest, original, error));
     BOOST_REQUIRE(m_wallet.EncryptWallet(SecureString{"pq-owner-test"}));
     BOOST_CHECK(m_wallet.IsLocked());
     BOOST_CHECK(!m_wallet.GetDatabase().MakeBatch()->Exists(plain_record));
     BOOST_CHECK(m_wallet.GetDatabase().MakeBatch()->Exists(encrypted_record));
-    BOOST_CHECK(!m_wallet.SignOwnerAuthorization(first, digest, context, restored, error));
+    BOOST_CHECK(!SignRestoredOwner(m_wallet, first, digest, restored, error));
     BOOST_CHECK(!m_wallet.GenerateOwnerKey(second, error));
-    std::map<slhdsa::PublicKey, CKeyingMaterial> exported;
+    std::map<PQKeyId, CKeyingMaterial> exported;
     BOOST_CHECK(!m_wallet.ExportOwnerKeys(exported, error));
     BOOST_CHECK(!m_wallet.Unlock(SecureString{"wrong-passphrase"}));
     BOOST_REQUIRE(m_wallet.Unlock(SecureString{"pq-owner-test"}));
@@ -1068,13 +1087,13 @@ BOOST_AUTO_TEST_CASE(pq_owner_keys_encryption_reload)
     BOOST_CHECK(!reloaded.HasVotingKey(first));
     BOOST_CHECK(!reloaded.Unlock(SecureString{"pq-owner-test"}));
     BOOST_REQUIRE(reloaded.Unlock(SecureString{"pq-owner-new"}));
-    BOOST_REQUIRE(reloaded.SignOwnerAuthorization(first, digest, context, restored, error));
+    BOOST_REQUIRE(SignRestoredOwner(reloaded, first, digest, restored, error));
     BOOST_CHECK(original == restored);
 }
 
 BOOST_AUTO_TEST_CASE(pq_owner_keys_reject_corruption)
 {
-    slhdsa::PublicKey public_key;
+    PQKeyId public_key;
     std::string error;
     BOOST_REQUIRE(m_wallet.GenerateOwnerKey(public_key, error));
     {
@@ -1087,7 +1106,7 @@ BOOST_AUTO_TEST_CASE(pq_owner_keys_reject_corruption)
     {
         auto database{DuplicateMockDatabase(m_wallet.GetDatabase())};
         BOOST_REQUIRE(database->MakeBatch()->Write(std::make_pair(DBKeys::PQ_OWNER_KEY, public_key),
-                                                 CKeyingMaterial(slhdsa::SECRET_KEY_SIZE, 0)));
+                                                 CKeyingMaterial(PQ_MASTER_BYTES, 0)));
         CWallet corrupted(m_node.chain.get(), "", std::move(database));
         BOOST_CHECK_EQUAL(corrupted.LoadWallet(), DBErrors::CORRUPT);
     }
@@ -1113,11 +1132,11 @@ BOOST_AUTO_TEST_CASE(pq_owner_keys_reject_corruption)
 
 BOOST_AUTO_TEST_CASE(pq_owner_and_voting_import_is_atomic)
 {
-    slhdsa::PublicKey owner, voting;
+    PQKeyId owner, voting;
     std::string error;
     BOOST_REQUIRE(m_wallet.GenerateOwnerKey(owner, error));
     BOOST_REQUIRE(m_wallet.GenerateVotingKey(voting, error));
-    std::map<slhdsa::PublicKey, CKeyingMaterial> owners, voters;
+    std::map<PQKeyId, CKeyingMaterial> owners, voters;
     BOOST_REQUIRE(m_wallet.ExportOwnerKeys(owners, error));
     BOOST_REQUIRE(m_wallet.ExportVotingKeys(voters, error));
     CWallet imported(m_node.chain.get(), "", CreateMockableWalletDatabase());
@@ -1156,9 +1175,9 @@ BOOST_AUTO_TEST_CASE(pq_owner_and_voting_import_is_atomic)
     BOOST_CHECK(!failed.ImportPQKey(both_roles, error));
     BOOST_CHECK(failed.ListPQKeys().empty());
     BOOST_CHECK(GetMockableDatabase(failed).m_records.empty());
-    slhdsa::PublicKey failed_generated;
+    PQKeyId failed_generated;
     BOOST_CHECK(!failed.GenerateOwnerKey(failed_generated, error));
-    BOOST_CHECK(failed_generated == slhdsa::PublicKey{});
+    BOOST_CHECK(failed_generated == PQKeyId{});
     BOOST_CHECK(GetMockableDatabase(failed).m_records.empty());
 
     BOOST_REQUIRE(imported.ImportPQKeys(voters, owners, error));
@@ -1177,29 +1196,29 @@ BOOST_AUTO_TEST_CASE(pq_key_management_listing_and_selective_export)
 {
     constexpr uint8_t VOTING{static_cast<uint8_t>(PQKeyRole::VOTING)};
     constexpr uint8_t OWNER{static_cast<uint8_t>(PQKeyRole::OWNER)};
-    slhdsa::PublicKey voting, owner;
+    PQKeyId voting, owner;
     std::string error;
     BOOST_CHECK(m_wallet.ListPQKeys().empty());
     BOOST_REQUIRE(m_wallet.GenerateVotingKey(voting, error));
     BOOST_REQUIRE(m_wallet.GenerateOwnerKey(owner, error));
     const auto listed_roles = [](const CWallet& wallet) {
-        std::map<slhdsa::PublicKey, uint8_t> result;
+        std::map<PQKeyId, uint8_t> result;
         for (const auto& key : wallet.ListPQKeys()) BOOST_CHECK(result.emplace(key.public_key, key.roles).second);
         return result;
     };
     // These keys have never been registered on-chain; enumeration is local.
-    const std::map<slhdsa::PublicKey, uint8_t> expected{{voting, VOTING}, {owner, OWNER}};
+    const std::map<PQKeyId, uint8_t> expected{{voting, VOTING}, {owner, OWNER}};
     BOOST_CHECK(listed_roles(m_wallet) == expected);
     PQKeyExport selected;
     BOOST_REQUIRE(m_wallet.ExportPQKey(voting, selected, error));
     BOOST_CHECK(selected.public_key == voting);
     BOOST_CHECK_EQUAL(selected.roles, VOTING);
-    BOOST_REQUIRE_EQUAL(selected.secret.size(), slhdsa::SECRET_KEY_SIZE);
+    BOOST_REQUIRE_EQUAL(selected.secret.size(), PQ_MASTER_BYTES);
     const auto voting_secret{selected.secret};
     BOOST_REQUIRE(m_wallet.ExportPQKey(selected.public_key, selected, error));
     BOOST_CHECK(selected.public_key == voting); // Input/output alias is safe.
     BOOST_CHECK(!m_wallet.ExportPQKey({}, selected, error));
-    BOOST_CHECK(selected.public_key == slhdsa::PublicKey{});
+    BOOST_CHECK(selected.public_key == PQKeyId{});
     BOOST_CHECK(selected.secret.empty());
     BOOST_CHECK_EQUAL(selected.roles, 0);
 
@@ -1209,7 +1228,7 @@ BOOST_AUTO_TEST_CASE(pq_key_management_listing_and_selective_export)
     BOOST_REQUIRE(m_wallet.ExportPQKey(voting, selected, error));
     BOOST_CHECK_EQUAL(selected.roles, VOTING);
     BOOST_CHECK(selected.secret == voting_secret);
-    std::map<slhdsa::PublicKey, CKeyingMaterial> voters, owners;
+    std::map<PQKeyId, CKeyingMaterial> voters, owners;
     BOOST_REQUIRE(m_wallet.ExportPQKeys(voters, owners, error));
     BOOST_REQUIRE_EQUAL(voters.size(), 1U);
     BOOST_REQUIRE_EQUAL(owners.size(), 1U);
@@ -1237,7 +1256,7 @@ BOOST_AUTO_TEST_CASE(pq_key_management_import_conflicts_are_atomic)
 {
     constexpr uint8_t VOTING{static_cast<uint8_t>(PQKeyRole::VOTING)};
     constexpr uint8_t OWNER{static_cast<uint8_t>(PQKeyRole::OWNER)};
-    slhdsa::PublicKey public_key;
+    PQKeyId public_key;
     std::string error;
     BOOST_REQUIRE(m_wallet.GenerateVotingKey(public_key, error));
     PQKeyExport original;
@@ -1257,16 +1276,8 @@ BOOST_AUTO_TEST_CASE(pq_key_management_import_conflicts_are_atomic)
     BOOST_CHECK(imported.ListPQKeys().empty());
     BOOST_CHECK(GetMockableDatabase(imported).m_records.empty());
 
-    // SLH permits a different private PRF seed for the same public key. Both
-    // secrets below are canonical, so merely comparing public keys is unsafe.
     auto conflicting{original};
-    conflicting.secret[slhdsa::HEDGED_RANDOMIZER_SIZE] ^= 1;
-    auto key{slhdsa::ImportSecretKey(conflicting.secret)};
-    BOOST_REQUIRE(key.has_value());
-    slhdsa::PublicKey derived;
-    BOOST_REQUIRE(key->GetPublicKey(derived));
-    BOOST_CHECK(derived == public_key);
-    // Distinct secret encodings for the same public key cannot cross roles.
+    conflicting.secret[0] ^= 1;
     BOOST_CHECK(!imported.ImportPQKeys({{public_key, original.secret}}, {{public_key, conflicting.secret}}, error));
     BOOST_CHECK(imported.ListPQKeys().empty());
 
@@ -1306,7 +1317,7 @@ BOOST_AUTO_TEST_CASE(pq_key_management_import_conflicts_are_atomic)
 
 BOOST_AUTO_TEST_CASE(pq_key_management_legacy_and_descriptor_storage)
 {
-    slhdsa::PublicKey public_key;
+    PQKeyId public_key;
     std::string error;
     BOOST_REQUIRE(m_wallet.GenerateOwnerKey(public_key, error));
     PQKeyExport original;
@@ -1656,9 +1667,7 @@ BOOST_FIXTURE_TEST_CASE(pq_voting_keys_dumpwallet_roundtrip, TestChain100Setup)
     const auto spending_address{PKHash(coinbaseKey.GetPubKey())};
     const SecureString passphrase{"pq-voting-dump-test"};
     const uint256 digest{GetRandHash()};
-    const auto signing_context{llmq::pq::GetGlobalAuthContext(llmq::pq::GlobalAuthPurpose::GOVERNANCE_PROPOSAL_FUNDING_VOTE)};
-    slhdsa::PublicKey first, second, first_owner, second_owner;
-    constexpr std::string_view owner_context{"SYS_PQ_OWNER_UPDATE_V1"};
+    PQKeyId first, second, first_owner, second_owner;
     std::string error;
     auto source{make_wallet()};
     {
@@ -1673,7 +1682,7 @@ BOOST_FIXTURE_TEST_CASE(pq_voting_keys_dumpwallet_roundtrip, TestChain100Setup)
     BOOST_REQUIRE(source->EncryptWallet(passphrase));
     BOOST_CHECK_THROW(call_rpc(source, wallet::dumpwallet(), backup_file), UniValue);
     BOOST_CHECK(!fs::exists(fs::PathFromString(backup_file)));
-    std::map<slhdsa::PublicKey, CKeyingMaterial> exported_keys, exported_owners;
+    std::map<PQKeyId, CKeyingMaterial> exported_keys, exported_owners;
     BOOST_CHECK(!source->ExportVotingKeys(exported_keys, error));
     BOOST_CHECK(!source->ExportOwnerKeys(exported_owners, error));
     BOOST_REQUIRE(source->Unlock(passphrase));
@@ -1681,18 +1690,18 @@ BOOST_FIXTURE_TEST_CASE(pq_voting_keys_dumpwallet_roundtrip, TestChain100Setup)
     BOOST_REQUIRE(source->GenerateOwnerKey(second_owner, error));
     BOOST_REQUIRE(source->ExportOwnerKeys(exported_owners, error));
     BOOST_REQUIRE(source->ExportVotingKeys(exported_keys, error));
-    std::map<slhdsa::PublicKey, slhdsa::Signature> original_signatures;
+    std::map<PQKeyId, PQStatelessSignature> original_signatures;
     for (const auto& public_key : {first, second}) {
         auto& signature = original_signatures[public_key];
         BOOST_REQUIRE(source->SignVotingAuthorization(public_key, digest, signature, error));
-        BOOST_REQUIRE(slhdsa::Verify(public_key, std::span{digest.begin(), digest.size()}, signing_context, signature));
+        shrincs_dev::PublicKey opening;
+        BOOST_REQUIRE(source->GetVotingOpening(public_key, opening, error));
+        BOOST_REQUIRE(shrincs_dev::VerifyFundingVote(opening, digest, signature));
     }
     for (const auto& public_key : {first_owner, second_owner}) {
-        BOOST_REQUIRE(source->SignOwnerAuthorization(public_key, digest, owner_context,
-            original_signatures[public_key], error));
+        BOOST_REQUIRE(SignRestoredOwner(*source, public_key, digest, original_signatures[public_key], error));
     }
-    const auto& genesis{Params().GetConsensus().hashGenesisBlock};
-    const auto initial_owner_root{llmq::pq::OwnerAuthorityCommitment(genesis, first_owner)};
+    const auto& initial_owner_root{first_owner};
     PreparedOwnerKey rotated;
     BOOST_REQUIRE(source->PrepareOwnerKey(initial_owner_root, uint256{9}, 1, {}, rotated, error));
     BOOST_REQUIRE(source->RecordOwnerAuthorization(initial_owner_root, rotated.successor_commitment, rotated, error));
@@ -1719,7 +1728,7 @@ BOOST_FIXTURE_TEST_CASE(pq_voting_keys_dumpwallet_roundtrip, TestChain100Setup)
         BOOST_CHECK(path->nonce == rotated.successor_nonce);
         // Importing an existing key again must neither fail nor alter its secret.
         call_rpc(restored, wallet::importwallet(), backup_file);
-        std::map<slhdsa::PublicKey, CKeyingMaterial> restored_votes, restored_owners;
+        std::map<PQKeyId, CKeyingMaterial> restored_votes, restored_owners;
         BOOST_REQUIRE(restored->ExportPQKeys(restored_votes, restored_owners, error));
         BOOST_CHECK(restored_votes == exported_keys);
         BOOST_CHECK(restored_owners == exported_owners);
@@ -1739,7 +1748,7 @@ BOOST_FIXTURE_TEST_CASE(pq_voting_keys_dumpwallet_roundtrip, TestChain100Setup)
         }
         for (const auto& public_key : {first, second}) {
             BOOST_CHECK(restored->HasVotingKey(public_key));
-            slhdsa::Signature signature;
+            PQStatelessSignature signature;
             BOOST_REQUIRE(restored->SignVotingAuthorization(public_key, digest, signature, error));
             BOOST_CHECK(signature == original_signatures.at(public_key));
             auto batch{restored->GetDatabase().MakeBatch()};
@@ -1749,8 +1758,8 @@ BOOST_FIXTURE_TEST_CASE(pq_voting_keys_dumpwallet_roundtrip, TestChain100Setup)
         for (const auto& public_key : {first_owner, second_owner}) {
             BOOST_CHECK(restored->HasOwnerKey(public_key));
             BOOST_CHECK(!restored->HasVotingKey(public_key));
-            slhdsa::Signature signature;
-            BOOST_REQUIRE(restored->SignOwnerAuthorization(public_key, digest, owner_context, signature, error));
+            PQStatelessSignature signature;
+            BOOST_REQUIRE(SignRestoredOwner(*restored, public_key, digest, signature, error));
             BOOST_CHECK(signature == original_signatures.at(public_key));
             auto batch{restored->GetDatabase().MakeBatch()};
             BOOST_CHECK_EQUAL(batch->Exists(std::make_pair(DBKeys::PQ_OWNER_KEY, public_key)), !encrypted);
@@ -1760,18 +1769,18 @@ BOOST_FIXTURE_TEST_CASE(pq_voting_keys_dumpwallet_roundtrip, TestChain100Setup)
         BOOST_REQUIRE_EQUAL(reloaded.LoadWallet(), DBErrors::LOAD_OK);
         BOOST_CHECK_EQUAL(reloaded.IsLocked(), encrypted);
         if (encrypted) {
-            slhdsa::Signature signature;
+            PQStatelessSignature signature;
             BOOST_CHECK(!reloaded.SignVotingAuthorization(first, digest, signature, error));
             BOOST_REQUIRE(reloaded.Unlock(passphrase));
         }
         for (const auto& public_key : {first, second}) {
-            slhdsa::Signature signature;
+            PQStatelessSignature signature;
             BOOST_REQUIRE(reloaded.SignVotingAuthorization(public_key, digest, signature, error));
             BOOST_CHECK(signature == original_signatures.at(public_key));
         }
         for (const auto& public_key : {first_owner, second_owner}) {
-            slhdsa::Signature signature;
-            BOOST_REQUIRE(reloaded.SignOwnerAuthorization(public_key, digest, owner_context, signature, error));
+            PQStatelessSignature signature;
+            BOOST_REQUIRE(SignRestoredOwner(reloaded, public_key, digest, signature, error));
             BOOST_CHECK(signature == original_signatures.at(public_key));
         }
     }
@@ -1787,20 +1796,20 @@ BOOST_FIXTURE_TEST_CASE(pq_voting_keys_dumpwallet_roundtrip, TestChain100Setup)
         std::ofstream output{compatible_path, std::ios::binary};
         for (std::string line; std::getline(input, line);) {
             output << line;
-            if (line.starts_with("pqvotingkey=") || line.starts_with("pqownerkey=")) output << " # independent PQ key";
+            if (line.starts_with("pqvotingkey=") || line.starts_with("shrincsownerkey=")) output << " # independent PQ key";
             output << "\r\n";
         }
     }
     auto compatible{make_wallet()};
     call_rpc(compatible, wallet::importwallet(), fs::PathToString(compatible_path));
     for (const auto& public_key : {first, second}) {
-        slhdsa::Signature signature;
+        PQStatelessSignature signature;
         BOOST_REQUIRE(compatible->SignVotingAuthorization(public_key, digest, signature, error));
         BOOST_CHECK(signature == original_signatures.at(public_key));
     }
     for (const auto& public_key : {first_owner, second_owner}) {
-        slhdsa::Signature signature;
-        BOOST_REQUIRE(compatible->SignOwnerAuthorization(public_key, digest, owner_context, signature, error));
+        PQStatelessSignature signature;
+        BOOST_REQUIRE(SignRestoredOwner(*compatible, public_key, digest, signature, error));
         BOOST_CHECK(signature == original_signatures.at(public_key));
     }
     CKey compatible_spending_key;
@@ -1821,10 +1830,10 @@ BOOST_FIXTURE_TEST_CASE(pq_voting_keys_dumpwallet_roundtrip, TestChain100Setup)
         "pqowneropened=00",
         "pqowneropened=" + std::string(64, '0'),
         "pqownerpath=" + std::string(264, '0'),
-        "pqownerkey=",
-        "pqownerkey=00 " + HexStr(first_owner),
-        "pqownerkey=" + HexStr(exported_owners.at(first_owner)) + " " + HexStr(second_owner),
-        "pqownerkey=" + HexStr(exported_owners.at(first_owner)) + " " + HexStr(first_owner) + " unexpected",
+        "shrincsownerkey=",
+        "shrincsownerkey=00 " + HexStr(first_owner),
+        "shrincsownerkey=" + HexStr(exported_owners.at(first_owner)) + " " + HexStr(second_owner),
+        "shrincsownerkey=" + HexStr(exported_owners.at(first_owner)) + " " + HexStr(first_owner) + " unexpected",
     };
     for (size_t i = 0; i < malformed_records.size(); ++i) {
         const auto malformed_path{m_args.GetDataDirNet() / fs::PathFromString(strprintf("pq-voting-malformed-%d.dump", i))};
@@ -1956,16 +1965,15 @@ BOOST_FIXTURE_TEST_CASE(pq_voting_keys_database_reopen, TestingSetup)
 {
     for (DatabaseFormat format : DATABASE_FORMATS) {
         const std::string name{strprintf("pq-voting-keys-%i", format)};
-        slhdsa::PublicKey first, second, owner;
-        constexpr std::string_view owner_context{"SYS_PQ_OWNER_UPDATE_V1"};
-        slhdsa::Signature original, restored, owner_original;
+        PQKeyId first, second, owner;
+        PQStatelessSignature original, restored, owner_original;
         const uint256 digest{GetRandHash()};
         std::string error;
         TestLoadWallet(name, format, [&](std::shared_ptr<CWallet> wallet) EXCLUSIVE_LOCKS_REQUIRED(wallet->cs_wallet) {
             wallet->SetWalletFlag(WALLET_FLAG_DESCRIPTORS | WALLET_FLAG_BLANK_WALLET);
             BOOST_REQUIRE(wallet->GenerateVotingKey(first, error));
             BOOST_REQUIRE(wallet->GenerateOwnerKey(owner, error));
-            BOOST_REQUIRE(wallet->SignOwnerAuthorization(owner, digest, owner_context, owner_original, error));
+            BOOST_REQUIRE(SignRestoredOwner(*wallet, owner, digest, owner_original, error));
             BOOST_REQUIRE(wallet->SignVotingAuthorization(first, digest, original, error));
         });
         TestLoadWallet(name, format, [&](std::shared_ptr<CWallet> wallet) EXCLUSIVE_LOCKS_REQUIRED(wallet->cs_wallet) {
@@ -1991,8 +1999,8 @@ BOOST_FIXTURE_TEST_CASE(pq_voting_keys_database_reopen, TestingSetup)
             BOOST_CHECK(!batch->Exists(std::make_pair(DBKeys::PQ_OWNER_KEY, owner)));
             BOOST_CHECK(batch->Exists(std::make_pair(DBKeys::PQ_OWNER_CRYPTED_KEY, owner)));
             BOOST_REQUIRE(wallet->Unlock(SecureString{"pq-persistent-wallet"}));
-            slhdsa::Signature owner_restored;
-            BOOST_REQUIRE(wallet->SignOwnerAuthorization(owner, digest, owner_context, owner_restored, error));
+            PQStatelessSignature owner_restored;
+            BOOST_REQUIRE(SignRestoredOwner(*wallet, owner, digest, owner_restored, error));
             BOOST_CHECK(owner_original == owner_restored);
             BOOST_REQUIRE(wallet->SignVotingAuthorization(first, digest, restored, error));
             BOOST_CHECK(restored == original);
@@ -2006,7 +2014,7 @@ BOOST_FIXTURE_TEST_CASE(pq_voting_keys_salvage_refuses_loss, TestingSetup)
     for (bool owner : {false, true}) {
         for (bool encrypted : {false, true}) {
             const std::string name{strprintf("pq-salvage-%d-%d", owner, encrypted)};
-            slhdsa::PublicKey public_key;
+            PQKeyId public_key;
             TestLoadWallet(name, DatabaseFormat::BERKELEY, [&](std::shared_ptr<CWallet> wallet) EXCLUSIVE_LOCKS_REQUIRED(wallet->cs_wallet) {
                 std::string key_error;
                 BOOST_REQUIRE(owner ? wallet->GenerateOwnerKey(public_key, key_error) : wallet->GenerateVotingKey(public_key, key_error));
@@ -2028,9 +2036,9 @@ BOOST_FIXTURE_TEST_CASE(pq_voting_keys_salvage_refuses_loss, TestingSetup)
                 BOOST_CHECK(owner ? wallet->HasOwnerKey(public_key) : wallet->HasVotingKey(public_key));
                 BOOST_CHECK(wallet->IsWalletFlagSet(owner ? WALLET_FLAG_PQ_OWNER_KEYS : WALLET_FLAG_PQ_VOTING_KEYS));
                 if (encrypted) BOOST_REQUIRE(wallet->Unlock(SecureString{"pq-salvage-test"}));
-                slhdsa::Signature signature;
+                PQStatelessSignature signature;
                 std::string key_error;
-                BOOST_CHECK(owner ? wallet->SignOwnerAuthorization(public_key, GetRandHash(), "SYS_PQ_OWNER_UPDATE_V1", signature, key_error)
+                BOOST_CHECK(owner ? SignRestoredOwner(*wallet, public_key, GetRandHash(), signature, key_error)
                                   : wallet->SignVotingAuthorization(public_key, GetRandHash(), signature, key_error));
             });
         }

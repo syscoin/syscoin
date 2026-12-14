@@ -440,7 +440,7 @@ void Chainstate::MaybeUpdateMempoolForReorg(
             // ignore validation errors in resurrected transactions
             if (!fAddToMempool || (*it)->IsCoinBase() ||
                 // SYSCOIN: Reorg policy drops branch-bound entries below. Avoid
-                // needlessly re-running SLH/provider authorization under the
+                // needlessly re-running SHRINCS/provider authorization under the
                 // global locks only to evict the transaction immediately.
                 IsBranchBoundProviderMempoolTransaction(**it) ||
                 AcceptToMemoryPool(*this, *it, GetTime(),
@@ -818,7 +818,7 @@ private:
     bool PolicyScriptChecks(const ATMPArgs& args, Workspace& ws) EXCLUSIVE_LOCKS_REQUIRED(cs_main, m_pool.cs);
 
     // SYSCOIN: Verify special-transaction authorizations only after input
-    // scripts have passed. SLH-DSA verification is substantially more
+    // scripts have passed. SHRINCS verification is substantially more
     // expensive than the structural special-transaction prepass in PreChecks().
     bool SpecialTxAuthChecks(Workspace& ws) EXCLUSIVE_LOCKS_REQUIRED(cs_main, m_pool.cs);
 
@@ -1724,7 +1724,7 @@ PackageMempoolAcceptResult MemPoolAccept::AcceptMultipleTransactions(const std::
                    [](const auto& ws) { return ws.m_ptx->GetWitnessHash(); });
     for (Workspace& ws : workspaces) {
         ws.m_package_feerate = package_feerate;
-        // SYSCOIN: Package members follow the same scripts-before-SLH ordering
+        // SYSCOIN: Package members follow the same scripts-before-SHRINCS ordering
         // as single-transaction admission so package relay cannot bypass the
         // expensive-authentication gate.
         if (!PolicyScriptChecks(args, ws)) {
@@ -4423,7 +4423,7 @@ void UpdateCoins(const CTransaction& tx, CCoinsViewCache& inputs, CTxUndo &txund
 bool CScriptCheck::operator()() {
     const CScript &scriptSig = ptxTo->vin[nIn].scriptSig;
     const CScriptWitness *witness = &ptxTo->vin[nIn].scriptWitness;
-    return VerifyScript(scriptSig, m_tx_out.scriptPubKey, witness, nFlags, CachingTransactionSignatureChecker(ptxTo, nIn, m_tx_out.nValue, cacheStore, *txdata), &error);
+    return VerifyScript(scriptSig, m_tx_out.scriptPubKey, witness, nFlags, CachingTransactionSignatureChecker(ptxTo, nIn, m_tx_out.nValue, cacheStore, *txdata), &error, &Params().GetConsensus().hashGenesisBlock);
 }
 
 static CuckooCache::cache<uint256, SignatureCacheHasher> g_scriptExecutionCache;

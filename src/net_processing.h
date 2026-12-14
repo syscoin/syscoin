@@ -443,7 +443,7 @@ private:
 };
 
 /**
- * Admission state for governance payloads that can require global-key SLH
+ * Admission state for governance payloads that can require global-key SHRINCS
  * verification.
  *
  * The transport peer is part of every request key. A relay is not required to

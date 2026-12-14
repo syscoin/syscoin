@@ -15,6 +15,7 @@
 #include <vector>
 #include <stdint.h>
 
+namespace p2mr { enum class Role : uint8_t; }
 class CPubKey;
 class XOnlyPubKey;
 class CScript;
@@ -144,9 +145,7 @@ enum : uint32_t {
     // SYSCOIN: Native witness v2 P2MR activates at PQ preparation.
     SCRIPT_VERIFY_P2MR = (1U << 21),
     SCRIPT_VERIFY_SHRINCS_PAYMENT = (1U << 22),
-    SCRIPT_VERIFY_REGTEST_SHRINCS_PAYMENT = SCRIPT_VERIFY_SHRINCS_PAYMENT,
     SCRIPT_VERIFY_SHRINCS_OWNER = (1U << 23),
-    // Staged only: no consensus, policy, wallet or RPC caller sets this.
     SCRIPT_VERIFY_P2MR_TYPED_SENTRY = (1U << 24),
 
     // Constants to point to the highest flag in use. Add new flags above this line.
@@ -280,7 +279,7 @@ public:
     }
 
     // SYSCOIN: The witness authenticates the leaf version used to verify this spend.
-    virtual bool CheckP2MRSignature(uint8_t leaf_version, Span<const unsigned char> sig, Span<const unsigned char> pubkey,
+    virtual bool CheckP2MRSignature(p2mr::Role role, Span<const unsigned char> sig, Span<const unsigned char> pubkey,
                                     ScriptExecutionData& execdata) const { return false; }
 
     virtual bool CheckLockTime(const CScriptNum& nLockTime) const
@@ -322,15 +321,15 @@ private:
 protected:
     virtual bool VerifyECDSASignature(const std::vector<unsigned char>& vchSig, const CPubKey& vchPubKey, const uint256& sighash) const;
     virtual bool VerifySchnorrSignature(Span<const unsigned char> sig, const XOnlyPubKey& pubkey, const uint256& sighash) const;
-    // SYSCOIN: Allow the node's signature cache to reuse this expensive SLH check.
-    virtual bool VerifyP2MRSignature(uint8_t leaf_version, Span<const unsigned char> sig, Span<const unsigned char> pubkey, const uint256& digest) const;
+    // SYSCOIN: Allow the node's signature cache to reuse a successful SHRINCS check within one role.
+    virtual bool VerifyP2MRSignature(p2mr::Role role, Span<const unsigned char> sig, Span<const unsigned char> pubkey, const uint256& digest) const;
 
 public:
     GenericTransactionSignatureChecker(const T* txToIn, unsigned int nInIn, const CAmount& amountIn, MissingDataBehavior mdb) : txTo(txToIn), m_mdb(mdb), nIn(nInIn), amount(amountIn), txdata(nullptr) {}
     GenericTransactionSignatureChecker(const T* txToIn, unsigned int nInIn, const CAmount& amountIn, const PrecomputedTransactionData& txdataIn, MissingDataBehavior mdb) : txTo(txToIn), m_mdb(mdb), nIn(nInIn), amount(amountIn), txdata(&txdataIn) {}
     bool CheckECDSASignature(const std::vector<unsigned char>& scriptSig, const std::vector<unsigned char>& vchPubKey, const CScript& scriptCode, SigVersion sigversion) const override;
     bool CheckSchnorrSignature(Span<const unsigned char> sig, Span<const unsigned char> pubkey, SigVersion sigversion, ScriptExecutionData& execdata, ScriptError* serror = nullptr) const override;
-    bool CheckP2MRSignature(uint8_t leaf_version, Span<const unsigned char> sig, Span<const unsigned char> pubkey,
+    bool CheckP2MRSignature(p2mr::Role role, Span<const unsigned char> sig, Span<const unsigned char> pubkey,
                             ScriptExecutionData& execdata) const override;
     bool CheckLockTime(const CScriptNum& nLockTime) const override;
     bool CheckSequence(const CScriptNum& nSequence) const override;
@@ -357,10 +356,10 @@ public:
         return m_checker.CheckSchnorrSignature(sig, pubkey, sigversion, execdata, serror);
     }
 
-    bool CheckP2MRSignature(uint8_t leaf_version, Span<const unsigned char> sig, Span<const unsigned char> pubkey,
+    bool CheckP2MRSignature(p2mr::Role role, Span<const unsigned char> sig, Span<const unsigned char> pubkey,
                             ScriptExecutionData& execdata) const override
     {
-        return m_checker.CheckP2MRSignature(leaf_version, sig, pubkey, execdata);
+        return m_checker.CheckP2MRSignature(role, sig, pubkey, execdata);
     }
 
     bool CheckLockTime(const CScriptNum& nLockTime) const override

@@ -77,8 +77,8 @@ Section -Main SEC0000
     File /oname=readme.txt @abs_top_srcdir@/doc/README_windows.txt
     File @abs_top_srcdir@/share/examples/syscoin.conf
     # SYSCOIN: Ship linked PQ implementation notices.
-    SetOutPath $INSTDIR\licenses\pq-crypto\slhdsa
-    File @abs_top_srcdir@/src/crypto/slhdsa/LICENSE.upstream
+    SetOutPath $INSTDIR\licenses\pq-crypto\shrincs
+    File @abs_top_srcdir@/src/native/LICENSE.shrincs
     SetOutPath $INSTDIR\share\rpcauth
     File @abs_top_srcdir@/share/rpcauth/*.*
     SetOutPath $INSTDIR\daemon

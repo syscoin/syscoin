@@ -609,7 +609,7 @@ bool SignWithActiveGlobalKey(
     }
 
     // The manager lease preserves secret lifetime across teardown. The gate
-    // serializes every global-SLH purpose without blocking cheap identity reads;
+    // serializes every global operator purpose without blocking cheap identity reads;
     // queued MNAUTH work takes the next slot between governance operations.
     ActiveGlobalSigningGuard signing_guard{mnauth_priority};
     {
@@ -1052,7 +1052,7 @@ void CActiveMasternodeManager::Init(const CBlockIndex* pindex)
     if (!activeMasternodeInfo.operatorKeyManager ||
         !activeMasternodeInfo.operatorKeyManager->IsValid()) {
         state = MASTERNODE_ERROR;
-        strError = "Local SLH-DSA operator key is unavailable";
+        strError = "Local SHRINCS operator key is unavailable";
         return;
     }
 

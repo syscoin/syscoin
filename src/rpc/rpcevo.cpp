@@ -282,7 +282,7 @@ static RPCHelpMan protx_operator_key_info()
                 {RPCResult::Type::BOOL, "hasGlobalKey", "A retained global key record exists"},
                 {RPCResult::Type::BOOL, "active", "The retained global key is currently active"},
                 {RPCResult::Type::NUM, "revokedHeight", "Revocation height, or zero if not revoked"},
-                {RPCResult::Type::STR_HEX, "publicKey", /*optional=*/true, "32-byte SLH-DSA public key; present only when hasGlobalKey is true"},
+                {RPCResult::Type::STR_HEX, "publicKey", /*optional=*/true, "48-byte SHRINCS public key; present only when hasGlobalKey is true"},
                 {RPCResult::Type::NUM, "keyVersion", /*optional=*/true, "Nonzero global key version"},
                 {RPCResult::Type::NUM, "recordVersion", /*optional=*/true, "Global key record serialization version"},
                 {RPCResult::Type::NUM, "profile", /*optional=*/true, "Global signature algorithm profile"},

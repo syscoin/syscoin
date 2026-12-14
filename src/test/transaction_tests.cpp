@@ -15,7 +15,9 @@
 #include <consensus/tx_verify.h>
 #include <consensus/validation.h>
 #include <core_io.h>
-#include <crypto/slhdsa/slhdsa.h>
+#include <test/util/pq_role_key.h>
+#include <evo/pq_providertx.h>
+#include <evo/specialtx_payload.h>
 #include <evo/pq_registry.h>
 #include <key.h>
 #include <key_io.h>
@@ -1287,7 +1289,7 @@ struct NEVMBurnChainSetup : TestChain100Setup {
 BOOST_AUTO_TEST_CASE(shrincs_preparation_phase)
 {
     constexpr int disabled{std::numeric_limits<int>::max()};
-    constexpr unsigned shrincs_flags{SCRIPT_VERIFY_SHRINCS_PAYMENT | SCRIPT_VERIFY_SHRINCS_OWNER};
+    constexpr unsigned shrincs_flags{SCRIPT_VERIFY_SHRINCS_PAYMENT | SCRIPT_VERIFY_SHRINCS_OWNER | SCRIPT_VERIFY_P2MR_TYPED_SENTRY};
     for (const auto chain : {ChainType::MAIN, ChainType::TESTNET, ChainType::SIGNET, ChainType::REGTEST}) {
         ArgsManager args;
         const auto params{CreateChainParams(args, chain)->GetConsensus()};
@@ -1344,9 +1346,7 @@ BOOST_AUTO_TEST_CASE(nevm_burn_payment_opening)
     params.nPQActivationHeight = activation;
     params.nPQPreparationHeight = activation - 10;
     const auto& genesis{params.hashGenesisBlock};
-    const auto key{slhdsa::GenerateSecretKey(slhdsa::KeyGenerationSeed{})};
-    slhdsa::PublicKey pubkey;
-    BOOST_REQUIRE(key && key->GetPublicKey(pubkey));
+    const llmq::pq::test::OwnerKey key{12};
     const COutPoint prevout{uint256::ONEV, 1};
     const auto burn{MakeOutboundBurn({prevout}, params.nSYSXAsset, CENT, CTxOut{CENT, CScript{} << OP_TRUE})};
     const auto check_inputs = [&](const CMutableTransaction& spend, const CTxOut& coin, int height) {
@@ -1366,20 +1366,21 @@ BOOST_AUTO_TEST_CASE(nevm_burn_payment_opening)
         data.Init(tx, {coin});
         const TransactionSignatureChecker checker{&tx, 0, coin.nValue, data, MissingDataBehavior::FAIL};
         return VerifyScript(tx.vin[0].scriptSig, coin.scriptPubKey, &tx.vin[0].scriptWitness,
-                            SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_WITNESS | SCRIPT_VERIFY_P2MR, checker);
+                            SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_WITNESS | SCRIPT_VERIFY_P2MR |
+                                p2mr::PaymentVerificationFlagsAtHeight(params, activation), checker, nullptr, &genesis);
     };
 
     for (const auto& [network, role] : {
              std::pair{genesis, p2mr::Role::PAYMENT}, std::pair{uint256::ONEV, p2mr::Role::PAYMENT},
              std::pair{genesis, p2mr::Role::COLLATERAL}, std::pair{genesis, p2mr::Role::OWNER},
              std::pair{genesis, p2mr::Role::VOTING}}) {
-        CTxOut coin{2 * CENT, p2mr::AuthorityScript(network, p2mr::KeyCommitment(network, pubkey, role), role)};
+        CTxOut coin{2 * CENT, key.Output(network, role)};
         coin.assetInfo.nAsset = params.nSYSXAsset;
         coin.assetInfo.nValue = CENT;
         CMutableTransaction spend{burn};
         PrecomputedTransactionData data;
         data.Init(spend, {coin}, true);
-        BOOST_REQUIRE(p2mr::SignSpend(network, *key, spend, 0, data, spend.vin[0].scriptWitness, role));
+        BOOST_REQUIRE(key.Spend(network, spend, 0, data, spend.vin[0].scriptWitness, role));
         BOOST_REQUIRE(verify_script(spend, coin));
         BOOST_CHECK(check_inputs(spend, coin, activation - 1));
         const bool payment{network == genesis && role == p2mr::Role::PAYMENT};
@@ -1455,11 +1456,8 @@ BOOST_FIXTURE_TEST_CASE(nevm_burn_payment_block_and_mempool, NEVMBurnChainSetup)
     auto& chainstate{chainman.ActiveChainstate()};
     const auto& params{chainman.GetConsensus()};
     mineBlocks(params.nPQActivationHeight - 2 - WITH_LOCK(cs_main, return chainman.ActiveHeight()));
-    const auto key{slhdsa::GenerateSecretKey(slhdsa::KeyGenerationSeed{})};
-    slhdsa::PublicKey pubkey;
-    BOOST_REQUIRE(key && key->GetPublicKey(pubkey));
-    const auto payment{p2mr::AuthorityScript(params.hashGenesisBlock,
-        p2mr::KeyCommitment(params.hashGenesisBlock, pubkey, p2mr::Role::PAYMENT), p2mr::Role::PAYMENT)};
+    const llmq::pq::test::OwnerKey key{15};
+    const auto payment{key.Output(params.hashGenesisBlock, p2mr::Role::PAYMENT)};
     const auto& coinbase{*m_coinbase_txns.front()};
     const CScript ecdsa{coinbase.vout[0].scriptPubKey};
     FillableSigningProvider keys;
@@ -1488,7 +1486,7 @@ BOOST_FIXTURE_TEST_CASE(nevm_burn_payment_block_and_mempool, NEVMBurnChainSetup)
                                  params.nSYSXAsset, amount, {2 * CENT - 50'000, ecdsa})};
         PrecomputedTransactionData data;
         data.Init(tx, {funding.vout[pq_index], funding.vout[ecdsa_index]}, true);
-        BOOST_REQUIRE(p2mr::SignSpend(params.hashGenesisBlock, *key, tx, 0, data, tx.vin[0].scriptWitness, p2mr::Role::PAYMENT));
+        BOOST_REQUIRE(key.Spend(params.hashGenesisBlock, tx, 0, data, tx.vin[0].scriptWitness, p2mr::Role::PAYMENT));
         sign_ecdsa(tx, 1, funding.vout[ecdsa_index]);
         return tx;
     };
@@ -2580,101 +2578,83 @@ BOOST_AUTO_TEST_CASE(test_witness)
 
 BOOST_AUTO_TEST_CASE(pq_owner_data_relay_limits)
 {
-    // Relay policy checks the version and framing only. These deliberately
-    // unsigned payloads exercise the space needed by both SLH signatures;
-    // consensus tests separately require valid, completely decoded payloads.
-    constexpr size_t TWO_SIGNATURE_PAYLOAD_SIZE{2 + 2 * slhdsa::SIGNATURE_SIZE};
-    constexpr size_t MAX_PQ_OWNER_SCRIPT_SIZE{2 * slhdsa::SIGNATURE_SIZE + 1024};
-    constexpr size_t PUSHDATA2_FRAMING_SIZE{4}; // OP_RETURN, PUSHDATA2, uint16 length
-    const std::array<std::pair<int, uint16_t>, 2> formats{{
-        {SYSCOIN_TX_VERSION_MN_UPDATE_REGISTRAR, 3},
-        {SYSCOIN_TX_VERSION_PQ_GLOBAL_KEY, 0x0101}, // format 1, P2MR owner
-    }};
-    const auto check = [](const CMutableTransaction& tx, bool expected,
-                          const std::string& expected_reason = {},
-                          std::optional<unsigned> data_limit = MAX_OP_RETURN_RELAY) {
+    using namespace llmq::pq;
+    CMutableTransaction tx;
+    tx.nVersion = SYSCOIN_TX_VERSION_PQ_GLOBAL_KEY;
+    tx.vin.emplace_back(COutPoint{uint256{1}, 0});
+    tx.vin[0].scriptSig << std::vector<unsigned char>(65, 0);
+    GlobalKeyTxPayload registration;
+    registration.operation = GlobalKeyOperation::ROTATE;
+    registration.owner_type = GlobalKeyOwner::P2MR;
+    registration.pro_tx_hash = uint256{2};
+    registration.candidate.key_version = 2;
+    registration.candidate.public_key[0] = 1;
+    auto& child = registration.candidate.child_key_commitment;
+    child.generation = 1;
+    child.tree_id = uint256{3};
+    child.root = uint256{4};
+    registration.transaction_inputs_hash = CalcTxInputsHash(CTransaction{tx});
+    registration.owner_key_version = 1;
+    registration.owner_leaf_version = shrincs_dev::OWNER_SUITE;
+    registration.shrincs_owner_opening[0] = 1;
+    registration.next_owner_commitment[0] = 2;
+    // Relay checks encoding and input binding. Consensus verifies the signatures.
+    registration.shrincs_owner_authorization.assign(shrincs_dev::STATELESS_SIGNATURE_BYTES, 0xff);
+    registration.authorization[0] = registration.candidate_pop[0] = 0xff;
+    CDataStream stream{SER_NETWORK, PROTOCOL_VERSION};
+    stream << registration;
+    const auto payload{ToByteVector(MakeUCharSpan(stream))};
+    BOOST_REQUIRE_EQUAL(payload.size(), GlobalKeyTxPayload::MAX_WIRE_SIZE);
+    tx.vout.emplace_back(0, CScript{} << OP_RETURN << payload);
+    const auto check = [](const CMutableTransaction& candidate, bool standard, const std::string& expected = "scriptpubkey",
+                          bool active = true, std::optional<unsigned> limit = MAX_OP_RETURN_RELAY) {
         std::string reason;
-        BOOST_CHECK_EQUAL(IsStandardTx(CTransaction{tx}, data_limit, g_bare_multi, g_dust, reason), expected);
-        BOOST_CHECK_EQUAL(reason, expected_reason);
+        BOOST_CHECK_EQUAL(IsStandardTx(CTransaction{candidate}, limit, g_bare_multi, g_dust, reason, active, active), standard);
+        BOOST_CHECK_EQUAL(reason, standard ? "" : expected);
     };
-    const auto data_script = [](uint16_t header, size_t payload_size) {
-        std::vector<unsigned char> payload(payload_size, 0);
-        WriteLE16(payload.data(), header);
-        return CScript{} << OP_RETURN << payload;
-    };
-
-    for (const auto& [tx_version, payload_version] : formats) {
-        BOOST_TEST_CONTEXT("transaction version " << tx_version) {
-            CMutableTransaction tx;
-            tx.nVersion = tx_version;
-            tx.vin.resize(1);
-            tx.vin[0].prevout = COutPoint{uint256S("01"), 0};
-            tx.vin[0].scriptSig << std::vector<unsigned char>(65, 0);
-            tx.vout.emplace_back(0, data_script(payload_version, TWO_SIGNATURE_PAYLOAD_SIZE));
-            BOOST_REQUIRE_GT(tx.vout[0].scriptPubKey.size(), MAX_SCRIPT_SIZE);
-            check(tx, true);
-            check(tx, false, "scriptpubkey", std::nullopt);
-
-            auto changed = tx;
-            changed.vout[0].scriptPubKey = data_script(payload_version,
-                MAX_PQ_OWNER_SCRIPT_SIZE - PUSHDATA2_FRAMING_SIZE);
-            BOOST_REQUIRE_EQUAL(changed.vout[0].scriptPubKey.size(), MAX_PQ_OWNER_SCRIPT_SIZE);
-            check(changed, true);
-            changed.vout[0].scriptPubKey = data_script(payload_version,
-                MAX_PQ_OWNER_SCRIPT_SIZE - PUSHDATA2_FRAMING_SIZE + 1);
-            check(changed, false, "scriptpubkey");
-
-            // Neither another format nor a different signer discriminator
-            // may inherit the expanded allowance.
-            changed = tx;
-            changed.vout[0].scriptPubKey = data_script(payload_version + 1, TWO_SIGNATURE_PAYLOAD_SIZE);
-            check(changed, false, "scriptpubkey");
-            std::vector<unsigned char> payload(TWO_SIGNATURE_PAYLOAD_SIZE, 0);
-            WriteLE16(payload.data(), payload_version ^ 0x0100);
-            changed.vout[0].scriptPubKey = CScript{} << OP_RETURN << payload;
-            check(changed, false, "scriptpubkey");
-            WriteLE16(payload.data(), payload_version);
-
-            changed = tx;
-            changed.vout[0].scriptPubKey << OP_0;
-            check(changed, false, "scriptpubkey");
-            changed = tx;
-            changed.vout[0].scriptPubKey << OP_RETURN;
-            check(changed, false, "scriptpubkey");
-
-            // PUSHDATA4 encodes the same bytes but is not the canonical push.
-            CScript noncanonical;
-            noncanonical << OP_RETURN << OP_PUSHDATA4;
-            for (unsigned shift = 0; shift < 32; shift += 8) {
-                noncanonical.push_back(static_cast<unsigned char>(payload.size() >> shift));
-            }
-            noncanonical.insert(noncanonical.end(), payload.begin(), payload.end());
-            changed.vout[0].scriptPubKey = noncanonical;
-            check(changed, false, "scriptpubkey");
-
-            changed = tx;
-            changed.vout[0].nValue = 1;
-            check(changed, false, "scriptpubkey");
-            changed = tx;
-            changed.vout.push_back(tx.vout[0]);
-            check(changed, false, "multi-op-return");
-
-            // Existing limits remain in force for other special transactions
-            // and for ordinary transaction data outputs.
-            changed = tx;
-            changed.nVersion = SYSCOIN_TX_VERSION_MN_REGISTER;
-            check(changed, false, "scriptpubkey");
-            changed.vout[0].scriptPubKey = data_script(payload_version,
-                MAX_SCRIPT_SIZE - PUSHDATA2_FRAMING_SIZE);
-            check(changed, true);
-            changed.vout[0].scriptPubKey = data_script(payload_version,
-                MAX_SCRIPT_SIZE - PUSHDATA2_FRAMING_SIZE + 1);
-            check(changed, false, "scriptpubkey");
-            changed = tx;
-            changed.nVersion = 2;
-            check(changed, false, "scriptpubkey");
-        }
+    check(tx, true);
+    check(tx, false, "scriptpubkey", false);
+    check(tx, false, "scriptpubkey", true, std::nullopt);
+    auto changed = tx;
+    ++changed.vin[0].prevout.n;
+    check(changed, false);
+    for (size_t i : {0U, 1U}) {
+        changed = tx;
+        changed.vout[0].scriptPubKey[4 + i] ^= 1;
+        check(changed, false);
     }
+    for (auto op : {OP_0, OP_RETURN}) {
+        changed = tx;
+        changed.vout[0].scriptPubKey << op;
+        check(changed, false);
+    }
+    CScript noncanonical;
+    noncanonical << OP_RETURN << OP_PUSHDATA4;
+    for (unsigned shift = 0; shift < 32; shift += 8) {
+        noncanonical.push_back(static_cast<unsigned char>(payload.size() >> shift));
+    }
+    noncanonical.insert(noncanonical.end(), payload.begin(), payload.end());
+    changed = tx;
+    changed.vout[0].scriptPubKey = noncanonical;
+    check(changed, false);
+    changed = tx;
+    changed.vout[0].nValue = 1;
+    check(changed, false);
+    changed = tx;
+    changed.vout.push_back(tx.vout[0]);
+    check(changed, false, "multi-op-return");
+    for (int version : {int{SYSCOIN_TX_VERSION_MN_REGISTER}, int{SYSCOIN_TX_VERSION_MN_UPDATE_REGISTRAR}}) {
+        changed = tx;
+        changed.nVersion = version;
+        check(changed, false);
+        changed.vout[0].scriptPubKey = CScript{} << OP_RETURN << std::vector<unsigned char>(MAX_SCRIPT_SIZE - 4);
+        check(changed, true);
+        changed.vout[0].scriptPubKey = CScript{} << OP_RETURN << std::vector<unsigned char>(MAX_SCRIPT_SIZE - 3);
+        check(changed, false);
+    }
+    changed = tx;
+    changed.nVersion = 2;
+    check(changed, false);
 }
 
 BOOST_AUTO_TEST_CASE(test_IsStandard)

@@ -8,8 +8,12 @@ on:
       - '.github/workflows/shrincs-owner-journal.yml'
       - 'ci/test/install_ubuntu_packages.sh'
       - 'src/native/**'
-      - 'src/native/**'
+      - 'src/crypto/shrincs_dev.*'
       - 'src/wallet/shrincs_slot_journal.h'
+      - 'src/wallet/pqkey.*'
+      - 'src/wallet/wallet.*'
+      - 'src/wallet/rpcevo.cpp'
+      - 'src/wallet/rpc/backup.cpp'
       - 'src/wallet/test/shrincs_slot_journal_tests.cpp'
       - 'test/functional/feature_shrincs_owner.py'
 

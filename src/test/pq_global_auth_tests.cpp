@@ -4,7 +4,7 @@
 
 #include <llmq/pq_global_auth.h>
 
-#include <crypto/slhdsa/slhdsa.h>
+#include <masternode/pq_operatorkeys.h>
 #include <evo/pq_providertx.h>
 #include <streams.h>
 
@@ -30,16 +30,16 @@ uint256 NonNullHash(uint32_t value)
     return hash;
 }
 
-slhdsa::SecretKey DeterministicKey()
+OperatorCredential DeterministicKey(uint8_t offset = 0)
 {
-    slhdsa::KeyGenerationSeed seed;
-    for (std::size_t i{0}; i < seed.size(); ++i) seed[i] = static_cast<uint8_t>(i);
-    auto key = slhdsa::GenerateSecretKey(seed);
+    std::array<uint8_t, OperatorCredential::SEED_SIZE> seed;
+    for (std::size_t i{0}; i < seed.size(); ++i) seed[i] = static_cast<uint8_t>(offset + i);
+    auto key = OperatorCredential::FromSeed(NonNullHash(1), seed);
     BOOST_REQUIRE(key.has_value());
     return std::move(*key);
 }
 
-GlobalKeyRecord CandidateFor(const slhdsa::SecretKey& key, uint32_t key_version)
+GlobalKeyRecord CandidateFor(const OperatorCredential& key, uint32_t key_version)
 {
     GlobalKeyRecord candidate;
     candidate.key_version = key_version;
@@ -53,14 +53,12 @@ GlobalKeyRecord CandidateFor(const slhdsa::SecretKey& key, uint32_t key_version)
     return candidate;
 }
 
-GlobalSignature Sign(const slhdsa::SecretKey& key,
+GlobalSignature Sign(const OperatorCredential& key,
                      GlobalAuthPurpose purpose,
                      const uint256& digest)
 {
     GlobalSignature signature;
-    BOOST_REQUIRE(slhdsa::SignDeterministic(
-        key, std::span<const uint8_t>{digest.begin(), digest.size()},
-        GetGlobalAuthContext(purpose), signature));
+    BOOST_REQUIRE(key.Sign(purpose, digest, signature));
     return signature;
 }
 
@@ -180,27 +178,24 @@ BOOST_AUTO_TEST_CASE(canonical_global_authorizations_and_domain_separation)
 
     GlobalKeyRecord replacement = candidate;
     replacement.key_version = 2;
-    replacement.public_key[0] ^= 0x80;
+    auto next_key = DeterministicKey(31);
+    BOOST_REQUIRE(next_key.GetPublicKey(replacement.public_key));
     const auto rotation_hash = GetGlobalRotationAuthorizationHash(
         genesis, pro_tx_hash, stored, replacement, inputs_hash);
     BOOST_REQUIRE(rotation_hash);
     BOOST_CHECK(*registration_hash != *rotation_hash);
+    const auto rotation_signature = Sign(key, GlobalAuthPurpose::GLOBAL_ROTATION, *rotation_hash);
+    const auto possession = Sign(next_key, GlobalAuthPurpose::ROTATION_POSSESSION, *rotation_hash);
     BOOST_CHECK(!VerifyGlobalKeyRotation(genesis, pro_tx_hash, stored, replacement,
-                                         inputs_hash, registration_signature));
-    const GlobalSignature rotation_signature = Sign(
-        key, GlobalAuthPurpose::GLOBAL_ROTATION, *rotation_hash);
+                                         inputs_hash, registration_signature, possession));
+    BOOST_CHECK(!VerifyGlobalKeyRotation(genesis, pro_tx_hash, stored, replacement,
+                                         inputs_hash, rotation_signature, rotation_signature));
     BOOST_CHECK(VerifyGlobalKeyRotation(genesis, pro_tx_hash, stored, replacement,
-                                        inputs_hash, rotation_signature));
+                                        inputs_hash, rotation_signature, possession));
 
     // Recovery always installs a fresh generation/root and the candidate key,
     // not the revoked current key, must prove possession.
-    slhdsa::KeyGenerationSeed recovery_seed;
-    for (std::size_t i{0}; i < recovery_seed.size(); ++i) {
-        recovery_seed[i] = static_cast<uint8_t>(i + 91);
-    }
-    auto generated_recovery_key = slhdsa::GenerateSecretKey(recovery_seed);
-    BOOST_REQUIRE(generated_recovery_key);
-    auto recovery_key = std::move(*generated_recovery_key);
+    auto recovery_key = DeterministicKey(91);
     auto recovery_candidate = CandidateFor(recovery_key, 2);
     recovery_candidate.child_key_commitment.generation = 2;
     const auto recovery_hash = GetGlobalRecoveryAuthorizationHash(
@@ -208,12 +203,12 @@ BOOST_AUTO_TEST_CASE(canonical_global_authorizations_and_domain_separation)
     BOOST_REQUIRE(recovery_hash);
     BOOST_CHECK(*recovery_hash != *rotation_hash);
     const GlobalSignature wrong_recovery_signature = Sign(
-        key, GlobalAuthPurpose::GLOBAL_REGISTRATION, *recovery_hash);
+        key, GlobalAuthPurpose::RECOVERY_POSSESSION, *recovery_hash);
     BOOST_CHECK(!VerifyGlobalKeyRecovery(
         genesis, pro_tx_hash, stored, recovery_candidate, inputs_hash,
         wrong_recovery_signature));
     const auto recovery_signature = Sign(
-        recovery_key, GlobalAuthPurpose::GLOBAL_REGISTRATION, *recovery_hash);
+        recovery_key, GlobalAuthPurpose::RECOVERY_POSSESSION, *recovery_hash);
     BOOST_CHECK(VerifyGlobalKeyRecovery(
         genesis, pro_tx_hash, stored, recovery_candidate, inputs_hash,
         recovery_signature));
@@ -447,11 +442,11 @@ BOOST_AUTO_TEST_CASE(governance_envelope_is_fixed_domain_separated_and_current_k
     encoded.pop_back();
     BOOST_CHECK(!DecodeGovernanceAuthorization(encoded, decoded));
 
-    slhdsa::KeyGenerationSeed replacement_seed{};
+    std::array<uint8_t, OperatorCredential::SEED_SIZE> replacement_seed{};
     for (std::size_t i{0}; i < replacement_seed.size(); ++i) {
         replacement_seed[i] = static_cast<uint8_t>(0x90 + i);
     }
-    auto replacement_secret{slhdsa::GenerateSecretKey(replacement_seed)};
+    auto replacement_secret{OperatorCredential::FromSeed(NonNullHash(1), replacement_seed)};
     BOOST_REQUIRE(replacement_secret);
     GlobalKeyRecord replacement_key{CandidateFor(*replacement_secret, 4)};
     replacement_key.activated_height = 130;

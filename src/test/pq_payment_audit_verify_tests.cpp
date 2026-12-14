@@ -947,7 +947,7 @@ BOOST_AUTO_TEST_CASE(real_scheduled_shrincs_share_verifies_and_enters_collector)
     const auto real_key{test::EpochTestKey::Create(fixture->genesis_hash, member.pro_tx_hash,
                                                     fixture->rosters[0].descriptor.epoch, master)};
     BOOST_REQUIRE(real_key);
-    auto global_key{slhdsa::GenerateSecretKey(slhdsa::KeyGenerationSeed{})};
+    auto global_key{OperatorCredential::FromSeed(fixture->genesis_hash, std::array<uint8_t, OperatorCredential::SEED_SIZE>{1})};
     BOOST_REQUIRE(global_key);
     LocalOperatorKeyManager keys{std::move(*global_key), ChainLockMasterSeed{master}};
     const auto& public_key{real_key->public_key};
@@ -1466,7 +1466,7 @@ BOOST_AUTO_TEST_CASE(delayed_delivery_replays_journaled_audit_share_without_resi
     const auto real_key{test::EpochTestKey::Create(fixture->genesis_hash, member.pro_tx_hash,
                                                     fixture->rosters[0].descriptor.epoch, master)};
     BOOST_REQUIRE(real_key);
-    auto global_key{slhdsa::GenerateSecretKey(slhdsa::KeyGenerationSeed{})};
+    auto global_key{OperatorCredential::FromSeed(fixture->genesis_hash, std::array<uint8_t, OperatorCredential::SEED_SIZE>{1})};
     BOOST_REQUIRE(global_key);
     LocalOperatorKeyManager keys{std::move(*global_key), ChainLockMasterSeed{master}};
     const auto& public_key{real_key->public_key};

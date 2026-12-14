@@ -8,6 +8,7 @@
 
 #include <coins.h>
 #include <consensus/amount.h>
+#include <crypto/shrincs_dev.h> // SYSCOIN
 #include <indirectmap.h>
 #include <kernel/cs_main.h>
 #include <kernel/mempool_entry.h>          // IWYU pragma: export
@@ -440,7 +441,7 @@ private:
 
     struct PQGlobalReservation {
         uint256 pro_tx_hash;
-        std::array<uint8_t, 32> public_key{};
+        shrincs_dev::PublicKey public_key{};
         PQChildTreeReservation commitment;
         bool introduces_operator{true};
     };
@@ -480,7 +481,7 @@ private:
     std::map<uint256, COutPoint> mapPQUpdateCollateralByTx;
     // A PQ revoke excludes every provider mutation for the operator in its block.
     std::map<uint256, uint256> mapExclusiveProviderUpdates; // PQ revocation or collateral rollover: proTxHash -> transaction
-    std::map<std::array<uint8_t, 32>, uint256> mapPQGlobalKeys;
+    std::map<shrincs_dev::PublicKey, uint256> mapPQGlobalKeys;
     std::map<uint256, PQGlobalReservation> mapPQGlobalReservations;
     std::size_t m_pq_operator_introductions{0};
     std::map<CService, uint256> mapProTxAddresses;

@@ -165,21 +165,16 @@ namespace keccak
 
 /** libkeccak-tiny
  *
- * A single-file implementation of SHA-3 and SHAKE.
+ * Keccak implementation adapted for NEVM.
  *
  * Implementor: David Leon Gil
  * License: CC0, attribution kindly requested. Blame taken too,
  * but not liability.
  */
 
-#define decshake(bits) \
-  int shake##bits(uint8_t*, size_t, const uint8_t*, size_t);
-
 #define decsha3(bits) \
   int sha3_##bits(uint8_t*, size_t, const uint8_t*, size_t);
 
-decshake(128)
-decshake(256)
 decsha3(224)
 decsha3(256)
 decsha3(384)
@@ -309,12 +304,6 @@ static inline int hash(uint8_t* out, size_t outlen,
   return 0;
 }
 
-/*** Helper macros to define SHA3 and SHAKE instances. ***/
-#define defshake(bits)                                            \
-  int shake##bits(uint8_t* out, size_t outlen,                    \
-				  const uint8_t* in, size_t inlen) {              \
-	return hash(out, outlen, in, inlen, 200 - (bits / 4), 0x1f);  \
-  }
 #define defsha3(bits)                                             \
   int sha3_##bits(uint8_t* out, size_t outlen,                    \
 				  const uint8_t* in, size_t inlen) {              \
@@ -324,11 +313,6 @@ static inline int hash(uint8_t* out, size_t outlen,
 	return hash(out, outlen, in, inlen, 200 - (bits / 4), 0x01);  \
   }
 
-/*** FIPS202 SHAKE VOFs ***/
-defshake(128)
-defshake(256)
-
-/*** FIPS202 SHA3 FOFs ***/
 defsha3(224)
 defsha3(256)
 defsha3(384)

@@ -321,12 +321,12 @@ class SyscoinGovernanceTest (DashTestFramework):
         for signal in (map_vote_signals[2], map_vote_signals[3],
                        map_vote_signals[4]):
             assert_raises_rpc_error(
-                -8, "online masternode SLH operator key",
+                -8, "online masternode SHRINCS operator key",
                 self.nodes[0].gobject_vote_alias,
                 self.p0_hash, signal, map_vote_outcomes[1],
                 self.mninfo[0].proTxHash)
             assert_raises_rpc_error(
-                -8, "online masternode SLH operator key",
+                -8, "online masternode SHRINCS operator key",
                 self.nodes[0].gobject_vote_many,
                 self.p0_hash, signal, map_vote_outcomes[1])
 

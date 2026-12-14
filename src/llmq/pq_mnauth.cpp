@@ -3,6 +3,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <llmq/pq_mnauth.h>
+#include <crypto/shrincs_dev.h>
 
 #include <hash.h>
 #include <streams.h>
@@ -20,13 +21,6 @@ namespace llmq::pq {
 namespace {
 
 constexpr std::string_view CACHE_KEY_DOMAIN{"SYS_PQ_MNAUTH_CACHE_KEY_V1"};
-
-template <typename Range>
-bool HasNonZeroByte(const Range& range) noexcept
-{
-    return std::any_of(range.begin(), range.end(),
-                       [](uint8_t byte) { return byte != 0; });
-}
 
 void SetError(MNAUTHVerificationError* error, MNAUTHVerificationError value)
 {
@@ -206,7 +200,7 @@ bool PQMNAUTHMessage::IsHeaderValid() const noexcept
 
 bool PQMNAUTHMessage::IsStructurallyValid() const noexcept
 {
-    return IsHeaderValid() && HasNonZeroByte(signature);
+    return IsHeaderValid() && shrincs_dev::HasStatelessSignatureEncoding(signature);
 }
 
 bool DecodePQMNAUTHMessage(CDataStream& stream,

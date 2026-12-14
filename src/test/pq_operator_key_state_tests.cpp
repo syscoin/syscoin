@@ -81,7 +81,7 @@ GlobalKeyRecord Candidate(const uint256& genesis,
 GlobalSignature DummySignature()
 {
     GlobalSignature signature{};
-    signature[0] = 1;
+    signature[0] = 255;
     return signature;
 }
 
@@ -191,7 +191,7 @@ BOOST_AUTO_TEST_CASE(recovery_readiness_is_explicit_frozen_and_key_scoped)
     replacement.key_version = 2;
     replacement.public_key[0]++;
     BOOST_REQUIRE(state.ApplyGlobalKeyRotation(later_view, genesis, replacement,
-        NonNullHash(705), DummySignature(), /*check_sigs=*/false) == OperatorKeyStateResult::OK);
+        NonNullHash(705), DummySignature(), DummySignature(), /*check_sigs=*/false) == OperatorKeyStateResult::OK);
     BOOST_CHECK(!state.recovery_readiness);
     auto revoked{frozen};
     BOOST_REQUIRE(revoked.ApplyProviderRevocation(cutoff_view, genesis,
@@ -308,7 +308,7 @@ BOOST_AUTO_TEST_CASE(rotation_cutoff_preserves_branch_historical_roots)
     BOOST_CHECK(
         state.ApplyGlobalKeyRotation(
             cutoff_view, genesis, wrong_cutoff, NonNullHash(12),
-            DummySignature(), /*check_sigs=*/false) ==
+            DummySignature(), DummySignature(), /*check_sigs=*/false) ==
         OperatorKeyStateResult::INVALID_CHILD_ROOT_COMMITMENT);
 
     const auto replacement{Candidate(
@@ -321,7 +321,7 @@ BOOST_AUTO_TEST_CASE(rotation_cutoff_preserves_branch_historical_roots)
     BOOST_CHECK(
         state.ApplyGlobalKeyRotation(
             cutoff_view, genesis, wrong_tree_id, NonNullHash(13),
-            DummySignature(), /*check_sigs=*/false) ==
+            DummySignature(), DummySignature(), /*check_sigs=*/false) ==
         OperatorKeyStateResult::INVALID_CHILD_ROOT_COMMITMENT);
     auto skipped_generation{replacement};
     skipped_generation.child_key_commitment.generation = 3;
@@ -334,14 +334,14 @@ BOOST_AUTO_TEST_CASE(rotation_cutoff_preserves_branch_historical_roots)
     BOOST_CHECK(
         state.ApplyGlobalKeyRotation(
             cutoff_view, genesis, skipped_generation, NonNullHash(13),
-            DummySignature(), /*check_sigs=*/false) ==
+            DummySignature(), DummySignature(), /*check_sigs=*/false) ==
         OperatorKeyStateResult::GLOBAL_ROTATION_AUTH_FAILED);
     auto skipped_key_version{replacement};
     skipped_key_version.key_version = 3;
     BOOST_CHECK(
         state.ApplyGlobalKeyRotation(
             cutoff_view, genesis, skipped_key_version, NonNullHash(13),
-            DummySignature(), /*check_sigs=*/false) ==
+            DummySignature(), DummySignature(), /*check_sigs=*/false) ==
         OperatorKeyStateResult::GLOBAL_ROTATION_AUTH_FAILED);
 
     auto key_only_first{initial};
@@ -351,7 +351,7 @@ BOOST_AUTO_TEST_CASE(rotation_cutoff_preserves_branch_historical_roots)
     BOOST_REQUIRE(
         key_only_then_root.ApplyGlobalKeyRotation(
             cutoff_view, genesis, key_only_first, NonNullHash(13),
-            DummySignature(), /*check_sigs=*/false) ==
+            DummySignature(), DummySignature(), /*check_sigs=*/false) ==
         OperatorKeyStateResult::OK);
     BOOST_CHECK(key_only_then_root.global_key.child_key_commitment ==
                 initial.child_key_commitment);
@@ -363,13 +363,13 @@ BOOST_AUTO_TEST_CASE(rotation_cutoff_preserves_branch_historical_roots)
     BOOST_REQUIRE(
         key_only_then_root.ApplyGlobalKeyRotation(
             cutoff_view, genesis, root_after_key_only, NonNullHash(14),
-            DummySignature(), /*check_sigs=*/false) ==
+            DummySignature(), DummySignature(), /*check_sigs=*/false) ==
         OperatorKeyStateResult::OK);
 
     BOOST_REQUIRE(
         state.ApplyGlobalKeyRotation(
             cutoff_view, genesis, replacement, NonNullHash(13),
-            DummySignature(), /*check_sigs=*/false) ==
+            DummySignature(), DummySignature(), /*check_sigs=*/false) ==
         OperatorKeyStateResult::OK);
     const auto historical{state.ResolveChildRoot(0)};
     const auto future{state.ResolveChildRoot(1)};
@@ -386,7 +386,7 @@ BOOST_AUTO_TEST_CASE(rotation_cutoff_preserves_branch_historical_roots)
     BOOST_REQUIRE(
         state.ApplyGlobalKeyRotation(
             cutoff_view, genesis, key_only, NonNullHash(14),
-            DummySignature(), /*check_sigs=*/false) ==
+            DummySignature(), DummySignature(), /*check_sigs=*/false) ==
         OperatorKeyStateResult::OK);
     BOOST_CHECK(state.global_key.child_key_commitment.tree_id ==
                 replacement.child_key_commitment.tree_id);
@@ -517,7 +517,7 @@ BOOST_AUTO_TEST_CASE(child_root_generation_cap_is_lifetime_bound)
     BOOST_REQUIRE(
         state.ApplyGlobalKeyRotation(
             cutoff_view, genesis, final_root, NonNullHash(32),
-            DummySignature(), /*check_sigs=*/false) ==
+            DummySignature(), DummySignature(), /*check_sigs=*/false) ==
         OperatorKeyStateResult::OK);
 
     auto seventeenth{final_root};
@@ -530,7 +530,7 @@ BOOST_AUTO_TEST_CASE(child_root_generation_cap_is_lifetime_bound)
     BOOST_CHECK(
         state.ApplyGlobalKeyRotation(
             cutoff_view, genesis, seventeenth, NonNullHash(33),
-            DummySignature(), /*check_sigs=*/false) ==
+            DummySignature(), DummySignature(), /*check_sigs=*/false) ==
         OperatorKeyStateResult::INVALID_CHILD_ROOT_COMMITMENT);
 
     auto key_only{state.global_key};
@@ -540,7 +540,7 @@ BOOST_AUTO_TEST_CASE(child_root_generation_cap_is_lifetime_bound)
     BOOST_REQUIRE(
         state.ApplyGlobalKeyRotation(
             cutoff_view, genesis, key_only, NonNullHash(34),
-            DummySignature(), /*check_sigs=*/false) ==
+            DummySignature(), DummySignature(), /*check_sigs=*/false) ==
         OperatorKeyStateResult::OK);
 
     const auto recovery_initial{Candidate(

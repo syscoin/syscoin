@@ -12,7 +12,8 @@
 #include <chain.h>
 #include <chainparams.h>
 #include <crypto/common.h>
-#include <crypto/slhdsa/slhdsa.h>
+#include <masternode/pq_operatorkeys.h>
+#include <test/util/pq_role_key.h>
 #include <evo/deterministicmns.h>
 #include <evo/pq_registry.h>
 #include <evo/pq_voting_key.h>
@@ -58,18 +59,18 @@ void BuildBranch(std::array<CBlockIndex, Size>& indices,
     }
 }
 
-slhdsa::SecretKey DeterministicGlobalKey(uint8_t domain)
+OperatorCredential DeterministicGlobalKey(uint8_t domain)
 {
-    slhdsa::KeyGenerationSeed seed{};
+    std::array<uint8_t, OperatorCredential::SEED_SIZE> seed{};
     for (std::size_t i{0}; i < seed.size(); ++i) {
         seed[i] = static_cast<uint8_t>(domain + i);
     }
-    auto key{slhdsa::GenerateSecretKey(seed)};
+    auto key{OperatorCredential::FromSeed(Params().GetConsensus().hashGenesisBlock, seed)};
     BOOST_REQUIRE(key);
     return std::move(*key);
 }
 
-GlobalKeyRecord GlobalKeyFor(const slhdsa::SecretKey& key,
+GlobalKeyRecord GlobalKeyFor(const OperatorCredential& key,
                              const uint256& pro_tx_hash,
                              uint32_t key_version,
                              uint32_t activated_height)
@@ -92,14 +93,12 @@ GlobalKeyRecord GlobalKeyFor(const slhdsa::SecretKey& key,
     return record;
 }
 
-GlobalSignature SignGovernance(const slhdsa::SecretKey& key,
+GlobalSignature SignGovernance(const OperatorCredential& key,
                                GlobalAuthPurpose purpose,
                                const uint256& digest)
 {
     GlobalSignature signature;
-    BOOST_REQUIRE(slhdsa::SignDeterministic(
-        key, std::span<const uint8_t>{digest.begin(), digest.size()},
-        GetGlobalAuthContext(purpose), signature));
+    BOOST_REQUIRE(key.Sign(purpose, digest, signature));
     return signature;
 }
 
@@ -139,7 +138,7 @@ PQRegistrySnapshot CurrentRegistrySnapshot(
 OwnerKeyRecord EnrolledOwner(int32_t height)
 {
     OwnerKeyRecord owner;
-    GlobalPublicKey root{};
+    RoleCommitment root{};
     root.front() = 1;
     BOOST_REQUIRE(owner.UpdateCommitment(root, height));
     return owner;
@@ -244,7 +243,7 @@ BOOST_AUTO_TEST_CASE(unavailable_dmn_context_fails_closed_without_height_access)
     source.signed_block_hash = branch_hash;
     source.pro_tx_hash.begin()[0] = 2;
     source.global_key_version = 1;
-    source.signature[0] = 1;
+    source.signature[0] = 0xff;
     std::vector<unsigned char> encoded;
     BOOST_REQUIRE(EncodeGovernanceAuthorization(source, encoded));
 
@@ -273,7 +272,7 @@ BOOST_FIXTURE_TEST_CASE(
     authorization.signed_block_hash = branch.back().GetBlockHash();
     authorization.pro_tx_hash = pro_tx_hash;
     authorization.global_key_version = 1;
-    authorization.signature[0] = 1;
+    authorization.signature[0] = 0xff;
     std::vector<unsigned char> encoded;
     BOOST_REQUIRE(EncodeGovernanceAuthorization(authorization, encoded));
 
@@ -379,7 +378,7 @@ BOOST_FIXTURE_TEST_CASE(
         CurrentMNList(branch.back(), pro_tx_hash, collateral, {}, {}, late_owner), current_snapshot,
         collateral, GovernanceAuthPurpose::TRIGGER, payload_hash, encoded, error));
     auto rotated_owner{EnrolledOwner(authorization.signed_height)};
-    GlobalPublicKey successor{};
+    RoleCommitment successor{};
     successor.front() = 2;
     BOOST_REQUIRE(rotated_owner.UpdateCommitment(successor, authorization.signed_height + 1));
     BOOST_CHECK(VerifyGovernanceAuthorizationForBranch(branch.back(),
@@ -459,10 +458,9 @@ BOOST_FIXTURE_TEST_CASE(
     const auto operator_key{GlobalKeyFor(operator_secret, pro_tx_hash, 1, height)};
     const auto snapshot{CurrentRegistrySnapshot(
         branch.back(), CurrentOperatorState(pro_tx_hash, operator_key, true))};
-    auto voting_secret{DeterministicGlobalKey(0x94)};
+    const llmq::pq::test::OwnerKey voting_secret{0x94};
     const auto& genesis{Params().GetConsensus().hashGenesisBlock};
-    GlobalPublicKey voting_public{};
-    BOOST_REQUIRE(voting_secret.GetPublicKey(voting_public));
+    const auto& voting_public{voting_secret.public_key};
     VotingKeyRecord voting_key;
     BOOST_REQUIRE(voting_key.UpdateCommitment(VotingAuthorityCommitment(genesis, voting_public), height));
     const auto list{CurrentMNList(branch.back(), pro_tx_hash, collateral, voting_key)};
@@ -475,12 +473,11 @@ BOOST_FIXTURE_TEST_CASE(
     authorization.global_key_version = voting_key.key_version;
     authorization.signer_type = GovernanceSigner::FUNDING_VOTER;
     authorization.voting_public_key = voting_public;
-    authorization.voting_leaf_version = p2mr::SLH_LEAF_VERSION;
+    authorization.voting_leaf_version = p2mr::SHRINCS_PAYMENT_LEAF;
     const auto digest{GetGovernanceFundingAuthorizationHash(
         genesis, voting_key, authorization, vote.GetSignatureHash())};
     BOOST_REQUIRE(digest);
-    authorization.signature = SignGovernance(
-        voting_secret, GlobalAuthPurpose::GOVERNANCE_PROPOSAL_FUNDING_VOTE, *digest);
+    authorization.signature = voting_secret.SignVote(*digest);
     std::vector<unsigned char> encoded;
     BOOST_REQUIRE(EncodeGovernanceAuthorization(authorization, encoded));
     vote.SetSignature(encoded);
@@ -505,7 +502,7 @@ BOOST_FIXTURE_TEST_CASE(
     auto bound_list{list};
     auto bound_state{std::make_shared<CDeterministicMNState>(*bound_list.GetMN(pro_tx_hash)->pdmnState)};
     bound_state->boundCollateralOwnerRoot = uint256{1};
-    bound_state->boundCollateralKeyCommitment = p2mr::KeyCommitment(genesis, voting_public);
+    bound_state->boundCollateralKeyCommitment = p2mr::ShrincsColdCollateralKeyCommitment(genesis, voting_public);
     bound_state->pqOwnerKey.derivation_nonce = uint256{2};
     bound_list.UpdateMN(pro_tx_hash, bound_state);
     BOOST_CHECK(!VerifyGovernanceAuthorizationForBranch(branch.back(), bound_list, snapshot,
@@ -522,7 +519,7 @@ BOOST_FIXTURE_TEST_CASE(
         vote.GetSignatureHash()));
 
     BOOST_CHECK_EQUAL(encoded.size(), GovernanceAuthorization::FUNDING_WIRE_SIZE);
-    BOOST_CHECK(voting_key.commitment != voting_public);
+    BOOST_CHECK(voting_key.commitment != OwnerAuthorityCommitment(genesis, voting_public));
     GovernanceAuthorization decoded;
     BOOST_REQUIRE(DecodeGovernanceAuthorization(encoded, decoded));
     BOOST_CHECK(decoded == authorization);
@@ -535,13 +532,13 @@ BOOST_FIXTURE_TEST_CASE(
         BOOST_CHECK(!DecodeGovernanceAuthorization(wrong_header, decoded));
     }
     auto wrong_opening = authorization;
-    for (const uint8_t version : {0x00, 0xc0, 0xc3, 0xc4}) {
+    for (const uint8_t version : {0x00, 0xc0, 0xc2, 0xc3, 0xc6}) {
         wrong_opening.voting_leaf_version = version;
         BOOST_CHECK(!GetGovernanceFundingAuthorizationHash(genesis, voting_key, wrong_opening, vote.GetSignatureHash()));
         BOOST_CHECK(!VerifyGovernanceFundingAuthorization(genesis, voting_key, wrong_opening, vote.GetSignatureHash()));
         auto wrong_wire = encoded;
         constexpr std::size_t opening_version_offset{sizeof(uint16_t) + sizeof(int32_t) + 2 * uint256::size() + sizeof(uint32_t)};
-        BOOST_REQUIRE_EQUAL(wrong_wire.at(opening_version_offset), p2mr::SLH_LEAF_VERSION);
+        BOOST_REQUIRE_EQUAL(wrong_wire.at(opening_version_offset), p2mr::SHRINCS_PAYMENT_LEAF);
         wrong_wire[opening_version_offset] = version;
         BOOST_CHECK(!DecodeGovernanceAuthorization(wrong_wire, decoded));
     }
@@ -575,7 +572,7 @@ BOOST_FIXTURE_TEST_CASE(
     auto moved_auth = authorization;
     const auto moved_digest = GetGovernanceFundingAuthorizationHash(genesis, voting_key, moved_auth, moved_vote.GetSignatureHash());
     BOOST_REQUIRE(moved_digest);
-    moved_auth.signature = SignGovernance(voting_secret, GlobalAuthPurpose::GOVERNANCE_PROPOSAL_FUNDING_VOTE, *moved_digest);
+    moved_auth.signature = voting_secret.SignVote(*moved_digest);
     std::vector<unsigned char> moved_encoding;
     BOOST_REQUIRE(EncodeGovernanceAuthorization(moved_auth, moved_encoding));
     BOOST_CHECK(VerifyGovernanceAuthorizationForBranch(branch.back(), rebound, snapshot, replacement,
@@ -619,15 +616,14 @@ BOOST_FIXTURE_TEST_CASE(
     premature_key.activated_height = height + 1;
     BOOST_CHECK(!GovernanceAuthorizationMatchesCurrentVotingKey(genesis, authorization, premature_key));
 
-    // Even a genuine operator signature in the funding domain is not a delegation.
     auto wrong_signer{authorization};
     wrong_signer.signature = SignGovernance(
-        operator_secret, GlobalAuthPurpose::GOVERNANCE_PROPOSAL_FUNDING_VOTE, *digest);
+        operator_secret, GlobalAuthPurpose::GOVERNANCE_PROPOSAL_VOTE, *digest);
     BOOST_REQUIRE(EncodeGovernanceAuthorization(wrong_signer, encoded));
     BOOST_CHECK(!verify(branch.back(), list, snapshot));
     auto wrong_domain{authorization};
-    wrong_domain.signature = SignGovernance(
-        voting_secret, GlobalAuthPurpose::GOVERNANCE_PROPOSAL_VOTE, *digest);
+    const auto owner_sig{voting_secret.Sign(*digest)};
+    std::copy(owner_sig.begin(), owner_sig.end(), wrong_domain.signature.begin());
     BOOST_REQUIRE(EncodeGovernanceAuthorization(wrong_domain, encoded));
     BOOST_CHECK(!verify(branch.back(), list, snapshot));
 }
@@ -780,21 +776,21 @@ BOOST_AUTO_TEST_CASE(governance_vote_authority_is_object_and_signal_specific)
 BOOST_AUTO_TEST_CASE(orphan_vote_encoding_is_signal_specific)
 {
     constexpr std::size_t compact{CPubKey::COMPACT_SIGNATURE_SIZE};
-    constexpr std::size_t slh{GovernanceAuthorization::WIRE_SIZE};
-    constexpr std::size_t funding_slh{GovernanceAuthorization::FUNDING_WIRE_SIZE};
-    BOOST_CHECK(IsPotentialOrphanGovernanceVoteAuthorization(VOTE_SIGNAL_FUNDING, funding_slh));
+    constexpr std::size_t operator_bytes{GovernanceAuthorization::WIRE_SIZE};
+    constexpr std::size_t funding{GovernanceAuthorization::FUNDING_WIRE_SIZE};
+    BOOST_CHECK(IsPotentialOrphanGovernanceVoteAuthorization(VOTE_SIGNAL_FUNDING, funding));
 
     BOOST_CHECK(!IsPotentialOrphanGovernanceVoteAuthorization(
         VOTE_SIGNAL_FUNDING, compact));
     BOOST_CHECK(IsPotentialOrphanGovernanceVoteAuthorization(
-        VOTE_SIGNAL_FUNDING, slh));
+        VOTE_SIGNAL_FUNDING, operator_bytes));
     for (const auto signal : {VOTE_SIGNAL_VALID, VOTE_SIGNAL_DELETE,
                               VOTE_SIGNAL_ENDORSED}) {
-        BOOST_CHECK(!IsPotentialOrphanGovernanceVoteAuthorization(signal, funding_slh));
+        BOOST_CHECK(!IsPotentialOrphanGovernanceVoteAuthorization(signal, funding));
         BOOST_CHECK(!IsPotentialOrphanGovernanceVoteAuthorization(
             signal, compact));
         BOOST_CHECK(IsPotentialOrphanGovernanceVoteAuthorization(
-            signal, slh));
+            signal, operator_bytes));
     }
     BOOST_CHECK(!IsPotentialOrphanGovernanceVoteAuthorization(
         VOTE_SIGNAL_NONE, compact));
@@ -1157,7 +1153,7 @@ BOOST_AUTO_TEST_CASE(governance_vote_pages_spill_complete_wire_snapshot)
         authorization.signed_block_hash = uint256{81};
         authorization.pro_tx_hash = uint256{82};
         authorization.global_key_version = 1;
-        authorization.signature[0] = 1;
+        authorization.signature[0] = 0xff;
         std::vector<unsigned char> signature;
         BOOST_REQUIRE(EncodeGovernanceAuthorization(authorization, signature));
         // Model stored fixed-width authorizations through the local vote-file
@@ -1474,11 +1470,11 @@ BOOST_FIXTURE_TEST_CASE(
         if (object_type == GOVERNANCE_OBJECT_PROPOSAL) {
             authorization.signer_type = GovernanceSigner::FUNDING_VOTER;
             authorization.voting_public_key = signing_key.public_key;
-            authorization.voting_leaf_version = p2mr::SLH_LEAF_VERSION;
+            authorization.voting_leaf_version = p2mr::SHRINCS_PAYMENT_LEAF;
         }
         // Reconciliation handles previously admitted signatures and repeats
         // only their exact branch/current-key checks, as on cache startup.
-        authorization.signature[0] = 1;
+        authorization.signature[0] = 0xff;
         std::vector<unsigned char> encoded;
         BOOST_REQUIRE(EncodeGovernanceAuthorization(authorization, encoded));
         vote.SetSignature(encoded);

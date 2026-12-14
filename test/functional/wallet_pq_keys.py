@@ -54,7 +54,7 @@ class WalletPQKeysTest(SyscoinTestFramework):
             assert address_info["ismine"] and address_info["solvable"]
             if entry["roles"] != ["payment"]:
                 assert not address_info["ischange"]
-            assert_equal(entry["algorithm"], "SLH-DSA-SHAKE-128s")
+            assert_equal(entry["algorithm"], "SHRINCS-SHA256")
             assert_equal(entry["has_private_key"], True)
             assert set(entry["roles"]).issubset({"owner", "voting", "collateral", "payment"})
             assert entry["roles"]
@@ -301,8 +301,8 @@ class WalletPQKeysTest(SyscoinTestFramework):
         assert_equal(initial[cold_id]["roles"], ["collateral"])
         owner_record = source.dumppqkey(owner_public)
         voting_record = source.dumppqkey(voting_public)
-        assert owner_record.startswith("syspqkey1:")
-        assert voting_record.startswith("syspqkey1:")
+        assert owner_record.startswith("syspqkey2:")
+        assert voting_record.startswith("syspqkey2:")
         assert owner_record != voting_record
         assert_equal(selected.importpqkey(owner_record), {
             "address": owner_public, "roles": ["owner"]})
@@ -327,7 +327,7 @@ class WalletPQKeysTest(SyscoinTestFramework):
         before = self.inventory(selected)
         corrupt = owner_record[:-1] + ("1" if owner_record[-1] != "1" else "2")
         for malformed in ("", owner_public, "00" * 64, "syspqkey1:0OIl", corrupt,
-                          "syspqkey2:" + owner_record.split(":", 1)[1],
+                          "syspqkey1:" + owner_record.split(":", 1)[1],
                           owner_record + "extra"):
             assert_raises_rpc_error(None, None, selected.importpqkey, malformed)
             assert_equal(self.inventory(selected), before)
@@ -445,33 +445,32 @@ class WalletPQKeysTest(SyscoinTestFramework):
             "address": payment_address, "roles": ["payment"]})
         assert_equal(restored.dumppqkey(payment_address), payment_record)
         assert_raises_rpc_error(-8, "P2MR address", selected.dumppqkey, ordinary_address)
-        # Published cross-language vector: the payment role uses OP_3 and a
-        # separate commitment tag while retaining the shared P2MR leaf version.
-        known_payment_record = (
-            "syspqkey1:5350514b010108"
-            "202122232425262728292a2b2c2d2e2f89fd81fdbb5b94129b14761bdc6bf682"
-            "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
-            "202122232425262728292a2b2c2d2e2f89fd81fdbb5b94129b14761bdc6bf682"
-            "2f10f017")
+        # Payment keys derived independently with Pali's SHRINCS WASM signer.
         assert_equal(node.getblockhash(0),
                      "28a2c2d251f46fac05ade79085cbcb2ae4ec67ea24f1f1c7b40a348c00521194")
+        known_payment_record = (
+            "syspqkey2:5350514b020208"
+            "c4ad0efb83fc556a191ceb15c5dd816014af7adef512acf90eb30d7b8ae40725"
+            "14a655445d3b889ab15d9253db1ad5c0000102030405060708090a0b0c0d0e0f"
+            "101112131415161718191a1b1c1d1e1f941152008c340ab4c7f1f124ea67ece4"
+            "2acbcb8590e7ad05ac6ff451d2c2a228651197e8")
         assert_equal(selected.importpqkey(known_payment_record)["address"],
-                     "bcrt1z5dvzzgykc49xhtu3hwvqmra5gp7qxq645gzl64fvg2urrf73v2tqn9pwue")
+                     "bcrt1zsadu938qehpzawkptzmdtnnn8kdtpjpvrvfyawuah9txffpuujuqnlz4a4")
         sdk_payment_record = (
-            "syspqkey1:5350514b010108"
-            "d02360c8a02e6e6abaa436f79dd32fbd0f206bd040fa54ce6794361b798441c5"
-            "66786572434a212c3dfb8c5e8089576192b18c94c69f839bd717c3a22abeeebbd"
-            "02360c8a02e6e6abaa436f79dd32fbd0f206bd040fa54ce6794361b798441c5"
-            "73dc3735")
-        sdk_address = "bcrt1z4qemjx7fp5eyrpc7l0fcq0pggql0l5lvtfptzx3epppx8jcs2cvqgv5n6k"
+            "syspqkey2:5350514b020208"
+            "4dd54da662a96f1532162998a5bb1d26c0a61a8b828d2bc0a519300bb82e314c"
+            "44111ce182b4bd777bea0427214bd92866786572434a212c3dfb8c5e80895761"
+            "92b18c94c69f839bd717c3a22abeeebb941152008c340ab4c7f1f124ea67ece4"
+            "2acbcb8590e7ad05ac6ff451d2c2a22804c6a3b9")
+        sdk_address = "bcrt1z8s6a2xkcpfcsmn7827m6cu9066d6mhrcxeg8uz7qgv2mg0ys5r9s8hzvm9"
         assert_equal(selected.importpqkey(sdk_payment_record)["address"], sdk_address)
         assert_equal(selected.validateaddress(sdk_address)["witness_program"],
-                     "a833b91bc90d3241871efbd3803c28403effd3ec5a42b11a39084263cb105618")
+                     "3c35d51ad80a710dcfc757b7ac70afd69baddc7836507e0bc04315b43c90a0cb")
         reused = bytearray.fromhex(known_payment_record.split(":", 1)[1])
-        reused[6] = 4  # The same SLH secret cannot become a collateral key.
+        reused[6] = 4  # Changing the role cannot preserve the authenticated opening.
         reused[-4:] = hashlib.sha256(hashlib.sha256(reused[:-4]).digest()).digest()[:4]
-        assert_raises_rpc_error(-4, "independent private keys", selected.importpqkey,
-                                "syspqkey1:" + reused.hex())
+        assert_raises_rpc_error(-8, "Invalid PQ key encoding", selected.importpqkey,
+                                "syspqkey2:" + reused.hex())
 
         self.log.info("Normal sends and PSBTs spend P2MR payment outputs")
         payment_receipt = source.sendtoaddress(payment_address, Decimal("3"))

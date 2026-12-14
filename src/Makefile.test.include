@@ -399,7 +399,7 @@ test_fuzz_fuzz_SOURCES = \
  test/fuzz/pq_chainlock_types.cpp \
  test/fuzz/pq_governance_auth.cpp \
  test/fuzz/pq_providertx.cpp \
- test/fuzz/pq_slhdsa.cpp \
+ test/fuzz/pq_shrincs.cpp \
  test/fuzz/primitives_transaction.cpp \
  test/fuzz/process_message.cpp \
  test/fuzz/process_messages.cpp \

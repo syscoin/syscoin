@@ -215,7 +215,7 @@ struct PSBTInput
     std::set<PSBTProprietary> m_proprietary;
     std::optional<int> sighash_type;
 
-    // SYSCOIN: a non-finalized fixed-policy SLH opening has no BIP371 signature encoding.
+    // SYSCOIN: a non-finalized fixed-policy SHRINCS opening has no BIP371 signature encoding.
     bool HasP2MRPartialWitness() const;
     void SetP2MRPartialWitness(const CScriptWitness& witness);
     bool IsNull() const;

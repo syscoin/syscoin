@@ -215,7 +215,7 @@ BOOST_AUTO_TEST_CASE(sentry_sdk_global_record_wire_vector)
     GlobalKeyRecord global;
     global.key_version = 1;
     global.activated_height = 1440;
-    const auto key{ParseHex("202122232425262728292a2b2c2d2e2f89fd81fdbb5b94129b14761bdc6bf682")};
+    const auto key{ParseHex("7f913748b280de3ed65444fced6d4d4c5a25e4e6d6065eba8c6522e73085cf2ef62b5b70b163b3a6f878c9253221aca5")};
     BOOST_REQUIRE_EQUAL(key.size(), global.public_key.size());
     std::copy(key.begin(), key.end(), global.public_key.begin());
     auto& child{global.child_key_commitment};
@@ -227,10 +227,16 @@ BOOST_AUTO_TEST_CASE(sentry_sdk_global_record_wire_vector)
     DataStream encoded;
     encoded << global;
     BOOST_CHECK_EQUAL(HexStr(encoded),
-        "0100010001000000202122232425262728292a2b2c2d2e2f89fd81fdbb5b94129b14761bdc6bf682"
+        "02000100010000007f913748b280de3ed65444fced6d4d4c5a25e4e6d6065eba8c6522e73085cf2ef62b5b70b163b3a6f878c9253221aca5"
         "01000200eb0010000100000007000000"
         "6666666666666666666666666666666666666666666666666666666666666666"
         "7777777777777777777777777777777777777777777777777777777777777777a0050000");
+    BOOST_CHECK_EQUAL(encoded.size(), GlobalKeyRecord::WIRE_SIZE);
+    global.version = 1;
+    BOOST_CHECK(!global.IsStructurallyValid());
+    global.version = GLOBAL_KEY_RECORD_VERSION;
+    global.profile = 2;
+    BOOST_CHECK(!global.IsStructurallyValid());
 }
 
 BOOST_AUTO_TEST_CASE(records_and_commitment_canonicality)

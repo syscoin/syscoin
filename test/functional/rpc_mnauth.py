@@ -26,7 +26,7 @@ class FakeMNAUTHTest(DashTestFramework):
 
     def run_test(self):
         masternode = self.mninfo[0]
-        # SYSCOIN: exercise the regtest MNAUTH override with the active SLH
+        # SYSCOIN: exercise the regtest MNAUTH override with the active SHRINCS
         # operator identity and assert that no retired BLS peer fields survive.
         marker = "pq-mnauth-rpc"
         p2p_masternode = masternode.node.add_p2p_connection(
@@ -36,6 +36,7 @@ class FakeMNAUTHTest(DashTestFramework):
         protx_hash = masternode.proTxHash
         operator_identity = masternode.node.protx_operator_key_info(protx_hash)
         public_key = operator_identity["publicKey"]
+        assert_equal(len(bytes.fromhex(public_key)), 48)
         key_version = operator_identity["keyVersion"]
 
         # SYSCOIN: select the explicit Python peer instead of relying on
@@ -69,16 +70,9 @@ class FakeMNAUTHTest(DashTestFramework):
                                                          null_hash,
                                                          public_key,
                                                          key_version)
-        assert_raises_rpc_error(-8, "globalPublicKey must be a nonzero 32-byte key", masternode.node.mnauth,
-                                                         node_id,
-                                                         protx_hash,
-                                                         null_hash,
-                                                         key_version)
-        assert_raises_rpc_error(-8, "globalPublicKey must be a nonzero 32-byte key", masternode.node.mnauth,
-                                                         node_id,
-                                                         protx_hash,
-                                                         "01",
-                                                         key_version)
+        for invalid in ("00" * 48, "01" * 32, "01" * 47, "01" * 49):
+            assert_raises_rpc_error(-8, "globalPublicKey must be a nonzero 48-byte key",
+                                    masternode.node.mnauth, node_id, protx_hash, invalid, key_version)
         assert_raises_rpc_error(-8, "globalKeyVersion must be nonzero", masternode.node.mnauth,
                                                          node_id,
                                                          protx_hash,

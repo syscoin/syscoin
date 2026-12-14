@@ -90,9 +90,8 @@ $(SYSCOIN_WIN_INSTALLER): all-recursive
 	STRIPPROG="$(STRIP)" $(INSTALL_STRIP_PROGRAM) $(SYSCOIN_CLI_BIN) $(top_builddir)/release
 	STRIPPROG="$(STRIP)" $(INSTALL_STRIP_PROGRAM) $(SYSCOIN_TX_BIN) $(top_builddir)/release
 	STRIPPROG="$(STRIP)" $(INSTALL_STRIP_PROGRAM) $(SYSCOIN_WALLET_BIN) $(top_builddir)/release
-	@test -f $(MAKENSIS) && echo 'OutFile "$@"' | cat $(top_builddir)/share/setup.nsi - | $(MAKENSIS) -V2 - || \
-	  echo error: could not build $@
-	@echo built $@
+	@echo 'OutFile "$@"' | cat "$(top_builddir)/share/setup.nsi" - | "$(MAKENSIS)" -V2 -
+	@test -s "$@"
 
 deploy: $(SYSCOIN_WIN_INSTALLER)
 endif
@@ -127,13 +126,13 @@ OSX_APP_BUILT=$(OSX_APP)/Contents/PkgInfo $(OSX_APP)/Contents/Resources/empty.lp
   $(OSX_APP)/Contents/MacOS/Syscoin-Qt $(OSX_APP)/Contents/Resources/Base.lproj/InfoPlist.strings
 
 # SYSCOIN: Bundle linked PQ implementation notices in the macOS application.
-OSX_PQ_SLHDSA_LICENSE=$(OSX_APP)/Contents/Resources/licenses/pq-crypto/slhdsa/LICENSE.upstream
+OSX_PQ_SHRINCS_LICENSE=$(OSX_APP)/Contents/Resources/licenses/pq-crypto/shrincs/LICENSE.shrincs
 
-$(OSX_PQ_SLHDSA_LICENSE): $(OSX_APP)/Contents/MacOS/Syscoin-Qt
+$(OSX_PQ_SHRINCS_LICENSE): $(OSX_APP)/Contents/MacOS/Syscoin-Qt
 	$(MKDIR_P) $(@D)
-	$(INSTALL_DATA) $(top_srcdir)/src/crypto/slhdsa/LICENSE.upstream $@
+	$(INSTALL_DATA) $(top_srcdir)/src/native/LICENSE.shrincs $@
 
-OSX_APP_BUILT += $(OSX_PQ_SLHDSA_LICENSE)
+OSX_APP_BUILT += $(OSX_PQ_SHRINCS_LICENSE)
 
 # SYSCOIN: Managed BTCC policy is the runtime default for miner/sentry roles.
 # Keep the pinned helper inside the app path ResolveManagedBTCHeaderBinaryPath

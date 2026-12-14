@@ -8,7 +8,8 @@
 #include <arith_uint256.h>
 #include <chain.h>
 #include <consensus/params.h>
-#include <crypto/slhdsa/slhdsa.h>
+#include <masternode/pq_operatorkeys.h>
+#include <test/util/pq_role_key.h>
 #include <evo/providertx.h>
 #include <evo/specialtx.h>
 #include <hash.h>
@@ -272,25 +273,23 @@ DBParams MemoryDB(uint32_t id)
     };
 }
 
-slhdsa::SecretKey DeterministicKey(uint8_t offset)
+OperatorCredential DeterministicKey(uint8_t offset)
 {
-    slhdsa::KeyGenerationSeed seed;
+    std::array<uint8_t, OperatorCredential::SEED_SIZE> seed;
     for (std::size_t i{0}; i < seed.size(); ++i) {
         seed[i] = static_cast<uint8_t>(i + offset);
     }
-    auto key{slhdsa::GenerateSecretKey(seed)};
+    auto key{OperatorCredential::FromSeed(NonNullHash(1), seed)};
     BOOST_REQUIRE(key);
     return std::move(*key);
 }
 
-GlobalSignature SignDigest(const slhdsa::SecretKey& key,
+GlobalSignature SignDigest(const OperatorCredential& key,
                            GlobalAuthPurpose purpose,
                            const uint256& digest)
 {
     GlobalSignature signature;
-    BOOST_REQUIRE(slhdsa::SignDeterministic(
-        key, std::span<const uint8_t>{digest.begin(), digest.size()},
-        GetGlobalAuthContext(purpose), signature));
+    BOOST_REQUIRE(key.Sign(purpose, digest, signature));
     return signature;
 }
 
@@ -317,7 +316,7 @@ ChildKeyTreeCommitment CommitmentAt(const PQRegistryConfig& config,
     return commitment;
 }
 
-GlobalKeyRecord Candidate(const slhdsa::SecretKey& key,
+GlobalKeyRecord Candidate(const OperatorCredential& key,
                           uint32_t key_version,
                           const ChildKeyTreeCommitment& commitment)
 {
@@ -329,7 +328,7 @@ GlobalKeyRecord Candidate(const slhdsa::SecretKey& key,
     return candidate;
 }
 
-GlobalKeyRecord Candidate(const slhdsa::PublicKey& public_key,
+GlobalKeyRecord Candidate(const GlobalPublicKey& public_key,
                           uint32_t key_version,
                           const ChildKeyTreeCommitment& commitment)
 {
@@ -352,7 +351,7 @@ CMutableTransaction BaseTransaction(uint32_t id, int32_t version)
 
 CTransactionRef GlobalRegistration(const uint256& genesis,
                                    const uint256& pro_tx_hash,
-                                   const slhdsa::SecretKey& key,
+                                   const OperatorCredential& key,
                                    const CKey& owner_key,
                                    const ChildKeyTreeCommitment& commitment,
                                    uint32_t id)
@@ -386,8 +385,8 @@ CTransactionRef GlobalRegistration(const uint256& genesis,
 CTransactionRef GlobalRotation(const uint256& genesis,
                                const uint256& pro_tx_hash,
                                const GlobalKeyRecord& current,
-                               const slhdsa::SecretKey& current_key,
-                               const slhdsa::SecretKey& replacement_key,
+                               const OperatorCredential& current_key,
+                               const OperatorCredential& replacement_key,
                                const ChildKeyTreeCommitment& commitment,
                                uint32_t id)
 {
@@ -404,6 +403,7 @@ CTransactionRef GlobalRotation(const uint256& genesis,
     BOOST_REQUIRE(digest);
     payload.authorization = SignDigest(
         current_key, GlobalAuthPurpose::GLOBAL_ROTATION, *digest);
+    payload.candidate_pop = SignDigest(replacement_key, GlobalAuthPurpose::ROTATION_POSSESSION, *digest);
     SetTxPayload(tx, payload);
     return MakeTransactionRef(std::move(tx));
 }
@@ -411,7 +411,7 @@ CTransactionRef GlobalRotation(const uint256& genesis,
 CTransactionRef GlobalRecovery(const uint256& genesis,
                                const uint256& pro_tx_hash,
                                const GlobalKeyRecord& current,
-                               const slhdsa::SecretKey& recovery_key,
+                               const OperatorCredential& recovery_key,
                                const CKey& owner_key,
                                const ChildKeyTreeCommitment& commitment,
                                uint32_t id)
@@ -438,7 +438,7 @@ CTransactionRef GlobalRecovery(const uint256& genesis,
         payload.transaction_inputs_hash)};
     BOOST_REQUIRE(digest);
     payload.authorization = SignDigest(
-        recovery_key, GlobalAuthPurpose::GLOBAL_REGISTRATION, *digest);
+        recovery_key, GlobalAuthPurpose::RECOVERY_POSSESSION, *digest);
     SetTxPayload(tx, payload);
     return MakeTransactionRef(std::move(tx));
 }
@@ -446,7 +446,7 @@ CTransactionRef GlobalRecovery(const uint256& genesis,
 CTransactionRef ProviderRevocation(const uint256& genesis,
                                    const uint256& pro_tx_hash,
                                    const GlobalKeyRecord& current,
-                                   const slhdsa::SecretKey& current_key,
+                                   const OperatorCredential& current_key,
                                    uint32_t id)
 {
     CMutableTransaction tx{
@@ -480,7 +480,7 @@ CTransactionRef OrdinaryTransaction(uint32_t id)
 
 CTransactionRef RecoveryReadinessTransaction(
     const uint256& genesis, const uint256& pro_tx_hash,
-    const GlobalKeyRecord& current, const slhdsa::SecretKey& key,
+    const GlobalKeyRecord& current, const OperatorCredential& key,
     const RecoveryRefreshCoordinates& coordinates,
     const uint256& reference_hash, uint32_t id)
 {
@@ -940,7 +940,7 @@ BOOST_AUTO_TEST_CASE(authenticated_new_population_replaces_only_refreshed_recove
     std::vector<uint256> hashes(static_cast<std::size_t>(tip_height) + 1);
     std::vector<CBlockIndex> indexes(static_cast<std::size_t>(tip_height) + 1);
     std::vector<uint256> pro_tx_hashes;
-    std::vector<slhdsa::SecretKey> keys;
+    std::vector<OperatorCredential> keys;
     std::vector<CKey> owner_keys;
     std::vector<GlobalKeyRecord> registered_keys;
     std::vector<CDeterministicMNCPtr> members;
@@ -958,11 +958,11 @@ BOOST_AUTO_TEST_CASE(authenticated_new_population_replaces_only_refreshed_recove
                                 : late_registration_height - 1;
     };
 
-    std::vector<std::optional<slhdsa::SecretKey>> generated_keys(POPULATION);
-    std::vector<slhdsa::PublicKey> public_keys(POPULATION);
+    std::vector<std::optional<OperatorCredential>> generated_keys(POPULATION);
+    std::vector<GlobalPublicKey> public_keys(POPULATION);
     const auto population_seed = [](std::size_t member) {
         const uint32_t tag{static_cast<uint32_t>(member)};
-        slhdsa::KeyGenerationSeed seed{};
+        std::array<uint8_t, OperatorCredential::SEED_SIZE> seed{};
         seed[0] = 0x72;
         for (std::size_t byte{0}; byte < sizeof(tag); ++byte) {
             seed[1 + byte] = static_cast<uint8_t>(tag >> (8 * byte));
@@ -982,7 +982,7 @@ BOOST_AUTO_TEST_CASE(authenticated_new_population_replaces_only_refreshed_recove
         return results;
     };
     if (subprocess_workers != 0) {
-        pq_test_crypto::Request request;
+        pq_test_crypto::Request request{pq_test_crypto::Operation::Keygen, genesis, {}};
         for (std::size_t member{0}; member < POPULATION; ++member) {
             request.jobs.push_back({static_cast<uint32_t>(member), population_seed(member), {}});
         }
@@ -990,20 +990,20 @@ BOOST_AUTO_TEST_CASE(authenticated_new_population_replaces_only_refreshed_recove
         for (std::size_t member{0}; member < POPULATION; ++member) public_keys[member] = results[member].public_key;
     } else {
         parallel_crypto(POPULATION, "key generation", [&](std::size_t member) {
-            generated_keys[member] = slhdsa::GenerateSecretKey(population_seed(member));
+            generated_keys[member] = OperatorCredential::FromSeed(genesis, population_seed(member));
             return generated_keys[member].has_value();
         });
     }
     // Only three individual readiness transactions need parent-side secret keys
     // in subprocess mode. Importing every key would recompute every root here.
-    std::map<std::size_t, slhdsa::SecretKey> individual_keys;
-    const auto individual_key = [&](std::size_t member) -> const slhdsa::SecretKey& {
+    std::map<std::size_t, OperatorCredential> individual_keys;
+    const auto individual_key = [&](std::size_t member) -> const OperatorCredential& {
         if (subprocess_workers == 0) return keys.at(member);
         auto found = individual_keys.find(member);
         if (found == individual_keys.end()) {
-            auto key = slhdsa::GenerateSecretKey(population_seed(member));
+            auto key = OperatorCredential::FromSeed(genesis, population_seed(member));
             BOOST_REQUIRE(key);
-            slhdsa::PublicKey public_key{};
+            GlobalPublicKey public_key{};
             BOOST_REQUIRE(key->GetPublicKey(public_key));
             BOOST_REQUIRE(public_key == public_keys.at(member));
             found = individual_keys.emplace(member, std::move(*key)).first;
@@ -1011,9 +1011,10 @@ BOOST_AUTO_TEST_CASE(authenticated_new_population_replaces_only_refreshed_recove
         return found->second;
     };
     const auto sign_subprocesses = [&](std::size_t first_member, const std::vector<uint256>& digests,
-                                       std::span<const uint8_t> context, const char* phase) {
-        pq_test_crypto::Request request{pq_test_crypto::Operation::Sign,
-            std::vector<uint8_t>{context.begin(), context.end()}, {}};
+                                       GlobalAuthPurpose purpose, const char* phase) {
+        const auto operation = purpose == GlobalAuthPurpose::GLOBAL_REGISTRATION
+            ? pq_test_crypto::Operation::Register : pq_test_crypto::Operation::Readiness;
+        pq_test_crypto::Request request{operation, genesis, {}};
         for (std::size_t index{0}; index < digests.size(); ++index) {
             const std::size_t member{first_member + index};
             pq_test_crypto::Job job{static_cast<uint32_t>(member), population_seed(member), {}};
@@ -1024,8 +1025,8 @@ BOOST_AUTO_TEST_CASE(authenticated_new_population_replaces_only_refreshed_recove
         std::vector<GlobalSignature> signatures(results.size());
         for (std::size_t index{0}; index < results.size(); ++index) {
             BOOST_REQUIRE(results[index].public_key == public_keys.at(first_member + index));
-            BOOST_REQUIRE(slhdsa::Verify(results[index].public_key, request.jobs[index].digest,
-                                         context, results[index].signature));
+            BOOST_REQUIRE(VerifyOperatorSignature(results[index].public_key, purpose,
+                                                  digests[index], results[index].signature));
             signatures[index] = results[index].signature;
         }
         return signatures;
@@ -1084,15 +1085,13 @@ BOOST_AUTO_TEST_CASE(authenticated_new_population_replaces_only_refreshed_recove
         dmn->pdmnState = std::move(state);
         members.push_back(std::move(dmn));
     }
-    const auto registration_context{GetGlobalAuthContext(GlobalAuthPurpose::GLOBAL_REGISTRATION)};
+    constexpr auto registration_purpose{GlobalAuthPurpose::GLOBAL_REGISTRATION};
     if (subprocess_workers != 0) {
-        registration_signatures = sign_subprocesses(0, registration_digests, registration_context, "registration");
+        registration_signatures = sign_subprocesses(0, registration_digests, registration_purpose, "registration");
     } else {
         parallel_crypto(POPULATION, "registration signing", [&](std::size_t member) {
             const auto& digest{registration_digests[member]};
-            return slhdsa::SignDeterministic(keys[member],
-                std::span<const uint8_t>{digest.begin(), digest.size()},
-                registration_context, registration_signatures[member]);
+            return keys[member].Sign(registration_purpose, digest, registration_signatures[member]);
         });
     }
     for (std::size_t member{0}; member < POPULATION; ++member) {
@@ -1169,15 +1168,13 @@ BOOST_AUTO_TEST_CASE(authenticated_new_population_replaces_only_refreshed_recove
                 BOOST_REQUIRE(digest);
                 digests[index] = *digest;
             }
-            const auto readiness_context{GetGlobalAuthContext(GlobalAuthPurpose::RECOVERY_READINESS)};
+            constexpr auto readiness_purpose{GlobalAuthPurpose::RECOVERY_READINESS};
             if (subprocess_workers != 0) {
-                signatures = sign_subprocesses(OLD_COUNT, digests, readiness_context, "readiness");
+                signatures = sign_subprocesses(OLD_COUNT, digests, readiness_purpose, "readiness");
             } else {
                 parallel_crypto(FRESH_COUNT, "readiness signing", [&](std::size_t index) {
                     const auto& digest{digests[index]};
-                    return slhdsa::SignDeterministic(keys[OLD_COUNT + index],
-                        std::span<const uint8_t>{digest.begin(), digest.size()},
-                        readiness_context, signatures[index]);
+                    return keys[OLD_COUNT + index].Sign(readiness_purpose, digest, signatures[index]);
                 });
             }
             for (std::size_t index{0}; index < FRESH_COUNT; ++index) {
@@ -1992,26 +1989,24 @@ BOOST_AUTO_TEST_CASE(shrincs_successor_registration_during_preparation)
     const int P{config.preparation_height};
     config.shrincs_preparation_start = P;
     const uint256 genesis{NonNullHash(761)}, pro_tx_hash{NonNullHash(762)};
-    const auto owner{DeterministicKey(77)}, operator_key{DeterministicKey(78)};
+    const llmq::pq::test::OwnerKey owner{77};
+    const auto operator_key{DeterministicKey(78)};
     CMutableTransaction tx{BaseTransaction(763, PQ_GLOBAL_KEY_TX_VERSION)};
     GlobalKeyTxPayload payload;
-    payload.version = 2;
     payload.owner_type = GlobalKeyOwner::P2MR;
     payload.pro_tx_hash = pro_tx_hash;
     payload.candidate = Candidate(operator_key, 1, CommitmentAt(config, genesis, pro_tx_hash, P, 1, 764));
     payload.transaction_inputs_hash = CalcTxInputsHash(CTransaction{tx});
     payload.owner_key_version = 1;
-    payload.owner_leaf_version = p2mr::SLH_LEAF_VERSION;
-    BOOST_REQUIRE(owner.GetPublicKey(payload.owner_opening));
+    payload.owner_leaf_version = shrincs_dev::OWNER_SUITE;
+    payload.shrincs_owner_opening = owner.public_key;
     payload.next_owner_suite = shrincs_dev::OWNER_SUITE;
     const shrincs_dev::PublicKey successor{42};
     const auto root{p2mr::ShrincsOwnerRoot(genesis, successor)};
     std::copy(root.begin(), root.end(), payload.next_owner_commitment.begin());
     const auto owner_digest{GetGlobalOwnerRegistrationAuthorizationHash(genesis, payload)};
     BOOST_REQUIRE(owner_digest);
-    BOOST_REQUIRE(slhdsa::SignDeterministic(owner, {owner_digest->begin(), owner_digest->size()},
-        {reinterpret_cast<const uint8_t*>(PQ_GLOBAL_OWNER_REGISTER_CONTEXT.data()), PQ_GLOBAL_OWNER_REGISTER_CONTEXT.size()},
-        payload.pq_owner_authorization));
+    payload.shrincs_owner_authorization = owner.Sign(*owner_digest);
     const auto operator_digest{GetGlobalRegistrationAuthorizationHash(
         genesis, pro_tx_hash, payload.candidate, payload.transaction_inputs_hash)};
     BOOST_REQUIRE(operator_digest);
@@ -2020,7 +2015,7 @@ BOOST_AUTO_TEST_CASE(shrincs_successor_registration_during_preparation)
 
     auto callbacks{Member(genesis, pro_tx_hash, CKeyID{})};
     OwnerKeyRecord current_owner;
-    BOOST_REQUIRE(current_owner.UpdateCommitment(OwnerAuthorityCommitment(genesis, payload.owner_opening), P - 1));
+    BOOST_REQUIRE(current_owner.UpdateCommitment(OwnerAuthorityCommitment(genesis, payload.shrincs_owner_opening), P - 1));
     callbacks.verify_owner_authorization = [&](const GlobalKeyTxPayload& input, const uint256&) {
         return VerifyGlobalOwnerRegistrationAuthorization(genesis, input, CKeyID{}, current_owner);
     };
@@ -4366,10 +4361,10 @@ BOOST_AUTO_TEST_CASE(direct_validation_matches_single_transaction_block_checks)
     BOOST_REQUIRE(GetTxPayload(*valid, rotation));
     rotation.owner_type = GlobalKeyOwner::P2MR;
     rotation.owner_key_version = 1;
-    rotation.owner_leaf_version = p2mr::SLH_LEAF_VERSION;
-    rotation.owner_opening.fill(0x65);
+    rotation.owner_leaf_version = shrincs_dev::OWNER_SUITE;
+    rotation.shrincs_owner_opening.fill(0x65);
     rotation.next_owner_commitment = OwnerAuthorityCommitment(genesis, current.public_key);
-    rotation.pq_owner_authorization.front() = 1;
+    rotation.shrincs_owner_authorization.resize(shrincs_dev::STATELESS_SIGNATURE_BYTES, 255);
     SetTxPayload(reused_outgoing_key, rotation);
     check_parity(MakeTransactionRef(reused_outgoing_key), /*expected_ok=*/false, PQRegistryResult::INVALID_GLOBAL_KEY_PAYLOAD);
     check_parity(CorruptAuthorization(valid), /*expected_ok=*/false,

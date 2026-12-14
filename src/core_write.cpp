@@ -333,7 +333,7 @@ void TxToUniv(const CTransaction& tx, const uint256& block_hash, UniValue& entry
             UniValue obj;
             proTx.ToJson(obj);
             if (proTx.IsOwnerBoundExternalCollateral()) {
-                const auto bootstrap{llmq::pq::OwnerAuthorityCommitment(Params().GetConsensus().hashGenesisBlock, proTx.bootstrapOwnerOpening)};
+                const auto bootstrap{llmq::pq::OwnerAuthorityCommitment(Params().GetConsensus().hashGenesisBlock, proTx.shrincsBootstrapOpening)};
                 obj.pushKV("bootstrapOwnerAddress", EncodeP2MRAddress(bootstrap));
             }
             entry.pushKV("proRegTx", obj);

@@ -19,7 +19,7 @@ class CDataStream;
 
 namespace llmq::pq {
 
-inline constexpr uint16_t PQ_MNAUTH_WIRE_VERSION{1};
+inline constexpr uint16_t PQ_MNAUTH_WIRE_VERSION{2};
 
 /**
  * A fixed-width MNAUTH proof. Connection data is deliberately omitted from
@@ -60,7 +60,7 @@ struct PQMNAUTHMessage {
     friend bool operator==(const PQMNAUTHMessage&, const PQMNAUTHMessage&) = default;
 };
 
-static_assert(PQMNAUTHMessage::WIRE_SIZE == 7'895);
+static_assert(PQMNAUTHMessage::WIRE_SIZE == 5'816);
 
 /** Exact-size decoder for untrusted P2P payloads; suffix bytes are rejected. */
 [[nodiscard]] bool DecodePQMNAUTHMessage(
@@ -118,7 +118,7 @@ struct MNAUTHRuntimeStats {
     std::size_t success_cache_entries{0};
 };
 
-/** One self-contained, queueable SLH-DSA verification. */
+/** One self-contained, queueable SHRINCS verification. */
 class MNAUTHSignatureCheck {
 public:
     MNAUTHSignatureCheck(uint256 genesis_hash,
@@ -239,7 +239,7 @@ enum class MNAUTHSigningAdmissionError : uint8_t {
 };
 
 /**
- * Reconnect-resistant admission for locally generated global-SLH proofs.
+ * Reconnect-resistant admission for locally generated operator proofs.
  *
  * Callers must establish that attributed_pro_tx_hash is either authenticated
  * by a verified proof on this connection or attributed to the exact outbound
@@ -249,8 +249,7 @@ enum class MNAUTHSigningAdmissionError : uint8_t {
 struct MNAUTHSigningRuntimeConfig {
     std::size_t max_source_records{1'024};
     std::size_t max_identity_records{1'024};
-    // One SLH-DSA signer sustains roughly nine signatures per minute on the
-    // reference host. Admission stays below that measured service rate.
+    // Bound signing work across reconnects as well as concurrent handshakes.
     uint32_t global_attempts_per_window{8};
     uint32_t source_attempts_per_window{2};
     uint32_t identity_attempts_per_window{2};

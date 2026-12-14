@@ -1564,7 +1564,7 @@ std::optional<size_t> CTxMemPool::FindPackageProviderTxConflict(
     std::map<uint256, std::set<uint256>>
         package_provider_reference_txids;
     std::set<uint256> package_exclusive_provider_updates;
-    std::set<std::array<uint8_t, 32>> package_global_keys;
+    std::set<llmq::pq::GlobalPublicKey> package_global_keys;
     std::set<CService> package_provider_addresses;
     std::set<std::vector<unsigned char>> package_provider_nevm_addresses;
     std::set<CKeyID> package_provider_owner_keys;
@@ -2049,7 +2049,7 @@ void CTxMemPool::RemoveProviderTransactionsForReorg()
 
     // Provider authorization and membership are parent-branch state. Reorgs
     // are rare, and dropping these entries avoids doing attacker-amplifiable
-    // SLH verification while holding the chain and mempool locks. Valid
+    // SHRINCS verification while holding the chain and mempool locks. Valid
     // transactions can be relayed again against the new branch.
     std::vector<uint256> txids;
     for (const auto& entry : mapTx) {

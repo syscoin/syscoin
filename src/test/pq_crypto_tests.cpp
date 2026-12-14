@@ -2,7 +2,7 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
-#include <crypto/slhdsa/selftest.h>
+#include <test/util/pq_role_key.h>
 #include <test/util/pq_crypto_worker.h>
 #include <test/util/setup_common.h>
 
@@ -13,9 +13,30 @@
 
 BOOST_AUTO_TEST_SUITE(pq_crypto_tests)
 
-BOOST_AUTO_TEST_CASE(slhdsa_shake_128s_kat)
+BOOST_AUTO_TEST_CASE(shrincs_wallet_signature_contexts_are_disjoint)
 {
-    BOOST_CHECK(slhdsa::RunSelfTest());
+    using namespace shrincs_dev;
+    // Hold the seed and digest constant to exercise the signature context
+    // itself, independently of wallet key derivation and transaction hashing.
+    const std::array<unsigned char, 48> seed{1};
+    const std::array<unsigned char, 32> digest{2};
+    const std::pair<uint8_t, decltype(&VerifyOwner)> purposes[]{
+        {1, VerifyOwner}, {3, VerifyOwnerSpend}, {5, VerifyFundingVote},
+        {6, VerifyColdCollateralSpend}, {7, VerifyPayment}, {8, VerifyVotingSpend},
+    };
+    PublicKey expected{};
+    BOOST_REQUIRE_EQUAL(syscoin_shrincs_wallet_sign(seed.data(), nullptr, 0, expected.data(), nullptr), 1U);
+    for (const auto& [operation, verify] : purposes) {
+        PublicKey key{};
+        std::array<unsigned char, STATELESS_SIGNATURE_BYTES> signature{};
+        BOOST_REQUIRE_EQUAL(syscoin_shrincs_wallet_sign(seed.data(), digest.data(), operation, key.data(), signature.data()), signature.size());
+        BOOST_REQUIRE(key == expected);
+        BOOST_CHECK(verify(key, digest, signature));
+        for (const auto& [other, check] : purposes) {
+            if (other != operation) BOOST_CHECK(!check(key, digest, signature));
+        }
+        BOOST_CHECK(!VerifyStatelessOperator(key, digest, signature));
+    }
 }
 
 BOOST_FIXTURE_TEST_CASE(pq_worker_protocol_binds_complete_requests, BasicTestingSetup)
@@ -23,13 +44,13 @@ BOOST_FIXTURE_TEST_CASE(pq_worker_protocol_binds_complete_requests, BasicTesting
     using namespace pq_test_crypto;
     const auto input = m_path_root / "crypto-request";
     const auto output = m_path_root / "crypto-response";
-    Request request{Operation::Sign, {'r', 'e', 'g'}, {Job{800, {}, {}}}};
+    Request request{Operation::Register, uint256::ONEV, {Job{800, {}, {}}}};
     request.jobs[0].seed[0] = 0x72;
     request.jobs[0].digest[0] = 0x42;
     WriteRequest(input, request);
     const auto decoded = ReadRequest(input);
     BOOST_REQUIRE_EQUAL(decoded.jobs.size(), 1U);
-    BOOST_CHECK(decoded.context == request.context);
+    BOOST_CHECK(decoded.genesis == request.genesis);
     BOOST_CHECK(decoded.jobs[0].seed == request.jobs[0].seed);
     BOOST_CHECK(decoded.jobs[0].digest == request.jobs[0].digest);
     // Framing-only bytes: real execution and registry verification are separate.
@@ -41,12 +62,13 @@ BOOST_FIXTURE_TEST_CASE(pq_worker_protocol_binds_complete_requests, BasicTesting
     const auto results = ReadResponse(output, request);
     BOOST_REQUIRE_EQUAL(results.size(), 1U);
     BOOST_CHECK(results[0].signature == result.signature);
-    for (unsigned change{0}; change < 4; ++change) {
+    for (unsigned change{0}; change < 5; ++change) {
         auto different = request;
         if (change == 0) different.jobs[0].member = 799;
         if (change == 1) different.jobs[0].seed[0] = 0x73;
         if (change == 2) different.jobs[0].digest[0] = 0x43;
-        if (change == 3) different.context[0] = 'x';
+        if (change == 3) different.genesis.begin()[0] ^= 2;
+        if (change == 4) different.operation = Operation::Readiness;
         BOOST_CHECK_THROW(ReadResponse(output, different), std::runtime_error);
     }
     { std::ofstream append(output, std::ios::binary | std::ios::app); append.put('x'); }

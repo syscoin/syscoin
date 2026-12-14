@@ -3,6 +3,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <psbt.h>
+#include <chainparams.h>
 
 #include <crypto/shrincs_dev.h>
 #include <policy/policy.h>
@@ -25,34 +26,20 @@ bool VerifyPendingP2MRWitness(const PSBTProprietary& entry, const CMutableTransa
                               const CTxOut& utxo, const PrecomputedTransactionData& txdata, CScriptWitness& witness,
                               unsigned extra_flags)
 {
-    // The fixed suffix identifies the leaf without attacker-controlled lengths.
-    // Keep the legacy concatenation so existing partial PSBTs round-trip.
+    // The control byte and the fixed-size signature determine the split.
+    // VerifyScript authenticates the actual role, key, leaf, control and prevout.
     constexpr size_t control_size{p2mr::CONTROL_BASE_SIZE + uint256::size()};
-    if (entry.value.size() <= control_size) return false;
+    constexpr size_t key_size{sizeof(shrincs_dev::PublicKey)};
+    if (entry.value.size() <= control_size + key_size || !(extra_flags & SCRIPT_VERIFY_SHRINCS_PAYMENT)) return false;
     const auto start{entry.value.begin()}, control{entry.value.end() - control_size};
-    if (*control == (p2mr::SHRINCS_PAYMENT_LEAF | 1)) {
-        constexpr size_t key_size{std::tuple_size_v<shrincs_dev::PublicKey>};
-        constexpr size_t owner_leaf_size{68};
-        constexpr size_t suffix_size{key_size + owner_leaf_size + control_size};
-        if (!(extra_flags & SCRIPT_VERIFY_SHRINCS_OWNER) || entry.value.size() <= suffix_size) return false;
-        const size_t sig_size{entry.value.size() - suffix_size};
-        const Span<const unsigned char> bytes{entry.value};
-        if (!shrincs_dev::HasValidSignatureSize(bytes.first(sig_size)) ||
-            !p2mr::CheckShrincsOwnerLeaf(bytes.subspan(sig_size + key_size, owner_leaf_size),
-                                      bytes.last(control_size), bytes.subspan(sig_size, key_size))) return false;
-        const auto key{start + sig_size}, leaf{key + key_size};
-        witness.stack = {{start, key}, {key, leaf}, {leaf, control}, {control, entry.value.end()}};
-    } else {
-        constexpr size_t key_end{slhdsa::SIGNATURE_SIZE + slhdsa::PUBLIC_KEY_SIZE};
-        if (entry.value.size() != key_end + 67 + control_size &&
-            entry.value.size() != key_end + 68 + control_size &&
-            entry.value.size() != key_end + p2mr::BOUND_COLLATERAL_LEAF_SIZE + control_size) return false;
-        witness.stack = {{start, start + slhdsa::SIGNATURE_SIZE}, {start + slhdsa::SIGNATURE_SIZE, start + key_end},
-                         {start + key_end, control}, {control, entry.value.end()}};
-        if (!p2mr::CheckSpendLeaf(witness.stack[2], witness.stack[3], witness.stack[1])) return false;
-    }
+    if (*control != (p2mr::SHRINCS_PAYMENT_LEAF | 1)) return false;
+    const size_t sig_size{shrincs_dev::SignatureSize(*start)};
+    if (entry.value.size() <= sig_size + control_size + key_size) return false;
+    const auto key{start + sig_size}, leaf{key + key_size};
+    if (control - leaf != 67 && control - leaf != 68 && control - leaf != p2mr::BOUND_COLLATERAL_LEAF_SIZE) return false;
+    witness.stack = {{start, key}, {key, leaf}, {leaf, control}, {control, entry.value.end()}};
     const MutableTransactionSignatureChecker checker{&tx, index, utxo.nValue, txdata, MissingDataBehavior::FAIL};
-    return VerifyScript({}, utxo.scriptPubKey, &witness, STANDARD_SCRIPT_VERIFY_FLAGS | extra_flags, checker);
+    return VerifyScript({}, utxo.scriptPubKey, &witness, STANDARD_SCRIPT_VERIFY_FLAGS | extra_flags, checker, nullptr, &Params().GetConsensus().hashGenesisBlock);
 }
 } // namespace
 
@@ -382,9 +369,9 @@ bool PSBTInputSignedAndVerified(const PartiallySignedTransaction& psbt, unsigned
     }
 
     if (txdata) {
-        return VerifyScript(input.final_script_sig, utxo.scriptPubKey, &input.final_script_witness, STANDARD_SCRIPT_VERIFY_FLAGS | extra_flags, MutableTransactionSignatureChecker{&(*psbt.tx), input_index, utxo.nValue, *txdata, MissingDataBehavior::FAIL});
+        return VerifyScript(input.final_script_sig, utxo.scriptPubKey, &input.final_script_witness, STANDARD_SCRIPT_VERIFY_FLAGS | extra_flags, MutableTransactionSignatureChecker{&(*psbt.tx), input_index, utxo.nValue, *txdata, MissingDataBehavior::FAIL}, nullptr, &Params().GetConsensus().hashGenesisBlock);
     } else {
-        return VerifyScript(input.final_script_sig, utxo.scriptPubKey, &input.final_script_witness, STANDARD_SCRIPT_VERIFY_FLAGS | extra_flags, MutableTransactionSignatureChecker{&(*psbt.tx), input_index, utxo.nValue, MissingDataBehavior::FAIL});
+        return VerifyScript(input.final_script_sig, utxo.scriptPubKey, &input.final_script_witness, STANDARD_SCRIPT_VERIFY_FLAGS | extra_flags, MutableTransactionSignatureChecker{&(*psbt.tx), input_index, utxo.nValue, MissingDataBehavior::FAIL}, nullptr, &Params().GetConsensus().hashGenesisBlock);
     }
 }
 

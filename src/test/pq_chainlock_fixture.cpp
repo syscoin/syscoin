@@ -3286,16 +3286,12 @@ void PrepareCatchupOperator(
         !service.IsLocal() || service.GetPort() == 0) {
         throw std::runtime_error("invalid catch-up operator output or service");
     }
-    slhdsa::KeyGenerationSeed global_seed{};
+    std::array<uint8_t, OperatorCredential::SEED_SIZE> global_seed{};
     for (std::size_t i{0}; i < global_seed.size(); ++i) {
         global_seed[i] = static_cast<uint8_t>(0x51 + i);
     }
-    auto global_key{slhdsa::GenerateSecretKey(global_seed)};
-    memory_cleanse(global_seed.data(), global_seed.size());
-    std::array<uint8_t, slhdsa::SECRET_KEY_SIZE> encoded_global_key{};
-    if (!global_key || !global_key->Export(encoded_global_key)) {
-        throw std::runtime_error("unable to derive catch-up operator SLH key");
-    }
+    auto global_key{OperatorCredential::FromSeed(fixture.genesis_hash, global_seed)};
+    if (!global_key) throw std::runtime_error("unable to derive catch-up operator key");
     ChainLockMasterSeed master_seed{};
     for (std::size_t i{0}; i < master_seed.size(); ++i) {
         master_seed[i] = static_cast<uint8_t>(0xa1 + i);
@@ -3399,7 +3395,8 @@ void PrepareCatchupOperator(
     fixture.local_operator = test::FixtureOperatorService{pro_tx_hash, service};
     UniValue result{UniValue::VOBJ};
     result.pushKV("pro_tx_hash", pro_tx_hash.ToString());
-    result.pushKV("global_secret_key", HexStr(encoded_global_key));
+    result.pushKV("global_seed", HexStr(global_seed));
+    memory_cleanse(global_seed.data(), global_seed.size());
     result.pushKV("global_public_key", HexStr(key_manager.GetGlobalPublicKey()));
     result.pushKV("chainlock_seed", master_seed_hex);
     result.pushKV("cache_filename", fs::PathToString(cache_path.filename()));
@@ -3413,7 +3410,6 @@ void PrepareCatchupOperator(
     result.pushKV("first_epoch", first_epoch);
     result.pushKV("last_epoch", last_epoch);
     result.pushKV("service", service.ToStringAddrPort());
-    memory_cleanse(encoded_global_key.data(), encoded_global_key.size());
     if (!WriteBinaryFile(output, result.write(2) + "\n")) {
         throw std::runtime_error("unable to write catch-up operator identity");
     }

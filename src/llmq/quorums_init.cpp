@@ -125,7 +125,7 @@ void InitLLMQSystem(CConnman& connman,
                 "cannot initialize PQ quorum roster cache");
         }
     }
-    // SYSCOIN: Frozen SLH rosters need only deterministic share-relay
+    // SYSCOIN: Frozen SHRINCS rosters need only deterministic share-relay
     // connectivity; there is no DKG or threshold-key lifecycle.
     const auto& consensus{chainman.GetConsensus()};
     const std::optional<int32_t> initial_predecessor_height{

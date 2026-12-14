@@ -54,12 +54,12 @@ class SettingsTest(SyscoinTestFramework):
         # the JSON value or startup rejects the credentials.
         with settings.open("w") as fp:
             json.dump({
-                "masternodeslhprivkey": "test-only-operator-key",
+                "masternodeoperatorseed": "test-only-operator-key",
                 "masternodechainlockseed": "test-only-seed",
                 "regtest.nomasternodechainlockseed": ["test-only-scoped-seed"],
             }, fp)
         with node.assert_debug_log(expected_msgs=[
-                "Setting file arg: masternodeslhprivkey = ****",
+                "Setting file arg: masternodeoperatorseed = ****",
                 "Setting file arg: masternodechainlockseed = ****",
                 "Setting file arg: regtest.nomasternodechainlockseed = ****",
                 "Warning: parsed potentially confusing double-negative -masternodechainlockseed=****",

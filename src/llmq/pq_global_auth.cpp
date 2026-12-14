@@ -4,7 +4,7 @@
 
 #include <llmq/pq_global_auth.h>
 
-#include <crypto/slhdsa/slhdsa.h>
+#include <crypto/shrincs_dev.h>
 #include <evo/pq_voting_key.h>
 #include <hash.h>
 #include <netaddress.h>
@@ -63,10 +63,7 @@ bool VerifyDigest(const GlobalKeyRecord& key,
                   const uint256& digest,
                   const GlobalSignature& signature) noexcept
 {
-    if (!HasNonZeroByte(signature)) return false;
-    return slhdsa::Verify(key.public_key,
-                         std::span<const uint8_t>{digest.begin(), digest.size()},
-                         GetGlobalAuthContext(purpose), signature);
+    return VerifyOperatorSignature(key.public_key, purpose, digest, signature);
 }
 
 bool RecordsMatchMNAUTH(const GlobalKeyRecord& initiator_key,
@@ -92,55 +89,19 @@ bool IsAuthorizedCommitmentSuccessor(
 
 } // namespace
 
-std::span<const uint8_t> GetGlobalAuthContext(GlobalAuthPurpose purpose) noexcept
+uint256 OperatorSignatureDigest(GlobalAuthPurpose purpose, const uint256& authorization_hash)
 {
-    std::string_view context;
-    switch (purpose) {
-    case GlobalAuthPurpose::GLOBAL_REGISTRATION:
-        context = GLOBAL_REGISTER_DOMAIN;
-        break;
-    case GlobalAuthPurpose::GLOBAL_ROTATION:
-        context = GLOBAL_ROTATE_DOMAIN;
-        break;
-    case GlobalAuthPurpose::PROVIDER_SERVICE:
-        context = PROVIDER_SERVICE_DOMAIN;
-        break;
-    case GlobalAuthPurpose::PROVIDER_REVOKE:
-        context = PROVIDER_REVOKE_DOMAIN;
-        break;
-    case GlobalAuthPurpose::MNAUTH:
-        context = MNAUTH_DOMAIN;
-        break;
-    case GlobalAuthPurpose::GOVERNANCE_TRIGGER:
-        context = GOVERNANCE_TRIGGER_DOMAIN;
-        break;
-    case GlobalAuthPurpose::GOVERNANCE_VOTE:
-        context = GOVERNANCE_VOTE_DOMAIN;
-        break;
-    case GlobalAuthPurpose::GOVERNANCE_PROPOSAL_VOTE:
-        context = GOVERNANCE_PROPOSAL_VOTE_DOMAIN;
-        break;
-    case GlobalAuthPurpose::RECOVERY_READINESS:
-        context = RECOVERY_READINESS_DOMAIN;
-        break;
-    case GlobalAuthPurpose::GOVERNANCE_PROPOSAL_FUNDING_VOTE:
-        context = GOVERNANCE_PROPOSAL_FUNDING_VOTE_DOMAIN;
-        break;
-    }
-    return {reinterpret_cast<const uint8_t*>(context.data()), context.size()};
+    return TaggedHash("SYS_SENTRY_SHRINCS_OPERATOR_AUTH_V2", authorization_hash,
+                      static_cast<uint8_t>(purpose));
 }
 
-static_assert(GLOBAL_REGISTER_DOMAIN.size() <= slhdsa::MAX_CONTEXT_SIZE);
-static_assert(GLOBAL_ROTATE_DOMAIN.size() <= slhdsa::MAX_CONTEXT_SIZE);
-static_assert(PROVIDER_SERVICE_DOMAIN.size() <= slhdsa::MAX_CONTEXT_SIZE);
-static_assert(PROVIDER_REVOKE_DOMAIN.size() <= slhdsa::MAX_CONTEXT_SIZE);
-static_assert(MNAUTH_DOMAIN.size() <= slhdsa::MAX_CONTEXT_SIZE);
-static_assert(GOVERNANCE_TRIGGER_DOMAIN.size() <= slhdsa::MAX_CONTEXT_SIZE);
-static_assert(GOVERNANCE_VOTE_DOMAIN.size() <= slhdsa::MAX_CONTEXT_SIZE);
-static_assert(GOVERNANCE_PROPOSAL_VOTE_DOMAIN.size() <=
-              slhdsa::MAX_CONTEXT_SIZE);
-static_assert(RECOVERY_READINESS_DOMAIN.size() <= slhdsa::MAX_CONTEXT_SIZE);
-static_assert(GOVERNANCE_PROPOSAL_FUNDING_VOTE_DOMAIN.size() <= slhdsa::MAX_CONTEXT_SIZE);
+bool VerifyOperatorSignature(const GlobalPublicKey& key, GlobalAuthPurpose purpose,
+                             const uint256& authorization_hash, const GlobalSignature& signature)
+{
+    if (authorization_hash.IsNull() || !shrincs_dev::HasStatelessSignatureEncoding(signature)) return false;
+    const uint256 digest{OperatorSignatureDigest(purpose, authorization_hash)};
+    return shrincs_dev::VerifyStatelessOperator(key, Span{digest}, signature);
+}
 
 bool RecoveryReadinessAuthorization::IsStructurallyValid() const noexcept
 {
@@ -177,15 +138,15 @@ bool VerifyRecoveryReadinessAuthorization(
 bool GovernanceAuthorization::IsHeaderStructurallyValid() const noexcept
 {
     return version == GOVERNANCE_AUTHORIZATION_VERSION &&
-           ((signer_type == GovernanceSigner::OPERATOR && voting_leaf_version == 0 && IsNullVotingPublicKey(voting_public_key)) ||
-            (signer_type == GovernanceSigner::FUNDING_VOTER && p2mr::IsSupportedSignatureLeaf(voting_leaf_version) && !IsNullVotingPublicKey(voting_public_key))) &&
+           ((signer_type == GovernanceSigner::OPERATOR && voting_leaf_version == 0 && !HasNonZeroByte(voting_public_key)) ||
+            (signer_type == GovernanceSigner::FUNDING_VOTER && voting_leaf_version == p2mr::SHRINCS_PAYMENT_LEAF && HasNonZeroByte(voting_public_key))) &&
            signed_height >= 0 && !signed_block_hash.IsNull() &&
            !pro_tx_hash.IsNull() && global_key_version != 0;
 }
 
 bool GovernanceAuthorization::IsStructurallyValid() const noexcept
 {
-    return IsHeaderStructurallyValid() && HasNonZeroByte(signature);
+    return IsHeaderStructurallyValid() && shrincs_dev::HasStatelessSignatureEncoding(signature);
 }
 
 bool EncodeGovernanceAuthorization(
@@ -318,7 +279,7 @@ bool GovernanceAuthorizationMatchesCurrentVotingKey(
            current_key.HasActiveKey() &&
            authorization.global_key_version == current_key.key_version &&
            current_key.activated_height <= authorization.signed_height &&
-           VotingAuthorityCommitment(genesis_hash, authorization.voting_public_key, authorization.voting_leaf_version) == current_key.commitment;
+           VotingAuthorityCommitment(genesis_hash, authorization.voting_public_key) == current_key.commitment;
 }
 
 std::optional<uint256> GetGovernanceFundingAuthorizationHash(
@@ -347,16 +308,13 @@ bool VerifyGovernanceFundingAuthorization(
 {
     const auto digest{GetGovernanceFundingAuthorizationHash(
         genesis_hash, signing_key, authorization, unsigned_payload_hash)};
-    return digest && authorization.IsStructurallyValid() &&
-           p2mr::VerifySignature(authorization.voting_leaf_version, authorization.voting_public_key, *digest,
-                                 GetGlobalAuthContext(GlobalAuthPurpose::GOVERNANCE_PROPOSAL_FUNDING_VOTE),
-                                 authorization.signature);
+    return digest && shrincs_dev::VerifyFundingVote(authorization.voting_public_key, *digest, authorization.signature);
 }
 
 bool IsGlobalKeyCandidateStructurallyValid(const GlobalKeyRecord& candidate) noexcept
 {
     return candidate.version == GLOBAL_KEY_RECORD_VERSION &&
-           candidate.profile == GLOBAL_SLH_DSA_SHAKE_128S_V1 &&
+           candidate.profile == GLOBAL_SHA256_SHRINCS_V1 &&
            candidate.key_version != 0 && candidate.activated_height == 0 &&
            candidate.child_key_commitment.IsStructurallyValid() &&
            HasNonZeroByte(candidate.public_key);
@@ -415,8 +373,8 @@ std::optional<uint256> GetGlobalRecoveryAuthorizationHash(
             candidate.child_key_commitment)) {
         return std::nullopt;
     }
-    return GetGlobalRegistrationHash(genesis_hash, pro_tx_hash, candidate,
-                                     transaction_inputs_hash);
+    return TaggedHash("SYS_OPERATOR_RECOVERY_POP_V2", genesis_hash, pro_tx_hash,
+                      current, candidate, transaction_inputs_hash);
 }
 
 bool VerifyGlobalKeyRecovery(
@@ -431,7 +389,7 @@ bool VerifyGlobalKeyRecovery(
         genesis_hash, pro_tx_hash, current, candidate,
         transaction_inputs_hash);
     return digest && VerifyDigest(candidate,
-                                  GlobalAuthPurpose::GLOBAL_REGISTRATION,
+                                  GlobalAuthPurpose::RECOVERY_POSSESSION,
                                   *digest, signature);
 }
 
@@ -462,12 +420,13 @@ bool VerifyGlobalKeyRotation(const uint256& genesis_hash,
                              const GlobalKeyRecord& current,
                              const GlobalKeyRecord& candidate,
                              const uint256& transaction_inputs_hash,
-                             const GlobalSignature& signature)
+                             const GlobalSignature& signature,
+                             const GlobalSignature& candidate_pop)
 {
     const auto digest = GetGlobalRotationAuthorizationHash(
         genesis_hash, pro_tx_hash, current, candidate, transaction_inputs_hash);
-    return digest && VerifyDigest(current, GlobalAuthPurpose::GLOBAL_ROTATION,
-                                  *digest, signature);
+    return digest && VerifyDigest(current, GlobalAuthPurpose::GLOBAL_ROTATION, *digest, signature) &&
+           VerifyDigest(candidate, GlobalAuthPurpose::ROTATION_POSSESSION, *digest, candidate_pop);
 }
 
 bool NetworkEndpoint::IsStructurallyValid() const noexcept

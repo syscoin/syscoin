@@ -48,12 +48,8 @@ public:
     static constexpr uint16_t LEGACY_BLS_VERSION = 1;
     static constexpr uint16_t BASIC_BLS_VERSION = 2;
     static constexpr uint16_t PQ_VERSION = 3;
-    static constexpr uint16_t OWNER_BOUND_EXTERNAL_COLLATERAL = 1;
-    static constexpr uint16_t FUNDED_P2MR_COLLATERAL = 2;
     static constexpr uint16_t SHRINCS_BOUND_EXTERNAL_COLLATERAL = 3;
     static constexpr uint16_t SHRINCS_FUNDED_COLLATERAL = 4;
-    bool HasShrincsOwner() const { return nVersion == PQ_VERSION && (nMode == SHRINCS_BOUND_EXTERNAL_COLLATERAL || nMode == SHRINCS_FUNDED_COLLATERAL); }
-    uint8_t OwnerSuite() const { return HasShrincsOwner() ? shrincs_dev::OWNER_SUITE : p2mr::SLH_LEAF_VERSION; }
 
     [[nodiscard]] static constexpr auto GetVersion(const bool is_basic_scheme_active) -> uint16_t
     {
@@ -71,7 +67,6 @@ public:
     llmq::pq::RoleCommitment pqOwnerCommitment{};
     // SYSCOIN: both P2MR modes disclose the cold policy commitment. External bound collateral also opens its bootstrap owner.
     uint256 collateralKeyCommitment;
-    llmq::pq::LegacyRoleOpening bootstrapOwnerOpening{};
     shrincs_dev::PublicKey shrincsBootstrapOpening{};
     uint256 bootstrapOwnerNonce;
     uint16_t nOperatorReward{0};
@@ -79,8 +74,8 @@ public:
     uint256 inputsHash; // replay protection
     std::vector<unsigned char> vchSig;
 
-    bool IsOwnerBoundExternalCollateral() const { return nVersion == PQ_VERSION && (nMode == OWNER_BOUND_EXTERNAL_COLLATERAL || nMode == SHRINCS_BOUND_EXTERNAL_COLLATERAL); }
-    bool IsFundedP2MRCollateral() const { return nVersion == PQ_VERSION && (nMode == FUNDED_P2MR_COLLATERAL || nMode == SHRINCS_FUNDED_COLLATERAL); }
+    bool IsOwnerBoundExternalCollateral() const { return nVersion == PQ_VERSION && nMode == SHRINCS_BOUND_EXTERNAL_COLLATERAL; }
+    bool IsFundedP2MRCollateral() const { return nVersion == PQ_VERSION && nMode == SHRINCS_FUNDED_COLLATERAL; }
     bool MatchesFundedCollateralPolicy(const uint256& genesis, const CScript& output) const;
 
     SERIALIZE_METHODS(CProRegTx, obj)
@@ -118,16 +113,10 @@ public:
             SER_READ(obj, obj.collateralKeyCommitment.SetNull());
         }
         if (obj.IsOwnerBoundExternalCollateral()) {
-            if (obj.HasShrincsOwner()) {
-                READWRITE(obj.shrincsBootstrapOpening);
-                SER_READ(obj, obj.bootstrapOwnerOpening = {});
-            } else {
-                READWRITE(obj.bootstrapOwnerOpening);
-                SER_READ(obj, obj.shrincsBootstrapOpening = {});
-            }
+            READWRITE(obj.shrincsBootstrapOpening);
             READWRITE(obj.bootstrapOwnerNonce);
         } else {
-            SER_READ(obj, obj.bootstrapOwnerOpening = {}; obj.shrincsBootstrapOpening = {}; obj.bootstrapOwnerNonce.SetNull());
+            SER_READ(obj, obj.shrincsBootstrapOpening = {}; obj.bootstrapOwnerNonce.SetNull());
         }
         if (!(s.GetType() & SER_GETHASH)) {
             READWRITE(obj.vchSig);
@@ -158,7 +147,7 @@ public:
                 obj.pushKV("collateralKeyCommitment", collateralKeyCommitment.GetHex());
             }
             if (IsOwnerBoundExternalCollateral()) {
-                obj.pushKV("bootstrapOwnerOpening", HasShrincsOwner() ? HexStr(shrincsBootstrapOpening) : HexStr(bootstrapOwnerOpening));
+                obj.pushKV("bootstrapOwnerOpening", HexStr(shrincsBootstrapOpening));
                 obj.pushKV("bootstrapOwnerNonce", bootstrapOwnerNonce.GetHex());
             }
         } else {
@@ -269,20 +258,18 @@ public:
     uint256 proTxHash;
     static constexpr uint16_t COLLATERAL_ROLLOVER = 1;
     static constexpr uint16_t SHRINCS_SUCCESSOR = 2;
-    uint8_t NextOwnerSuite() const { return nVersion == PQ_VERSION && (nMode & SHRINCS_SUCCESSOR) ? shrincs_dev::OWNER_SUITE : p2mr::SLH_LEAF_VERSION; }
     uint16_t nMode{0};
     uint32_t collateralOutputIndex{0};
     uint256 collateralKeyCommitment;
     [[nodiscard]] bool IsCollateralRollover() const
     {
-        return nVersion == PQ_VERSION && (nMode == COLLATERAL_ROLLOVER || nMode == (COLLATERAL_ROLLOVER | SHRINCS_SUCCESSOR));
+        return nVersion == PQ_VERSION && nMode == (COLLATERAL_ROLLOVER | SHRINCS_SUCCESSOR);
     }
     CLegacyBLSPublicKey pubKeyOperator;
     CKeyID keyIDVoting;
     llmq::pq::RoleCommitment pqVotingCommitment{};
     /** Opens the incumbent owner only when authorizing an update. */
     uint8_t pqOwnerLeafVersion{0};
-    llmq::pq::LegacyRoleOpening pqOwnerOpening{};
     shrincs_dev::PublicKey shrincsOwnerOpening{};
     /** An enrolled owner authorizes a fresh successor commitment. */
     llmq::pq::RoleCommitment pqOwnerCommitment{};
@@ -320,16 +307,9 @@ public:
         if (obj.nVersion == PQ_VERSION) {
             READWRITE(obj.pqVotingCommitment, obj.ownerKeyVersion);
             if (obj.ownerKeyVersion != 0) {
-                READWRITE(obj.pqOwnerLeafVersion);
-                if (obj.pqOwnerLeafVersion == shrincs_dev::OWNER_SUITE) {
-                    READWRITE(obj.shrincsOwnerOpening);
-                    SER_READ(obj, obj.pqOwnerOpening = {});
-                } else {
-                    READWRITE(obj.pqOwnerOpening);
-                    SER_READ(obj, obj.shrincsOwnerOpening = {});
-                }
+                READWRITE(obj.pqOwnerLeafVersion, obj.shrincsOwnerOpening);
             } else {
-                SER_READ(obj, obj.pqOwnerLeafVersion = 0; obj.pqOwnerOpening = {});
+                SER_READ(obj, obj.pqOwnerLeafVersion = 0; obj.shrincsOwnerOpening = {});
             }
             READWRITE(obj.pqOwnerCommitment);
             if (obj.ownerKeyVersion != 0) {
@@ -338,7 +318,7 @@ public:
                 SER_READ(obj, obj.pqOwnerDerivationNonce.SetNull());
             }
         } else {
-            SER_READ(obj, obj.pqVotingCommitment = {}; obj.pqOwnerCommitment = {}; obj.pqOwnerLeafVersion = 0; obj.pqOwnerOpening = {}; obj.shrincsOwnerOpening = {}; obj.ownerKeyVersion = 0; obj.pqOwnerDerivationNonce.SetNull());
+            SER_READ(obj, obj.pqVotingCommitment = {}; obj.pqOwnerCommitment = {}; obj.pqOwnerLeafVersion = 0; obj.shrincsOwnerOpening = {}; obj.ownerKeyVersion = 0; obj.pqOwnerDerivationNonce.SetNull());
         }
         if (!(s.GetType() & SER_GETHASH)) {
             READWRITE(
@@ -367,7 +347,7 @@ public:
             obj.pushKV("pqOwnerCommitment", HexStr(pqOwnerCommitment));
             if (ownerKeyVersion != 0) {
                 obj.pushKV("pqOwnerLeafVersion", pqOwnerLeafVersion);
-                obj.pushKV("pqOwnerOpening", pqOwnerLeafVersion == shrincs_dev::OWNER_SUITE ? HexStr(shrincsOwnerOpening) : HexStr(pqOwnerOpening));
+                obj.pushKV("pqOwnerOpening", HexStr(shrincsOwnerOpening));
             }
             obj.pushKV("ownerKeyVersion", ownerKeyVersion);
             if (ownerKeyVersion != 0) obj.pushKV("pqOwnerDerivationNonce", pqOwnerDerivationNonce.GetHex());

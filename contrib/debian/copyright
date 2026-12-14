@@ -10,14 +10,10 @@ License: Expat
 Comment: The Syscoin Core Developers encompasses all contributors to the
          project, listed in the release notes or the git log.
 
-Files: src/crypto/slhdsa/vendor/*
-       src/crypto/slhdsa/LICENSE.upstream
-Copyright: 2023-2025, Markku-Juhani O. Saarinen
-           The slhdsa-c project authors
-           The mlkem-native project authors
-License: Apache-2.0 or ISC or Expat
-Comment: The exact upstream tri-license text is preserved in
-         src/crypto/slhdsa/LICENSE.upstream.
+Files: src/native/LICENSE.shrincs
+Copyright: Creative Commons Corporation
+License: CC0-1.0
+Comment: The pinned AppliedPQC/shrincs-rs signer includes this dedication.
 
 Files: contrib/btcheadernode/COPYING.bitcoin-core
 Copyright: 2009-2026, The Bitcoin Core developers

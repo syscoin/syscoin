@@ -6,6 +6,7 @@
 #define SYSCOIN_EVO_PQ_VOTING_KEY_H
 
 #include <evo/pq_role_types.h>
+#include <crypto/shrincs_dev.h>
 #include <script/p2mr.h>
 #include <span.h>
 
@@ -24,11 +25,13 @@ namespace llmq::pq {
 }
 
 /** Commitment recorded at delegation. A funding vote supplies the opening key. */
-[[nodiscard]] inline RoleCommitment VotingAuthorityCommitment(const uint256& genesis,
-                                                               const LegacyRoleOpening& public_key,
-                                                               uint8_t leaf_version = p2mr::SLH_LEAF_VERSION)
+[[nodiscard]] inline RoleCommitment VotingAuthorityCommitment(const uint256& genesis, const shrincs_dev::PublicKey& key)
 {
-    return p2mr::OpenAuthority(genesis, public_key, p2mr::Role::VOTING, leaf_version);
+    RoleCommitment out{};
+    if (const auto opening{p2mr::MakeShrincsVotingOpening(genesis, key)}) {
+        std::copy(opening->root.begin(), opening->root.end(), out.begin());
+    }
+    return out;
 }
 
 /** Owner-delegated funding authority, independent of the operator key lifecycle. */

@@ -446,6 +446,7 @@ OperatorKeyStateResult OperatorKeyState::ApplyGlobalKeyRotation(
     const GlobalKeyRecord& candidate,
     const uint256& transaction_inputs_hash,
     const GlobalSignature& old_global_key_signature,
+    const GlobalSignature& candidate_pop,
     bool check_sigs)
 {
     const auto prepared{CheckPrepared(*this, view)};
@@ -472,7 +473,7 @@ OperatorKeyStateResult OperatorKeyState::ApplyGlobalKeyRotation(
     if (check_sigs &&
         !VerifyGlobalKeyRotation(
             genesis_hash, pro_tx_hash, global_key, candidate,
-            transaction_inputs_hash, old_global_key_signature)) {
+            transaction_inputs_hash, old_global_key_signature, candidate_pop)) {
         return OperatorKeyStateResult::GLOBAL_ROTATION_AUTH_FAILED;
     }
 

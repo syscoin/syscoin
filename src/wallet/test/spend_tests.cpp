@@ -144,7 +144,7 @@ BOOST_AUTO_TEST_CASE(p2mr_selected_inputs_require_preparation)
 }
 
 struct PaymentPreparationSetup : TestChain100Setup {
-    PaymentPreparationSetup() : TestChain100Setup{ChainType::REGTEST, {"-pqpreparationheight=102"}} {}
+    PaymentPreparationSetup() : TestChain100Setup{ChainType::REGTEST, {"-pqpreparationheight=102", "-dip3params=102:102"}} {}
 };
 
 BOOST_FIXTURE_TEST_CASE(payment_inventory_and_automatic_spends_across_preparation, PaymentPreparationSetup)
@@ -153,7 +153,7 @@ BOOST_FIXTURE_TEST_CASE(payment_inventory_and_automatic_spends_across_preparatio
     context.args = &m_args;
     auto wallet{std::make_shared<CWallet>(m_node.chain.get(), "", CreateMockableWalletDatabase())};
     wallet->LoadWallet();
-    slhdsa::PublicKey key;
+    PQKeyId key;
     std::string error;
     BOOST_REQUIRE_MESSAGE(wallet->GeneratePaymentKey(key, error), error);
     const auto sync_wallet_tip = [&] {
@@ -172,8 +172,7 @@ BOOST_FIXTURE_TEST_CASE(payment_inventory_and_automatic_spends_across_preparatio
         recipient = getNewDestination(*wallet, OutputType::BECH32);
         funding.vin.emplace_back(uint256::ONEV, 0);
         funding.vout.emplace_back(COIN, GetScriptForDestination(recipient));
-        funding.vout.emplace_back(2 * COIN, p2mr::AuthorityScript(genesis,
-            p2mr::KeyCommitment(genesis, key, p2mr::Role::PAYMENT), p2mr::Role::PAYMENT));
+        funding.vout.emplace_back(2 * COIN, CScript{} << OP_2 << ToByteVector(key));
         // Model a restored wallet with both records, independent of block admission.
         BOOST_REQUIRE(wallet->AddToWallet(MakeTransactionRef(funding), TxStateConfirmed{genesis, 0, 0}));
     }

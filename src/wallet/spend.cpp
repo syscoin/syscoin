@@ -129,7 +129,7 @@ static std::optional<int64_t> GetSignedTxinWeight(const CWallet* wallet, const C
         return coin_control->GetInputWeight(txin.prevout);
     }
 
-    // SYSCOIN: the dedicated SLH key store signs role-specific P2MR policies.
+    // SYSCOIN: the dedicated SHRINCS key store signs role-specific P2MR policies.
     if (p2mr::IsOutput(txo.scriptPubKey)) {
         if (const auto weight{wallet->PQInputWeight(txo.scriptPubKey)}) return *weight;
     }

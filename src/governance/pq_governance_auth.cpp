@@ -53,7 +53,7 @@ bool CheckGovernanceAuthorizationContextImpl(
         ? GovernanceAuthorization::FUNDING_WIRE_SIZE : GovernanceAuthorization::WIRE_SIZE;
     if (encoded.size() != expected_size ||
         !DecodeGovernanceAuthorization(encoded, authorization)) {
-        error = "non-canonical governance SLH authorization";
+        error = "non-canonical governance SHRINCS authorization";
         return false;
     }
     if (validation_mn_list.IsNull() ||
@@ -101,13 +101,12 @@ bool CheckGovernanceAuthorizationContextImpl(
             error = "governance voting key is unset, revoked, rotated, or replaced";
             return false;
         }
-        if (OwnerAuthorityCommitment(genesis, authorization.voting_public_key,
-                                     authorization.voting_leaf_version) == dmn->pdmnState->pqOwnerKey.commitment) {
+        if (OwnerAuthorityCommitment(genesis, authorization.voting_public_key) == dmn->pdmnState->pqOwnerKey.commitment) {
             error = "governance voting key exposes the owner key";
             return false;
         }
         if (!dmn->pdmnState->boundCollateralKeyCommitment.IsNull() &&
-            p2mr::KeyCommitment(genesis, authorization.voting_public_key) == dmn->pdmnState->boundCollateralKeyCommitment) {
+            p2mr::ShrincsColdCollateralKeyCommitment(genesis, authorization.voting_public_key) == dmn->pdmnState->boundCollateralKeyCommitment) {
             error = "governance voting key exposes the bound collateral key";
             return false;
         }
@@ -168,7 +167,7 @@ bool VerifyGovernanceAuthorizationWithCurrentRegistry(
               Params().GetConsensus().hashGenesisBlock, current_key,
               authorization, purpose, unsigned_payload_hash);
     if (!signature_valid) {
-        error = "invalid governance SLH signature";
+        error = "invalid governance SHRINCS signature";
         return false;
     }
     error.clear();

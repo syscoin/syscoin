@@ -123,10 +123,10 @@ static RPCHelpMan getpeerinfo()
                                                                                 "protx hash of the masternode"},
                     {RPCResult::Type::STR_HEX, "verified_global_pubkey_hash",  /*optional=*/true, "Only present when the peer is a masternode and successfully\n"
                                                                                 "authenticated via MNAUTH. In this case, this field contains the\n"
-                                                                                "hash of the masternode's global SLH-DSA public key"},
+                                                                                "hash of the masternode's global SHRINCS public key"},
                     {RPCResult::Type::NUM, "verified_global_key_version",  /*optional=*/true, "Only present when the peer is a masternode and successfully\n"
                                                                                 "authenticated via MNAUTH. In this case, this field identifies the\n"
-                                                                                "exact global SLH-DSA key version"},
+                                                                                "exact global SHRINCS key version"},
                     {RPCResult::Type::ARR, "servicesnames", "the services offered, in human-readable form",
                     {
                         {RPCResult::Type::STR, "SERVICE_NAME", "the service name if it is recognised"}

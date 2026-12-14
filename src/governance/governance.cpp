@@ -1589,7 +1589,7 @@ void CGovernanceManager::ProcessMessage(CNode* pfrom, const std::string& strComm
             }
         }
 
-        // SYSCOIN: do not inherit recursive state locks into orphan SLH work.
+        // SYSCOIN: do not inherit recursive state locks into orpha SHRINCS work.
         const auto admission{AddGovernanceObject(
             govobj, peerman, pfrom, expected_tip, pq_preverified_tip)};
         switch (admission) {
@@ -2084,7 +2084,7 @@ void CGovernanceManager::CheckOrphanVotes(
         const auto pq_purpose{GetGovernanceVoteAuthPurpose(
             object_type, pair.first.GetSignal(), validation_tip->nHeight)};
         if (pq_purpose) {
-            // SYSCOIN: the full SLH operation must never run under chain,
+            // SYSCOIN: the full SHRINCS operation must never run under chain,
             // governance, or governance-object locks.
             AssertLockNotHeld(cs_main);
             AssertLockNotHeld(cs);
@@ -2821,7 +2821,7 @@ std::optional<const CGovernanceObject> CGovernanceManager::CreateGovernanceTrigg
         gov_sb.SetMasternodeOutpoint(local_dmn->collateralOutpoint);
     }
 
-    // SYSCOIN: reconstructing/signing with SLH and verifying the result are
+    // SYSCOIN: reconstructing/signing with SHRINCS and verifying the result are
     // deliberately outside chain, governance, and governance-object locks.
     AssertLockNotHeld(cs_main);
     AssertLockNotHeld(cs);
@@ -3192,7 +3192,7 @@ bool CGovernanceManager::MasternodeRateCheck(const CGovernanceObject& govobj, bo
 bool CGovernanceManager::ProcessVoteAndRelay(const CGovernanceVote& vote, const CDeterministicMNList&, CGovernanceException& exception, CConnman& connman, PeerManager& peerman, bool* vote_admitted)
 {
     if (vote_admitted != nullptr) *vote_admitted = false;
-    // SYSCOIN: trigger authorization may enter SLH verification below.
+    // SYSCOIN: trigger authorization may enter SHRINCS verification below.
     AssertLockNotHeld(cs_main);
     AssertLockNotHeld(cs);
     if (!IsReady()) return false;
@@ -3525,7 +3525,7 @@ bool CGovernanceManager::ProcessVote(
         return false;
     }
 
-    // The request tracker bounds entry into this operation. Keep the pure SLH
+    // The request tracker bounds entry into this operation. Keep the pure SHRINCS
     // work outside chain/governance/object locks, then bind the result to the
     // exact branch again before mutating vote state.
     std::string signature_error;
@@ -4024,7 +4024,7 @@ bool CGovernanceManager::RebuildPQTriggerStateImpl(
             // Keep only context-dependent failures (branch, roster, rotation,
             // revocation, or PoSe) in the reversible quarantine.
             if (authorization_error ==
-                "non-canonical governance SLH authorization") {
+                "non-canonical governance SHRINCS authorization") {
                 object.PrepareDeletion(now);
                 LogPrint(BCLog::GOBJECT,
                          "CGovernanceManager::%s rejected malformed cached trigger %s\n",

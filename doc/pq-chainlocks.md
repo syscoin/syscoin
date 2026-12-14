@@ -17,16 +17,12 @@ or reconstructed-state checkpoint.
 
 The design fixes the following decisions:
 
-- Existing masternodes may migrate their ECDSA owner authority to an independent
-  SLH owner key from preparation onward. Active sentry duties from activation require an enrolled PQ owner. Rewards
-  additionally require a PQ voting delegate and a root-qualified operator. New registrations at and
-  above activation require an SLH owner key. The owner-delegated PQ voting role
-  controls proposal funding votes. Collateral and
-  ordinary coin spending retain their existing rules; this is not a complete
-  post-quantum conversion of every Syscoin authorization path.
-- Each deterministic masternode has a long-lived global
-  **FIPS 205 SLH-DSA-SHAKE-128s** public key. This is the category-1 `128s`
-  profile, not a category-5 profile.
+- Existing masternodes may migrate ECDSA owner authority to a SHA-256
+  SHRINCS owner at preparation. After activation, active Sentry duties need
+  an enrolled owner. Rewards also require a voting delegate and a qualified
+  operator root. The delegate controls proposal funding votes.
+- The long-lived operator key uses stateless SHA-256 SHRINCS. The key is
+  independent of the scheduled signing seed and all wallet roles.
 - The global key authenticates long-lived operator duties, direct MNAUTH, and
   one fixed-depth Merkle commitment to automatically derived short-lived
   ChainLock keys.
@@ -185,15 +181,14 @@ activation.
 
 The wallet generates separate collateral, owner and voting keys. All three
 addresses use the network's Bech32m encoding of a 32-byte witness-v2 P2MR root.
-Each root commits to an SLH-DSA-SHAKE-128s spending leaf for its role and the
-fixed `OP_RETURN` sibling. The owner and voting leaves have distinct role
-markers. The root commits to leaf version `0xc2`. Spend witnesses reveal this
-version, and the current owner-update and funding-vote formats imply it.
-All three use the same leaf-version verifier with action-specific signing
-contexts. The sentry record's key version counts rotations.
+Each root commits to a role-specific SHA-256 SHRINCS spending leaf at
+version `0xc4` and a fixed `OP_RETURN` sibling. After activation of the
+typed rules, Core rejects retired `0xc2` leaves. The owner provider
+authorization uses suite `0xc6`, independent of the spending leaf version.
+The Sentry record's key version counts rotations.
 Owner roots are scoped to each sentry. Registering a public root for another
 sentry does not reserve it or authorize changes to the original sentry.
-Inside the leaf, a network- and role-specific hash hides the SLH
+Inside the leaf, a network- and role-specific hash hides the SHRINCS
 public key until use. A custodian generating the addresses independently
 must use a different key for each role. Distinct address strings alone do
 not establish that the underlying secrets are independent.
@@ -214,11 +209,12 @@ encryption. Older Core versions cannot open a wallet containing these seed
 records. An empty blank-wallet backup predating its first payment seed needs
 to be refreshed once that seed exists.
 
-For version 1, the wallet takes the first 48 bytes of HMAC-SHA512 keyed by the
-32-byte payment seed as the SLH key-generation input. The HMAC message is the
-ASCII string `SYS_WALLET_PQ_PAYMENT_CHILD_V1` without a terminator, followed
-by the serialized genesis hash, one branch byte (0 receive, 1 change), and a
-four-byte little-endian child index starting at zero.
+For a payment child, Core computes HMAC-SHA512 under the wallet payment
+seed. The message is the ASCII string `SYS_WALLET_SHRINCS_PAYMENT_CHILD_V1`
+without a terminator, the serialized genesis hash, a branch byte (0 for
+receive or 1 for change) and a little-endian 32-bit index starting at zero.
+The first 32 bytes of the result followed by the serialized genesis hash
+form the independent 64-byte child master.
 
 `restorewallet` searches 20 addresses ahead per branch and extends the search
 as it finds used addresses. Unlock a restored encrypted wallet to complete
@@ -255,18 +251,19 @@ the collateral. Its collateral age starts in the registration block. For
 any new P2MR collateral funded by this RPC, supply the cold wallet's
 `key_commitment`, or use an unbound cold address generated in the funding
 wallet. After activation, Core verifies that commitment against the new output.
-Existing P2PKH and P2WPKH external collateral use their collateral message
-signature. Existing sentries can use the registrar rollover to retain seniority.
+The wallet requires P2MR collateral for new SHRINCS owner registrations.
+Existing sentries can roll their collateral over and retain seniority.
 
 For an explicitly selected P2MR input, `send` and `walletprocesspsbt` use
 `SIGHASH_DEFAULT` and commit to every prevout. The wallet obtains the full
 previous transaction for an owner input from wallet history or the offline
 signing package. With `finalize=false`, the signer saves a BIP174 proprietary
 input record with identifier `syscoin`, subtype 1 and no key data. Its value
-concatenates the fixed-length SLH signature, public key, policy leaf and control
-block in witness order. `combinepsbt` carries this record. `finalizepsbt`
-verifies it against the P2MR root, transaction and prevouts before installing
-the final witness. An unsigned PSBT exposes no new key.
+concatenates the signature, 48-byte public key, policy leaf and 33-byte
+control block. The signature header determines its length. Core checks the
+remaining leaf length, reconstructs the witness and verifies it against the
+P2MR root, transaction and prevouts before finalization. An unsigned PSBT
+exposes no new key.
 
 At preparation height `P`, an existing sentry can enroll its P2MR owner address
 using its current ECDSA owner authorization. At activation `A`, the authorized
@@ -295,7 +292,7 @@ Use the ordinary PQ registry preparation profile
 Sentry-owner SHRINCS suites are available starting at preparation `P`, once
 SegWit and DIP3 are active. Existing operators can opt in during preparation
 without waiting for `A`. The existing mandatory PQ provider/finality
-boundary `A` and the older SLH leaf rules do not change.
+boundary `A` is unchanged.
 
 `protx_capabilities.shrincsOwnerActive` and
 `getblockchaininfo.p2mr.{shrincsPaymentActive,shrincsOwnerActive}` describe the
@@ -303,10 +300,9 @@ next block. Use a fresh datadir or `-reindex` when changing the effective
 preparation boundary or when a previously pinned experimental profile differs.
 No public preparation or activation heights are assigned by this change.
 
-`protx_generate_owner_key "shrincs-sha256"` returns a P2MR address. Give the bare
-address to the cold custodian or to `dumppqkey`. Prefix the address with
-`shrincs-sha256:` when supplying it as the ProReg owner or as an explicit
-registrar or operator successor. An empty successor keeps the incumbent suite.
+`protx_generate_owner_key "shrincs-sha256"` returns the P2MR owner
+address. The bare address is sufficient. The wallet also accepts the
+`shrincs-sha256:` prefix on provider owner arguments.
 `protx_info` reports the active suite in `state.pqOwnerSuite`. The provider
 payload uses suite byte `0xc6`. Spending the corresponding owner output opens
 a witness-v2 tree with an `OP_1` owner leaf at version `0xc4`.
@@ -316,11 +312,12 @@ authorization and spending. SQLite wallets with normal sync consume it in a
 separate local journal before signing. Reopening the same wallet can use an
 unused reservation. `restorewallet` gives the restored wallet a different
 binding, and importing or exporting that master with `importpqkey` or
-`dumppqkey` discards its local reservation. Missing eligibility, retries after
-consumption, and automatically derived successors sign statelessly. Without
-SQLite or with unsafe wallet sync the reservation remains process-local. The
-journal is not part of wallet backups; rolling back or cloning the entire
-data directory, including the journal, is not supported.
+`dumppqkey` discards its local reservation. The restored signing key and any key without a
+remaining local grant use stateless signatures. A wallet that creates a
+fresh successor with a new nonce can reserve one compact slot for that
+successor. The owner's old backup does not grant that slot to another
+wallet. An abandoned attempt still consumes its slot. Never duplicate a
+live signer or restore an earlier copy of its signing journal.
 A `syspqkey2:` record contains the private owner master and its chain binding.
 Use `importpqkey` on the same network to recover the active successor from the
 chain. Keep the backup private and use an independently funded fee address.
@@ -369,8 +366,9 @@ The replacement uses a dedicated P2MR key. Consensus preserves the proTxHash,
 internal ID, registration and collateral ages, and PoSe state. An ordinary
 withdrawal of the replacement output removes the sentry, including a withdrawal
 later in the same block. The owner and custodian can roll it again in a later block.
-An already-enrolled PQ owner moving existing P2MR collateral supplies two
-7,856-byte signatures, one for the owner action and one for the old input.
+Moving existing P2MR collateral requires separate signatures for the owner
+action and the old collateral input. The cold-key signature is always
+stateless. The owner authorization can use a compact signature if eligible.
 The replacement custodian supplies its collateral address and, for a remote
 rollover, the public `key_commitment` from `protx_generate_collateral_key`.
 The submitting wallet checks that this value reconstructs the address before signing.
@@ -382,7 +380,7 @@ the replacement outpoint. A rollback restores the previous binding.
 
 The wallet encrypts owner secrets with its other private material and preserves
 them in `backupwallet`/`restorewallet`. Legacy `dumpwallet`/`importwallet` use a
-separate `pqownerkey=` record, so importing a voting key does not add a local
+separate `shrincsownerkey=` record, so importing a voting key does not add a local
 owner role. Dumps contain unencrypted secrets and must be kept private. Older
 wallet backups and descriptor-only exports do not recover these new keys.
 
@@ -392,7 +390,7 @@ wallets:
 ```text
 listpqkeys
 dumppqkey "address"
-importpqkey "syspqkey1:..."
+importpqkey "syspqkey2:..."
 ```
 
 `listpqkeys` lists each key's P2MR address, role and algorithm, including collateral.
@@ -403,7 +401,7 @@ association list does not mean the secret is missing. This public inventory
 works while the wallet is locked and does not reveal private material.
 
 `dumppqkey` exports the selected role in a versioned, checksummed
-`syspqkey1:` record. An export for a derived owner address includes the
+`syspqkey2:` record. An export for a derived owner address includes the
 owner master and the coordinates needed to reproduce that address after
 rotation. The master also controls other addresses derived from it. Keep the
 entire unencrypted record private. `importpqkey` validates the address
@@ -431,14 +429,14 @@ the global PQ operator key. Before activation only the owner-change operation
 is available, optionally enrolling the voting key, with the other
 historical metadata preserved.
 The first tx86 record is the explicit owner-authorized bootstrap, with a
-proof-of-possession by the new SLH key. Subsequent tx86 rotation requires the current operator key and, after owner
+proof-of-possession by the new SHRINCS key. Subsequent tx86 rotation requires the current operator key and, after owner
 enrollment, a fresh approval by the current owner. Recovery follows the
 separately defined revocation delay.
 
 After a global PQ key is active, ECDSA alone must not be able to replace it.
 Otherwise a future attacker that forges the ECDSA authorization could replace
 the PQ trust root. Active rotation and revocation require a valid signature
-from the currently active global SLH-DSA key. Revocation marks it inactive in
+from the currently active global SHRINCS key. Revocation marks it inactive in
 the containing block and clears that snapshot's retained child-key material.
 Recovery is delayed for one full
 four-quorum active window and then requires both the current owner's signature and
@@ -448,7 +446,7 @@ authorization alone cannot rotate an active key.
 
 ### 3.1.1 Hosted operator registration without shared private keys
 
-The hosting provider holds the global SLH operator secret and the independent
+The hosting provider holds the global SHRINCS operator secret and the independent
 ChainLock seed. The customer retains the owner key and, unless delegated, the
 independent proposal voting key. The global operator key is per masternode; it
 is not a single shared provider-wide key.
@@ -474,14 +472,14 @@ public key, and child commitment against the provider's intended setup. The
 signing RPC returns an authorization signature as hex. It requires the current
 owner key but no operator secret, ChainLock seed, or funds in the owner wallet.
 During preparation an unmigrated owner can authorize operator registration with ECDSA.
-From activation the owner must complete PQ enrollment before signing an operator registration with SLH. The
+From activation the owner must complete PQ enrollment before signing an operator registration with SHRINCS. The
 customer returns only that signature to the provider:
 
 ```text
 protx_register_operator_submit "request" "signature"
 ```
 
-The provider seals the complete funded transaction under a separate SLH request
+The provider seals the complete funded transaction under a separate SHRINCS request
 domain. Changing fee outputs, input sequences, locktime, or registration data
 invalidates the request before the customer signs it. The request is bound to
 the network and is not an arbitrary-message signing interface.
@@ -500,43 +498,18 @@ wallet process intentionally holds both roles.
 
 ### 3.2 Global operator key
 
-The global profile is exactly the FIPS 205 parameter set:
-
-```text
-GLOBAL_PROFILE_V1 = SLH-DSA-SHAKE-128s
-public key bytes  = 32
-signature bytes   = 7,856
-```
-
-Operator registration publishes this SLH public key, including its 16-byte
-root. That root is a standing target for the lifetime of the operator key.
-A generic quantum search against a fixed 128-bit target has a scale of
-about 2^64 candidate checks. This estimate excludes the cost of each check.
-The independent epoch keys do not change the exposure of the global key.
-
-It is used for:
-
-- authorization of the fixed-depth child-key commitment;
-- global-key rotation authorization;
-- post-activation operator-authorized provider service/revocation operations;
-- governance trigger, trigger-vote, and non-funding proposal-vote authorization;
-- direct MNAUTH; and
-- any other long-lived operator duty explicitly assigned a separate domain.
-
-It is not a category-5 key. Applications that need a stronger global identity
-profile require a new profile ID and migration; verifiers must never infer a
-profile from key length.
-
-The implementation uses pure SLH-DSA and the FIPS context mechanism over
-canonical consensus digests. All protocol signing call sites use the FIPS 205
-deterministic option; selecting the available hedged API instead would be a
-deliberate profile change, not a runtime deployment choice. Verification
-follows FIPS 205 exactly.
+The [operator profile](shrincs-operator-profile.md) uses a 48-byte
+SHRINCS public key and a 5,777-byte stateless signature. Its registration
+publishes the entire public key. Rotation requires the incumbent's
+authorization and the replacement's independent proof of possession.
+Operator registration, service updates, revocation, governance, readiness
+and MNAUTH each bind a purpose code and their own authorization digest.
+The scheduled voting tree is independent of the operator credential.
 
 ### 3.2.1 Independent proposal funding key
 
-Proposal `FUNDING` votes open a 32-byte commitment to an independent FIPS 205
-SLH-DSA-SHAKE-128s key held by the owner or their voting delegate. The operator key cannot authorize those
+Proposal `FUNDING` votes open a 32-byte commitment to an independent
+SHRINCS key held by the owner or their voting delegate. The operator key cannot authorize those
 votes. Proposal `VALID`, `DELETE`, and `ENDORSED` votes, and every trigger vote,
 remain operator-authorized. The parent object's type determines the signing
 role; a trigger's `FUNDING` signal does not select the owner's key.
@@ -552,7 +525,7 @@ Legacy BDB salvage refuses a wallet with PQ voting records without replacing
 the original; use a full wallet backup to recover this independent authority.
 
 For legacy wallets, `dumpwallet` also exports these secrets as
-`pqvotingkey=<64-byte-secret-hex> <32-byte-public-key-hex>` records.
+`pqvotingkey=<64-byte-master-hex> <32-byte-key-id-hex>` records.
 The dump is unencrypted and must be kept private. Restore it with a PQ-capable
 `importwallet`; older importers do not recognize these records. Import checks
 the complete PQ key batch before adding any keys, preserves existing voting
@@ -567,19 +540,14 @@ increments its branch-local version and records the activation height. Repeating
 the same key is a no-op. Operator service changes, rotation, and revocation do
 not erase or replace this independent owner authority.
 
-A funding vote carries one leaf-version byte followed by the delegate's
-32-byte public key in its 7,963-byte authorization envelope. Governance format
-1 identifies the operator with signer type 0 and the delegated voter with type 1.
-At admission and revalidation a node reconstructs the voting-role P2MR policy
-from the genesis hash, leaf version and supplied key,
-checks its root against the registration, and verifies the SLH
-signature. That first funding vote publicly exposes the delegate key for the
-rest of its registration. Trigger and other operator-authorized messages keep
-the 7,930-byte operator envelope.
+A funding vote carries leaf version `0xc4` and a 48-byte public key in a
+5,900-byte governance v2 authorization. Signer type 1 identifies the
+delegate. Core reconstructs the voting P2MR root with the chain genesis,
+compares it to the registered root and checks the stateless signature.
+A spend from that address and a funding vote use distinct signing domains.
+Other governance authorizations use the 5,851-byte operator envelope
+with signer type 0.
 
-The supported detached owner and voting leaf is `0xc2` (SLH-DSA-SHAKE-128s).
-The signed transcript includes this byte. An unrecognized leaf version fails
-authorization. Registration and unopened successor records store the root.
 Funding signatures bind the network, masternode, voting-key version, proposal
 vote, and signing block under their own domain. ECDSA funding signatures and
 operator-key fallbacks are not accepted after activation. Reconciliation must
@@ -670,7 +638,7 @@ part(tag) = HMAC-SHA256(chainlockSeed,
 epochSeed = part(0) || part(1)[0:16]
 ```
 
-The ChainLock seed is never derived from the global SLH secret, so a key-only
+The ChainLock seed is never derived from the global SHRINCS secret, so a key-only
 global rotation preserves the current child commitment and cannot strand
 frozen quorums. A root rotation requires current-PQ authorization, increments the
 generation, uses the exact deterministic `treeId` and a fresh root, and begins
@@ -687,8 +655,8 @@ operator must use normal deterministic-masternode replacement.
 One root covers `2^16 * 288` blocks, about 89.7 years at the nominal 150-second
 block spacing. Across its epochs it has `2^24` physical slots, of which
 `2^16 * 235` are authorized. This is finite child-root coverage, not the
-signature budget of the reusable SLH operator or voting key. Replace the child
-root before its covered epochs end; rotating only the global SLH key does not
+signature budget of the reusable SHRINCS operator or voting key. Replace the child
+root before its covered epochs end; rotating only the global SHRINCS key does not
 extend that coverage.
 
 ## 4. Canonical serialization and domains
@@ -737,9 +705,10 @@ The final implementation must define one helper for each transcript and publish
 cross-language test vectors. Domains are independent even when the same global
 key is used.
 
-The global SLH-DSA profile is 1 and the scheduled SHRINCS child profile is 2.
-The record and child commitment versions are both 1. The 80-byte child
-commitment starts with `01000200eb001000` in little-endian wire order.
+The global record is version 2, profile 1. Its 140 bytes start with
+`02000100`. The scheduled child commitment is version 1, profile 2. Its
+80 bytes start with `01000200eb001000` in little-endian order. The global
+record parser rejects the old version even when the profile number matches.
 
 Start prelaunch tests with fresh operator keys and fresh state. Regenerate
 commitments, caches and signing fixtures from the launch build. The earlier
@@ -756,9 +725,9 @@ The deterministic masternode state gains:
 ```text
 PQGlobalKeyRecord {
     uint16  version;            // record format
-    uint16  profile;            // GLOBAL_SLH_SHAKE_128S_V1
+    uint16  profile;            // GLOBAL_SHA256_SHRINCS_V1
     uint32  keyVersion;         // monotonic for this proTxHash
-    bytes32 publicKey;           // FIPS 205 PK.seed || PK.root
+    bytes48 publicKey;           // SHA-256 SHRINCS
     ChildKeyTreeCommitment childCommitment;
     uint32  activatedHeight;
 }
@@ -783,11 +752,12 @@ keyVersion, publicKey, completeChildCommitment, transactionInputsHash
 ```
 
 An `INITIAL` transaction uses the owner authority from the previous
-deterministic-masternode snapshot. Payload format 1 identifies the owner
-authority with a separate byte. Owner type 0 carries a canonical 65-byte
-compact ECDSA signature. Owner type 1 carries the current owner key version,
-leaf version, 32-byte public key, successor commitment, derivation nonce
-and 7,856-byte SLH signature. The ECDSA owner signs:
+deterministic-masternode snapshot. Payload format 3 identifies the owner
+authority with a separate byte. Type 0 carries the 65-byte compact ECDSA
+owner signature during preparation. Type 1 includes the owner version and
+suite, the 48-byte opening, successor suite and commitment, derivation
+nonce and a length-prefixed SHRINCS signature. Only rotation adds a second
+operator signature for candidate possession. The ECDSA owner signs:
 
 ```text
 SYS_PQ_GLOBAL_OWNER_REGISTER_V1,
@@ -800,13 +770,13 @@ transactionInputsHash
 ```
 
 The owner signature bytes are excluded from the digest. `INITIAL` requires a
-current-owner signature plus the independent new-global-key SLH-DSA proof of
+current-owner signature plus the independent new-global-key SHRINCS proof of
 possession. The ECDSA owner requires a recoverable compact signature with header 27
 through 34. Enrolled owners use the P2MR owner type for both operations. Its
 `SYS_PQ_GLOBAL_P2MR_OWNER_REGISTER_V1` digest binds the operation, owner version,
 commitment to the supplied opening and next owner commitment. An INITIAL
 recovery advances the revoked global version by exactly one. ROTATE also
-requires a signature from the current global key. During preparation an unenrolled owner may leave rotation to the current operator.
+requires signatures from the current and candidate global keys. During preparation an unenrolled owner may leave rotation to the current operator.
 From activation, global registration and rotation require an enrolled PQ owner.
 
 Rotation additionally binds the complete old record and is signed by the old
@@ -1953,19 +1923,19 @@ the journal, and the process together. Such unsupported cloning can violate the
 scheduled profile's one-signature-per-authorized-leaf assumption for that one
 identity, but cannot create another roster slot or additional quorum weight.
 
-## 9. Direct global-SLH MNAUTH
+## 9. Direct SHRINCS MNAUTH
 
-MNAUTH uses the global SLH-DSA-SHAKE-128s key directly, as a deliberate design
-choice. It remains peer identity/DoS protection, not an encrypted secure
-channel.
+MNAUTH authenticates a peer with the global operator key. The fixed
+5,816-byte message carries a stateless signature. The underlying transport
+determines confidentiality.
 
 ```text
 PQMNAUTH {
-    uint16  version;
+    uint16  version;   // exactly 2
     uint256 signerProTxHash;
     uint32  signerGlobalKeyVersion;
     uint8   signerRole;
-    bytes7856 signature;
+    bytes5777 signature;
 }
 ```
 
@@ -2003,7 +1973,7 @@ verification, implementation requires all of the following:
 - a fresh unpredictable challenge bound to that connection and direction;
 - the connection initiator signs first; the inbound responder signs only after
   verifying that proof, and at most one local signing attempt is reserved;
-- bounded asynchronous verification and signing executors; neither SLH operation
+- bounded asynchronous verification and signing executors; neither SHRINCS operation
   runs on a net-processing thread;
 - reconnect-resistant actual-keyed-netgroup and global admission before
   verification; outbound initiator signing is admitted only when the connected
@@ -2021,7 +1991,7 @@ verification, implementation requires all of the following:
   inbound attempts cannot consume that reserve, and the total verification
   attempt, worker, and queue limits remain bounded;
 - cheap structure, service-bit, proTxHash, key-version, and duplicate checks
-  before SLH verification;
+  before SHRINCS verification;
 - mandatory random VERSION cookies plus initiator-first response gating before
   the expensive inbound signing path;
 - hard disconnect/misbehavior handling for malformed or repeated messages; and
@@ -2922,7 +2892,7 @@ restore, or enforce a PQ ChainLock.
 An existing validated legacy datadir captures its exact `A-1` predecessor and
 rebuilds Core and paired Geth state through the migration described above.
 Operators can then confirm their first PQ owner enrollment and register their
-global SLH operator and scheduled SHRINCS child root while ChainLocks remain disabled
+global SHRINCS operator and scheduled SHRINCS child root while ChainLocks remain disabled
 by spork. A preexisting operator registration is retained. The first eligible snapshots
 that include the new owner can select that operator. Sentries also need a registered
 PQ voting delegate for rewards. Their deterministic MN
@@ -3090,9 +3060,9 @@ Expected failures are fail-closed:
 
 ### Cryptographic and wire tests
 
-- Official FIPS 205 SLH-DSA-SHAKE-128s ACVP/KAT vectors for key generation,
-  signature generation, and signature verification against the exact pinned,
-  minimized implementation.
+- Cross-check stateless operator, owner, funding, voting spend, payment
+  and collateral signatures using the same digest and key across roles.
+  Each verifier must accept only the signature from its own domain.
 - Cross-implementation vectors for SHA-256 SHRINCS key derivation, signing
   and verification at every authorized slot. Check the exact assigned index,
   complete path, public key, message and separation from every other role.
@@ -3111,17 +3081,17 @@ Expected failures are fail-closed:
 ### Deterministic state and quorum tests
 
 - Roster/key-root agreement across implementations and architectures.
-- Initial tx86 authorization requires both the current ECDSA-or-SLH owner and the new
-  SLH key's proof of possession; active rotation requires the current SLH key,
+- Initial tx86 authorization requires both the current ECDSA-or-SHRINCS owner and the new
+  SHRINCS key's proof of possession; active rotation requires the current SHRINCS key,
   while owner recovery is rejected before PQ revocation plus the full
   1,152-block delay.
 - Preparation owner migration preserves historical operator/voting/payout
   state; migrated owners cannot fall back to ECDSA. At activation, root-bearing
-  nodes without both an active SLH owner record and an active PQ voting record
+  nodes without both an active SHRINCS owner record and an active PQ voting record
   are excluded from payments, including the audit fallback; late enrollment restores
   eligibility without replacing roots.
 - Independent provider and unfunded owner wallets complete prepare/decode/sign/
-  submit for both ECDSA and SLH owners. Mutated requests or outputs, wrong
+  submit for both ECDSA and SHRINCS owners. Mutated requests or outputs, wrong
   owner wallets, invalid signatures, and stale owner versions are rejected.
 - Owner rotation and branch rollback preserve exact key versions, and owner
   storage/dump/import remains separate from delegated voting authority.
@@ -3196,7 +3166,7 @@ Expected failures are fail-closed:
   concurrently created exact-successor view.
 - In-process ROTATE/fallback lifecycle coverage publishes the signing context
   through production refresh, completes outbound VERSION/VERACK and real
-  global-SLH MNAUTH, and delivers queued tip callbacks. Check stable collector
+  SHRINCS MNAUTH, and delivers queued tip callbacks. Check stable collector
   and fallback state within the window, the fallback connection marked for
   retirement at expiry, and retirement of the old published context on refresh.
   The fixture supplies prevalidated chain/registry/parent state, a cached local
@@ -3245,7 +3215,7 @@ Expected failures are fail-closed:
   recovery statement: the journal's operator, child epoch, and physical leaf
   must identify the scheduled slot; its signed message hash and stored signature
   must match the reconstructed signer-bound share transcript; and the child
-  public key, outer proof, and WOTS+ signature must verify against the frozen
+  public key, outer proof, and scheduled SHRINCS signature must verify against the frozen
   root. Require production-collector acceptance of that same share, not only a
   non-empty journal or a signing log line.
 - Historical coverage must reject a wrong receipt/B, signature, branch,
@@ -3305,7 +3275,7 @@ Expected failures are fail-closed:
   CLSIG retrieval, restart import, transaction finality, and rejection of a
   previously validated greater-work competing branch. Neither layer reduces
   the 400/267/3-of-4 geometry or injects a prebuilt final certificate.
-- The pruned-sync returning-operator regression must use a real local SLH-DSA
+- The pruned-sync returning-operator regression must use a real local SHRINCS
   key, production child-key derivation for every exercised epoch, normal cache
   loading and proof validation, the durable signer journal, and the production
   collector. Its deterministic-masternode/PQ registration population remains
@@ -3585,10 +3555,9 @@ The following must be resolved in code and release artifacts before activation:
 - global-key registration start height and, if a separate shadow rollout is
   used, its start height;
 - maximum future registry horizon and transaction fee/relay policy for the
-  8,112-byte tx86 payload;
-- official FIPS 205 SLH-DSA-SHAKE-128s ACVP/KAT evidence for key generation,
-  signature generation, and signature verification using the exact pinned,
-  minimized implementation on every supported platform;
+  largest tx86 payload of 17,659 bytes,
+- independent vectors and platform tests for every stateless and compact
+  signing domain in the pinned SHA-256 SHRINCS implementation,
 - independent review of the exact scheduled SHRINCS construction, its SHA-256
   and HMAC-SHA256 domains, 48-byte epoch key, 660-byte signature,
   explicit 235-leaf schedule, KAT hashes, source revision, bounded-use argument,
@@ -3662,13 +3631,11 @@ alone is not cryptographic validation.
 
 ## 16. References and security caveat
 
-- NIST, [FIPS 205: Stateless Hash-Based Digital Signature Standard](https://doi.org/10.6028/NIST.FIPS.205), August 2024.
-- NIST, [FIPS 202: SHA-3 Standard](https://doi.org/10.6028/NIST.FIPS.202).
+- [Pinned SHRINCS implementation](https://github.com/AppliedPQC/shrincs-rs/tree/e4b37e8c7536ae54f616f55d7e5f73970ad18918).
+- [SHRINCS security analysis](https://github.com/SHRINCS/Security-Analysis/tree/1507370cb408d53e527c4411de88079adf7f2972).
+
 - Dash, [DIP-0008: ChainLocks](https://github.com/dashpay/dips/blob/master/dip-0008.md), for the ancestry-finality model from which the existing Syscoin flow derives.
 
-FIPS 205 standardizes the global SLH-DSA-SHAKE-128s profile. The scheduled
-SHRINCS child profile uses SHA-256. Its explicit-index,
-bounded-use composition and this raw multi-quorum protocol still require
-independent review. This document is an engineering design to make assumptions,
-state, wire behavior, and failure modes reviewable; it is not a
-production-readiness claim.
+The scheduled composition, its 235-use bound and the raw multi-quorum
+protocol require independent review. Matching test vectors alone cannot
+establish a security level for this profile.

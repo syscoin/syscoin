@@ -4,6 +4,7 @@
 
 #include <consensus/params.h>
 #include <node/psbt.h>
+#include <test/util/pq_role_key.h>
 #include <test/data/script_tests.json.h>
 #include <test/data/shrincs_cold_collateral_vector.h>
 #include <test/data/shrincs_payment_vectors.h>
@@ -1908,38 +1909,39 @@ BOOST_AUTO_TEST_CASE(compute_tapleaf)
     BOOST_CHECK_EQUAL(ComputeTapleafHash(0xc2, Span(script)), tlc2);
 }
 
+static constexpr unsigned SHRINCS_FLAGS{SCRIPT_VERIFY_SHRINCS_PAYMENT | SCRIPT_VERIFY_SHRINCS_OWNER | SCRIPT_VERIFY_P2MR_TYPED_SENTRY};
+
 BOOST_AUTO_TEST_CASE(p2mr_commitment_vector)
 {
     // Independent SHA256 tagged-hash vector, using consensus byte order.
     const uint256 genesis{uint256::ONEV};
-    slhdsa::PublicKey key{};
+    shrincs_dev::PublicKey key{};
     for (size_t i = 0; i < key.size(); ++i) key[i] = i;
-    const uint256 commitment{p2mr::KeyCommitment(genesis, key)};
-    BOOST_CHECK_EQUAL(commitment.GetHex(), "aaba97151d22d85ce9f425725218f8dd16945f76ab9f44168962a69d110b4e01");
+    const uint256 commitment{p2mr::ShrincsColdCollateralKeyCommitment(genesis, key)};
+    BOOST_CHECK_EQUAL(commitment.GetHex(), "b963afe1f76e7c90eca1a1ca5de142e2f9e1c2db544184cbe424f9dc35ba6954");
     const CScript script{p2mr::CollateralScript(genesis, commitment)};
-    BOOST_CHECK_EQUAL(HexStr(script), "5220ef3e7456afaeddf0cbb5267e503899acbea9e73128d12bc0778604ba9f168023");
+    BOOST_CHECK_EQUAL(HexStr(script), "5220bcd1d450f61e09cb32a9c8fdbf30fb2362980db6fba83ce1b86e7aadc031cdc9");
     BOOST_CHECK(p2mr::IsOutput(script));
     CTxDestination destination;
     BOOST_REQUIRE(ExtractDestination(script, destination));
     const std::string address{EncodeDestination(destination)};
     BOOST_CHECK(GetScriptForDestination(DecodeDestination(address)) == script);
     BOOST_CHECK(address.starts_with(Params().Bech32HRP() + "1z"));
-    for (const auto& [role, expected_root] : {
-            std::pair{p2mr::Role::OWNER, "967cd874402056b5c82d61296bd4a38f044985325ea1a05d53352d2bb8b62ab7"},
-            std::pair{p2mr::Role::VOTING, "c5d59e8c35330d87dab83fe57a8184927c1b6878baa54b85d8bb8dd02d94fa5d"}}) {
-        const uint256 inner{p2mr::KeyCommitment(genesis, key, role)};
-        const auto outer{p2mr::AuthorityRoot(genesis, inner, role)};
-        BOOST_CHECK_EQUAL(HexStr(outer), expected_root);
-        const auto output{p2mr::AuthorityScript(genesis, inner, role)};
+    const auto voter{p2mr::MakeShrincsVotingOpening(genesis, key)};
+    BOOST_REQUIRE(voter);
+    for (const auto& [outer, expected_root] : {
+            std::pair{p2mr::ShrincsOwnerRoot(genesis, key), "978f4c7416815f02f3edcbbf43f06f21283e5e577a0fe73c87ab6ba26b08c278"},
+            std::pair{voter->root, "2b0a6b9d2bb51cb456b2fda15ffcd4cce7fa697a679d6d8b60967e39b2c5ea79"}}) {
+        const auto output{CScript{} << OP_2 << ToByteVector(outer)};
         BOOST_REQUIRE(ExtractDestination(output, destination));
         BOOST_CHECK_EQUAL(HexStr(output), std::string{"5220"} + expected_root);
         BOOST_CHECK(GetScriptForDestination(DecodeDestination(EncodeDestination(destination))) == output);
     }
-    BOOST_CHECK(p2mr::KeyCommitment(uint256{}, key) != commitment);
+    BOOST_CHECK(p2mr::ShrincsColdCollateralKeyCommitment(uint256{}, key) != commitment);
     BOOST_CHECK(p2mr::CollateralScript(uint256{}, commitment) != script);
     const uint256 bootstrap_root{ParseHex("202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f")};
     BOOST_CHECK_EQUAL(HexStr(p2mr::BoundCollateralScript(genesis, commitment, bootstrap_root)),
-                      "522061bd359d51576840b967ccbfb494be1cf71b5be7e2d8baf61d25b9478d4fd37f");
+                      "5220818f3681b55d540d071c3952c924e5c5167d7e85f5ceb1ff21e52e75a8690f23");
     BOOST_CHECK(p2mr::BoundCollateralScript(genesis, commitment, {}).empty());
     BOOST_CHECK(!p2mr::IsActive(10, 9));
     BOOST_CHECK(p2mr::IsActive(10, 10));
@@ -1990,36 +1992,33 @@ BOOST_AUTO_TEST_CASE(p2mr_native_tree)
 BOOST_AUTO_TEST_CASE(p2mr_owner_and_voting_spends)
 {
     const uint256 genesis{uint256::ONEV};
-    const auto key{slhdsa::GenerateSecretKey(slhdsa::KeyGenerationSeed{})};
-    slhdsa::PublicKey pubkey;
-    BOOST_REQUIRE(key && key->GetPublicKey(pubkey));
+    const llmq::pq::test::OwnerKey key{23};
     for (const auto role : {p2mr::Role::OWNER, p2mr::Role::VOTING}) {
         const auto other{role == p2mr::Role::OWNER ? p2mr::Role::VOTING : p2mr::Role::OWNER};
-        const CTxOut coin{COIN, p2mr::AuthorityScript(genesis, p2mr::KeyCommitment(genesis, pubkey, role), role)};
+        const CTxOut coin{COIN, key.Output(genesis, role)};
         CMutableTransaction spend;
         spend.vin.emplace_back(uint256::ONEV, 1);
         spend.vout.emplace_back(COIN / 2, CScript{} << OP_TRUE);
         PrecomputedTransactionData txdata;
         txdata.Init(spend, {coin}, true);
         auto& witness{spend.vin[0].scriptWitness};
-        BOOST_CHECK(!p2mr::SignSpend(genesis, *key, spend, 0, txdata, witness, p2mr::Role::COLLATERAL));
-        BOOST_CHECK(!p2mr::SignSpend(genesis, *key, spend, 0, txdata, witness, other));
-        BOOST_REQUIRE(p2mr::SignSpend(genesis, *key, spend, 0, txdata, witness, role));
-        const auto verify = [&](unsigned flags = STANDARD_SCRIPT_VERIFY_FLAGS) {
+        BOOST_CHECK(!key.Spend(genesis, spend, 0, txdata, witness, p2mr::Role::COLLATERAL));
+        BOOST_CHECK(!key.Spend(genesis, spend, 0, txdata, witness, other));
+        BOOST_REQUIRE(key.Spend(genesis, spend, 0, txdata, witness, role));
+        const auto verify = [&](unsigned flags = STANDARD_SCRIPT_VERIFY_FLAGS | SHRINCS_FLAGS) {
             CTransaction tx{spend};
             const TransactionSignatureChecker checker{&tx, 0, coin.nValue, txdata, MissingDataBehavior::FAIL};
             return VerifyScript(tx.vin[0].scriptSig, coin.scriptPubKey, &tx.vin[0].scriptWitness,
-                                flags, checker);
+                                flags, checker, nullptr, &genesis);
         };
         BOOST_REQUIRE(verify());
-        BOOST_CHECK(verify(STANDARD_SCRIPT_VERIFY_FLAGS | SCRIPT_VERIFY_SHRINCS_PAYMENT));
+        BOOST_CHECK(!verify(STANDARD_SCRIPT_VERIFY_FLAGS | SCRIPT_VERIFY_SHRINCS_PAYMENT));
         BOOST_CHECK_EQUAL(41 * 4 + GetSerializeSize(witness.stack, PROTOCOL_VERSION), p2mr::AUTHORITY_INPUT_WEIGHT);
         auto& leaf{witness.stack[2]};
         BOOST_REQUIRE_EQUAL(leaf.size(), 68U);
         const auto marker{leaf.front()};
         for (const auto wrong : {other == p2mr::Role::OWNER ? OP_1 : OP_2, OP_3, OP_0}) {
             leaf.front() = wrong;
-            BOOST_CHECK(!p2mr::CheckSpendLeaf(leaf, witness.stack[3], pubkey));
             BOOST_CHECK(!verify());
         }
         leaf.front() = marker;
@@ -2095,8 +2094,7 @@ BOOST_AUTO_TEST_CASE(p2mr_shrincs_payment_profiles)
         return syscoinconsensus_verify_script_with_spent_outputs(prevout.scriptPubKey, prevout.scriptPubKeySize,
             coin.nValue, UCharCast(stream.data()), stream.size(), &prevout, 1, 0, flags, &err);
     };
-    constexpr unsigned lib_flags{syscoinconsensus_SCRIPT_FLAGS_VERIFY_ALL | syscoinconsensus_SCRIPT_FLAGS_VERIFY_REGTEST_SHRINCS_PAYMENT};
-    static_assert(!(syscoinconsensus_SCRIPT_FLAGS_VERIFY_ALL & syscoinconsensus_SCRIPT_FLAGS_VERIFY_REGTEST_SHRINCS_PAYMENT));
+    constexpr unsigned lib_flags{syscoinconsensus_SCRIPT_FLAGS_VERIFY_ALL};
     syscoinconsensus_error err;
 #endif
     const auto check_signing = [&](unsigned extra_flags, bool expected) {
@@ -2119,7 +2117,7 @@ BOOST_AUTO_TEST_CASE(p2mr_shrincs_payment_profiles)
     for (const auto signature : {vectors::stateful, vectors::stateless}) {
         witness.stack = {ParseHex(signature), ParseHex(vectors::key), ParseHex(vectors::leaf), ParseHex(vectors::control)};
         BOOST_REQUIRE(verify(release_flags));
-        check_signing(SCRIPT_VERIFY_REGTEST_SHRINCS_PAYMENT, true);
+        check_signing(SCRIPT_VERIFY_SHRINCS_PAYMENT, true);
         check_signing(0, false);
 #if defined(HAVE_CONSENSUS_LIB)
         BOOST_CHECK_EQUAL(lib_verify(lib_flags, err), 1);
@@ -2136,16 +2134,14 @@ BOOST_AUTO_TEST_CASE(p2mr_shrincs_payment_profiles)
         wrong_role[0] = OP_1;
         BOOST_CHECK(!p2mr::CheckShrincsPaymentLeaf(wrong_role, witness.stack[3], witness.stack[1]));
         witness.stack[0].back() ^= 1;
-        check_signing(SCRIPT_VERIFY_REGTEST_SHRINCS_PAYMENT, false);
+        check_signing(SCRIPT_VERIFY_SHRINCS_PAYMENT, false);
         BOOST_CHECK(!verify(release_flags));
 #if defined(HAVE_CONSENSUS_LIB)
         BOOST_CHECK_EQUAL(lib_verify(lib_flags, err), 0);
-        BOOST_CHECK_EQUAL(lib_verify(syscoinconsensus_SCRIPT_FLAGS_VERIFY_ALL, err), 1);
 #endif
         witness.stack[0].pop_back();
         BOOST_CHECK(!verify(release_flags));
-        BOOST_CHECK(!p2mr::CheckSpendLeaf(witness.stack[2], witness.stack[3], witness.stack[1]));
-        BOOST_CHECK(!p2mr::IsSupportedSignatureLeaf(p2mr::SHRINCS_PAYMENT_LEAF));
+        BOOST_CHECK(!shrincs_dev::HasValidSignatureSize(witness.stack[0]));
     }
 }
 
@@ -2174,7 +2170,7 @@ BOOST_AUTO_TEST_CASE(p2mr_shrincs_sentry_role_openings)
     BOOST_REQUIRE(vote && collateral);
     BOOST_CHECK(p2mr::ShrincsOwnerRoot(genesis, owner) == owner_root);
     BOOST_CHECK(p2mr::ShrincsColdCollateralKeyCommitment(genesis, cold) == cold_commitment);
-    BOOST_CHECK(p2mr::ShrincsBoundCollateralRoot(genesis, cold_commitment, owner_root) == cold_root);
+    BOOST_CHECK(p2mr::BoundCollateralRoot(genesis, cold_commitment, owner_root) == cold_root);
     BOOST_CHECK(vote->root == voting_root);
     BOOST_CHECK(collateral->root == cold_root);
     BOOST_CHECK(std::equal(vote->leaf.begin(), vote->leaf.end(), expected_voting_leaf.begin(), expected_voting_leaf.end()));
@@ -2226,37 +2222,31 @@ BOOST_AUTO_TEST_CASE(p2mr_shrincs_sentry_role_openings)
 
 BOOST_AUTO_TEST_CASE(p2mr_bound_collateral_spend)
 {
-    const uint256 genesis{uint256::ONEV};
-    const auto cold{slhdsa::GenerateSecretKey(slhdsa::KeyGenerationSeed{})};
-    slhdsa::KeyGenerationSeed owner_seed{};
-    owner_seed[0] = 1;
-    const auto owner{slhdsa::GenerateSecretKey(owner_seed)};
-    slhdsa::PublicKey cold_key, owner_key;
-    BOOST_REQUIRE(cold && cold->GetPublicKey(cold_key));
-    BOOST_REQUIRE(owner && owner->GetPublicKey(owner_key));
-    const auto owner_root{p2mr::AuthorityRoot(genesis, p2mr::KeyCommitment(genesis, owner_key, p2mr::Role::OWNER), p2mr::Role::OWNER)};
-    const CTxOut coin{COIN, p2mr::BoundCollateralScript(genesis, p2mr::KeyCommitment(genesis, cold_key), owner_root)};
+    const auto& genesis{Params().GetConsensus().hashGenesisBlock};
+    const llmq::pq::test::OwnerKey cold{12}, owner{13};
+    const uint256 owner_root{p2mr::ShrincsOwnerRoot(genesis, owner.public_key)};
+    const CTxOut coin{COIN, p2mr::BoundCollateralScript(genesis, p2mr::ShrincsColdCollateralKeyCommitment(genesis, cold.public_key), owner_root)};
     CMutableTransaction spend;
     spend.vin.emplace_back(uint256::ONEV, 1);
     spend.vout.emplace_back(COIN / 2, CScript{} << OP_TRUE);
     PrecomputedTransactionData txdata;
     txdata.Init(spend, {coin}, true);
     CScriptWitness witness;
-    BOOST_CHECK(!p2mr::SignSpend(genesis, *owner, spend, 0, txdata, witness, p2mr::Role::COLLATERAL, owner_root));
-    BOOST_CHECK(!p2mr::SignSpend(genesis, *cold, spend, 0, txdata, witness));
-    BOOST_REQUIRE(p2mr::SignSpend(genesis, *cold, spend, 0, txdata, witness, p2mr::Role::COLLATERAL, owner_root));
+    BOOST_CHECK(!owner.Spend(genesis, spend, 0, txdata, witness, p2mr::Role::COLLATERAL, owner_root));
+    BOOST_CHECK(!cold.Spend(genesis, spend, 0, txdata, witness));
+    BOOST_REQUIRE(cold.Spend(genesis, spend, 0, txdata, witness, p2mr::Role::COLLATERAL, owner_root));
     BOOST_CHECK_EQUAL(41 * 4 + GetSerializeSize(witness.stack, PROTOCOL_VERSION), p2mr::BOUND_COLLATERAL_INPUT_WEIGHT);
 
     auto finalize = [&](const CScriptWitness& pending) {
         PartiallySignedTransaction psbt{spend};
         psbt.inputs[0].witness_utxo = coin;
         psbt.inputs[0].SetP2MRPartialWitness(pending);
-        return FinalizePSBT(psbt);
+        return FinalizePSBT(psbt, SHRINCS_FLAGS);
     };
     PartiallySignedTransaction pending{spend};
     pending.inputs[0].witness_utxo = coin;
     pending.inputs[0].SetP2MRPartialWitness(witness);
-    const auto analysis{node::AnalyzePSBT(pending)};
+    const auto analysis{node::AnalyzePSBT(pending, SHRINCS_FLAGS)};
     BOOST_CHECK(!analysis.inputs[0].is_final);
     BOOST_CHECK(analysis.estimated_vsize.has_value());
     BOOST_CHECK(analysis.estimated_feerate.has_value());
@@ -2264,22 +2254,22 @@ BOOST_AUTO_TEST_CASE(p2mr_bound_collateral_spend)
     for (size_t index : {0U, 1U, 34U, 67U, 100U}) {
         auto changed{witness};
         changed.stack[2].at(index) ^= 1;
-        BOOST_CHECK(!p2mr::CheckSpendLeaf(changed.stack[2], changed.stack[3], cold_key));
+        BOOST_CHECK(!p2mr::CheckShrincsCollateralLeaf(genesis, changed.stack[2], changed.stack[3], cold.public_key));
         BOOST_CHECK(!finalize(changed));
     }
     witness.stack[2][68] ^= 1;
     BOOST_CHECK(!finalize(witness));
 }
 
-BOOST_AUTO_TEST_CASE(p2mr_typed_sentry_dispatch_dormant)
+BOOST_AUTO_TEST_CASE(p2mr_typed_sentry_dispatch)
 {
     struct SelectiveChecker final : BaseSignatureChecker {
         mutable unsigned calls{0};
-        bool CheckP2MRSignature(uint8_t discriminator, Span<const unsigned char> signature,
+        bool CheckP2MRSignature(p2mr::Role role, Span<const unsigned char> signature,
                                 Span<const unsigned char> public_key, ScriptExecutionData& execdata) const override
         {
             ++calls;
-            return discriminator == p2mr::SHRINCS_COLD_SPEND_SIGNATURE &&
+            return role == p2mr::Role::COLLATERAL &&
                    signature.size() == 5777 && public_key.size() == 48 &&
                    execdata.m_tapleaf_hash_init && execdata.m_codeseparator_pos_init &&
                    execdata.m_codeseparator_pos == std::numeric_limits<uint32_t>::max() &&
@@ -2302,7 +2292,7 @@ BOOST_AUTO_TEST_CASE(p2mr_typed_sentry_dispatch_dormant)
                             const uint256* expected_genesis = nullptr) {
         return VerifyScript({}, out, &item, flags, checker, nullptr, expected_genesis);
     };
-    // Prove old interpreter behavior and the staged entry point are distinct.
+    // A pre-activation script flag set leaves the typed suite disabled.
     BOOST_CHECK(verify(output, witness, BASE));
     BOOST_CHECK_EQUAL(checker.calls, 0U);
     BOOST_CHECK(!verify(output, witness, STRICT_FLAGS));
@@ -2331,17 +2321,18 @@ BOOST_AUTO_TEST_CASE(p2mr_typed_sentry_dispatch_dormant)
     CScriptWitness voting_witness;
     voting_witness.stack = {witness.stack[0], cold, ToByteVector(voting->leaf), voting->control};
     BOOST_CHECK(!verify(voting_out, voting_witness, STRICT_FLAGS, &genesis));
+    BOOST_CHECK_EQUAL(checker.calls, 2U);
 
     // The strict c2 rejection precedes the generic depth-zero future path.
     const CScript leaf{CScript{} << OP_RETURN};
-    for (const uint8_t version : {p2mr::SLH_LEAF_VERSION, uint8_t{0xc6}}) {
+    for (const uint8_t version : {p2mr::RETIRED_LEAF, uint8_t{0xc6}}) {
         const CScript out{CScript{} << OP_2 << ToByteVector(ComputeTapleafHash(version, leaf))};
         CScriptWitness depth_zero;
         depth_zero.stack = {ToByteVector(leaf), {static_cast<unsigned char>(version | 1)}};
         BOOST_CHECK(verify(out, depth_zero, BASE));
-        BOOST_CHECK_EQUAL(verify(out, depth_zero, STRICT_FLAGS, &genesis), version != p2mr::SLH_LEAF_VERSION);
+        BOOST_CHECK_EQUAL(verify(out, depth_zero, STRICT_FLAGS, &genesis), version != p2mr::RETIRED_LEAF);
     }
-    BOOST_CHECK_EQUAL(checker.calls, 1U);
+    BOOST_CHECK_EQUAL(checker.calls, 2U);
 }
 
 BOOST_AUTO_TEST_CASE(p2mr_candidate_funded_shrincs_collateral_output)
@@ -2384,7 +2375,10 @@ BOOST_AUTO_TEST_CASE(p2mr_candidate_funded_shrincs_collateral_output)
     BOOST_CHECK(other_policy->output != policy->output);
 
     const CScript change{CScript{} << OP_2 << ToByteVector(p2mr::ShrincsPaymentRoot(genesis, keys[2]))};
-    const CScript legacy_c2{p2mr::BoundCollateralScript(genesis, policy->cold_commitment, policy->bootstrap_owner_root)};
+    BOOST_CHECK(policy->output == p2mr::BoundCollateralScript(genesis, policy->cold_commitment, policy->bootstrap_owner_root));
+    const auto retired{ComputeTapbranchHash(ComputeTapleafHash(p2mr::RETIRED_LEAF, spend->leaf),
+                                            ComputeTapleafHash(TAPROOT_LEAF_TAPSCRIPT, CScript{} << OP_RETURN))};
+    const CScript legacy_c2{CScript{} << OP_2 << ToByteVector(retired)};
     std::vector<CTxOut> outputs{{AMOUNT, change}, {AMOUNT, policy->output}, {AMOUNT, legacy_c2}};
     const auto check = [&](uint32_t index, CAmount amount) {
         return p2mr::CheckShrincsFundedCollateralOutput(
@@ -2451,14 +2445,11 @@ BOOST_AUTO_TEST_CASE(p2mr_typed_sentry_cold_signed_transaction)
     BOOST_CHECK(!validate(spend, changed_prevout));
 }
 
-BOOST_AUTO_TEST_CASE(p2mr_slh_spend)
+BOOST_AUTO_TEST_CASE(p2mr_shrincs_cold_spend)
 {
     const uint256 genesis{uint256::ONEV};
-    const auto key{slhdsa::GenerateSecretKey(slhdsa::KeyGenerationSeed{})};
-    BOOST_REQUIRE(key.has_value());
-    slhdsa::PublicKey pubkey;
-    BOOST_REQUIRE(key->GetPublicKey(pubkey));
-    const CTxOut collateral{10 * COIN, p2mr::CollateralScript(genesis, p2mr::KeyCommitment(genesis, pubkey))};
+    const llmq::pq::test::OwnerKey key{21};
+    const CTxOut collateral{10 * COIN, key.Output(genesis, p2mr::Role::COLLATERAL)};
     const CTxOut fee_coin{COIN, CScript{} << OP_TRUE};
     CMutableTransaction spend;
     spend.vin.emplace_back(uint256::ONEV, 1);
@@ -2468,24 +2459,19 @@ BOOST_AUTO_TEST_CASE(p2mr_slh_spend)
 
     PrecomputedTransactionData signing_data;
     signing_data.Init(spend, {collateral, fee_coin}, true);
-    BOOST_CHECK(!p2mr::SignSpend(uint256{}, *key, spend, 0, signing_data, spend.vin[0].scriptWitness));
-    BOOST_CHECK(!p2mr::SignSpend(genesis, *key, spend, 1, signing_data, spend.vin[0].scriptWitness));
-    BOOST_REQUIRE(p2mr::SignSpend(genesis, *key, spend, 0, signing_data, spend.vin[0].scriptWitness));
+    BOOST_CHECK(!key.Spend(uint256{}, spend, 0, signing_data, spend.vin[0].scriptWitness));
+    BOOST_CHECK(!key.Spend(genesis, spend, 1, signing_data, spend.vin[0].scriptWitness));
+    BOOST_REQUIRE(key.Spend(genesis, spend, 0, signing_data, spend.vin[0].scriptWitness));
     const auto verify = [&](const CMutableTransaction& candidate, const CTxOut& other_input,
-                            unsigned int flags = STANDARD_SCRIPT_VERIFY_FLAGS) {
+                            unsigned int flags = STANDARD_SCRIPT_VERIFY_FLAGS | SHRINCS_FLAGS) {
         CTransaction tx{candidate};
         PrecomputedTransactionData data;
         data.Init(tx, {collateral, other_input});
         const TransactionSignatureChecker checker{&tx, 0, collateral.nValue, data, MissingDataBehavior::FAIL};
-        return VerifyScript(tx.vin[0].scriptSig, collateral.scriptPubKey, &tx.vin[0].scriptWitness, flags, checker);
+        return VerifyScript(tx.vin[0].scriptSig, collateral.scriptPubKey, &tx.vin[0].scriptWitness, flags, checker, nullptr, &genesis);
     };
     BOOST_REQUIRE(verify(spend, fee_coin));
-    BOOST_CHECK(!verify(spend, fee_coin, STANDARD_SCRIPT_VERIFY_FLAGS | SCRIPT_VERIFY_P2MR_TYPED_SENTRY));
-    Consensus::Params prepared{};
-    prepared.nPQPreparationHeight = 2;
-    prepared.SegwitHeight = 1;
-    BOOST_REQUIRE(verify(spend, fee_coin, STANDARD_SCRIPT_VERIFY_FLAGS |
-        p2mr::PaymentVerificationFlagsAtHeight(prepared, 2)));
+    BOOST_CHECK(!verify(spend, fee_coin, STANDARD_SCRIPT_VERIFY_FLAGS));
     // All prevout amounts, scripts, outpoints, sequences and every output are signed.
     CTxOut changed_fee_coin{fee_coin};
     changed_fee_coin.nValue++;
@@ -2510,8 +2496,8 @@ BOOST_AUTO_TEST_CASE(p2mr_slh_spend)
     const auto& stack{spend.vin[0].scriptWitness.stack};
     BOOST_REQUIRE_EQUAL(stack.size(), 4U);
     BOOST_CHECK_EQUAL(41 * 4 + GetSerializeSize(stack, PROTOCOL_VERSION), p2mr::COLLATERAL_INPUT_WEIGHT);
-    BOOST_CHECK_EQUAL(stack[0].size(), slhdsa::SIGNATURE_SIZE);
-    BOOST_CHECK_EQUAL(stack[1].size(), slhdsa::PUBLIC_KEY_SIZE);
+    BOOST_CHECK_EQUAL(stack[0].size(), shrincs_dev::STATELESS_SIGNATURE_BYTES);
+    BOOST_CHECK_EQUAL(stack[1].size(), sizeof(shrincs_dev::PublicKey));
     BOOST_CHECK_EQUAL(stack[3].size(), 33U);
     // The exact leaf, signature, public key, sibling and odd control byte must all agree.
     for (size_t item = 0; item < stack.size(); ++item) {
@@ -2547,9 +2533,20 @@ BOOST_AUTO_TEST_CASE(p2mr_slh_spend)
     };
     const unsigned int flags{syscoinconsensus_SCRIPT_FLAGS_VERIFY_ALL};
     syscoinconsensus_error err;
-    BOOST_CHECK_EQUAL(syscoinconsensus_verify_script_with_spent_outputs(collateral.scriptPubKey.data(), collateral.scriptPubKey.size(),
-        collateral.nValue, UCharCast(stream.data()), stream.size(), prevouts, 2, 0, flags, &err), 1);
+    const auto lib_verify = [&](const uint256& chain, unsigned size) {
+        return syscoinconsensus_verify_script_with_genesis(collateral.scriptPubKey.data(), collateral.scriptPubKey.size(),
+            collateral.nValue, UCharCast(stream.data()), stream.size(), prevouts, 2, chain.begin(), size, 0, flags, &err);
+    };
+    BOOST_CHECK_EQUAL(lib_verify(genesis, genesis.size()), 1);
     BOOST_CHECK_EQUAL(err, syscoinconsensus_ERR_OK);
+    BOOST_CHECK_EQUAL(lib_verify(uint256{2}, genesis.size()), 0);
+    BOOST_CHECK_EQUAL(err, syscoinconsensus_ERR_OK);
+    BOOST_CHECK_EQUAL(lib_verify(genesis, genesis.size() - 1), 0);
+    BOOST_CHECK_EQUAL(err, syscoinconsensus_ERR_INVALID_GENESIS);
+    BOOST_CHECK_EQUAL(lib_verify({}, genesis.size()), 0);
+    BOOST_CHECK_EQUAL(err, syscoinconsensus_ERR_INVALID_GENESIS);
+    BOOST_CHECK_EQUAL(syscoinconsensus_verify_script_with_spent_outputs(collateral.scriptPubKey.data(), collateral.scriptPubKey.size(),
+        collateral.nValue, UCharCast(stream.data()), stream.size(), prevouts, 2, 0, flags, &err), 0);
     BOOST_CHECK_EQUAL(syscoinconsensus_verify_script_with_amount(collateral.scriptPubKey.data(), collateral.scriptPubKey.size(),
         collateral.nValue, UCharCast(stream.data()), stream.size(), 0, flags, &err), 0);
     BOOST_CHECK_EQUAL(err, syscoinconsensus_ERR_SPENT_OUTPUTS_REQUIRED);
@@ -2562,22 +2559,24 @@ BOOST_AUTO_TEST_CASE(p2mr_slh_spend)
 #endif
 }
 
-BOOST_AUTO_TEST_CASE(p2mr_signature_cache_binds_leaf_version)
+BOOST_AUTO_TEST_CASE(p2mr_signature_cache_binds_role)
 {
-    // SYSCOIN: A cached spend signature only authenticates the version and purpose that produced it.
-    const auto key{slhdsa::GenerateSecretKey(slhdsa::KeyGenerationSeed{})};
-    slhdsa::PublicKey pubkey;
-    BOOST_REQUIRE(key && key->GetPublicKey(pubkey));
     const uint256 digest{uint256::ONEV};
-    const std::span<const uint8_t> context{p2mr::SPEND_CONTEXT, sizeof(p2mr::SPEND_CONTEXT) - 1};
-    slhdsa::Signature signature;
-    BOOST_REQUIRE(slhdsa::SignDeterministic(*key, {digest.begin(), digest.size()}, context, signature));
+    const llmq::pq::test::OwnerKey signer{31};
     const CTransaction tx{CMutableTransaction{}};
     PrecomputedTransactionData txdata;
     const CachingTransactionSignatureChecker checker{&tx, 0, 0, true, txdata};
-    BOOST_REQUIRE(checker.VerifyP2MRSignature(p2mr::SLH_LEAF_VERSION, signature, pubkey, digest));
-    BOOST_CHECK(!checker.VerifyP2MRSignature(0xc4, signature, pubkey, digest));
-    BOOST_CHECK(!p2mr::VerifySignature(p2mr::SLH_LEAF_VERSION, pubkey, digest, {}, signature));
+    constexpr p2mr::Role roles[]{p2mr::Role::VOTING, p2mr::Role::COLLATERAL, p2mr::Role::OWNER, p2mr::Role::PAYMENT};
+    const auto vote{signer.SignVote(digest)};
+    for (const auto role : roles) {
+        const auto sig{signer.SpendSignature(digest, role)};
+        BOOST_REQUIRE(checker.VerifyP2MRSignature(role, sig, signer.public_key, digest));
+        for (const auto other : roles) {
+            BOOST_CHECK_EQUAL(checker.VerifyP2MRSignature(other, sig, signer.public_key, digest), other == role);
+        }
+        BOOST_CHECK(!checker.VerifyP2MRSignature(role, sig, signer.public_key, uint256{}));
+        BOOST_CHECK(!checker.VerifyP2MRSignature(role, vote, signer.public_key, digest));
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()

@@ -15,7 +15,7 @@ inline bool CheckNativeReceipt(const std::vector<uint8_t>& proof, const std::vec
 {
     if (receipt.size() != NEVM_DATA_VERSIONED_HASH_SIZE || receipt.front() != NEVM_DATA_NATIVE_PROOF_VERSION_BYTE) return false;
     // Only the verifier supplies the recursion identity and batch statement.
-    std::array<uint8_t, 64> verified;
+    std::array<uint8_t, 64> verified{};
     if (!sysnat_verify(proof.data(), proof.size(), verified.data())) return false;
     const auto digest = dev::sha3(dev::bytesConstRef(verified.data(), verified.size()));
     return std::equal(digest.begin(), digest.end(), receipt.begin() + 1);

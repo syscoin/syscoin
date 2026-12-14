@@ -22,9 +22,6 @@ EXCLUDED_DIRS = ["depends/patches/",
                  "src/crc32c/",
                  "src/secp256k1/",
                  "src/minisketch/",
-                 # SYSCOIN: Preserve whitespace in the pinned SLH-DSA
-                 # reference sources; local wrappers remain linted.
-                 "src/crypto/slhdsa/vendor/",
                  "doc/release-notes/",
                  "src/qt/locale",
                  "src/immer/"]

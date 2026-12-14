@@ -227,6 +227,7 @@ struct OperatorKeyState {
         const GlobalKeyRecord& candidate,
         const uint256& transaction_inputs_hash,
         const GlobalSignature& old_global_key_signature,
+        const GlobalSignature& candidate_pop,
         bool check_sigs = true);
 
     [[nodiscard]] OperatorKeyStateResult ApplyProviderRevocation(

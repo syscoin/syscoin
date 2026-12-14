@@ -42,7 +42,7 @@ BOOST_AUTO_TEST_CASE(periodic_entropy_scheduler)
     }
 }
 
-// SYSCOIN: SLH-DSA key generation needs 48 random bytes even though each
+// SYSCOIN: SHRINCS operator key generation needs 48 random bytes even though each
 // underlying strong extraction is intentionally capped at 32 bytes.
 BOOST_AUTO_TEST_CASE(strong_random_chunked_tests)
 {
@@ -57,10 +57,10 @@ BOOST_AUTO_TEST_CASE(strong_random_chunked_tests)
     GetStrongRandBytesChunked(empty);
     std::array<uint8_t, 32> exact{};
     std::array<uint8_t, 33> one_over{};
-    std::array<uint8_t, 48> slh_seed{};
+    std::array<uint8_t, 48> operator_seed{};
     check(exact);
     check(one_over);
-    check(slh_seed);
+    check(operator_seed);
 }
 
 BOOST_AUTO_TEST_CASE(fastrandom_tests)

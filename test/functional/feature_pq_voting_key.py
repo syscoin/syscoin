@@ -143,11 +143,11 @@ class PQVotingKeyTest(DashTestFramework):
 
         self.log.info("An operator key alone cannot cast an owner's funding vote")
         assert_raises_rpc_error(
-            -8, "Private SLH voting key not known by wallet",
+            -8, "Private SHRINCS voting key not known by wallet",
             operator.gobject_vote_alias,
             self.proposal, "funding", "yes", self.mn.proTxHash)
         assert_raises_rpc_error(
-            -8, "online masternode SLH operator key",
+            -8, "online masternode SHRINCS operator key",
             owner.gobject_vote_alias,
             self.proposal, "valid", "yes", self.mn.proTxHash)
 
@@ -192,7 +192,7 @@ class PQVotingKeyTest(DashTestFramework):
         assert_equal(self.state()["pqVotingKeyVersion"], 2)
         self.assert_tally(0, 0)
         assert_raises_rpc_error(
-            -8, "Private SLH voting key not known by wallet",
+            -8, "Private SHRINCS voting key not known by wallet",
             owner.gobject_vote_alias,
             self.proposal, "funding", "yes", self.mn.proTxHash)
         self.mature_key()
@@ -228,7 +228,7 @@ class PQVotingKeyTest(DashTestFramework):
         assert_equal(self.state()["votingAddress"], "")
         self.assert_tally(0, 0)
         assert_raises_rpc_error(
-            -8, "Masternode has no active SLH voting key",
+            -8, "Masternode has no active SHRINCS voting key",
             owner.gobject_vote_alias,
             self.proposal, "funding", "yes", self.mn.proTxHash)
 

@@ -24,10 +24,10 @@ namespace llmq::pq {
 
 struct VotingKeyRecord;
 
-inline constexpr uint16_t PROVIDER_SERVICE_AUTH_VERSION{1};
-inline constexpr uint16_t PROVIDER_REVOKE_AUTH_VERSION{1};
-inline constexpr uint16_t MNAUTH_TRANSCRIPT_VERSION{1};
-inline constexpr uint8_t GOVERNANCE_AUTHORIZATION_VERSION{1};
+inline constexpr uint16_t PROVIDER_SERVICE_AUTH_VERSION{2};
+inline constexpr uint16_t PROVIDER_REVOKE_AUTH_VERSION{2};
+inline constexpr uint16_t MNAUTH_TRANSCRIPT_VERSION{2};
+inline constexpr uint8_t GOVERNANCE_AUTHORIZATION_VERSION{2};
 enum class GovernanceSigner : uint8_t { OPERATOR = 0, FUNDING_VOTER = 1 };
 inline constexpr uint16_t MAX_PROVIDER_REVOCATION_REASON{3};
 inline constexpr std::size_t MAX_PROVIDER_PAYOUT_SCRIPT_SIZE{10'000};
@@ -57,7 +57,9 @@ enum class GlobalAuthPurpose : uint8_t {
     GOVERNANCE_VOTE = 6,
     GOVERNANCE_PROPOSAL_VOTE = 8,
     RECOVERY_READINESS = 9,
-    GOVERNANCE_PROPOSAL_FUNDING_VOTE = 10,
+    ROTATION_POSSESSION = 11,
+    REGISTRATION_REQUEST = 12,
+    RECOVERY_POSSESSION = 13,
 };
 
 struct RecoveryReadinessAuthorization {
@@ -114,7 +116,7 @@ struct GovernanceAuthorization {
         2 * sizeof(uint8_t) + sizeof(int32_t) + 32 * 2 +
         sizeof(uint32_t) + GLOBAL_SIGNATURE_SIZE};
 
-    static constexpr std::size_t FUNDING_WIRE_SIZE{WIRE_SIZE + sizeof(uint8_t) + GLOBAL_PUBLIC_KEY_SIZE};
+    static constexpr std::size_t FUNDING_WIRE_SIZE{WIRE_SIZE + sizeof(uint8_t) + sizeof(shrincs_dev::PublicKey)};
 
     uint8_t version{GOVERNANCE_AUTHORIZATION_VERSION};
     GovernanceSigner signer_type{GovernanceSigner::OPERATOR};
@@ -123,11 +125,8 @@ struct GovernanceAuthorization {
     uint256 pro_tx_hash;
     uint32_t global_key_version{0};
     uint8_t voting_leaf_version{0};
-    LegacyRoleOpening voting_public_key{};
-    // The v1 envelope encodes a fixed 7856-byte field for BOTH the operator
-    // and the legacy funding voter. Keep that wire size independent of future
-    // operator profiles; v2 must decode each role's own length explicitly.
-    LegacyRoleProof signature{};
+    shrincs_dev::PublicKey voting_public_key{};
+    GlobalSignature signature{};
 
     SERIALIZE_METHODS(GovernanceAuthorization, obj)
     {
@@ -149,8 +148,8 @@ struct GovernanceAuthorization {
                            const GovernanceAuthorization&) = default;
 };
 
-static_assert(GovernanceAuthorization::WIRE_SIZE == 7'930);
-static_assert(GovernanceAuthorization::FUNDING_WIRE_SIZE == 7'963);
+static_assert(GovernanceAuthorization::WIRE_SIZE == 5'851);
+static_assert(GovernanceAuthorization::FUNDING_WIRE_SIZE == 5'900);
 
 /** Exact fixed-size codec for the legacy vector-valued signature field. */
 [[nodiscard]] bool EncodeGovernanceAuthorization(
@@ -194,15 +193,10 @@ static_assert(GovernanceAuthorization::FUNDING_WIRE_SIZE == 7'963);
     const GovernanceAuthorization& authorization,
     const GlobalKeyRecord& current_key) noexcept;
 
-/**
- * Return the exact FIPS 205 context for a global-key authorization purpose.
- *
- * The context is deliberately the same versioned ASCII tag used by the
- * canonical hash transcript. Callers must use this helper when signing and
- * must not construct a context from user-provided text.
- */
-[[nodiscard]] std::span<const uint8_t> GetGlobalAuthContext(
-    GlobalAuthPurpose purpose) noexcept;
+// Separate the operator purposes inside the fixed SHRINCS signing context.
+[[nodiscard]] uint256 OperatorSignatureDigest(GlobalAuthPurpose purpose, const uint256& authorization_hash);
+[[nodiscard]] bool VerifyOperatorSignature(const GlobalPublicKey& key, GlobalAuthPurpose purpose,
+                                            const uint256& authorization_hash, const GlobalSignature& signature);
 
 /**
  * A provider payload carries an unactivated candidate. Consensus derives the
@@ -259,7 +253,8 @@ static_assert(GovernanceAuthorization::FUNDING_WIRE_SIZE == 7'963);
     const GlobalKeyRecord& current,
     const GlobalKeyRecord& candidate,
     const uint256& transaction_inputs_hash,
-    const GlobalSignature& signature);
+    const GlobalSignature& signature,
+    const GlobalSignature& candidate_pop);
 
 enum class EndpointNetwork : uint8_t {
     IPV4 = 1,

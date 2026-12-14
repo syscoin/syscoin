@@ -22,8 +22,7 @@ namespace {
 
 bool HasAuthorization(const GlobalSignature& signature) noexcept
 {
-    return std::any_of(signature.begin(), signature.end(),
-                       [](uint8_t byte) { return byte != 0; });
+    return shrincs_dev::HasStatelessSignatureEncoding(signature);
 }
 
 template <typename Signature>
@@ -89,37 +88,24 @@ bool DecodeStrict(const std::vector<unsigned char>& encoded,
 
 bool GlobalKeyTxPayload::IsTriviallyValid(int32_t transaction_version) const noexcept
 {
-    if (transaction_version != SPECIALTX_TYPE ||
-        (version != PQ_GLOBAL_KEY_PAYLOAD_VERSION && version != 2) ||
-        (owner_type != GlobalKeyOwner::ECDSA && owner_type != GlobalKeyOwner::P2MR) ||
-        pro_tx_hash.IsNull() || transaction_inputs_hash.IsNull() ||
-        !IsGlobalKeyCandidateStructurallyValid(candidate) ||
-        !HasAuthorization(authorization)) {
+    if (transaction_version != SPECIALTX_TYPE || version != PQ_GLOBAL_KEY_PAYLOAD_VERSION ||
+        pro_tx_hash.IsNull() || transaction_inputs_hash.IsNull() || !IsGlobalKeyCandidateStructurallyValid(candidate) ||
+        next_owner_suite != shrincs_dev::OWNER_SUITE || !HasAuthorization(authorization)) return false;
+    if (operation == GlobalKeyOperation::ROTATE) {
+        if (candidate.key_version <= 1 || !HasAuthorization(candidate_pop)) return false;
+    } else if (operation != GlobalKeyOperation::INITIAL || !IsAllZero(candidate_pop)) {
         return false;
     }
-    const bool shrincs{owner_leaf_version == shrincs_dev::OWNER_SUITE};
-    if ((version == 2) != (owner_type == GlobalKeyOwner::P2MR && (shrincs || next_owner_suite == shrincs_dev::OWNER_SUITE)) ||
-        !IsOwnerSuite(next_owner_suite)) return false;
     if (owner_type == GlobalKeyOwner::P2MR) {
-        return (operation == GlobalKeyOperation::INITIAL ||
-                (operation == GlobalKeyOperation::ROTATE && candidate.key_version > 1)) &&
-               owner_key_version != 0 && IsOwnerSuite(owner_leaf_version) &&
-               (shrincs ? !IsAllZero(shrincs_owner_opening) : !IsNullOwnerPublicKey(owner_opening)) &&
-               !IsNullOwnerPublicKey(next_owner_commitment) && IsAllZero(owner_authorization) &&
-               (shrincs ? shrincs_dev::HasValidSignatureSize(shrincs_owner_authorization) : HasAuthorization(pq_owner_authorization));
+        return owner_key_version != 0 && owner_leaf_version == shrincs_dev::OWNER_SUITE &&
+               !IsAllZero(shrincs_owner_opening) && !IsNullOwnerPublicKey(next_owner_commitment) &&
+               IsAllZero(owner_authorization) && shrincs_dev::HasValidSignatureSize(shrincs_owner_authorization);
     }
-    if (owner_key_version != 0 || owner_leaf_version != 0 || !IsAllZero(owner_opening) || !IsAllZero(next_owner_commitment) || !next_owner_nonce.IsNull() ||
-        !IsAllZero(pq_owner_authorization)) return false;
-    if (operation == GlobalKeyOperation::INITIAL) {
-        // Version one is first registration. Higher versions are the same
-        // owner + new-key-PoP transcript used to recover a revoked operator;
-        // registry state decides whether that recovery is currently allowed.
-        return IsStructurallyCanonicalCompactSignature(owner_authorization);
-    }
-    if (operation == GlobalKeyOperation::ROTATE) {
-        return candidate.key_version > 1 && IsAllZero(owner_authorization);
-    }
-    return false;
+    return owner_type == GlobalKeyOwner::ECDSA && owner_key_version == 0 && owner_leaf_version == 0 &&
+           IsAllZero(shrincs_owner_opening) && shrincs_owner_authorization.empty() &&
+           IsAllZero(next_owner_commitment) && next_owner_nonce.IsNull() &&
+           (operation == GlobalKeyOperation::INITIAL ? IsStructurallyCanonicalCompactSignature(owner_authorization)
+                                                     : IsAllZero(owner_authorization));
 }
 
 std::optional<uint256> GetGlobalOwnerRegistrationAuthorizationHash(
@@ -127,7 +113,7 @@ std::optional<uint256> GetGlobalOwnerRegistrationAuthorizationHash(
     const GlobalKeyTxPayload& payload)
 {
     if (genesis_hash.IsNull() ||
-        (payload.version != PQ_GLOBAL_KEY_PAYLOAD_VERSION && payload.version != 2) ||
+        payload.version != PQ_GLOBAL_KEY_PAYLOAD_VERSION ||
         (payload.owner_type != GlobalKeyOwner::ECDSA && payload.owner_type != GlobalKeyOwner::P2MR) ||
         (payload.operation != GlobalKeyOperation::INITIAL && payload.operation != GlobalKeyOperation::ROTATE) ||
         payload.pro_tx_hash.IsNull() ||
@@ -147,13 +133,14 @@ std::optional<uint256> GetGlobalOwnerRegistrationAuthorizationHash(
            << payload.candidate.activated_height
            << payload.transaction_inputs_hash;
     if (payload.owner_type == GlobalKeyOwner::P2MR) {
-        const auto current{OwnerOpeningCommitment(genesis_hash, payload.owner_leaf_version, payload.owner_opening, payload.shrincs_owner_opening)};
+        const auto current{OwnerAuthorityCommitment(genesis_hash, payload.shrincs_owner_opening)};
         if (IsNullOwnerPublicKey(current) || current == payload.next_owner_commitment ||
-            payload.owner_opening == payload.candidate.public_key ||
+            payload.owner_leaf_version != shrincs_dev::OWNER_SUITE || payload.next_owner_suite != shrincs_dev::OWNER_SUITE ||
+            payload.shrincs_owner_opening == payload.candidate.public_key ||
             payload.next_owner_commitment == OwnerAuthorityCommitment(genesis_hash, payload.candidate.public_key) ||
             IsNullOwnerPublicKey(payload.next_owner_commitment) || payload.owner_key_version == 0) return std::nullopt;
         writer << payload.owner_key_version << payload.owner_leaf_version << current;
-        if (payload.version == 2) writer << payload.next_owner_suite;
+        writer << payload.next_owner_suite;
         writer << payload.next_owner_commitment << payload.next_owner_nonce;
     }
     return writer.GetHash();
@@ -188,20 +175,16 @@ bool VerifyGlobalOwnerRegistrationAuthorization(
     }
     const auto digest = GetGlobalOwnerRegistrationAuthorizationHash(genesis_hash, payload);
     return payload.owner_type == GlobalKeyOwner::P2MR &&
-           payload.owner_key_version == previous_owner.key_version && payload.owner_leaf_version == previous_owner.suite &&
-           OwnerOpeningCommitment(genesis_hash, payload.owner_leaf_version, payload.owner_opening, payload.shrincs_owner_opening) == previous_owner.commitment && digest &&
+           payload.owner_key_version == previous_owner.key_version && payload.owner_leaf_version == shrincs_dev::OWNER_SUITE &&
+           OwnerAuthorityCommitment(genesis_hash, payload.shrincs_owner_opening) == previous_owner.commitment && digest &&
            payload.IsTriviallyValid(PQ_GLOBAL_KEY_TX_VERSION) &&
-           (payload.owner_leaf_version == shrincs_dev::OWNER_SUITE ?
-            shrincs_dev::VerifyOwner(payload.shrincs_owner_opening, Span{*digest}, payload.shrincs_owner_authorization) :
-            p2mr::VerifySignature(payload.owner_leaf_version, payload.owner_opening, *digest,
-               std::span{reinterpret_cast<const uint8_t*>(PQ_GLOBAL_OWNER_REGISTER_CONTEXT.data()),
-                         PQ_GLOBAL_OWNER_REGISTER_CONTEXT.size()}, payload.pq_owner_authorization));
+           shrincs_dev::VerifyOwner(payload.shrincs_owner_opening, Span{*digest}, payload.shrincs_owner_authorization);
 }
 
 bool OperatorOpensAuthority(const uint256& genesis, const GlobalPublicKey& operator_key,
                             const RoleCommitment& owner_root, const RoleCommitment& voting_root)
 {
-    if (IsNullOwnerPublicKey(operator_key)) return false;
+    if (IsAllZero(operator_key)) return false;
     return OwnerAuthorityCommitment(genesis, operator_key) == owner_root ||
            VotingAuthorityCommitment(genesis, operator_key) == voting_root;
 }
@@ -219,7 +202,7 @@ const char* GlobalAuthorityError(const uint256& genesis, const GlobalKeyTxPayloa
         return "bad-protx-payee-reuse";
     }
     if (rotates_owner) {
-        const auto opened_payment{OwnerOpeningPaymentScript(genesis, payload.owner_leaf_version, payload.owner_opening, payload.shrincs_owner_opening)};
+        const auto opened_payment{OwnerOpeningPaymentScript(genesis, payload.shrincs_owner_opening)};
         if (member.scriptPayout == opened_payment || member.scriptOperatorPayout == opened_payment) {
             return "bad-protx-payee-reuse";
         }
@@ -227,8 +210,7 @@ const char* GlobalAuthorityError(const uint256& genesis, const GlobalKeyTxPayloa
     if (OperatorOpensAuthority(genesis, payload.candidate.public_key, owner, voter)) {
         return "bad-protx-pq-operator-reuse";
     }
-    const auto payment_script{p2mr::AuthorityScript(genesis,
-        p2mr::KeyCommitment(genesis, payload.candidate.public_key, p2mr::Role::PAYMENT), p2mr::Role::PAYMENT)};
+    const auto payment_script{OwnerOpeningPaymentScript(genesis, payload.candidate.public_key)};
     if (member.scriptPayout == payment_script || member.scriptOperatorPayout == payment_script) {
         return "bad-protx-payee-reuse";
     }
@@ -236,30 +218,32 @@ const char* GlobalAuthorityError(const uint256& genesis, const GlobalKeyTxPayloa
 }
 
 bool OpensCollateral(const uint256& genesis, const CScript& collateral_script, const uint256& bound_commitment,
-                     const LegacyRoleOpening& key)
+                     const shrincs_dev::PublicKey& key)
 {
-    if (IsNullOwnerPublicKey(key) || !p2mr::IsOutput(collateral_script)) return false;
-    const uint256 commitment{p2mr::KeyCommitment(genesis, key)};
-    return bound_commitment.IsNull() ? p2mr::CollateralScript(genesis, commitment) == collateral_script : commitment == bound_commitment;
+    if (IsAllZero(key) || !p2mr::IsOutput(collateral_script)) return false;
+    const auto commitment{p2mr::ShrincsColdCollateralKeyCommitment(genesis, key)};
+    return (!bound_commitment.IsNull() && commitment == bound_commitment) ||
+           p2mr::CollateralScript(genesis, commitment) == collateral_script ||
+           OwnerOpeningPaymentScript(genesis, key) == collateral_script;
 }
 
 bool GlobalKeyExposesCollateral(const uint256& genesis, const GlobalKeyTxPayload& payload,
                                 const CScript& collateral_script, const uint256& bound_commitment)
 {
     if (!p2mr::IsOutput(collateral_script)) return false;
-    const auto opens_collateral = [&](const LegacyRoleOpening& key) {
+    const auto opens_collateral = [&](const shrincs_dev::PublicKey& key) {
         return OpensCollateral(genesis, collateral_script, bound_commitment, key);
     };
     return opens_collateral(payload.candidate.public_key) ||
            (payload.owner_type == GlobalKeyOwner::P2MR &&
-            (opens_collateral(payload.owner_opening) || p2mr::MatchesRoot(collateral_script, payload.next_owner_commitment)));
+            (opens_collateral(payload.shrincs_owner_opening) || p2mr::MatchesRoot(collateral_script, payload.next_owner_commitment)));
 }
 
 bool DecodeGlobalKeyTxPayload(const std::vector<unsigned char>& encoded,
                               GlobalKeyTxPayload& payload) noexcept
 {
     return DecodeStrict(encoded, GlobalKeyTxPayload::WIRE_SIZE,
-                        GlobalKeyTxPayload::PQ_OWNER_WIRE_SIZE + 1, payload);
+                        GlobalKeyTxPayload::MAX_WIRE_SIZE, payload);
 }
 
 bool RecoveryReadinessTxPayload::IsTriviallyValid(int32_t transaction_version) const noexcept

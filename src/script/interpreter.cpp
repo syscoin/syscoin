@@ -1713,30 +1713,31 @@ bool GenericTransactionSignatureChecker<T>::CheckSchnorrSignature(Span<const uns
     return true;
 }
 
-// SYSCOIN: The typed SLH leaf fixes SIGHASH_ALL, without ANYONECANPAY or a
+// SYSCOIN: The typed SHRINCS leaf fixes SIGHASH_DEFAULT, without ANYONECANPAY or a
 // caller-selected hash type. The leaf commits to its network and key role.
 template <class T>
-bool GenericTransactionSignatureChecker<T>::CheckP2MRSignature(uint8_t leaf_version, Span<const unsigned char> sig,
+bool GenericTransactionSignatureChecker<T>::CheckP2MRSignature(p2mr::Role role, Span<const unsigned char> sig,
                                                              Span<const unsigned char> pubkey,
                                                              ScriptExecutionData& execdata) const
 {
     uint256 digest;
     if (!txdata || !SignatureHashSchnorr(digest, execdata, *txTo, nIn, SIGHASH_DEFAULT, SigVersion::TAPSCRIPT,
                                          *txdata, m_mdb)) return false;
-    return VerifyP2MRSignature(leaf_version, sig, pubkey, digest);
+    return VerifyP2MRSignature(role, sig, pubkey, digest);
 }
 
 template <class T>
-bool GenericTransactionSignatureChecker<T>::VerifyP2MRSignature(uint8_t leaf_version, Span<const unsigned char> sig,
+bool GenericTransactionSignatureChecker<T>::VerifyP2MRSignature(p2mr::Role role, Span<const unsigned char> sig,
                                                                Span<const unsigned char> pubkey, const uint256& digest) const
 {
-    if (leaf_version == p2mr::SHRINCS_COLD_SPEND_SIGNATURE) return shrincs_dev::VerifyColdCollateralSpend(pubkey, {digest.begin(), digest.size()}, sig);
-    if (leaf_version == p2mr::SHRINCS_OWNER_SPEND_SIGNATURE) return shrincs_dev::VerifyOwnerSpend(pubkey, {digest.begin(), digest.size()}, sig);
-    if (leaf_version == p2mr::SHRINCS_PAYMENT_LEAF) {
-        return shrincs_dev::VerifyPayment(pubkey, {digest.begin(), digest.size()}, sig);
+    const Span<const unsigned char> message{digest};
+    switch (role) {
+    case p2mr::Role::PAYMENT: return shrincs_dev::VerifyPayment(pubkey, message, sig);
+    case p2mr::Role::OWNER: return shrincs_dev::VerifyOwnerSpend(pubkey, message, sig);
+    case p2mr::Role::VOTING: return shrincs_dev::VerifyVotingSpend(pubkey, message, sig);
+    case p2mr::Role::COLLATERAL: return shrincs_dev::VerifyColdCollateralSpend(pubkey, message, sig);
     }
-    return p2mr::VerifySignature(leaf_version, {pubkey.data(), pubkey.size()}, digest,
-                                 {p2mr::SPEND_CONTEXT, sizeof(p2mr::SPEND_CONTEXT) - 1}, {sig.data(), sig.size()});
+    return false;
 }
 
 template <class T>
@@ -1985,62 +1986,56 @@ static bool VerifyWitnessProgram(const CScriptWitness& witness, int witversion, 
                 }
                 if (root != uint256{program}) return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
                 const bool typed_sentry{(flags & SCRIPT_VERIFY_P2MR_TYPED_SENTRY) != 0};
-                if (typed_sentry && leaf_version == p2mr::SLH_LEAF_VERSION) {
+                if (typed_sentry && leaf_version == p2mr::RETIRED_LEAF) {
                     // A retired leaf must not inherit forward-compatible success.
                     return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
                 }
-                if (typed_sentry && leaf_version == p2mr::SHRINCS_PAYMENT_LEAF &&
-                    !script.empty() && script[0] == OP_4) {
-                    if (!p2mr_genesis || p2mr_genesis->IsNull() || execdata.m_annex_present || stack.size() != 2 ||
-                        script.size() != p2mr::BOUND_COLLATERAL_LEAF_SIZE ||
-                        !shrincs_dev::HasStatelessSignatureEncoding(stack.front())) {
-                        return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
-                    }
-                    // The bootstrap owner is committed by this leaf. The funded
-                    // registration path separately binds it to the registration;
-                    // recovery/spend does not depend on current registry state.
-                    const uint256 bootstrap_owner_root{Span{script}.subspan(68, 32)};
-                    const CScript output{CScript{} << OP_2 << program};
-                    if (!p2mr::CheckShrincsBoundCollateralOpening(*p2mr_genesis, output, bootstrap_owner_root,
-                                                                 script, control, stack.back())) {
-                        return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
-                    }
-                    execdata.m_codeseparator_pos = std::numeric_limits<uint32_t>::max();
-                    execdata.m_codeseparator_pos_init = true;
-                    if (!checker.CheckP2MRSignature(p2mr::SHRINCS_COLD_SPEND_SIGNATURE, stack.front(), stack.back(), execdata)) {
-                        return set_error(serror, SCRIPT_ERR_EVAL_FALSE);
-                    }
-                    return set_success(serror);
+                const bool shrincs{leaf_version == p2mr::SHRINCS_PAYMENT_LEAF && (flags & SCRIPT_VERIFY_SHRINCS_PAYMENT)};
+                if (leaf_version == p2mr::SHRINCS_PAYMENT_LEAF && typed_sentry && (!shrincs || control.size() == base_size)) {
+                    return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
                 }
-                if (typed_sentry && leaf_version == p2mr::SHRINCS_PAYMENT_LEAF) {
-                    // In the typed suite only explicit spend roles are spendable.
-                    // A voting authorization opening is not a UTXO signature.
-                    if (script.empty() || control.size() == base_size ||
-                        !(flags & SCRIPT_VERIFY_SHRINCS_PAYMENT) ||
-                        (script[0] != OP_3 && (script[0] != OP_1 || !(flags & SCRIPT_VERIFY_SHRINCS_OWNER)))) {
-                        return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
-                    }
-                }
-                // BIP360 reserves depth zero for future rules. The collateral
-                // constructor and registrar enforce depth one at funding.
+                // BIP360 reserves other depth-zero paths for future rules.
                 if (control.size() == base_size) {
                     if (flags & SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_TAPROOT_VERSION)
                         return set_error(serror, SCRIPT_ERR_DISCOURAGE_UPGRADABLE_TAPROOT_VERSION);
                     return set_success(serror);
                 }
-                const bool shrincs_payment{leaf_version == p2mr::SHRINCS_PAYMENT_LEAF &&
-                                           (flags & SCRIPT_VERIFY_SHRINCS_PAYMENT)};
-                if (p2mr::IsSupportedSignatureLeaf(leaf_version) || shrincs_payment) {
-                    if (execdata.m_annex_present || stack.size() != 2) return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
-                    const bool owner_spend{shrincs_payment && (flags & SCRIPT_VERIFY_SHRINCS_OWNER) && !script.empty() && script[0] == OP_1};
-                    if (shrincs_payment) {
-                        if (!shrincs_dev::HasValidSignatureSize(stack.front()) || !(owner_spend ? p2mr::CheckShrincsOwnerLeaf(script, control, stack.back()) : p2mr::CheckShrincsPaymentLeaf(script, control, stack.back()))) return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
-                    } else if (stack.front().size() != slhdsa::SIGNATURE_SIZE || !p2mr::CheckSpendLeaf(script, control, stack.back())) {
+                if (shrincs) {
+                    if (execdata.m_annex_present || stack.size() != 2 || script.empty()) return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
+                    const auto& sig{stack.front()};
+                    const auto& key{stack.back()};
+                    p2mr::Role role;
+                    switch (script.front()) {
+                    case OP_3:
+                        if (!shrincs_dev::HasValidSignatureSize(sig) || !p2mr::CheckShrincsPaymentLeaf(script, control, key)) {
+                            return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
+                        }
+                        role = p2mr::Role::PAYMENT;
+                        break;
+                    case OP_1:
+                        if (!(flags & SCRIPT_VERIFY_SHRINCS_OWNER) || !shrincs_dev::HasValidSignatureSize(sig) ||
+                            !p2mr::CheckShrincsOwnerLeaf(script, control, key)) {
+                            return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
+                        }
+                        role = p2mr::Role::OWNER;
+                        break;
+                    case OP_2:
+                    case OP_4:
+                    case uint256::size():
+                        // Governance and collateral deposits remain spendable under separate stateless contexts.
+                        role = script.front() == OP_2 ? p2mr::Role::VOTING : p2mr::Role::COLLATERAL;
+                        if (!typed_sentry || !p2mr_genesis || !shrincs_dev::HasStatelessSignatureEncoding(sig) ||
+                            !(role == p2mr::Role::VOTING ? p2mr::CheckShrincsVotingOpening(*p2mr_genesis, root, script, control, key)
+                                                        : p2mr::CheckShrincsCollateralLeaf(*p2mr_genesis, script, control, key))) {
+                            return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
+                        }
+                        break;
+                    default:
                         return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
                     }
                     execdata.m_codeseparator_pos = std::numeric_limits<uint32_t>::max();
                     execdata.m_codeseparator_pos_init = true;
-                    if (!checker.CheckP2MRSignature(owner_spend ? p2mr::SHRINCS_OWNER_SPEND_SIGNATURE : leaf_version, stack.front(), stack.back(), execdata)) return set_error(serror, SCRIPT_ERR_EVAL_FALSE);
+                    if (!checker.CheckP2MRSignature(role, sig, key, execdata)) return set_error(serror, SCRIPT_ERR_EVAL_FALSE);
                     return set_success(serror);
                 }
             } else if (!VerifyTaprootCommitment(control, program, execdata.m_tapleaf_hash)) {

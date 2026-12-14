@@ -639,10 +639,13 @@ class PQChainLocksTest(SyscoinTestFramework):
         return peer
 
     def authenticate_peer(self, peer, marker, protx_hash):
+        # A queued tip callback would correctly evict this synthetic identity,
+        # which is deliberately absent from the deterministic masternode list.
+        self.nodes[0].syncwithvalidationinterfacequeue()
         assert self.nodes[0].mnauth(
             self.peer_id(self.nodes[0], marker),
             "%064x" % protx_hash,
-            "%064x" % 0x22,
+            "%096x" % 0x22,
             1,
         )
         peer_info = next(

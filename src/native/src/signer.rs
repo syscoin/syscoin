@@ -62,7 +62,7 @@ impl HashSuite for NativeSha256 {
 /// Core supplies live, disjoint fixed-size arrays. The wallet has consumed its
 /// exclusive slot reservation before requesting a short signature.
 #[no_mangle]
-pub unsafe extern "C" fn syscoin_shrincs_owner_sign(
+pub unsafe extern "C" fn syscoin_shrincs_wallet_sign(
     seed: *const [u8; 48],
     digest: *const [u8; 32],
     operation: u8,
@@ -75,6 +75,10 @@ pub unsafe extern "C" fn syscoin_shrincs_owner_sign(
         2 => (b"SYS_SENTRY_SHRINCS_OWNER_V1", Some(0)),
         3 => (b"SYS_P2MR_SHRINCS_OWNER_DEV", None),
         4 => (b"SYS_P2MR_SHRINCS_OWNER_DEV", Some(0)),
+        5 => (b"SYS_SENTRY_SHRINCS_FUNDING_VOTE_V1", None),
+        6 => (b"SYS_P2MR_SHRINCS_COLD_COLLATERAL_V1", None),
+        7 => (b"SYS_P2MR_SHRINCS_DEV", None),
+        8 => (b"SYS_P2MR_SHRINCS_VOTING_SPEND_V1", None),
         _ => return 0,
     };
     if seed.is_null()
@@ -380,24 +384,27 @@ mod tests {
     }
 
     #[test]
-    fn owner_signatures_match_reference_bytes() {
+    fn wallet_signatures_match_reference_bytes() {
         let seed = [0x2c; 48];
         let digest = [0x71; 32];
         let (mut sk, pk) = shrincs::keygen(&seed, Structure::unbalanced(8)).unwrap();
-        for op in 1..=4 {
+        for (op, ctx, counter) in [
+            (1, &b"SYS_SENTRY_SHRINCS_OWNER_V1"[..], None),
+            (2, b"SYS_SENTRY_SHRINCS_OWNER_V1", Some(0)),
+            (3, b"SYS_P2MR_SHRINCS_OWNER_DEV", None),
+            (4, b"SYS_P2MR_SHRINCS_OWNER_DEV", Some(0)),
+            (5, b"SYS_SENTRY_SHRINCS_FUNDING_VOTE_V1", None),
+            (6, b"SYS_P2MR_SHRINCS_COLD_COLLATERAL_V1", None),
+            (7, b"SYS_P2MR_SHRINCS_DEV", None),
+            (8, b"SYS_P2MR_SHRINCS_VOTING_SPEND_V1", None),
+        ] {
             let mut out = [0; 5777];
             let mut public = [0; 48];
             // SAFETY: the test holds four distinct, correctly sized arrays.
             let size =
-                unsafe { syscoin_shrincs_owner_sign(&seed, &digest, op, &mut public, &mut out) };
+                unsafe { syscoin_shrincs_wallet_sign(&seed, &digest, op, &mut public, &mut out) };
             assert_eq!(public, pk);
-            let ctx: &[u8] = if op <= 2 {
-                b"SYS_SENTRY_SHRINCS_OWNER_V1"
-            } else {
-                b"SYS_P2MR_SHRINCS_OWNER_DEV"
-            };
-            let expected =
-                shrincs::sign(&digest, ctx, &sk, (op % 2 == 0).then_some(0), None).unwrap();
+            let expected = shrincs::sign(&digest, ctx, &sk, counter, None).unwrap();
             assert_eq!(&out[..size], expected.as_slice());
         }
         cleanse(&mut sk);
@@ -431,7 +438,7 @@ mod tests {
                 1
             );
             assert_eq!(
-                syscoin_shrincs_owner_sign(&seed, &digest, 0, &mut owner, &mut first),
+                syscoin_shrincs_wallet_sign(&seed, &digest, 0, &mut owner, &mut first),
                 1
             );
             assert_ne!(key, owner);

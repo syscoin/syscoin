@@ -6,8 +6,8 @@
 // NOTE: This file is intended to be customised by the end user, and includes only local node policy logic
 
 #include <policy/policy.h>
+#include <evo/specialtx_payload.h> // SYSCOIN
 #include <evo/pq_providertx.h> // SYSCOIN
-#include <evo/providertx.h> // SYSCOIN
 #include <script/p2mr.h> // SYSCOIN
 
 #include <coins.h>
@@ -15,7 +15,6 @@
 #include <consensus/consensus.h>
 #include <consensus/validation.h>
 #include <crypto/common.h> // SYSCOIN
-#include <crypto/slhdsa/slhdsa.h>
 #include <policy/feerate.h>
 #include <primitives/transaction.h>
 #include <script/interpreter.h>
@@ -97,29 +96,24 @@ bool IsStandard(const CScript& scriptPubKey, const std::optional<unsigned>& max_
     return true;
 }
 
-// SYSCOIN: an owner-authorized PQ registrar or operator bootstrap can carry
-// two 7,856-byte SLH signatures. Permit that bounded, unspendable payload only
-// for the PQ registrar or the P2MR-owner global key header; consensus still validates its full
-// encoding and signatures. Ordinary scripts and other special transactions
-// retain their existing limits.
+// SYSCOIN: rotating a Sentry with a PQ owner carries up to three signatures.
+// The larger envelope is reserved for a strictly decoded, input-bound update.
 static bool IsPQOwnerDataOutput(const CTransaction& tx, const CTxOut& output, bool shrincs_owner_active)
 {
-    const bool registrar{tx.nVersion == SYSCOIN_TX_VERSION_MN_UPDATE_REGISTRAR};
-    constexpr size_t MAX_PQ_OWNER_DATA_SIZE{2 * slhdsa::SIGNATURE_SIZE + 1024};
-    if ((!registrar && tx.nVersion != SYSCOIN_TX_VERSION_PQ_GLOBAL_KEY) || output.nValue != 0 ||
-        output.scriptPubKey.size() > MAX_PQ_OWNER_DATA_SIZE) return false;
+    // Registrar updates carry one owner signature and fit the default limit.
+    // A rotating operator also needs the incumbent and successor signatures.
+    if (!shrincs_owner_active || tx.nVersion != SYSCOIN_TX_VERSION_PQ_GLOBAL_KEY || output.nValue != 0 ||
+        output.scriptPubKey.size() <= MAX_SCRIPT_SIZE ||
+        output.scriptPubKey.size() > llmq::pq::GlobalKeyTxPayload::MAX_WIRE_SIZE + 4) return false;
     auto cursor{output.scriptPubKey.begin()};
     opcodetype opcode;
     std::vector<unsigned char> payload;
     if (!output.scriptPubKey.GetOp(cursor, opcode) || opcode != OP_RETURN ||
         !output.scriptPubKey.GetOp(cursor, opcode, payload) ||
         cursor != output.scriptPubKey.end() || payload.size() < 2) return false;
-    if (registrar) {
-        if (ReadLE16(payload.data()) != CProUpRegTx::PQ_VERSION) return false;
-    } else if ((payload[0] != llmq::pq::PQ_GLOBAL_KEY_PAYLOAD_VERSION && !(shrincs_owner_active && payload[0] == 2)) ||
-               payload[1] != static_cast<uint8_t>(llmq::pq::GlobalKeyOwner::P2MR)) {
-        return false;
-    }
+    llmq::pq::GlobalKeyTxPayload global;
+    if (!llmq::pq::DecodeGlobalKeyTxPayload(payload, global) ||
+        global.transaction_inputs_hash != CalcTxInputsHash(tx)) return false;
     CScript canonical;
     canonical << OP_RETURN << payload;
     return canonical == output.scriptPubKey;
@@ -185,7 +179,7 @@ bool IsStandardTx(const CTransaction& tx, const std::optional<unsigned>& max_dat
         //     max_datacarrier_bytes, whichType, isSysTx || IsMnTx).
         const bool pq_owner_data{max_datacarrier_bytes && IsPQOwnerDataOutput(tx, txout, shrincs_owner_active)};
         const std::optional<unsigned> data_limit{pq_owner_data
-            ? std::optional<unsigned>{2 * slhdsa::SIGNATURE_SIZE + 1024}
+            ? std::optional<unsigned>{llmq::pq::GlobalKeyTxPayload::MAX_WIRE_SIZE + 4}
             : max_datacarrier_bytes};
         if (!::IsStandard(txout.scriptPubKey, data_limit, whichType,
                           (isSysTx || IsMnTx) && !pq_owner_data)) {

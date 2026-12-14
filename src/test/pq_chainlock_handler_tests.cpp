@@ -11273,9 +11273,9 @@ BOOST_FIXTURE_TEST_CASE(
     auto published{Access::FinalizationRetryState(context)};
     BOOST_REQUIRE(Access::PublishFinalizationRetry(*handler, published));
 
-    slhdsa::KeyGenerationSeed global_seed{};
+    std::array<uint8_t, OperatorCredential::SEED_SIZE> global_seed{};
     global_seed[0] = 0x71;
-    auto global_key{slhdsa::GenerateSecretKey(global_seed)};
+    auto global_key{OperatorCredential::FromSeed(genesis, global_seed)};
     BOOST_REQUIRE(global_key);
     ChainLockMasterSeed child_seed{};
     child_seed[0] = 0x72;
@@ -11420,11 +11420,11 @@ BOOST_FIXTURE_TEST_CASE(chainlock_fallback_survives_only_its_exact_tip_context,
     const uint256 genesis{consensus.hashGenesisBlock};
     const uint256 local{NonNullHash(1)};
     const uint256 replacement{NonNullHash(2)};
-    slhdsa::KeyGenerationSeed key_seed{};
+    std::array<uint8_t, OperatorCredential::SEED_SIZE> key_seed{};
     key_seed[0] = 117;
-    auto local_key{slhdsa::GenerateSecretKey(key_seed)};
+    auto local_key{OperatorCredential::FromSeed(genesis, key_seed)};
     key_seed[0] = 118;
-    auto replacement_key{slhdsa::GenerateSecretKey(key_seed)};
+    auto replacement_key{OperatorCredential::FromSeed(genesis, key_seed)};
     BOOST_REQUIRE(local_key && replacement_key);
     std::array<GlobalKeyRecord, 2> global_keys;
     for (std::size_t member{0}; member < global_keys.size(); ++member) {
@@ -11483,7 +11483,7 @@ BOOST_FIXTURE_TEST_CASE(chainlock_fallback_survives_only_its_exact_tip_context,
         }
     }
     deterministicMNManager = std::make_unique<CDeterministicMNManager>(dmn_params);
-    const auto set_identity = [&](const uint256& identity, slhdsa::SecretKey key) {
+    const auto set_identity = [&](const uint256& identity, OperatorCredential key) {
         ChainLockMasterSeed child_seed{};
         child_seed[0] = 119;
         LOCK(activeMasternodeInfoCs);
@@ -11661,7 +11661,7 @@ BOOST_FIXTURE_TEST_CASE(chainlock_fallback_survives_only_its_exact_tip_context,
     // During catch-up the accepted predecessor can advance while the latest
     // signing target stays fixed. That is a different fallback lease too.
     key_seed[0] = 117;
-    auto restored_key{slhdsa::GenerateSecretKey(key_seed)};
+    auto restored_key{OperatorCredential::FromSeed(genesis, key_seed)};
     BOOST_REQUIRE(restored_key);
     set_identity(local, std::move(*restored_key));
     connman.ClearTestNodes();
@@ -11934,11 +11934,11 @@ BOOST_FIXTURE_TEST_CASE(published_rotate_fallback_survives_real_mnauth_and_tip_c
     uint256 remote;
     const CService local_service{LookupNumeric("192.0.2.10", 8369)};
     const CService remote_service{LookupNumeric("192.0.2.11", 8369)};
-    slhdsa::KeyGenerationSeed seed{};
+    std::array<uint8_t, OperatorCredential::SEED_SIZE> seed{};
     seed[0] = 121;
-    auto local_secret{slhdsa::GenerateSecretKey(seed)};
+    auto local_secret{OperatorCredential::FromSeed(genesis, seed)};
     seed[0] = 122;
-    auto remote_secret{slhdsa::GenerateSecretKey(seed)};
+    auto remote_secret{OperatorCredential::FromSeed(genesis, seed)};
     BOOST_REQUIRE(local_secret && remote_secret);
     GlobalPublicKey local_public{}, remote_public{};
     BOOST_REQUIRE(local_secret->GetPublicKey(local_public));
@@ -12341,7 +12341,7 @@ BOOST_FIXTURE_TEST_CASE(published_rotate_fallback_survives_real_mnauth_and_tip_c
 
     // There is no TCP socket in this fixture. Both VERSION and MNAUTH are
     // serialized wire messages handled by PeerManager; its default worker
-    // performs the real local SLH signature and remote SLH verification.
+    // performs the real local SHRINCS signature and remote SHRINCS verification.
     auto* peer{new CNode{2'180'000, nullptr, CAddress{remote_service, NODE_NETWORK},
         1, 1, CAddress{}, std::string{}, ConnectionType::OUTBOUND_FULL_RELAY, false}};
     peer->m_masternode_connection = true;
@@ -12439,8 +12439,7 @@ BOOST_FIXTURE_TEST_CASE(published_rotate_fallback_survives_real_mnauth_and_tip_c
     const auto local_record{key_for(local)}, remote_record{key_for(remote)};
     const auto local_digest{GetMNAUTHAuthorizationHash(genesis, local_record, remote_record, *local_transcript, NODE_NETWORK)};
     BOOST_REQUIRE(local_digest);
-    BOOST_REQUIRE(slhdsa::Verify(local_public, std::span<const uint8_t>{local_digest->begin(), local_digest->size()},
-        GetGlobalAuthContext(GlobalAuthPurpose::MNAUTH), local_auth->signature));
+    BOOST_REQUIRE(VerifyOperatorSignature(local_public, GlobalAuthPurpose::MNAUTH, *local_digest, local_auth->signature));
     const auto remote_transcript{BuildMNAUTHTranscript(connection, true, *local_endpoint, *remote_endpoint,
         MNAUTHSignerRole::RESPONDER, Params().MessageStart(), NODE_NETWORK)};
     BOOST_REQUIRE(remote_transcript);
@@ -12450,8 +12449,7 @@ BOOST_FIXTURE_TEST_CASE(published_rotate_fallback_survives_real_mnauth_and_tip_c
     reply.signer_role = MNAUTHSignerRole::RESPONDER;
     reply.signer_pro_tx_hash = remote;
     reply.signer_global_key_version = 1;
-    BOOST_REQUIRE(slhdsa::SignDeterministic(*remote_secret, std::span<const uint8_t>{remote_digest->begin(), remote_digest->size()},
-        GetGlobalAuthContext(GlobalAuthPurpose::MNAUTH), reply.signature));
+    BOOST_REQUIRE(remote_secret->Sign(GlobalAuthPurpose::MNAUTH, *remote_digest, reply.signature));
     CDataStream reply_wire{SER_NETWORK, PROTOCOL_VERSION};
     reply_wire << reply;
     {
@@ -12622,8 +12620,8 @@ BOOST_FIXTURE_TEST_CASE(chainlock_fallback_relays_only_local_cached_shares_after
             fMasternodeMode = masternode; fNEVMConnection = nevm;
         }
     } restore{connman, prior_overlay, prior_handler, prior_identity, prior_masternode, prior_nevm};
-    slhdsa::KeyGenerationSeed seed{}; seed[0] = 99;
-    auto secret{slhdsa::GenerateSecretKey(seed)};
+    std::array<uint8_t, OperatorCredential::SEED_SIZE> seed{}; seed[0] = 99;
+    auto secret{OperatorCredential::FromSeed(genesis, seed)};
     BOOST_REQUIRE(secret);
     ChainLockMasterSeed child_seed{}; child_seed[0] = 98;
     {

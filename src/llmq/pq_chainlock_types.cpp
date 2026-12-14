@@ -116,7 +116,7 @@ bool ChildKeyTreeCommitment::CoversEpoch(uint32_t epoch) const noexcept
 bool GlobalKeyRecord::IsStructurallyValid() const
 {
     return version == GLOBAL_KEY_RECORD_VERSION &&
-           profile == GLOBAL_SLH_DSA_SHAKE_128S_V1 && key_version != 0 &&
+           profile == GLOBAL_SHA256_SHRINCS_V1 && key_version != 0 &&
            activated_height > 0 && child_key_commitment.IsStructurallyValid() &&
            std::any_of(public_key.begin(), public_key.end(),
                        [](uint8_t byte) { return byte != 0; });

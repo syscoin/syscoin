@@ -3,7 +3,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <evo/pq_providertx.h>
-#include <crypto/slhdsa/slhdsa.h>
+#include <test/util/pq_role_key.h>
 
 #include <llmq/pq_global_auth.h>
 #include <streams.h>
@@ -54,7 +54,8 @@ GlobalKeyTxPayload ValidGlobal(GlobalKeyOperation operation)
         payload.owner_authorization[1] = 1;
         payload.owner_authorization.back() = 1;
     }
-    payload.authorization[0] = 4;
+    payload.authorization[0] = 255;
+    if (operation == GlobalKeyOperation::ROTATE) payload.candidate_pop[0] = 255;
     return payload;
 }
 
@@ -77,7 +78,8 @@ BOOST_AUTO_TEST_CASE(global_payload_is_fixed_and_canonical)
         const auto payload = ValidGlobal(operation);
         BOOST_REQUIRE(payload.IsTriviallyValid(PQ_GLOBAL_KEY_TX_VERSION));
         const auto encoded = Encode(payload);
-        BOOST_CHECK_EQUAL(encoded.size(), GlobalKeyTxPayload::WIRE_SIZE);
+        BOOST_CHECK_EQUAL(encoded.size(), GlobalKeyTxPayload::WIRE_SIZE +
+            (operation == GlobalKeyOperation::ROTATE ? GLOBAL_SIGNATURE_SIZE : 0));
         GlobalKeyTxPayload decoded;
         BOOST_REQUIRE(DecodeGlobalKeyTxPayload(encoded, decoded));
         BOOST_CHECK(decoded == payload);
@@ -186,28 +188,19 @@ BOOST_AUTO_TEST_CASE(pq_owner_registration_has_distinct_authority_type_and_no_le
     payload.owner_type = GlobalKeyOwner::P2MR;
     payload.owner_authorization = {};
     payload.owner_key_version = 2;
-    payload.owner_leaf_version = p2mr::SLH_LEAF_VERSION;
-    slhdsa::KeyGenerationSeed seed{};
-    seed.fill(0x71);
-    auto owner = slhdsa::GenerateSecretKey(seed);
-    BOOST_REQUIRE(owner);
+    payload.owner_leaf_version = shrincs_dev::OWNER_SUITE;
+    const llmq::pq::test::OwnerKey owner{0x71};
     OwnerKeyRecord owner_record;
-    GlobalPublicKey public_key{};
-    BOOST_REQUIRE(owner->GetPublicKey(public_key));
-    payload.owner_opening = public_key;
-    GlobalPublicKey successor{};
-    successor.fill(0x67);
+    payload.shrincs_owner_opening = owner.public_key;
+    const auto successor = llmq::pq::test::OwnerKey{0x67}.public_key;
     payload.next_owner_commitment = OwnerAuthorityCommitment(genesis, successor);
     payload.next_owner_nonce = uint256::ONEV;
-    BOOST_REQUIRE(owner_record.UpdateCommitment(OwnerAuthorityCommitment(genesis, public_key), 100));
+    BOOST_REQUIRE(owner_record.UpdateCommitment(OwnerAuthorityCommitment(genesis, owner.public_key),
+                                                100));
     owner_record.key_version = 2;
     const auto digest = GetGlobalOwnerRegistrationAuthorizationHash(genesis, payload);
     BOOST_REQUIRE(digest);
-    BOOST_REQUIRE(slhdsa::SignDeterministic(*owner,
-        std::span<const uint8_t>{digest->begin(), digest->size()},
-        std::span<const uint8_t>{reinterpret_cast<const uint8_t*>(PQ_GLOBAL_OWNER_REGISTER_CONTEXT.data()),
-                                PQ_GLOBAL_OWNER_REGISTER_CONTEXT.size()},
-        payload.pq_owner_authorization));
+    payload.shrincs_owner_authorization = owner.Sign(*digest);
     BOOST_REQUIRE(payload.IsTriviallyValid(PQ_GLOBAL_KEY_TX_VERSION));
     const auto encoded = Encode(payload);
     BOOST_CHECK_EQUAL(encoded.size(), GlobalKeyTxPayload::PQ_OWNER_WIRE_SIZE);
@@ -216,7 +209,7 @@ BOOST_AUTO_TEST_CASE(pq_owner_registration_has_distinct_authority_type_and_no_le
     BOOST_CHECK(decoded == payload);
     BOOST_REQUIRE_EQUAL(encoded.at(0), PQ_GLOBAL_KEY_PAYLOAD_VERSION);
     BOOST_REQUIRE_EQUAL(encoded.at(1), static_cast<uint8_t>(GlobalKeyOwner::P2MR));
-    for (const auto& [format, owner_type] : {std::pair{2U, 0U}, std::pair{1U, 0U}, std::pair{1U, 2U}}) {
+    for (const auto& [format, owner_type] : {std::pair{2U, 0U}, std::pair{1U, 0U}, std::pair{3U, 2U}}) {
         auto wrong_header = encoded;
         wrong_header[0] = format;
         wrong_header[1] = owner_type;
@@ -226,7 +219,7 @@ BOOST_AUTO_TEST_CASE(pq_owner_registration_has_distinct_authority_type_and_no_le
     BOOST_CHECK(VerifyGlobalOwnerRegistrationAuthorization(genesis, payload, CKeyID{}, owner_record));
     BOOST_CHECK(!VerifyGlobalOwnerRegistrationAuthorization(genesis, legacy_payload, CKeyID{}, owner_record));
     BOOST_CHECK(!VerifyGlobalOwnerRegistrationAuthorization(genesis, payload, CKeyID{}, OwnerKeyRecord{}));
-    for (const uint8_t version : {0x00, 0xc0, 0xc3, 0xc4}) {
+    for (const uint8_t version : {0x00, 0xc0, 0xc2, 0xc3, 0xc4}) {
         auto different_leaf = payload;
         different_leaf.owner_leaf_version = version;
         BOOST_CHECK(!different_leaf.IsTriviallyValid(GlobalKeyTxPayload::SPECIALTX_TYPE));
@@ -260,16 +253,15 @@ BOOST_AUTO_TEST_CASE(pq_owner_registration_has_distinct_authority_type_and_no_le
     changed.operation = GlobalKeyOperation::ROTATE;
     BOOST_CHECK(!changed.IsTriviallyValid(PQ_GLOBAL_KEY_TX_VERSION));
     changed.candidate.key_version = 2;
+    BOOST_CHECK(!changed.IsTriviallyValid(PQ_GLOBAL_KEY_TX_VERSION));
+    changed.candidate_pop[0] = 255;
     BOOST_REQUIRE(changed.IsTriviallyValid(PQ_GLOBAL_KEY_TX_VERSION));
     BOOST_CHECK(!VerifyGlobalOwnerRegistrationAuthorization(genesis, changed, CKeyID{}, owner_record));
     const auto rotation_digest{GetGlobalOwnerRegistrationAuthorizationHash(genesis, changed)};
     BOOST_REQUIRE(rotation_digest);
-    BOOST_REQUIRE(slhdsa::SignDeterministic(*owner,
-        std::span{rotation_digest->begin(), rotation_digest->size()},
-        std::span{reinterpret_cast<const uint8_t*>(PQ_GLOBAL_OWNER_REGISTER_CONTEXT.data()),
-                  PQ_GLOBAL_OWNER_REGISTER_CONTEXT.size()}, changed.pq_owner_authorization));
+    changed.shrincs_owner_authorization = owner.Sign(*rotation_digest);
     BOOST_REQUIRE(VerifyGlobalOwnerRegistrationAuthorization(genesis, changed, CKeyID{}, owner_record));
-    BOOST_REQUIRE(owner_record.UpdateCommitment(changed.next_owner_commitment, 101));
+    BOOST_REQUIRE(owner_record.UpdateCommitment(changed.next_owner_commitment, 101, changed.next_owner_nonce));
     BOOST_CHECK(!VerifyGlobalOwnerRegistrationAuthorization(genesis, changed, CKeyID{}, owner_record));
     auto truncated = encoded;
     truncated.pop_back();

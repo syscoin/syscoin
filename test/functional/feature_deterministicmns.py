@@ -9,7 +9,7 @@
 from test_framework.blocktools import create_block, create_coinbase, get_masternode_payment, add_witness_commitment
 from test_framework.messages import CTransaction, from_hex, COIN, CTxOut
 from test_framework.test_framework import AuxPoWMiningMixin, SyscoinTestFramework
-from test_framework.util import p2p_port, Decimal, force_finish_mnsync, assert_equal, get_rpc_proxy, MAX_INITIAL_BROADCAST_DELAY
+from test_framework.util import p2p_port, Decimal, force_finish_mnsync, assert_equal, assert_raises_rpc_error, get_rpc_proxy, MAX_INITIAL_BROADCAST_DELAY
 class Masternode(object):
     pass
 
@@ -256,20 +256,16 @@ class DIP3Test(AuxPoWMiningMixin, SyscoinTestFramework):
                             found_multisig_payee = True
         assert found_multisig_payee
 
-        self.log.info("testing reusing of collaterals for replaced inactive MNs")
-        for i in range(1, len(mns)):
-            mn = mns[i]
-            # a few of these will actually refer to old ProRegTx internal collaterals,
-            # which should work the same as external collaterals
-            new_mn = self.prepare_mn(self.nodes[0], mn.idx, mn.alias)
-            new_mn.collateral_address = mn.collateral_address
-            new_mn.collateral_txid = mn.collateral_txid
-            new_mn.collateral_vout = mn.collateral_vout
-
-            self.register_mn(self.nodes[0], new_mn)
-            mns[i] = new_mn
-            self.generate(self.nodes[0], 1)
-            self.assert_mnlists(mns)
+        self.log.info("A new owner cannot replace an inactive PQ registration using its existing collateral")
+        node = self.nodes[0]
+        for mn in mns[1:]:
+            # Neither a funded cold output nor one bound to the original
+            # bootstrap owner can authorize a new external registration.
+            assert_raises_rpc_error(
+                -8, "Supply the cold key commitment and bootstrap owner bound to this collateral outpoint",
+                node.protx_register, mn.collateral_txid, mn.collateral_vout, "", node.protx_generate_owner_key(),
+                "", node.protx_generate_voting_key(), 0, node.getnewaddress(), mn.fundsAddr)
+        self.assert_mnlists(mns)
 
         # SYSCOIN BEGIN: Bound payout-input selection after PQ test acceleration.
         self.log.info("testing masternode status updates")
@@ -279,7 +275,7 @@ class DIP3Test(AuxPoWMiningMixin, SyscoinTestFramework):
         # with an unrelated standard-transaction weight failure.
         payment_mn.rewards_address = self.nodes[0].getnewaddress()
         self.update_mn_payee(payment_mn, payment_mn.rewards_address)
-        # SYSCOIN: After activation, status updates expose the SLH voting key.
+        # SYSCOIN: After activation, status updates expose the SHRINCS voting key.
         mn = payment_mn
         node = self.nodes[0]
         old_dmnState = mn.node.masternode_status()["dmnState"]
@@ -342,12 +338,12 @@ class DIP3Test(AuxPoWMiningMixin, SyscoinTestFramework):
 
         operator_keys = node.protx_generate_operator_keypair()
         mn.fundsAddr = node.getnewaddress()
-        mn.ownerAddr = node.getnewaddress()
         # SYSCOIN BEGIN: Match owner and voting credentials to the next block's profile.
         if node.getblockcount() + 1 >= self.PQ_BTCC_CANDIDATE_ORIGIN:
             mn.ownerAddr = node.protx_generate_owner_key()
             mn.votingCredential = node.protx_generate_voting_key()
         else:
+            mn.ownerAddr = node.getnewaddress()
             mn.votingCredential = mn.ownerAddr
         # SYSCOIN END: Match owner and voting credentials to the next block's profile.
         mn.operatorKey = operator_keys['operatorKey']
@@ -356,7 +352,8 @@ class DIP3Test(AuxPoWMiningMixin, SyscoinTestFramework):
         return mn
 
     def create_mn_collateral(self, node, mn):
-        mn.collateral_address = node.getnewaddress()
+        mn.collateral_address = (node.protx_generate_collateral_key(mn.ownerAddr)["address"]
+                                 if node.getblockcount() + 1 >= self.PQ_BTCC_CANDIDATE_ORIGIN else node.getnewaddress())
         mn.collateral_txid = node.sendtoaddress(mn.collateral_address, 100)
         mn.collateral_vout = -1
         self.generate(node, 1)
@@ -373,7 +370,7 @@ class DIP3Test(AuxPoWMiningMixin, SyscoinTestFramework):
     # register a protx MN and also fund it (using collateral inside ProRegTx)
     def register_fund_mn(self, node, mn):
         node.sendtoaddress(mn.fundsAddr, 100.001)
-        mn.collateral_address = node.getnewaddress()
+        mn.collateral_address = node.protx_generate_collateral_key()["address"]
         mn.rewards_address = node.getnewaddress()
 
         mn.protx_hash = node.protx_register_fund( mn.collateral_address, '127.0.0.1:%d' % mn.p2p_port, mn.ownerAddr, "", mn.votingCredential, 0, mn.rewards_address, mn.fundsAddr)  # SYSCOIN: legacy address or PQ voting key.
@@ -454,7 +451,7 @@ class DIP3Test(AuxPoWMiningMixin, SyscoinTestFramework):
             self.add_nodes(1, offset=idx+1)
 
         extra_args = [
-            '-masternodeslhprivkey=%s' % mn.operatorKey,
+            '-masternodeoperatorseed=%s' % mn.operatorKey,
             '-masternodechainlockseed=%s' % mn.chainlockSeed,
         ]
         self.start_node(mn.idx, extra_args = self.extra_args + extra_args)

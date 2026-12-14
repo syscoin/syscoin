@@ -9,7 +9,7 @@
 #include <consensus/validation.h>
 #include <cstdint>
 #include <crypto/common.h>
-#include <crypto/slhdsa/slhdsa.h>
+#include <test/util/pq_role_key.h>
 #include <evo/deterministicmns.h>
 #include <evo/pq_registry.h>
 #include <governance/governance.h>
@@ -4432,13 +4432,9 @@ BOOST_AUTO_TEST_CASE(pq_governance_vote_handler_defers_unavailable_registry)
             BOOST_REQUIRE(writer.WriteExactSnapshotForTesting(disk.block_hash, disk));
         }
     }
-    slhdsa::KeyGenerationSeed seed{};
-    seed[0] = 71;
-    auto key{slhdsa::GenerateSecretKey(seed)};
-    BOOST_REQUIRE(key);
+    const llmq::pq::test::OwnerKey key{71};
     VotingKeyRecord voting_key;
-    GlobalPublicKey voting_public{};
-    BOOST_REQUIRE(key->GetPublicKey(voting_public));
+    const auto& voting_public{key.public_key};
     voting_key.commitment = VotingAuthorityCommitment(consensus.hashGenesisBlock, voting_public);
     voting_key.key_version = 1;
     voting_key.activated_height = activation_height;
@@ -4451,7 +4447,7 @@ BOOST_AUTO_TEST_CASE(pq_governance_vote_handler_defers_unavailable_registry)
     state->keyIDVoting = state->keyIDOwner;
     state->nRegisteredHeight = preparation_height - 1;
     state->pqVotingKey = voting_key;
-    BOOST_REQUIRE(state->pqOwnerKey.UpdateCommitment(llmq::pq::GlobalPublicKey{0x55}, preparation_height));
+    BOOST_REQUIRE(state->pqOwnerKey.UpdateCommitment(llmq::pq::RoleCommitment{0x55}, preparation_height));
     auto member{std::make_shared<CDeterministicMN>(1)};
     member->proTxHash = pro_tx_hash;
     member->collateralOutpoint = collateral;
@@ -4495,15 +4491,12 @@ BOOST_AUTO_TEST_CASE(pq_governance_vote_handler_defers_unavailable_registry)
         authorization.global_key_version = 1;
         authorization.signer_type = GovernanceSigner::FUNDING_VOTER;
         authorization.voting_public_key = voting_public;
-        authorization.voting_leaf_version = p2mr::SLH_LEAF_VERSION;
+        authorization.voting_leaf_version = p2mr::SHRINCS_PAYMENT_LEAF;
         const auto digest{GetGovernanceFundingAuthorizationHash(
             consensus.hashGenesisBlock, voting_key, authorization,
             vote.GetSignatureHash())};
         BOOST_REQUIRE(digest);
-        BOOST_REQUIRE(slhdsa::SignDeterministic(
-            *key, std::span<const uint8_t>{digest->begin(), digest->size()},
-            GetGlobalAuthContext(GlobalAuthPurpose::GOVERNANCE_PROPOSAL_FUNDING_VOTE),
-            authorization.signature));
+        authorization.signature = key.SignVote(*digest);
         std::vector<unsigned char> encoded;
         BOOST_REQUIRE(EncodeGovernanceAuthorization(authorization, encoded));
         if (bad_signature) encoded.back() ^= 1;

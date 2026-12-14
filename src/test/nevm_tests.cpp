@@ -18,10 +18,12 @@
 #include <test/util/setup_common.h>
 #include <test/util/json.h>
 #include <test/util/nevm_mint.h>
+#include <test/util/pq_role_key.h>
 #include <script/p2mr.h>
 #include <validation.h>
 #include <net_processing.h>
 #include <blockencodings.h>
+#include <consensus/tx_verify.h>
 #include <consensus/validation.h>
 #include <primitives/transaction.h>
 #include <services/assetconsensus.h>
@@ -1487,11 +1489,11 @@ uint256 NEVMCacheTestKey(unsigned char value)
 struct PaymentMintSetup : TestingSetup {
     std::unique_ptr<CNEVMTxRootsDB> previous_roots{std::move(pnevmtxrootsdb)};
     std::unique_ptr<CNEVMMintedTxDB> previous_mints{std::move(pnevmtxmintdb)};
-    Consensus::Params& params{const_cast<Consensus::Params&>(Params().GetConsensus())};
-    const int previous_activation{params.nPQActivationHeight};
-    PaymentMintSetup() : TestingSetup(ChainType::REGTEST)
+    PaymentMintSetup()
+        : TestingSetup{ChainType::REGTEST, {"-pqpreparationheight=550", "-pqactivationheight=1442",
+              "-pqchainlockepochorigin=1440", "-pqregistrationcutoffblocks=144", "-pqfuturehorizonepochs=8",
+              "-clreceiptstartheight=550"}}
     {
-        params.nPQActivationHeight = 2051;
         pnevmtxrootsdb = std::make_unique<CNEVMTxRootsDB>(
             DBParams{.path = "payment_mint_roots", .cache_bytes = 1 << 20, .memory_only = true});
         pnevmtxmintdb = std::make_unique<CNEVMMintedTxDB>(
@@ -1499,7 +1501,6 @@ struct PaymentMintSetup : TestingSetup {
     }
     ~PaymentMintSetup()
     {
-        params.nPQActivationHeight = previous_activation;
         pnevmtxrootsdb = std::move(previous_roots);
         pnevmtxmintdb = std::move(previous_mints);
     }
@@ -2105,10 +2106,12 @@ BOOST_FIXTURE_TEST_CASE(bridge_claim_height_selects_the_authenticated_payout_for
         pnevmtxrootsdb->StageConnect(NEVMCacheTestKey(carrier), NEVMCacheTestKey(parent),
                                     fixture.mint.nBlockHash, {fixture.mint.nTxRoot, fixture.mint.nReceiptRoot});
     };
-    // The SDK regtest vector encodes both the Solidity bytes32 and the witness program in wire order.
-    const uint256 commitment{ParseHex("62690d4c9a4e9576a8f14a0ed23c2905f838358c31bceb0a2c140cfcd1d1185a")};
-    const auto root{p2mr::AuthorityRoot(consensus.hashGenesisBlock, commitment, p2mr::Role::PAYMENT)};
-    BOOST_CHECK_EQUAL(HexStr(root), "a358212096c54a6baf91bb980d8fb4407c030355a205fd552c42b831a7d16296");
+    // The bridge carries the inner bytes32. Its mint must open with the wallet's SHRINCS key.
+    const auto key{ParseHex("c4ad0efb83fc556a191ceb15c5dd816014af7adef512acf90eb30d7b8ae4072514a655445d3b889ab15d9253db1ad5c0")};
+    const uint256 commitment{ParseHex("da39f041063a0390f5346f958350043a6a31bb9e84936f51402d5f9ba5ce93a4")};
+    const auto root{p2mr::ShrincsPaymentRootFromCommitment(consensus.hashGenesisBlock, commitment)};
+    BOOST_REQUIRE_EQUAL(root, p2mr::ShrincsPaymentRoot(consensus.hashGenesisBlock, key));
+    BOOST_CHECK_EQUAL(HexStr(root), "875bc2c4e0cdc22ebac158b6d5ce733d9ab0c82c1b124ebb9db95664a43ce4b8");
     const WitnessUnknown destination{2, {root.begin(), root.end()}};
     auto post{MakeValidNEVMMintFixture(consensus, payout_height, destination, NEVMCacheTestKey(12), commitment)};
     const auto pre{MakeValidNEVMMintFixture(consensus, payout_height, WitnessV0KeyHash{uint160{}}, NEVMCacheTestKey(11))};
@@ -2121,6 +2124,46 @@ BOOST_FIXTURE_TEST_CASE(bridge_claim_height_selects_the_authenticated_payout_for
     claim(post, activation - 1, "mint-missing-freeze-log");
     claim(post, activation, "");
     claim(post, payout_height, "");
+    {
+        // Use the Pali regtest vector's derived payment seed and the actual authenticated mint output.
+        const llmq::pq::test::OwnerKey signer{ParseHex("45b9930435bb6e3f24af307079ab8f3ef4c394cb275fdadcb28390d7d74899d3c4ad0efb83fc556a191ceb15c5dd8160")};
+        BOOST_REQUIRE_EQUAL(HexStr(signer.public_key), HexStr(key));
+        const auto& minted{post.tx.vout[0]};
+        CAssetAllocation allocation;
+        allocation.voutAssets = post.mint.voutAssets;
+        std::vector<unsigned char> payload;
+        allocation.SerializeData(payload);
+        CMutableTransaction spend;
+        spend.nVersion = SYSCOIN_TX_VERSION_ALLOCATION_SEND;
+        spend.vin.emplace_back(post.tx.GetHash(), 0);
+        spend.vout.emplace_back(minted.nValue - 1000, signer.Output(consensus.hashGenesisBlock, p2mr::Role::PAYMENT));
+        spend.vout.emplace_back(0, CScript{} << OP_RETURN << payload);
+        spend.LoadAssets();
+
+        PrecomputedTransactionData data;
+        data.Init(spend, {minted}, true);
+        BOOST_REQUIRE(signer.Spend(consensus.hashGenesisBlock, spend, 0, data, spend.vin[0].scriptWitness, p2mr::Role::PAYMENT));
+        const CTransaction tx{spend};
+        CCoinsView empty;
+        CCoinsViewCache view{&empty};
+        view.AddCoin(tx.vin[0].prevout, Coin{CTxOut{minted}, static_cast<int>(payout_height), false}, false);
+        CAmount fee{0};
+        TxValidationState state;
+        CAssetsMap inputs, outputs;
+        NEVMMintTxSet reserved;
+        BOOST_REQUIRE_MESSAGE(Consensus::CheckTxInputs(tx, state, view, payout_height + 1, fee, inputs, outputs, consensus), state.ToString());
+        BOOST_REQUIRE_MESSAGE(CheckSyscoinInputs(consensus, tx, tx.GetHash(), state, payout_height + 1, false, reserved, inputs, outputs), state.ToString());
+        BOOST_CHECK(inputs == outputs);
+        BOOST_CHECK_EQUAL(fee, 1000);
+        const TransactionSignatureChecker checker{&tx, 0, minted.nValue, data, MissingDataBehavior::FAIL};
+        const unsigned flags{STANDARD_SCRIPT_VERIFY_FLAGS | p2mr::PaymentVerificationFlagsAtHeight(consensus, payout_height + 1)};
+        auto witness{tx.vin[0].scriptWitness};
+        BOOST_REQUIRE(VerifyScript({}, minted.scriptPubKey, &witness, flags, checker, nullptr, &consensus.hashGenesisBlock));
+        BOOST_CHECK_EQUAL(GetTransactionInputWeight(tx.vin[0]), p2mr::AUTHORITY_INPUT_WEIGHT);
+        BOOST_CHECK_EQUAL(GetVirtualTransactionSize(GetTransactionInputWeight(tx.vin[0]), 0, 0), 1525);
+        witness.stack.front().front() ^= 1;
+        BOOST_CHECK(!VerifyScript({}, minted.scriptPubKey, &witness, flags, checker, nullptr, &consensus.hashGenesisBlock));
+    }
     {
         LOCK(::cs_main);
         auto& chainstate{m_node.chainman->ActiveChainstate()};
@@ -2154,7 +2197,10 @@ BOOST_FIXTURE_TEST_CASE(bridge_claim_height_selects_the_authenticated_payout_for
         }
         BOOST_CHECK_EQUAL(reserved.size(), 1U);
     }
-    post.tx.vout[0].scriptPubKey = p2mr::AuthorityScript(consensus.hashGenesisBlock, commitment, p2mr::Role::OWNER);
+    // The same commitment under the retired 0xc2 leaf cannot be spent by this wallet.
+    post.tx.vout[0].scriptPubKey = CScript{} << OP_2 << ParseHex("d6fa1c7b2095ccc46a8d6e017a5af687e4fef3689ad8194bfcdc6efccb8037ee");
+    claim(post, payout_height, "mint-mismatch-destination");
+    post.tx.vout[0].scriptPubKey = CScript{} << OP_2 << ToByteVector(p2mr::ShrincsOwnerRoot(consensus.hashGenesisBlock, key));
     claim(post, payout_height, "mint-mismatch-destination");
 
     // A legacy vault event may name a P2MR address. It still lacks an authenticated PAYMENT commitment.

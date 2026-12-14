@@ -151,9 +151,9 @@ std::unique_ptr<SignerFixture> MakeFixture()
     auto test_key{test::EpochTestKey::Create(fixture->genesis_hash, fixture->local_pro_tx_hash, 0, master)};
     BOOST_REQUIRE(test_key);
     const auto child_public_key{test_key->public_key};
-    slhdsa::KeyGenerationSeed global_seed{};
+    std::array<uint8_t, OperatorCredential::SEED_SIZE> global_seed{};
     global_seed.fill(7);
-    auto global{slhdsa::GenerateSecretKey(global_seed)};
+    auto global{OperatorCredential::FromSeed(fixture->genesis_hash, global_seed)};
     BOOST_REQUIRE(global);
     fixture->keys.emplace(std::move(*global), std::move(master));
 
@@ -316,9 +316,9 @@ BOOST_AUTO_TEST_CASE(refuses_equivocation_and_wrong_secret_key)
 
     ChainLockMasterSeed other_master{};
     other_master.fill(9);
-    slhdsa::KeyGenerationSeed global_seed{};
+    std::array<uint8_t, OperatorCredential::SEED_SIZE> global_seed{};
     global_seed.fill(17);
-    auto global{slhdsa::GenerateSecretKey(global_seed)};
+    auto global{OperatorCredential::FromSeed(fixture->genesis_hash, global_seed)};
     BOOST_REQUIRE(global);
     LocalOperatorKeyManager other_manager{std::move(*global), std::move(other_master)};
     auto other_height{fixture->statement};
