@@ -319,10 +319,11 @@ class ZMQTest(AuxPoWMiningMixin, SyscoinTestFramework):
         self.stop_nodes()
         for index in range(self.num_nodes):
             self.nodes[index].extra_args = list(self.extra_args[index])
-        # SYSCOIN: This test starts from the shared cached chain. Rebuild the
-        # UTXO, deterministic-MN, and PQ-registry state from validated history.
-        self.start_node(0, extra_args=self.extra_args[0] + ['-reindex-chainstate'])
-        self.start_node(1, extra_args=self.extra_args[1] + ['-reindex-chainstate'])
+        # Changing the cached chain's SHRINCS schedule needs a full block index
+        # rebuild. Wait for both nodes to finish before comparing migration state.
+        self.start_node(0, extra_args=self.extra_args[0] + ['-reindex'])
+        self.start_node(1, extra_args=self.extra_args[1] + ['-reindex'])
+        self.wait_until(lambda: all(n.getblockcount() == dip3_height for n in self.nodes))
         self.connect_nodes(0, 1)
         self.sync_blocks()
         assert_equal(self.nodes[0].protx_migration_info(), anchor)
