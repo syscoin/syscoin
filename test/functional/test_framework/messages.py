@@ -37,6 +37,7 @@ MAX_LOCATOR_SZ = 101
 MAX_BLOCK_WEIGHT = 4000000
 MAX_BLOOM_FILTER_SIZE = 36000
 MAX_BLOOM_HASH_FUNCS = 50
+SYSCOIN_TX_VERSION_NEVM_DATA_SHA3 = 137
 MAX_NEVM_DATA_BLOB = 2097152
 MAX_DATA_BLOBS = 32
 NEVM_DATA_SCALE_FACTOR = 0.01
@@ -736,11 +737,24 @@ class CTxIn:
 
 
 class CTxOut:
-    __slots__ = ("nValue", "scriptPubKey")
+    __slots__ = ("nValue", "scriptPubKey", "vchNEVMData")
 
     def __init__(self, nValue=0, scriptPubKey=b""):
         self.nValue = nValue
         self.scriptPubKey = scriptPubKey
+        self.vchNEVMData = b""
+
+    # SYSCOIN: CTxOut includes a CompactSize vector even for omitted PoDA on the wire.
+    def is_unspendable(self):
+        return self.scriptPubKey.startswith(b"\x6a") or len(self.scriptPubKey) > 10000
+
+    def deserialize_poda(self, f):
+        self.deserialize(f)
+        if self.is_unspendable():
+            self.vchNEVMData = deser_string(f)
+
+    def serialize_poda(self):
+        return self.serialize() + (ser_string(self.vchNEVMData) if self.is_unspendable() else b"")
 
     def deserialize(self, f):
         self.nValue = struct.unpack("<q", f.read(8))[0]
@@ -848,8 +862,9 @@ class CTransaction:
             self.hash = tx.hash
             self.wit = copy.deepcopy(tx.wit)
 
-    def deserialize(self, f):
+    def deserialize(self, f, *, network=False):
         self.nVersion = struct.unpack("<i", f.read(4))[0]
+        output = "deserialize_poda" if network and self.nVersion == SYSCOIN_TX_VERSION_NEVM_DATA_SHA3 else None
         self.vin = deser_vector(f, CTxIn)
         flags = 0
         if len(self.vin) == 0:
@@ -858,9 +873,9 @@ class CTransaction:
             # matches the implementation in syscoind
             if (flags != 0):
                 self.vin = deser_vector(f, CTxIn)
-                self.vout = deser_vector(f, CTxOut)
+                self.vout = deser_vector(f, CTxOut, output)
         else:
-            self.vout = deser_vector(f, CTxOut)
+            self.vout = deser_vector(f, CTxOut, output)
         if flags != 0:
             self.wit.vtxinwit = [CTxInWitness() for _ in range(len(self.vin))]
             self.wit.deserialize(f)
@@ -871,17 +886,20 @@ class CTransaction:
         self.hash = None
 
     def serialize_without_witness(self):
-        r = b""
-        r += struct.pack("<i", self.nVersion)
-        r += ser_vector(self.vin)
-        r += ser_vector(self.vout)
-        r += struct.pack("<I", self.nLockTime)
-        return r
+        return self._serialize(with_witness=False)
 
-    # Only serialize with witness when explicitly called for
     def serialize_with_witness(self):
+        return self._serialize(with_witness=True)
+
+    # SYSCOIN: RPC, txid and wtxid all omit PoDA. Preserve custom witness encoders in other tests.
+    def serialize_network(self, with_witness=True):
+        if self.nVersion == SYSCOIN_TX_VERSION_NEVM_DATA_SHA3:
+            return self._serialize(with_witness, with_poda=True)
+        return self.serialize_with_witness() if with_witness else self.serialize_without_witness()
+
+    def _serialize(self, with_witness, *, with_poda=False):
         flags = 0
-        if not self.wit.is_null():
+        if with_witness and not self.wit.is_null():
             flags |= 1
         r = b""
         r += struct.pack("<i", self.nVersion)
@@ -890,7 +908,7 @@ class CTransaction:
             r += ser_vector(dummy)
             r += struct.pack("<B", flags)
         r += ser_vector(self.vin)
-        r += ser_vector(self.vout)
+        r += ser_vector(self.vout, "serialize_poda" if with_poda else None)
         if flags & 1:
             if (len(self.wit.vtxinwit) != len(self.vin)):
                 # vtxinwit must have the same length as vin
@@ -1795,14 +1813,14 @@ class msg_tx:
     __slots__ = ("tx",)
     msgtype = b"tx"
 
-    def __init__(self, tx=CTransaction()):
-        self.tx = tx
+    def __init__(self, tx=None):
+        self.tx = tx if tx is not None else CTransaction()
 
     def deserialize(self, f):
-        self.tx.deserialize(f)
+        self.tx.deserialize(f, network=True)
 
     def serialize(self):
-        return self.tx.serialize_with_witness()
+        return self.tx.serialize_network()
 
     def __repr__(self):
         return "msg_tx(tx=%s)" % (repr(self.tx))
@@ -1828,7 +1846,7 @@ class msg_no_witness_tx(msg_tx):
     __slots__ = ()
 
     def serialize(self):
-        return self.tx.serialize_without_witness()
+        return self.tx.serialize_network(with_witness=False)
 
 
 class msg_block:
@@ -2678,6 +2696,29 @@ class msg_sendtxrcncl:
             (self.version, self.salt)
 
 class TestFrameworkScript(unittest.TestCase):
+    # SYSCOIN: v137 sends PoDA alongside each unspendable output, before witness data.
+    def test_poda_transactions(self):
+        tx = CTransaction()
+        tx.nVersion = SYSCOIN_TX_VERSION_NEVM_DATA_SHA3
+        tx.vin = [CTxIn()]
+        tx.vout = [CTxOut(0, b"\x6a\x01a"), CTxOut(1, b"\x51"), CTxOut(0, b"\x6a\x01b")]
+        tx.wit.vtxinwit = [CTxInWitness()]
+        tx.wit.vtxinwit[0].scriptWitness.stack = [b"witness"]
+        first, change, last = [out.serialize() for out in tx.vout]
+        for kind, raw in ((msg_tx, tx.serialize()), (msg_no_witness_tx, tx.serialize_without_witness())):
+            for data in (b"", bytes(253)):
+                outputs = first + ser_string(data) + change + last + b"\x00"
+                wire = raw.replace(first + change + last, outputs)
+                stream = BytesIO(wire + b"next")
+                message = kind()
+                message.deserialize(stream)
+                self.assertEqual(stream.read(), b"next")
+                self.assertEqual(message.serialize(), wire)
+                self.assertEqual([out.vchNEVMData for out in message.tx.vout], [data, b"", b""])
+                self.assertEqual(message.tx.serialize(), raw)
+                self.assertEqual(message.tx.rehash(), tx.rehash())
+                self.assertEqual(message.tx.getwtxid(), hash256(raw)[::-1].hex())
+
     # SYSCOIN: Keep the header, transaction count and trailing NEVM field distinct.
     def test_nevm_header_boundaries(self):
         raw = struct.pack("<i", 4 | VERSION_NEVM) + bytes(76)

@@ -132,8 +132,16 @@ jobs:
             timeout: 180
             run_unit_tests: 'false'
             run_functional_tests: 'true'
-          - name: MSan
+          # SYSCOIN: Keep the long ChainLock handler and persistence suites on
+          # separate runners. The serial job reached five hours during persistence.
+          - name: MSan (ChainLock handler and integration)
             file_env: ./ci/test/00_setup_env_native_msan.sh
+            unit_tests_shard: 'handler-integration'
+            timeout: 300
+            free_disk_space: true
+          - name: MSan (remaining)
+            file_env: ./ci/test/00_setup_env_native_msan.sh
+            unit_tests_shard: 'remaining'
             timeout: 300
             free_disk_space: true
           - name: Fuzz smoke tests

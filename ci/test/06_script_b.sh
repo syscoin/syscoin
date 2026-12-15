@@ -210,6 +210,18 @@ if [ "$RUN_UNIT_TESTS_SEQUENTIAL" = "true" ]; then
     bash -c "${unit_command} --list_content" 2>"${list}" || { cat "${list}" >&2; exit 1; }
     sed -En 's/^([^[:space:]*][^*]*)\*(: .*)?$/\1/p' "${list}" > "${list}.roots"
     test -s "${list}.roots"
+    # SYSCOIN: Partition the work list only. The Boost exclusion filter below
+    # still needs every root, including the ones assigned to the other runner.
+    msan_roots="${list}.roots"
+    if [ -n "${CI_UNIT_TESTS_SHARD}" ]; then
+      case "${CI_UNIT_TESTS_SHARD}" in
+        handler-integration) match=-Fx ;;
+        remaining) match=-Fvx ;;
+        *) echo "Unknown MSan shard: ${CI_UNIT_TESTS_SHARD}" >&2; exit 1 ;;
+      esac
+      msan_roots="${list}.selected"
+      grep "$match" -e pq_chainlock_handler_tests -e pq_chainlock_integration_tests "${list}.roots" > "$msan_roots"
+    fi
     # Log the selected root without tracing the full exclusion list each time.
     set +x
     while IFS= read -r unit <&3; do
@@ -217,7 +229,7 @@ if [ "$RUN_UNIT_TESTS_SEQUENTIAL" = "true" ]; then
       # Excluding the other roots preserves default-disabled children of this suite.
       other_roots=$(awk -v keep="${unit}" '$0 != keep {printf "%s%s", sep, $0; sep=","}' "${list}.roots")
       bash -c "${unit_command} ${unit_flags} \"\$@\"" _ ${other_roots:+"--run_test=!${other_roots}"}
-    done 3< "${list}.roots"
+    done 3< "$msan_roots"
     set -x
   else
     bash -c "${unit_command} ${UNIT_TESTS_CONFIG} ${unit_flags}"
