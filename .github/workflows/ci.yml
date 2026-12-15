@@ -117,11 +117,10 @@ jobs:
             --bitcoind "$RUNNER_TEMP/btcheader-build/src/bin/btcheadernode/bin/bitcoind" \
             --bitcoin-cli "$RUNNER_TEMP/btcheader-build/src/bin/btcheadernode/bin/bitcoin-cli"
 
-  macos-native-x86_64:
-    name: 'macOS 15 native, x86_64, no depends, sqlite only, gui'
-    # Use latest image, but hardcode version to avoid silent upgrades (and breaks).
-    # See: https://github.com/actions/runner-images#available-images.
-    runs-on: macos-15-intel
+  # SYSCOIN: Homebrew builds LLVM from source on Intel, exhausting the job before tests.
+  macos-native-arm64:
+    name: 'macOS 15 native, arm64, no depends, sqlite only, gui'
+    runs-on: macos-15
 
     # No need to run on the read-only mirror, unless it is a PR.
     if: github.repository != 'syscoin-core/gui' || github.event_name == 'pull_request'
@@ -130,6 +129,8 @@ jobs:
     timeout-minutes: 180
 
     env:
+      # SYSCOIN: Fit compilation and test workers to the three-core Arm runner.
+      MAKEJOBS: '-j3'
       FILE_ENV: './ci/test/00_setup_env_mac_native.sh'
       BASE_ROOT_DIR: ${{ github.workspace }}
 
@@ -155,7 +156,11 @@ jobs:
           restore-keys: ${{ github.job }}-ccache-
 
       - name: CI script
-        run: ./ci/test_run_all.sh
+        run: |
+          ./ci/test_run_all.sh
+          # SYSCOIN: Fail if configure silently omitted wallet or Qt test support.
+          lipo ci/scratch/out/bin/syscoin-wallet -verify_arch arm64
+          lipo ci/scratch/out/bin/test_syscoin-qt -verify_arch arm64
 
       - name: Save Ccache cache
         uses: actions/cache/save@v6
