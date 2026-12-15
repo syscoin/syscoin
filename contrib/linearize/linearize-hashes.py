@@ -58,6 +58,37 @@ class SyscoinRPC:
     def response_is_error(resp_obj):
         return 'error' in resp_obj and resp_obj['error'] is not None
 
+def get_block_hash_batch(rpc, height, num_blocks):
+    batch = [rpc.build_request(idx, 'getblockhash', [height + idx]) for idx in range(num_blocks)]
+    reply = rpc.execute(batch)
+    if reply is None:
+        raise ValueError(f'no response for batch starting at height {height}')
+    if not isinstance(reply, list):
+        raise ValueError(f'expected a response array for batch starting at height {height}')
+
+    # JSON-RPC batch responses may arrive in any order. Validate the entire
+    # batch before allowing any of its hashes to reach stdout.
+    hashes = [None] * num_blocks
+    for resp_obj in reply:
+        if not isinstance(resp_obj, dict):
+            raise ValueError(f'invalid response object in batch starting at height {height}')
+        idx = resp_obj.get('id')
+        if type(idx) is not int or not 0 <= idx < num_blocks:
+            raise ValueError(f'invalid response id {idx!r} in batch starting at height {height}')
+        if hashes[idx] is not None:
+            raise ValueError(f'duplicate response id {idx} at height {height + idx}')
+        if rpc.response_is_error(resp_obj):
+            raise ValueError(f"error at height {height + idx}: {resp_obj['error']}")
+        block_hash = resp_obj.get('result')
+        if not isinstance(block_hash, str) or not re.fullmatch(r'[0-9a-fA-F]{64}', block_hash):
+            raise ValueError(f'invalid block hash at height {height + idx}')
+        hashes[idx] = block_hash.lower()
+
+    if None in hashes:
+        idx = hashes.index(None)
+        raise ValueError(f'missing response id {idx} at height {height + idx}')
+    return hashes
+
 def get_block_hashes(settings, max_blocks_per_call=10000):
     rpc = SyscoinRPC(settings['host'], settings['port'],
              settings['rpcuser'], settings['rpcpassword'])
@@ -65,23 +96,16 @@ def get_block_hashes(settings, max_blocks_per_call=10000):
     height = settings['min_height']
     while height < settings['max_height']+1:
         num_blocks = min(settings['max_height']+1-height, max_blocks_per_call)
-        batch = []
-        for x in range(num_blocks):
-            batch.append(rpc.build_request(x, 'getblockhash', [height + x]))
+        try:
+            hashes = get_block_hash_batch(rpc, height, num_blocks)
+        except ValueError as err:
+            print(f'JSON-RPC: {err}', file=sys.stderr)
+            sys.exit(1)
 
-        reply = rpc.execute(batch)
-        if reply is None:
-            print('Cannot continue. Program will halt.')
-            return None
-
-        for x,resp_obj in enumerate(reply):
-            if rpc.response_is_error(resp_obj):
-                print('JSON-RPC: error at height', height+x, ': ', resp_obj['error'], file=sys.stderr)
-                sys.exit(1)
-            assert resp_obj['id'] == x  # assume replies are in-sequence
+        for block_hash in hashes:
             if settings['rev_hash_bytes'] == 'true':
-                resp_obj['result'] = bytes.fromhex(resp_obj['result'])[::-1].hex()
-            print(resp_obj['result'])
+                block_hash = bytes.fromhex(block_hash)[::-1].hex()
+            print(block_hash)
 
         height += num_blocks
 
