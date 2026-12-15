@@ -26,6 +26,10 @@
 #include <utility>
 #include <vector>
 
+namespace llmq::pq::test {
+std::shared_ptr<void> HoldGovernanceSigningSlot();
+} // namespace llmq::pq::test
+
 using namespace llmq::pq;
 
 namespace {
@@ -437,102 +441,58 @@ BOOST_AUTO_TEST_CASE(mnauth_waiter_precedes_queued_governance_signing)
         fMasternodeMode = true;
     }
 
-    std::atomic_bool release_waiters{false};
-    std::atomic_bool mnauth_ready{false};
-    std::atomic_bool governance_ready{false};
-    std::atomic_bool first_finished{false};
-    std::atomic<int> completion_sequence{0};
-    int first_order{0};
-    int mnauth_order{0};
-    int second_governance_order{0};
-    bool first_result{false};
-    bool mnauth_result{false};
-    bool second_governance_result{false};
-    GlobalSignature first_signature{};
-    GlobalSignature mnauth_signature{};
-    GlobalSignature second_governance_signature{};
-
-    std::thread mnauth_waiter{[&] {
-        mnauth_ready.store(true, std::memory_order_release);
-        while (!release_waiters.load(std::memory_order_acquire)) {
-            std::this_thread::yield();
+    const auto wait_for_queue = [](uint32_t count) {
+        const auto deadline{std::chrono::steady_clock::now() + std::chrono::seconds{30}};
+        for (;;) {
+            const auto stats{GetActiveMasternodeGlobalSigningStats()};
+            if (stats.mnauth_waiters + stats.governance_waiters == count ||
+                std::chrono::steady_clock::now() >= deadline) {
+                return stats;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds{1});
         }
+    };
+
+    // Hold the first governance slot past signing so both waiters can enqueue
+    // even if the scheduler runs the first signer to completion.
+    auto first_slot{llmq::pq::test::HoldGovernanceSigningSlot()};
+    GlobalSignature first_signature{};
+    BOOST_REQUIRE(manager->SignGovernanceTrigger(NonNullHash(44), first_signature));
+
+    GlobalSignature governance_signature{};
+    GlobalSignature mnauth_signature{};
+    bool governance_result{false};
+    bool mnauth_result{false};
+    std::thread governance{[&] {
+        governance_result = SignActiveMasternodeGovernanceProposalVote(
+            pro_tx_hash, KEY_VERSION, NonNullHash(43), governance_signature);
+    }};
+    const auto first_waiter{wait_for_queue(1)};
+    std::thread mnauth{[&] {
         mnauth_result = SignActiveMasternodeMNAUTH(
             pro_tx_hash, KEY_VERSION, NonNullHash(42), mnauth_signature);
-        mnauth_order = completion_sequence.fetch_add(
-                            1, std::memory_order_acq_rel) +
-                        1;
     }};
-    std::thread governance_waiter{[&] {
-        governance_ready.store(true, std::memory_order_release);
-        while (!release_waiters.load(std::memory_order_acquire)) {
-            std::this_thread::yield();
-        }
-        second_governance_result =
-            SignActiveMasternodeGovernanceProposalVote(
-                pro_tx_hash, KEY_VERSION, NonNullHash(43),
-                second_governance_signature);
-        second_governance_order = completion_sequence.fetch_add(
-                                      1, std::memory_order_acq_rel) +
-                                  1;
-    }};
-
-    const auto readiness_deadline{
-        std::chrono::steady_clock::now() + std::chrono::seconds{30}};
-    while ((!mnauth_ready.load(std::memory_order_acquire) ||
-            !governance_ready.load(std::memory_order_acquire)) &&
-           std::chrono::steady_clock::now() < readiness_deadline) {
-        std::this_thread::yield();
+    const auto queued{wait_for_queue(2)};
+    ActiveMasternodeGlobalSigningStats admitted;
+    if (queued.mnauth_waiters == 1 && queued.governance_waiters == 1) {
+        // Both leases are captured. The next signer must recheck its lease
+        // under this lock before it can finish and release the slot.
+        LOCK(activeMasternodeInfoCs);
+        first_slot.reset();
+        admitted = wait_for_queue(1);
+    } else {
+        first_slot.reset();
     }
+    mnauth.join();
+    governance.join();
 
-    std::thread first_governance{[&] {
-        first_result = SignActiveMasternodeGovernanceTrigger(
-            pro_tx_hash, KEY_VERSION, NonNullHash(44), first_signature);
-        first_order = completion_sequence.fetch_add(
-                          1, std::memory_order_acq_rel) +
-                      1;
-        first_finished.store(true, std::memory_order_release);
-    }};
-    const auto active_deadline{
-        std::chrono::steady_clock::now() + std::chrono::seconds{30}};
-    bool observed_first_active{false};
-    while (!first_finished.load(std::memory_order_acquire) &&
-           std::chrono::steady_clock::now() < active_deadline) {
-        if (GetActiveMasternodeGlobalSigningCount() == 1) {
-            observed_first_active = true;
-            break;
-        }
-        std::this_thread::yield();
-    }
-
-    release_waiters.store(true, std::memory_order_release);
-    const auto queued_deadline{
-        std::chrono::steady_clock::now() + std::chrono::seconds{30}};
-    bool observed_competing_waiters{false};
-    while (!first_finished.load(std::memory_order_acquire) &&
-           std::chrono::steady_clock::now() < queued_deadline) {
-        const auto stats{GetActiveMasternodeGlobalSigningStats()};
-        if (stats.mnauth_waiters == 1 && stats.governance_waiters == 1) {
-            observed_competing_waiters = true;
-            break;
-        }
-        std::this_thread::yield();
-    }
-
-    first_governance.join();
-    mnauth_waiter.join();
-    governance_waiter.join();
-
-    BOOST_CHECK(mnauth_ready.load(std::memory_order_acquire));
-    BOOST_CHECK(governance_ready.load(std::memory_order_acquire));
-    BOOST_REQUIRE(observed_first_active);
-    BOOST_REQUIRE(observed_competing_waiters);
-    BOOST_REQUIRE(first_result);
-    BOOST_REQUIRE(mnauth_result);
-    BOOST_REQUIRE(second_governance_result);
-    BOOST_CHECK_EQUAL(first_order, 1);
-    BOOST_CHECK_EQUAL(mnauth_order, 2);
-    BOOST_CHECK_EQUAL(second_governance_order, 3);
+    BOOST_REQUIRE_EQUAL(first_waiter.governance_waiters, 1U);
+    BOOST_REQUIRE_EQUAL(queued.mnauth_waiters, 1U);
+    BOOST_REQUIRE_EQUAL(queued.governance_waiters, 1U);
+    BOOST_CHECK_EQUAL(admitted.mnauth_waiters, 0U);
+    BOOST_CHECK_EQUAL(admitted.governance_waiters, 1U);
+    BOOST_CHECK(mnauth_result);
+    BOOST_CHECK(governance_result);
 }
 
 BOOST_AUTO_TEST_CASE(committed_child_kdf_is_deterministic_and_tree_bound)

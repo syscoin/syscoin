@@ -885,6 +885,14 @@ bool SignActiveMasternodeGovernanceProposalVote(
         });
 }
 
+// SYSCOIN: Keep the queue occupied in tests without timing real cryptography.
+namespace llmq::pq::test {
+std::shared_ptr<void> HoldGovernanceSigningSlot()
+{
+    return std::make_shared<ActiveGlobalSigningGuard>(/*mnauth_priority=*/false);
+}
+} // namespace llmq::pq::test
+
 uint32_t GetActiveMasternodeGlobalSigningCount() noexcept
 {
     return activeMasternodeGlobalSigningCount.load(std::memory_order_acquire);
