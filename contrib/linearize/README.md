@@ -22,6 +22,19 @@ the same data no matter which byte format is chosen.
 The `linearize-hashes` script requires a connection, local or remote, to a
 JSON-RPC server. Running `syscoind` or `syscoin-qt -server` will be sufficient.
 
+The script matches each batch response to its request by JSON-RPC ID and
+writes one hash per line in ascending height order, regardless of response
+order. Byte reversal applies to each hash individually.
+Hashes are normalized to lowercase so they match the case-sensitive hash
+keys used by `linearize-data.py`.
+
+Each batch must contain exactly one successful response per requested ID,
+with a 64-character hexadecimal block hash. Missing, duplicate or invalid
+responses cause the script to report an error on stderr and exit with a
+nonzero status before writing any hashes from that batch. Lookup errors
+identify the requested block height. Earlier complete batches may already
+have been written, so discard the hash list if the script fails.
+
 ## Step 2: Copy local block data
 
     $ ./linearize-data.py linearize.cfg
