@@ -6,7 +6,7 @@ native_date=$(sed -n 's/^channel = "nightly-\([0-9-]*\)"$/\1/p' src/native/rust-
 native_sums="$PWD/contrib/guix/libexec/rustdist.sha256"
 native_cache="$native_cache/$native_date"
 # A dependency update can change the vendored Git sources without changing Rust.
-native_vendor_sha256=58696b07902a304ba1b566b1317a95ee6ec284f79784c82651b4c72281e23581
+native_vendor_sha256=ee40f69ae2e88c2601195bf19fb946d607cde68beeec310d88ef3b02d6d336dc
 native_sources="$native_cache/$native_vendor_sha256"
 
 native_component() {

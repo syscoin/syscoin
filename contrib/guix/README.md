@@ -64,6 +64,11 @@ in `$SOURCES_PATH/native` (default `depends/sources/native`). The offline phase
 rechecks the hashes and uses the pinned compiler inside the container. When
 updating the verifier, refresh `native_vendor_sha256` in `libexec/native.bash`.
 That digest selects a new source directory while reusing the Rust downloads.
+The digest includes Cargo's source replacement config and both generated
+trees, `verifier/src/generated` and `circuit_defs/setups/generated`. A new
+Git revision changes the config even when every vendored file is identical.
+Recreate the bundle in an empty directory with the pinned Cargo, then check
+the full digest using the same ordering as `native_inputs`.
 Check Rust component hashes against the dated Rust distribution manifest.
 
 Linux x86-64 packages include the managed Sysgeth client. Run
