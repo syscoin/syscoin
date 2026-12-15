@@ -132,11 +132,16 @@ jobs:
             timeout: 180
             run_unit_tests: 'false'
             run_functional_tests: 'true'
-          # SYSCOIN: Keep the long ChainLock handler and persistence suites on
-          # separate runners. The serial job reached five hours during persistence.
+          # SYSCOIN: Persistence took 224 minutes after a 55-minute setup.
+          # Leave a separate runner for registry and the other Boost roots.
           - name: MSan (ChainLock handler and integration)
             file_env: ./ci/test/00_setup_env_native_msan.sh
             unit_tests_shard: 'handler-integration'
+            timeout: 300
+            free_disk_space: true
+          - name: MSan (ChainLock persistence)
+            file_env: ./ci/test/00_setup_env_native_msan.sh
+            unit_tests_shard: 'persistence'
             timeout: 300
             free_disk_space: true
           - name: MSan (remaining)

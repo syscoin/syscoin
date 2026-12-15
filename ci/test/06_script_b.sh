@@ -211,16 +211,39 @@ if [ "$RUN_UNIT_TESTS_SEQUENTIAL" = "true" ]; then
     sed -En 's/^([^[:space:]*][^*]*)\*(: .*)?$/\1/p' "${list}" > "${list}.roots"
     test -s "${list}.roots"
     # SYSCOIN: Partition the work list only. The Boost exclusion filter below
-    # still needs every root, including the ones assigned to the other runner.
+    # still needs every root, including the ones assigned to other runners.
     msan_roots="${list}.roots"
     if [ -n "${CI_UNIT_TESTS_SHARD}" ]; then
       case "${CI_UNIT_TESTS_SHARD}" in
-        handler-integration) match=-Fx ;;
-        remaining) match=-Fvx ;;
+        handler-integration|persistence|remaining) ;;
         *) echo "Unknown MSan shard: ${CI_UNIT_TESTS_SHARD}" >&2; exit 1 ;;
       esac
       msan_roots="${list}.selected"
-      grep "$match" -e pq_chainlock_handler_tests -e pq_chainlock_integration_tests "${list}.roots" > "$msan_roots"
+      # SYSCOIN: Assign each root once, including new standalone cases.
+      # Reject duplicate roots and missing dedicated suites before dispatch.
+      awk -v shard="${CI_UNIT_TESTS_SHARD}" '
+        BEGIN {
+          dedicated["pq_chainlock_handler_tests"] = "handler-integration"
+          dedicated["pq_chainlock_integration_tests"] = "handler-integration"
+          dedicated["pq_chainlock_persistence_tests"] = "persistence"
+        }
+        {
+          count[$0]++
+          owner = ($0 in dedicated) ? dedicated[$0] : "remaining"
+          if (owner == shard) print
+        }
+        END {
+          for (root in dedicated) if (!(root in count)) {
+            print "Missing MSan root: " root > "/dev/stderr"
+            exit 1
+          }
+          for (root in count) if (count[root] != 1) {
+            print "Duplicate MSan root: " root > "/dev/stderr"
+            exit 1
+          }
+        }
+      ' "${list}.roots" > "$msan_roots"
+      test -s "$msan_roots"
     fi
     # Log the selected root without tracing the full exclusion list each time.
     set +x
