@@ -29,6 +29,7 @@
 #include <test/util/logging.h>
 #include <test/util/random.h>
 #include <test/util/setup_common.h>
+#include <util/strencodings.h> // SYSCOIN: encode a known-input PSBT for the wallet RPC.
 #include <util/translation.h>
 #include <validation.h>
 #include <validationinterface.h>
@@ -58,6 +59,8 @@ RPCHelpMan importwallet();
 RPCHelpMan encryptwallet();
 RPCHelpMan walletpassphrase(); // SYSCOIN
 RPCHelpMan getbalance(); // SYSCOIN
+RPCHelpMan listunspent(); // SYSCOIN
+RPCHelpMan walletprocesspsbt(); // SYSCOIN
 RPCHelpMan dumppqkey(); // SYSCOIN
 
 // Ensure that fee levels defined in the wallet are at least as high
@@ -314,7 +317,11 @@ BOOST_FIXTURE_TEST_CASE(pq_payment_pruned_wallet_reopen, TestChain100Setup)
     BOOST_REQUIRE(WalletBatch(*obsolete).WriteBestBlock(WITH_LOCK(cs_main, return GetLocator(checkpoint))));
     TestUnloadWallet(std::move(original));
 
-    const auto payment_block{CreateAndProcessBlock({}, GetScriptForDestination(*receive))};
+    // SYSCOIN: Give the restored wallet a confirmed ordinary payment newer
+    // than its locator, independent of the pruned P2MR history.
+    const auto payment{CreateValidMempoolTransaction(m_coinbase_txns.at(0), 0, 1, coinbaseKey, GetScriptForDestination(*receive), COIN, /*submit=*/false)};
+    const auto payment_block{CreateAndProcessBlock({payment}, GetScriptForRawPubKey(coinbaseKey.GetPubKey()))};
+    BOOST_REQUIRE_EQUAL(payment_block.vtx.size(), 2U);
     {
         LOCK(cs_main);
         auto& blockman{m_node.chainman->m_blockman};
@@ -333,7 +340,25 @@ BOOST_FIXTURE_TEST_CASE(pq_payment_pruned_wallet_reopen, TestChain100Setup)
             return warning.original == strprintf("P2MR payment recovery requires pruned block data from height %d", checkpoint->nHeight);
         }));
         BOOST_CHECK(restored->PQPaymentRescanHeight() == checkpoint->nHeight);
-        BOOST_CHECK(WITH_LOCK(restored->cs_wallet, return restored->GetWalletTx(payment_block.vtx[0]->GetHash()) != nullptr));
+        BOOST_REQUIRE(WITH_LOCK(restored->cs_wallet, return restored->GetWalletTx(payment.GetHash()) != nullptr));
+        BOOST_REQUIRE(AddWallet(context, restored));
+        node::JSONRPCRequest request;
+        request.context = &context;
+        request.params.setArray();
+        BOOST_CHECK_EQUAL(AmountFromValue(getbalance().HandleRequest(request)), COIN);
+        const auto coins{listunspent().HandleRequest(request)};
+        BOOST_REQUIRE_EQUAL(coins.size(), 1U);
+        BOOST_CHECK_EQUAL(coins[0]["txid"].get_str(), payment.GetHash().GetHex());
+
+        CMutableTransaction spend;
+        spend.vin.emplace_back(payment.GetHash(), 0);
+        spend.vout.emplace_back(COIN - 10000, GetScriptForRawPubKey(coinbaseKey.GetPubKey()));
+        CDataStream serialized(SER_NETWORK, PROTOCOL_VERSION);
+        serialized << PartiallySignedTransaction{spend};
+        request.params.push_back(EncodeBase64(serialized.str()));
+        BOOST_CHECK(walletprocesspsbt().HandleRequest(request)["complete"].get_bool());
+        BOOST_CHECK(restored->PQPaymentRescanHeight() == checkpoint->nHeight);
+        BOOST_REQUIRE(RemoveWallet(context, restored, /*load_on_start=*/std::nullopt));
         PQKeyExport exported;
         BOOST_REQUIRE_MESSAGE(restored->ExportPQKey(key, exported, error), error);
         PQKeyId fresh;
@@ -511,7 +536,10 @@ BOOST_FIXTURE_TEST_CASE(pq_payment_unlock_recovery_errors, TestChain100Setup)
     const auto record{EncodePQKey(expected, error)};
     BOOST_REQUIRE_MESSAGE(record, error);
     BOOST_CHECK(dumppqkey().HandleRequest(request).get_str() == *record);
-    BOOST_CHECK_THROW(wallet->BlockUntilSyncedToCurrentChain(), std::runtime_error);
+    // SYSCOIN: Missing history remains visible after ordinary RPCs succeed.
+    request.params.setArray();
+    BOOST_CHECK(getbalance().HandleRequest(request).isNum());
+    BOOST_CHECK(wallet->PQPaymentRescanHeight() == checkpoint->nHeight);
     RemoveWallet(context, wallet, /*load_on_start=*/std::nullopt);
 }
 

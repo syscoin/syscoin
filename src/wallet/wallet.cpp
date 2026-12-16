@@ -3211,7 +3211,10 @@ void CWallet::BlockUntilSyncedToCurrentChain(bool recover_payments) {
         if (!recovery_lock) throw std::runtime_error("Wallet unlock or P2MR payment recovery is in progress. Retry after it finishes.");
         if (!IsLocked()) {
             std::string error;
-            if (RecoverPQPaymentHistory(error) != PQPaymentRecovery::COMPLETE) throw std::runtime_error(error);
+            // SYSCOIN: As on load and unlock, retain a pruned checkpoint for
+            // discovery without denying access to funds the wallet already knows.
+            const auto recovery{RecoverPQPaymentHistory(error)};
+            if (recovery != PQPaymentRecovery::COMPLETE && recovery != PQPaymentRecovery::PRUNED) throw std::runtime_error(error);
         }
     }
 }
