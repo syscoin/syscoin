@@ -32,6 +32,7 @@ public:
     explicit PQPaymentBalanceTests(interfaces::Node& node) : m_node(node) {}
 
 private Q_SLOTS:
+    void blankPQReceive(); // SYSCOIN: P2MR does not require receive descriptors.
     void livePQPaymentBalance();
 
 private:

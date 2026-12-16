@@ -10,6 +10,7 @@
 #include <interfaces/node.h>
 #include <key_io.h>
 #include <policy/policy.h>
+#include <qt/addresstablemodel.h> // SYSCOIN
 #include <qt/askpassphrasedialog.h> // SYSCOIN: distinguish authentication and payment recovery errors.
 #include <qt/syscoinamountfield.h>
 #include <qt/syscoinunits.h>
@@ -45,6 +46,7 @@
 #include <QApplication>
 #include <QCheckBox>
 #include <QClipboard>
+#include <QComboBox> // SYSCOIN
 #include <QObject>
 #include <QPushButton>
 #include <QRadioButton>
@@ -519,6 +521,46 @@ void WalletTests::walletTests()
     TestGUI(m_node);
 }
 
+// SYSCOIN: A blank descriptor wallet can request a P2MR address without enabling classical receiving.
+void PQPaymentBalanceTests::blankPQReceive()
+{
+    TestChain100Setup test{ChainType::REGTEST,
+        {"-pqpreparationheight=103", "-pqchainlockepochorigin=1440", "-pqregistrationcutoffblocks=288", "-pqfuturehorizonepochs=8"}};
+    auto loader{interfaces::MakeWalletLoader(*test.m_node.chain, *test.m_node.args)};
+    test.m_node.wallet_loader = loader.get();
+    m_node.setContext(&test.m_node);
+    for (int i = 0; i < 2; ++i) test.CreateAndProcessBlock({}, GetScriptForRawPubKey(test.coinbaseKey.GetPubKey()));
+
+    WalletContext& context{*loader->context()};
+    bilingual_str error;
+    std::vector<bilingual_str> warnings;
+    auto wallet{CWallet::Create(context, "blank", CreateMockableWalletDatabase(),
+        WALLET_FLAG_DESCRIPTORS | wallet::WALLET_FLAG_BLANK_WALLET, error, warnings)};
+    QVERIFY2(wallet, error.original.c_str());
+    std::unique_ptr<const PlatformStyle> style{PlatformStyle::instantiate("other")};
+    OptionsModel options{m_node};
+    QVERIFY2(options.Init(error), error.original.c_str());
+    ClientModel client{m_node, &options};
+    WalletModel model{interfaces::MakeWallet(context, wallet), client, style.get()};
+    ReceiveCoinsDialog receive{style.get()};
+    receive.setModel(&model);
+    auto* const type{receive.findChild<QComboBox*>("addressType")};
+    auto* const request{receive.findChild<QPushButton*>("receiveButton")};
+    QVERIFY(type && request);
+    QVERIFY(!model.wallet().canGetAddresses());
+    QVERIFY(!request->isEnabled());
+    type->setCurrentIndex(type->findData(static_cast<int>(OutputType::P2MR)));
+    QVERIFY(request->isEnabled());
+    // Exercise the button's receive path without opening a top-level dialog on Qt's minimal platform.
+    const auto address{model.getAddressTableModel()->addRow(AddressTableModel::Receive, {}, {},
+        static_cast<OutputType>(type->currentData().toInt()))};
+    const auto dest{DecodeDestination(address.toStdString())};
+    QVERIFY(p2mr::IsOutput(GetScriptForDestination(dest)));
+    QVERIFY(model.wallet().isSpendable(dest));
+    type->setCurrentIndex(type->findData(static_cast<int>(OutputType::BECH32)));
+    QVERIFY(!request->isEnabled());
+}
+
 // SYSCOIN: A GUI-only restore must recover receipts outside the original payment lookahead.
 void PQPaymentBalanceTests::livePQPaymentBalance()
 {
@@ -556,6 +598,14 @@ void PQPaymentBalanceTests::livePQPaymentBalance()
     QVERIFY(notice);
     QVERIFY(total);
     QVERIFY(!notice->isVisibleTo(&overview));
+    // SYSCOIN: Recovery only suspends the independent P2MR generator.
+    ReceiveCoinsDialog receive{style.get()};
+    receive.setModel(&model);
+    auto* const type{receive.findChild<QComboBox*>("addressType")};
+    auto* const request{receive.findChild<QPushButton*>("receiveButton")};
+    QVERIFY(type && request);
+    type->setCurrentIndex(type->findData(static_cast<int>(OutputType::P2MR)));
+    QVERIFY(request->isEnabled());
     model.startPollBalance();
 
     const auto earlier{test.CreateAndProcessBlock({}, scripts[20])};
@@ -589,6 +639,12 @@ void PQPaymentBalanceTests::livePQPaymentBalance()
         QCOMPARE(snapshot.immature_balance, partial);
         QVERIFY(recovery.has_value());
         QVERIFY(!model.wallet().getNewDestination(OutputType::P2MR, ""));
+        // SYSCOIN: Switching types must re-evaluate the active recovery state.
+        QVERIFY(!request->isEnabled());
+        type->setCurrentIndex(type->findData(static_cast<int>(OutputType::BECH32)));
+        QVERIFY(request->isEnabled());
+        type->setCurrentIndex(type->findData(static_cast<int>(OutputType::P2MR)));
+        QVERIFY(!request->isEnabled());
     }
     // Polling must publish the completed history even though the tip hasn't moved.
     QTRY_COMPARE_WITH_TIMEOUT(model.getCachedBalance().immature_balance, complete, 30000);
@@ -596,6 +652,7 @@ void PQPaymentBalanceTests::livePQPaymentBalance()
     QVERIFY(!notice->isVisibleTo(&overview));
     QVERIFY(!send_notice->isVisibleTo(&send));
     QVERIFY(!restored->PQPaymentRescanHeight());
+    QVERIFY(request->isEnabled()); // SYSCOIN: recovery finished without a new block.
 }
 
 // Exercise the checkbox callback, fee/change preview, and the normal signed Send.
