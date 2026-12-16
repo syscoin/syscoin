@@ -34,11 +34,24 @@ namespace node {
 // values at startup. Only strconv.ParseBool's true spellings enable a flag.
 [[nodiscard]] inline bool ManagedGethBoolFlag(const std::vector<std::string>& args, std::string_view name)
 {
+    // SYSCOIN: A separate identity consumes the next word, even "--".
+    // Keep the raw scan when another option could consume a flag as data.
+    const bool known_arity{std::adjacent_find(args.begin(), args.end(), [name](std::string_view a, std::string_view b) {
+        if (!a.starts_with('-') || !b.starts_with('-') || a.find('=') != std::string_view::npos) return false;
+        a.remove_prefix(a.starts_with("--") ? 2 : 1);
+        return !a.empty() && a != "identity" && a != name;
+    }) == args.end()};
     bool enabled{false};
-    for (std::string_view arg : args) {
+    auto it{args.begin()};
+    while (it != args.end()) {
+        std::string_view arg{*it++};
         if (arg == "--" || arg == "-") break;
         if (!arg.starts_with('-')) continue;
         arg.remove_prefix(arg.starts_with("--") ? 2 : 1);
+        if (known_arity && arg == "identity" && it != args.end()) {
+            ++it;
+            continue;
+        }
         const auto split{arg.find('=')};
         if (arg.substr(0, split) != name) continue;
         const auto value{split == std::string_view::npos ? "true" : arg.substr(split + 1)};

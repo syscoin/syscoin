@@ -98,6 +98,17 @@ BOOST_AUTO_TEST_CASE(managed_geth_boolean_flags)
         BOOST_CHECK(!node::ManagedGethBoolFlag({}, name));
         BOOST_CHECK(node::ManagedGethBoolFlag({flag}, name));
         BOOST_CHECK(!node::ManagedGethBoolFlag({flag + ".extra", "--identity=" + flag, "--", flag}, name));
+        // SYSCOIN: Identity values are opaque, including flags and terminators.
+        for (const auto* identity : {"--identity", "-identity"}) {
+            BOOST_CHECK(!node::ManagedGethBoolFlag({identity, flag}, name));
+            BOOST_CHECK(!node::ManagedGethBoolFlag({identity, flag + "=true"}, name));
+            BOOST_CHECK(node::ManagedGethBoolFlag({identity, "--", flag + "=true"}, name));
+            BOOST_CHECK(node::ManagedGethBoolFlag({flag, identity, flag + "=false"}, name));
+        }
+        BOOST_CHECK(node::ManagedGethBoolFlag({"--identity=Node", flag}, name));
+        BOOST_CHECK(node::ManagedGethBoolFlag({"--http.corsdomain", "--identity", flag}, name));
+        BOOST_CHECK(!node::ManagedGethBoolFlag({"--http.corsdomain", flag, "--identity", flag + "=false"}, name));
+        BOOST_CHECK(!node::ManagedGethBoolFlag({"--identity", "--", "--http.corsdomain", flag}, name));
         for (const auto* value : {"1", "t", "T", "true", "True", "TRUE"}) {
             BOOST_CHECK(node::ManagedGethBoolFlag({flag + "=false", flag + "=" + value}, name));
         }
