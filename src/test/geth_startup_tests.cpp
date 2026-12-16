@@ -90,6 +90,23 @@ void CheckAmbiguousGethBackup(const fs::path& root)
 
 BOOST_AUTO_TEST_SUITE(geth_startup_tests)
 
+// SYSCOIN: Keep the two forwarded recovery flags in sync with Sysgeth.
+BOOST_AUTO_TEST_CASE(managed_geth_boolean_flags)
+{
+    for (const std::string name : {"exitwhensynced", "syscoin.statebootstrap.disable"}) {
+        const auto flag{"--" + name};
+        BOOST_CHECK(!node::ManagedGethBoolFlag({}, name));
+        BOOST_CHECK(node::ManagedGethBoolFlag({flag}, name));
+        BOOST_CHECK(!node::ManagedGethBoolFlag({flag + ".extra", "--identity=" + flag, "--", flag}, name));
+        for (const auto* value : {"1", "t", "T", "true", "True", "TRUE"}) {
+            BOOST_CHECK(node::ManagedGethBoolFlag({flag + "=false", flag + "=" + value}, name));
+        }
+        for (const auto* value : {"0", "f", "F", "false", "False", "FALSE"}) {
+            BOOST_CHECK(!node::ManagedGethBoolFlag({flag, "-" + name + "=" + value}, name));
+        }
+    }
+}
+
 BOOST_AUTO_TEST_CASE(bootstrap_completion_starts_fresh_normal_timeout)
 {
     using Seconds = GethStartupWaitState::Seconds;

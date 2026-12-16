@@ -988,9 +988,8 @@ void InitParameterInteraction(ArgsManager& args)
     }
     // SYSCOIN
     if (args.IsArgSet("-masternodeoperatorseed")) {
-        // masternodes MUST accept connections from outside
-        if(!args.GetBoolArg("-regtest", false)) {
-            args.SoftSetBoolArg("-listen", true);
+        // SYSCOIN: Both regtest selectors leave the listen default to -connect or -proxy.
+        if (args.GetChainType() != ChainType::REGTEST && args.SoftSetBoolArg("-listen", true)) {
             LogPrintf("%s: parameter interaction: -masternodeoperatorseed=... -> setting -listen=1\n", __func__);
         }
         #ifdef ENABLE_WALLET
@@ -2445,8 +2444,9 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
             LogPrintf("Geth nHeightFromGeth %d nHeightLocalGeth %d\n", nHeightFromGeth, nHeightLocalGeth);
             {
                 const auto& consensus = Params().GetConsensus();
-                const auto& cmdLine = chainman.GethCommandLine();
-                const bool bootstrap_disabled = std::find(cmdLine.begin(), cmdLine.end(), "--syscoin.statebootstrap.disable") != cmdLine.end();
+                // SYSCOIN: Honor the managed engine's effective bootstrap flag.
+                const bool bootstrap_disabled{node::ManagedGethBoolFlag(
+                    chainman.m_options.geth_commandline, "syscoin.statebootstrap.disable")};
                 const uint64_t geth_base_height = nHeightFromGeth > 0 && consensus.nNEVMStartBlock > 0
                                                       ? SaturatingAdd(nHeightFromGeth - 1, static_cast<uint64_t>(consensus.nNEVMStartBlock))
                                                       : 0;

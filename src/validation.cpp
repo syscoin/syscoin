@@ -4868,10 +4868,9 @@ bool Chainstate::ConnectNEVMCommitment(BlockValidationState& state, NEVMTxRootMa
         // SYSCOIN END: Only a reconciled attempt may yield its identity.
         std::optional<NEVMBlockReject> rejected_pair;
         GetMainSignals().NotifyNEVMBlockConnect(nevmBlockHeader, block, stateStr, fJustCheck? uint256(): nBlockHash, NEVMDataVecOut, nHeight, /*bSkipValidation=*/false, btcPrevHashForNEVM, diff, &rejected_pair);
-        const auto& geth_command_line{m_chainman.GethCommandLine()};
-        const bool exit_when_synced{
-            std::find(geth_command_line.begin(), geth_command_line.end(),
-                      "--exitwhensynced") != geth_command_line.end()};
+        // SYSCOIN: Managed shutdown and prefix recovery must follow Sysgeth's effective flag.
+        const bool exit_when_synced{node::ManagedGethBoolFlag(
+            m_chainman.m_options.geth_commandline, "exitwhensynced")};
         // A completed managed engine is expected to disappear. Honor every
         // existing shutdown result before restarting or replaying anything.
         const auto should_exit = [&] {

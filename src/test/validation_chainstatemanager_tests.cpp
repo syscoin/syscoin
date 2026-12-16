@@ -12993,6 +12993,20 @@ BOOST_FIXTURE_TEST_CASE(nevm_connect_managed_shutdown_preserves_block_candidate,
     }
 }
 
+// SYSCOIN: Explicit true must shut down cleanly before any prefix recovery.
+struct ExplicitManagedNEVMShutdownSetup : StartupNEVMRecoverySetup {
+    ExplicitManagedNEVMShutdownSetup()
+        : StartupNEVMRecoverySetup{true, false, true, {"-gethcommandline=--exitwhensynced=true"}} {}
+    ~ExplicitManagedNEVMShutdownSetup() { AbortShutdown(); }
+};
+
+BOOST_FIXTURE_TEST_CASE(nevm_connect_explicit_managed_shutdown_preserves_block_candidate,
+                        ExplicitManagedNEVMShutdownSetup)
+{
+    BOOST_REQUIRE(!ShutdownRequested());
+    CheckConnectError("nevm-response-not-found", /*engine_rejection=*/false, /*managed_exit=*/true);
+}
+
 // SYSCOIN BEGIN: Ordinary descendant work must follow bounded pending recovery.
 BOOST_FIXTURE_TEST_CASE(nevm_mining_worker_resumes_already_stored_descendant, LostAckDescendantMiningSetup)
 {

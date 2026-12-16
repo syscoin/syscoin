@@ -14,7 +14,9 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <string_view>
 #include <thread>
+#include <vector>
 
 #ifndef WIN32
 #include <fcntl.h>
@@ -26,6 +28,25 @@
 class ChainstateManager;
 
 namespace node {
+
+// SYSCOIN: Sysgeth's Go BoolFlags accept one or two dashes, a bare
+// flag means true, and the last assignment wins. Sysgeth rejects invalid
+// values at startup. Only strconv.ParseBool's true spellings enable a flag.
+[[nodiscard]] inline bool ManagedGethBoolFlag(const std::vector<std::string>& args, std::string_view name)
+{
+    bool enabled{false};
+    for (std::string_view arg : args) {
+        if (arg == "--" || arg == "-") break;
+        if (!arg.starts_with('-')) continue;
+        arg.remove_prefix(arg.starts_with("--") ? 2 : 1);
+        const auto split{arg.find('=')};
+        if (arg.substr(0, split) != name) continue;
+        const auto value{split == std::string_view::npos ? "true" : arg.substr(split + 1)};
+        enabled = value == "1" || value == "t" || value == "T" ||
+                  value == "true" || value == "True" || value == "TRUE";
+    }
+    return enabled;
+}
 
 // SYSCOIN: Apply managed tip alignment only to a verified, nonempty execution tip.
 [[nodiscard]] bool ShouldAlignToManagedGethTip(const ChainstateManager& chainman, uint64_t geth_count);
