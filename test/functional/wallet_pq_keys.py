@@ -565,6 +565,13 @@ class WalletPQKeysTest(SyscoinTestFramework):
         assert_equal(subtract_recipient["scriptPubKey"]["address"], destination)
         assert_equal(subtract_recipient["value"] + subtract["fee"], Decimal("1"))
 
+        # SYSCOIN: Data and proof publications share a version outside the ordinary spend range.
+        publication = selected.syscoinpreparenevmblob(b"PoDA change".hex(), False)
+        carrier = node.decoderawtransaction(publication["hex"])
+        [change] = [out for out in carrier["vout"] if out["value"] > 0]
+        assert change["scriptPubKey"]["hex"].startswith("5220")
+        assert selected.getaddressinfo(change["scriptPubKey"]["address"])["ischange"]
+
         # Both a mixed quote and an automatically selected payment retain
         # P2MR change. A purely classical selection still follows its normal type.
         classical_address = selected.getnewaddress(address_type="bech32")

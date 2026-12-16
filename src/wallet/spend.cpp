@@ -1183,11 +1183,11 @@ static util::Result<CreatedTransactionResult> CreateTransactionInternal(
 
     CAmount change_amount = result.GetChange(coin_selection_params.min_viable_change, coin_selection_params.m_change_fee);
     std::optional<ReserveDestination> protected_change;
-    // SYSCOIN: An ordinary spend must not move the wallet's remainder from a
-    // native P2MR input to classical change. Inspect the actual selected inputs,
-    // not the recipient type or the wallet's default receive format.
+    // SYSCOIN: Ordinary spends and PoDA publications can select the same P2MR
+    // funds. Keep their change on P2MR regardless of the wallet's receive default.
     const bool custom_change{!std::get_if<CNoDestination>(&coin_control.destChange)};
-    if (change_amount > 0 && txNew.nVersion >= 1 && txNew.nVersion <= TX_MAX_STANDARD_VERSION &&
+    const bool ordinary_spend{txNew.nVersion >= 1 && txNew.nVersion <= TX_MAX_STANDARD_VERSION};
+    if (change_amount > 0 && (ordinary_spend || IsSyscoinNEVMDataTx(txNew.nVersion)) &&
         (custom_change || change_type != OutputType::P2MR) &&
         !wallet.IsPaymentP2MRScript(scriptChange) &&
         std::any_of(result.GetInputSet().begin(), result.GetInputSet().end(), [](const auto& coin) {
