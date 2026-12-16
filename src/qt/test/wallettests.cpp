@@ -7,6 +7,7 @@
 
 #include <wallet/coincontrol.h>
 #include <interfaces/chain.h>
+#include <interfaces/handler.h> // SYSCOIN
 #include <interfaces/node.h>
 #include <key_io.h>
 #include <policy/policy.h>
@@ -68,6 +69,13 @@ using wallet::WalletRescanReserver;
 
 namespace
 {
+// SYSCOIN: The chain subscription holds the wallet alive. Unload after its Qt models
+// are gone, including when a test assertion returns early.
+auto UnloadOnExit(std::shared_ptr<CWallet>& wallet)
+{
+    return interfaces::MakeCleanupHandler([&wallet] { wallet::TestUnloadWallet(std::move(wallet)); });
+}
+
 //! Press "Yes" or "Cancel" buttons in modal send confirmation dialog.
 void ConfirmSend(QString* text = nullptr, QMessageBox::StandardButton confirm_type = QMessageBox::Yes)
 {
@@ -537,6 +545,7 @@ void PQPaymentBalanceTests::blankPQReceive()
     auto wallet{CWallet::Create(context, "blank", CreateMockableWalletDatabase(),
         WALLET_FLAG_DESCRIPTORS | wallet::WALLET_FLAG_BLANK_WALLET, error, warnings)};
     QVERIFY2(wallet, error.original.c_str());
+    const auto unload_wallet{UnloadOnExit(wallet)};
     std::unique_ptr<const PlatformStyle> style{PlatformStyle::instantiate("other")};
     OptionsModel options{m_node};
     QVERIFY2(options.Init(error), error.original.c_str());
@@ -576,8 +585,10 @@ void PQPaymentBalanceTests::livePQPaymentBalance()
     std::vector<bilingual_str> warnings;
     auto original{CWallet::Create(context, "source", CreateMockableWalletDatabase(), WALLET_FLAG_DESCRIPTORS, error, warnings)};
     QVERIFY2(original, error.original.c_str());
+    const auto unload_original{UnloadOnExit(original)};
     auto restored{CWallet::Create(context, "restored", wallet::DuplicateMockDatabase(original->GetDatabase()), 0, error, warnings)};
     QVERIFY2(restored, error.original.c_str());
+    const auto unload_restored{UnloadOnExit(restored)};
 
     // The backup knows indices 0 through 19. Its live receipt at 19 exposes the earlier payment at 20.
     std::vector<CScript> scripts;
@@ -675,6 +686,7 @@ void PQCoinControlTests::pqCoinControlSend()
     std::vector<bilingual_str> warnings;
     auto wallet{CWallet::Create(context, "coin-control", CreateMockableWalletDatabase(), WALLET_FLAG_DESCRIPTORS, error, warnings)};
     QVERIFY2(wallet, error.original.c_str());
+    const auto unload_wallet{UnloadOnExit(wallet)};
     {
         LOCK(wallet->cs_wallet);
         FlatSigningProvider provider;
