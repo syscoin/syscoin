@@ -224,7 +224,8 @@ static ChainstateLoadResult CompleteChainstateInitialization(
     // Check for changed -prune state.  What we are concerned about is a user who has pruned blocks
     // in the past, but is now trying to run unpruned.
     if (chainman.m_blockman.m_have_pruned && !options.prune) {
-        return {ChainstateLoadStatus::FAILURE, _("You need to rebuild the database using -reindex to go back to unpruned mode.  This will redownload the entire blockchain")};
+        // SYSCOIN: A chainstate-only rebuild cannot restore missing block files.
+        return {ChainstateLoadStatus::FAILURE_REINDEX_REQUIRED, _("You need to rebuild the database using -reindex to go back to unpruned mode.  This will redownload the entire blockchain")};
     }
 
     // At this point blocktree args are consistent with what's on disk.
@@ -319,11 +320,17 @@ static ChainstateLoadResult CompleteChainstateInitialization(
 
         // ReplayBlocks is a no-op if we cleared the coinsviewdb with -reindex or -reindex-chainstate
         if (!chainstate->ReplayBlocks()) {
-            // SYSCOIN: Pruned recovery requires full reindex and redownload.
+            // SYSCOIN: Pruning rules out -reindex-chainstate even before the first file is removed.
+            if (chainman.m_blockman.m_have_pruned) {
+                return {ChainstateLoadStatus::FAILURE_REINDEX_REQUIRED,
+                        _("Unable to replay blocks. Restart with -reindex to rebuild the block database and redownload pruned history.")};
+            }
+            if (options.prune) {
+                return {ChainstateLoadStatus::FAILURE_REINDEX_REQUIRED,
+                        _("Unable to replay blocks. Restart with -reindex while pruning is enabled.")};
+            }
             return {ChainstateLoadStatus::FAILURE,
-                    chainman.m_blockman.m_have_pruned
-                        ? _("Unable to replay blocks. Restart with -reindex to rebuild the block database and redownload pruned history.")
-                        : _("Unable to replay blocks. You will need to rebuild the database using -reindex-chainstate.")};
+                    _("Unable to replay blocks. You will need to rebuild the database using -reindex-chainstate.")};
         }
 
         // The on-disk coinsdb is now in a good state, create the cache

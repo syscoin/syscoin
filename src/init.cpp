@@ -2213,9 +2213,16 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
         if (!fLoaded && !ShutdownRequested()) {
             // first suggest a reindex
             if (!options.reindex) {
+                // SYSCOIN: Only offer a chainstate rebuild with pruning off and the block files intact.
+                std::string recovery{error.original};
+                if (status != node::ChainstateLoadStatus::FAILURE_REINDEX_REQUIRED) {
+                    recovery += options.prune || chainman.m_blockman.m_have_pruned
+                        ? ".\nPlease restart with -reindex to recover."
+                        : ".\nPlease restart with -reindex or -reindex-chainstate to recover.";
+                }
                 bool fRet = uiInterface.ThreadSafeQuestion(
                     error + Untranslated(".\n\n") + _("Do you want to rebuild the block database now?"),
-                    error.original + ".\nPlease restart with -reindex or -reindex-chainstate to recover.",
+                    recovery,
                     "", CClientUIInterface::MSG_ERROR | CClientUIInterface::BTN_ABORT);
                 if (fRet) {
                     fReindex = true;

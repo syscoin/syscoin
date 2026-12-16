@@ -22,6 +22,9 @@ To build [dependencies](../doc/dependencies.md) (except for [Qt](#qt)),
 the default approach is to use the [vcpkg](https://vcpkg.io) package manager from Microsoft:
 
 1. [Install](https://vcpkg.io/en/getting-started.html) vcpkg.
+   <!-- SYSCOIN: The host helper override is newer than the dependency baseline. -->
+   Use a registry checkout that includes [the Windows rename fix](https://github.com/microsoft/vcpkg/pull/55332)
+   for `vcpkg-boost` (`2026-08-21#1`). Keep the manifest baseline for the other packages.
 
 2. By default, vcpkg makes both `release` and `debug` builds for each package.
 To save build time and disk space, one could skip `debug` builds (example uses PowerShell):

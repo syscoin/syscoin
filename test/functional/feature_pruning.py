@@ -350,8 +350,14 @@ class PruneTest(SyscoinTestFramework):
         assert not has_block(2), "blk00002.dat is still there, should be pruned by now"
         assert not has_block(3), "blk00003.dat is still there, should be pruned by now"
 
-        # stop node, start back up with auto-prune at 550 MiB, make sure still runs
-        self.restart_node(node_number, extra_args=self.pruning_args(node_number, "-prune=550"))
+        # SYSCOIN: Once block files are gone, stderr must not offer a chainstate-only rebuild.
+        self.stop_node(node_number)
+        node.assert_start_raises_init_error(
+            extra_args=self.pruning_args(node_number, "-prune=0"),
+            expected_msg=": You need to rebuild the database using -reindex to go back to unpruned mode."
+                         "  This will redownload the entire blockchain",
+        )
+        self.start_node(node_number, extra_args=self.pruning_args(node_number, "-prune=550"))
 
         self.log.info("Success")
 
