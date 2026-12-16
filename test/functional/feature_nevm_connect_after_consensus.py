@@ -1280,8 +1280,18 @@ class FeatureNEVMConnectAfterConsensus(SyscoinTestFramework):
         try:
             self.extra_args[0].append(f"-zmqpubnevm={address}")
             self.extra_args[0].append("-debug=zmq")
-            self.restart_node(0, self.extra_args[0])
-            force_finish_mnsync(self.nodes[0])
+            # SYSCOIN: chain= must attach to the external regtest engine just like -regtest.
+            node = self.nodes[0]
+            conf = node.syscoinconf.read_text(encoding="utf-8")
+            assert_equal(conf.splitlines().count("regtest=1"), 1)
+            self.stop_node(0)
+            try:
+                node.syscoinconf.write_text(conf.replace("regtest=1", "chain=regtest", 1), encoding="utf-8")
+                with node.assert_debug_log(["NEVM connection 1"], unexpected_msgs=["DoGethStartupProcedure:"]):
+                    self.start_node(0, self.extra_args[0])
+            finally:
+                node.syscoinconf.write_text(conf, encoding="utf-8")
+            force_finish_mnsync(node)
 
             # Leave room for each response group below the first superblock.
             fence_len = len(self._durable_pair_replies)
