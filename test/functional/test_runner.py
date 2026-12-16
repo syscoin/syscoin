@@ -170,6 +170,7 @@ BASE_SCRIPTS = [
     'wallet_dump.py --legacy-wallet',
     'wallet_pq_keys.py --legacy-wallet',
     'wallet_pq_keys.py --descriptors',
+    'wallet_pq_pruned.py --descriptors',  # SYSCOIN: pruned payment recovery and full-history restore.
     'feature_deterministicmns.py --descriptors',
     # SYSCOIN: PQ operator registration and rotation lifecycle.
     'feature_pq_operator_lifecycle.py --descriptors',

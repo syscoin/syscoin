@@ -100,9 +100,10 @@ If both the wallet and all backups are lost for any reason, the syscoins related
 
 The original Syscoin Core wallet was a collection of unrelated private keys. If a non-HD wallet had received funds to an address and then was restored from a backup made before the address was generated, then any funds sent to that address would have been lost because there was no deterministic mechanism to derive the address again.
 
-Syscoin Core [version 0.13](https://github.com/syscoin/syscoin/blob/master/doc/release-notes/release-notes-0.13.0.md) introduced HD wallets with deterministic key derivation. With HD wallets, users no longer lose funds when restoring old backups because all addresses are derived from the HD wallet seed.
+<!-- SYSCOIN: A descriptor or HD backup may predate the dedicated payment seed. -->
+Syscoin Core [version 0.13](https://github.com/syscoin/syscoin/blob/master/doc/release-notes/release-notes-0.13.0.md) introduced HD wallets. A backup can recover later addresses derived from the seeds it contains. Back up regularly to keep labels and other metadata that a blockchain rescan cannot recover.
 
-This means that a single backup is enough to recover the coins at any time. It is still recommended to make regular backups (once a week) or after a significant number of new transactions to maintain the metadata, such as labels. Metadata cannot be retrieved from a blockchain rescan, so if the backup is too old, the metadata will be lost forever.
+**P2MR payments use a separate payment seed.** Make a new full `backupwallet` after encrypting a wallet for the first time. If you upgrade an existing encrypted wallet, unlock it once and back it up again. For a blank wallet, refresh the backup after the first payment seed is created. Imported and independently generated keys need a backup that contains those keys. See [payment backup and discovery](pq-chainlocks.md#31-owner-authority-and-migration).
 
 Wallets created before version 0.13 are not HD and must be backed up every 100 keys used since the previous backup, or even more often to maintain the metadata.
 
@@ -114,11 +115,16 @@ To restore a wallet, the `restorewallet` RPC or the `Restore Wallet` GUI menu it
 $ syscoin-cli restorewallet "restored-wallet" /home/node01/Backups/backup-01.dat
 ```
 
-After that, `getwalletinfo` can be used to check if the wallet has been fully restored.
+<!-- SYSCOIN: Ordinary wallet catch-up and payment discovery have separate checkpoints. -->
+Unlock a restored encrypted wallet to let Core discover later P2MR payments. Check recovery progress with `getwalletinfo`.
 
 ```
 $ syscoin-cli -rpcwallet="restored-wallet" getwalletinfo
 ```
+
+If `pq_payment_rescan_height` is present, the balance may be incomplete. Core can list and spend known coins, but cannot issue new P2MR receive or change addresses until it finishes discovery. A send that needs fresh P2MR change can still fail.
+
+If the node has pruned the required blocks, restore on a node with the relevant history and unlock the wallet. Verify that the checkpoint clears. If even ordinary wallet synchronization needs pruned blocks, Core can refuse to load the backup. For long gaps between used addresses, follow the [lookahead and rescan instructions](pq-chainlocks.md#31-owner-authority-and-migration).
 
 The restored wallet can also be loaded in the GUI via `File` ->`Open wallet`.
 
