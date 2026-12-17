@@ -15082,7 +15082,7 @@ BOOST_FIXTURE_TEST_CASE(legacy_mint_leaves_mempool_when_next_block_reaches_activ
     }
     const auto rejected{chainman.ProcessTransaction(mint)};
     BOOST_CHECK(rejected.m_result_type == MempoolAcceptResult::ResultType::INVALID);
-    BOOST_CHECK_EQUAL(rejected.m_state.GetRejectReason(), "mint-payment-commitment-required");
+    BOOST_CHECK_EQUAL(rejected.m_state.GetRejectReason(), "mint-frame-proof-required");
 }
 
 BOOST_FIXTURE_TEST_CASE(nevm_mint_a1_handoff_matching_pin_publishes_complete_state,

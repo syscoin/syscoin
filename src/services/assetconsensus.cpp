@@ -130,7 +130,197 @@ static bool ReadABIUint64(
     return true;
 }
 
-bool CheckSyscoinMintInternal(
+namespace {
+constexpr uint8_t NEVM_FRAME_TYPE{6};
+
+// keccak256("TokenFreezeP2MR(uint64,address,uint256,bytes32)").
+const dev::bytes& PaymentTopic()
+{
+    static const dev::bytes topic{ParseHex("790f91d89f22b48ca9aba89e835563a1103758239443bbd46a57d746ad87dbe6")};
+    return topic;
+}
+
+bool FrameUint(const dev::RLP& field, size_t width)
+{
+    return field.isInt() && field.size() <= width;
+}
+
+bool FramePair(const dev::RLP& pair, size_t width)
+{
+    return pair.itemCount() == 2 && FrameUint(pair[0], width) && FrameUint(pair[1], width);
+}
+
+dev::h256 TypedFrameHash(const dev::RLPStream& stream)
+{
+    dev::bytes bytes{NEVM_FRAME_TYPE};
+    bytes.insert(bytes.end(), stream.out().begin(), stream.out().end());
+    return dev::sha3(bytes);
+}
+
+struct FrameDeposit {
+    uint256 id;
+    uint256 commitment;
+    uint64_t asset{0};
+    CAmount amount{0};
+};
+
+// The two proven leaves share an index. The receipt payer need not be the
+// sender, and unrelated frames can log or fail independently of this call.
+bool MatchFrameDeposit(const dev::RLP& call, const dev::RLP& event, const dev::bytes& sender,
+                       uint64_t sysx, FrameDeposit& deposit)
+{
+    // freezeBurnP2MR(uint256,address,uint256,bytes32).
+    static const dev::bytes selector{ParseHex("bb456cb8")};
+    const auto data{call[5].toBytesConstRef()};
+    const auto topics{event[1]};
+    if (data.size() != 132 || !std::equal(selector.begin(), selector.end(), data.begin()) ||
+        !std::all_of(data.begin() + 36, data.begin() + 48, [](uint8_t c) { return c == 0; }) ||
+        topics.itemCount() != 3 || event[2].size() != 64 || topics[2].size() != 32) return false;
+
+    const auto args{event[2].toBytes()};
+    uint64_t guid{0}, sats{0};
+    const auto freezer{topics[2].toBytes()};
+    if (!ReadABIUint64(topics[1].toBytes(), 0, true, guid) || guid == 0 ||
+        !std::all_of(freezer.begin(), freezer.begin() + 12, [](uint8_t c) { return c == 0; }) ||
+        !std::equal(sender.begin(), sender.end(), freezer.begin() + 12) ||
+        !ReadABIUint64(args, 0, true, sats) || sats == 0 || sats > MAX_MONEY) return false;
+
+    if (!std::equal(args.begin() + 32, args.end(), data.begin() + 100)) return false;
+    const auto units{dev::fromBigEndian<dev::u256>(data.cropped(4, 32))};
+    const auto value{call[4].toInt<dev::u256>()};
+    const bool native{std::all_of(data.begin() + 48, data.begin() + 68, [](uint8_t c) { return c == 0; })};
+    const bool indexed{std::any_of(data.begin() + 68, data.begin() + 100, [](uint8_t c) { return c != 0; })};
+    if (native) {
+        if (guid != sysx || indexed || value != units || units != dev::u256{sats} * 10000000000ULL) return false;
+    } else {
+        // SYSCOIN: the authenticated V2 vault event supplies the registered
+        // asset and scaled ERC-20 amount. The high word is a registry index,
+        // not the raw 256-bit token ID. ERC-721/1155 quantities are unscaled.
+        const auto asset_id{static_cast<uint32_t>(guid)};
+        if (asset_id == 0 || asset_id == sysx || value != 0 || units == 0 ||
+            indexed != ((guid >> 32) != 0) || (indexed && units != sats)) return false;
+    }
+    deposit.asset = guid;
+    std::copy(args.begin() + 32, args.end(), deposit.commitment.begin());
+    deposit.amount = static_cast<CAmount>(sats);
+    return !deposit.commitment.IsNull();
+}
+
+// A single replay key covers the whole transaction. Scan every frame even
+// after finding the vault event to reject ambiguous deposits.
+bool CheckFrameEvents(const Consensus::Params& params, const dev::RLP& logs, const dev::RLP& frame,
+                      const dev::bytes& sender, bool vault_call, FrameDeposit& deposit)
+{
+    const auto log_count{logs.itemCount()};
+    for (size_t j{0}; j < log_count; ++j) {
+        const auto log{logs[j]};
+        if (log.itemCount() != 3 || log[0].size() != 20 || !log[1].isList() || !log[2].isData()) return false;
+        const auto topics{log[1]};
+        const auto topic_count{topics.itemCount()};
+        if (topic_count > 4) return false;
+        for (size_t k{0}; k < topic_count; ++k) {
+            if (topics[k].size() != 32) return false;
+        }
+        if (log[0].toBytes() != params.vchSyscoinVaultManager || topic_count == 0) continue;
+        const auto topic{topics[0].toBytes()};
+        if (topic == params.vchTokenFreezeMethod) return false;
+        if (topic != PaymentTopic()) continue;
+        if (!vault_call || deposit.amount != 0 ||
+            !MatchFrameDeposit(frame, log, sender, params.nSYSXAsset, deposit)) return false;
+    }
+    return true;
+}
+
+// SYSCOIN: The Frame ID commits to the signing preimage and the ordered
+// witness digests. Reuse authenticated RLP except for PROOF data, which
+// signs [claim, witnessLength]. Execution authorization comes from NEVM.
+bool DecodeFrameDeposit(const Consensus::Params& params, const dev::RLP& tx,
+                        const dev::RLP& receipt, FrameDeposit& deposit)
+{
+    constexpr unsigned VERIFY{1}, SENDER{2}, PROOF{3};
+    constexpr unsigned APPROVE_PAYMENT{1}, APPROVE_EXECUTION{2}, ATOMIC{4};
+    constexpr unsigned FAILED{0}, SUCCESS{1}, SKIPPED{2};
+    const auto& vault{params.vchSyscoinVaultManager};
+    if (vault.size() != 20 || vault == dev::bytes(20) ||
+        tx.itemCount() != 7 || !FrameUint(tx[0], 4) || tx[0].toInt<unsigned>() != params.nNEVMChainID ||
+        !tx[1].isList() || tx[1].itemCount() != 0 || !FrameUint(tx[2], 8) ||
+        tx[2].toInt<uint64_t>() == UINT64_MAX || tx[3].size() != 20 ||
+        !FramePair(tx[5], 32) || !tx[6].isList() || tx[6].itemCount() != 0 ||
+        receipt.itemCount() != 3 || !FrameUint(receipt[0], 8) || receipt[1].size() != 20) return false;
+
+    const auto sender{tx[3].toBytes()};
+    const auto frames{tx[4]}, results{receipt[2]};
+    const auto count{frames.itemCount()};
+    if (sender == dev::bytes(20) || count == 0 || count > 64 || results.itemCount() != count) return false;
+
+    dev::RLPStream signing{7};
+    for (size_t i{0}; i < 4; ++i) signing.append(tx[i]);
+    signing.appendList(count);
+    dev::bytes digests;
+    bool seen_call{false}, proof_prefix{true};
+    bool atomic{false}, skipped{false}, retained{false};
+    for (size_t i{0}; i < count; ++i) {
+        const auto frame{frames[i]}, result{results[i]};
+        if (frame.itemCount() != 6 || !FrameUint(frame[0], 1) || !FrameUint(frame[1], 1) ||
+            !frame[2].isData() || (frame[2].size() != 0 && frame[2].size() != 20) ||
+            !FramePair(frame[3], 8) || !FrameUint(frame[4], 32) || !frame[5].isData() ||
+            result.itemCount() != 3 || !FrameUint(result[0], 1) ||
+            !FramePair(result[1], 8) || !result[2].isList()) return false;
+
+        const unsigned mode{frame[0].toInt()}, flags{frame[1].toInt()}, status{result[0].toInt()};
+        const auto target{frame[2].size() == 0 ? sender : frame[2].toBytes()};
+        const auto gas{frame[3]}, used{result[1]}, logs{result[2]};
+        const bool has_logs{logs.itemCount() != 0};
+        if (mode > PROOF || flags > 7 || (mode != SENDER && frame[4].size() != 0) ||
+            ((flags & APPROVE_EXECUTION) && target != sender) || ((flags & ATOMIC) && i + 1 == count) ||
+            ((atomic || (flags & ATOMIC)) &&
+             (mode == VERIFY || (flags & (APPROVE_PAYMENT | APPROVE_EXECUTION)))) ||
+            status > SKIPPED || (status == SKIPPED) != skipped || (skipped && used[0].size() != 0) ||
+            used[0].toInt<uint64_t>() > gas[0].toInt<uint64_t>() ||
+            used[1].toInt<uint64_t>() > gas[1].toInt<uint64_t>() ||
+            (status != SUCCESS && (mode == VERIFY || mode == PROOF || has_logs || used[1].size()))) {
+            return false;
+        }
+
+        // A later failure in an atomic group rolls back earlier effects too.
+        if (status == FAILED && retained) return false;
+        atomic = flags & ATOMIC;
+        skipped = atomic && status != SUCCESS;
+        retained = atomic && (retained || has_logs || used[1].size());
+
+        if (mode == PROOF) {
+            const auto data{frame[5].toBytesConstRef()};
+            if (!proof_prefix || flags || gas[1].size() || data.size() < 64 ||
+                std::all_of(data.begin(), data.begin() + 32, [](uint8_t c) { return c == 0; }) ||
+                used[0].toInt<uint64_t>() != gas[0].toInt<uint64_t>() || has_logs) return false;
+            signing.appendList(6);
+            for (size_t j{0}; j < 5; ++j) signing.append(frame[j]);
+            signing.appendList(2).append(data.cropped(0, 64)).append(dev::u256{data.size() - 64});
+            const auto digest{dev::sha3(data.cropped(64)).asBytes()};
+            digests.insert(digests.end(), digest.begin(), digest.end());
+        } else {
+            proof_prefix = false;
+            signing.append(frame);
+        }
+
+        const bool vault_call{target == vault};
+        if (vault_call) {
+            if (seen_call || mode != SENDER || status != SUCCESS) return false;
+            seen_call = true;
+        }
+        if (!CheckFrameEvents(params, logs, frame, sender, vault_call, deposit)) return false;
+    }
+    if (!seen_call || deposit.amount == 0) return false;
+    signing.append(tx[5]).append(tx[6]);
+    dev::RLPStream identity{2};
+    identity.append(TypedFrameHash(signing)).append(dev::sha3(digests));
+    deposit.id = uint256{TypedFrameHash(identity).asBytes()};
+    return true;
+}
+} // namespace
+
+static bool CheckSyscoinMintInternal(
+    const Consensus::Params& consensus,
     const CMintSyscoin &mintSyscoin,
     TxValidationState &state,
     const bool &fJustCheck,
@@ -179,10 +369,10 @@ bool CheckSyscoinMintInternal(
     const dev::RLP rlpTxValue(vchTxValueRef);
     const dev::bytesConstRef vchTxPathRef(mintSyscoin.vchTxPath.data(), mintSyscoin.vchTxPath.size());
 
-    const auto& consensus = Params().GetConsensus();
-    const bool payment_active{p2mr::IsActive(consensus.nPQActivationHeight, nHeight)};
-    const uint256 transaction_hash{dev::sha3(vchTxValueRef).asBytes()};
-    if (transaction_hash != mintSyscoin.nTxHash) {
+    // SYSCOIN: the same height gates P2MR outputs and the Frame that authorizes
+    // the vault deposit. There is no intervening EOA-to-P2MR deposit format.
+    const bool frame_active{p2mr::IsActive(consensus.nPQActivationHeight, nHeight)};
+    if (!frame_active && uint256{dev::sha3(vchTxValueRef).asBytes()} != mintSyscoin.nTxHash) {
         return FormatSyscoinErrorMessage(state, "mint-verify-tx-hash", fJustCheck);
     }
     // A positive replay lookup can reject before the expensive MPT proofs. A
@@ -201,6 +391,32 @@ bool CheckSyscoinMintInternal(
                      rlpTxRoot, &txEnvelopeType)) {
         return FormatSyscoinErrorMessage(state, "mint-verify-tx-proof", fJustCheck);
     }
+    if (frame_active) {
+        // After cutover there is no legacy fallback. Both type bytes are
+        // authenticated by the MPT proofs at the same canonical RLP index.
+        if (!payment_commitment || !fBridgeCanonicalActive ||
+            !p2mr::IsActive(consensus.nBridgeV2StartBlock, nHeight) ||
+            txEnvelopeType != NEVM_FRAME_TYPE || receiptEnvelopeType != NEVM_FRAME_TYPE ||
+            !FrameUint(dev::RLP{vchTxPathRef}, 8)) {
+            return FormatSyscoinErrorMessage(state, "mint-frame-proof-required", fJustCheck);
+        }
+        FrameDeposit deposit;
+        if (!DecodeFrameDeposit(consensus, rlpTxValue, rlpReceiptValue, deposit)) {
+            return FormatSyscoinErrorMessage(state, "mint-invalid-frame-deposit", fJustCheck);
+        }
+        if (deposit.id != mintSyscoin.nTxHash) {
+            return FormatSyscoinErrorMessage(state, "mint-verify-tx-hash", fJustCheck);
+        }
+        if (setMintTxs.count(deposit.id)) {
+            return state.Invalid(TxValidationResult::TX_MINT_DUPLICATE, "mint-duplicate-transfer");
+        }
+        nAssetFromLog = deposit.asset;
+        outputAmount = deposit.amount;
+        witnessAddress.clear();
+        *payment_commitment = deposit.commitment;
+        return true;
+    }
+
     // Before activation, type 0x7f failed proof matching under the historical
     // exclusive-bound parser. Preserve that rejection while using the correct
     // inclusive EIP-2718 decoder.
@@ -223,7 +439,7 @@ bool CheckSyscoinMintInternal(
     }
     const dev::RLP rlpLogs(rlpReceiptValue[3]);
     const size_t itemCount = rlpLogs.itemCount();
-    if (!rlpLogs.isList() || itemCount < 1 || (!payment_active && itemCount > 10)) {
+    if (!rlpLogs.isList() || itemCount < 1 || itemCount > 10) {
         return FormatSyscoinErrorMessage(state, "mint-invalid-receipt-logs-count", fJustCheck);
     }
     // Inclusive cutover: below H prove legacy vault; at/above H prove V2 vault.
@@ -235,8 +451,6 @@ bool CheckSyscoinMintInternal(
             : consensus.vchSyscoinVaultManager;
     const std::vector<unsigned char>& vchFreezeTopic = consensus.vchTokenFreezeMethod;
 
-    // keccak256("TokenFreezeP2MR(uint64,address,uint256,bytes32)").
-    static const dev::bytes payment_topic{ParseHex("790f91d89f22b48ca9aba89e835563a1103758239443bbd46a57d746ad87dbe6")};
     nAssetFromLog = 0;
     outputAmount = 0;
     witnessAddress.clear();
@@ -254,28 +468,22 @@ bool CheckSyscoinMintInternal(
         if (!rlpLogTopics.isList() || rlpLogTopics.itemCount() == 0) {
             continue;
         }
-        const auto topic{rlpLogTopics[0].toBytes(dev::RLP::VeryStrict)};
-        const bool payment{payment_active && topic == payment_topic};
-        if (!payment && topic != vchFreezeTopic) {
+        if (rlpLogTopics[0].toBytes(dev::RLP::VeryStrict) != vchFreezeTopic) {
             continue;
         }
-        if (!payment && itemCount > 10) {
-            return FormatSyscoinErrorMessage(state, "mint-invalid-receipt-logs-count", fJustCheck);
-        }
-        const bool canonical_log{fBridgeCanonicalActive || payment};
-        if (canonical_log && rlpLog.itemCount() != 3) {
+        if (fBridgeCanonicalActive && rlpLog.itemCount() != 3) {
             return FormatSyscoinErrorMessage(state, "mint-log-invalid-field-count", fJustCheck);
         }
-        // Both vault deposit events have exactly two indexed arguments.
-        if ((canonical_log && rlpLogTopics.itemCount() != 3) ||
-            (!canonical_log && rlpLogTopics.itemCount() < 3)) {
+        // The historical vault event has two indexed arguments.
+        if ((fBridgeCanonicalActive && rlpLogTopics.itemCount() != 3) ||
+            (!fBridgeCanonicalActive && rlpLogTopics.itemCount() < 3)) {
             return FormatSyscoinErrorMessage(state, "mint-log-invalid-topics-count", fJustCheck);
         }
 
         // Parse indexed asset guid from topics:
         dev::bytes vchAssetGuid = rlpLogTopics[1].toBytes(dev::RLP::VeryStrict);
         if (vchAssetGuid.size() != 32 ||
-            (canonical_log &&
+            (fBridgeCanonicalActive &&
              !std::all_of(vchAssetGuid.begin(), vchAssetGuid.begin() + 24,
                           [](const unsigned char byte) { return byte == 0; }))) {
             return FormatSyscoinErrorMessage(state, "mint-log-invalid-asset-guid-topic-size", fJustCheck);
@@ -285,7 +493,7 @@ bool CheckSyscoinMintInternal(
             return FormatSyscoinErrorMessage(state, "mint-log-null-asset-guid", fJustCheck);
         }
 
-        if (canonical_log) {
+        if (fBridgeCanonicalActive) {
             const dev::bytes vchFreezer = rlpLogTopics[2].toBytes(dev::RLP::VeryStrict);
             if (vchFreezer.size() != 32 ||
                 !std::all_of(vchFreezer.begin(), vchFreezer.begin() + 12,
@@ -296,10 +504,7 @@ bool CheckSyscoinMintInternal(
 
         // Now parse non-indexed parameters from data:
         dev::bytes dataValue = rlpLog[2].toBytes(dev::RLP::VeryStrict);
-        if (payment && dataValue.size() != 64) {
-            return FormatSyscoinErrorMessage(state, "mint-log-invalid-payment-size", fJustCheck);
-        }
-        if (!payment && dataValue.size() < 96) {
+        if (dataValue.size() < 96) {
             return FormatSyscoinErrorMessage(state, "mint-log-data-too-small", fJustCheck);
         }
 
@@ -313,15 +518,6 @@ bool CheckSyscoinMintInternal(
         outputAmount = static_cast<CAmount>(valueArith.GetLow64());
         if (!MoneyRange(outputAmount)) {
             return FormatSyscoinErrorMessage(state, "mint-value-out-of-range", fJustCheck);
-        }
-
-        if (payment) {
-            uint256 commitment;
-            std::copy(dataValue.begin() + 32, dataValue.end(), commitment.begin());
-            if (commitment.IsNull() || !payment_commitment)
-                return FormatSyscoinErrorMessage(state, "mint-log-invalid-payment-commitment", fJustCheck);
-            *payment_commitment = commitment;
-            break;
         }
 
         uint64_t offsetToString;
@@ -359,7 +555,7 @@ bool CheckSyscoinMintInternal(
         break;
     }
 
-    if (nAssetFromLog == 0 || outputAmount == 0 || (witnessAddress.empty() && !(payment_commitment && *payment_commitment))) {
+    if (nAssetFromLog == 0 || outputAmount == 0 || witnessAddress.empty()) {
         return FormatSyscoinErrorMessage(state, "mint-missing-freeze-log", fJustCheck);
     }
     if (setMintTxs.count(mintSyscoin.nTxHash)) {
@@ -422,7 +618,24 @@ bool CheckSyscoinMintInternal(
     
     return true;
 }
-bool CheckSyscoinMint(
+bool CheckSyscoinMintInternal(
+    const CMintSyscoin &mintSyscoin,
+    TxValidationState &state,
+    const bool &fJustCheck,
+    const bool fBridgeCanonicalActive,
+    const uint32_t &nHeight,
+    NEVMMintTxSet &setMintTxs,
+    uint64_t &nAssetFromLog,
+    CAmount &outputAmount,
+    std::string &witnessAddress,
+    std::optional<uint256>* payment_commitment) {
+    return CheckSyscoinMintInternal(Params().GetConsensus(), mintSyscoin, state, fJustCheck,
+                                    fBridgeCanonicalActive, nHeight, setMintTxs, nAssetFromLog,
+                                    outputAmount, witnessAddress, payment_commitment);
+}
+
+static bool CheckSyscoinMint(
+    const Consensus::Params& consensus,
     const CTransaction &tx,
     const uint256 &txHash,
     TxValidationState &state,
@@ -443,12 +656,11 @@ bool CheckSyscoinMint(
     uint64_t nAssetFromLog;
     CAmount outputAmount;
     const bool fBridgeCanonicalActive =
-        nHeight >= (uint32_t)Params().GetConsensus().nCLReceiptStartBlock;
-    if(!CheckSyscoinMintInternal(mintSyscoin, state, fJustCheck, fBridgeCanonicalActive,
+        nHeight >= (uint32_t)consensus.nCLReceiptStartBlock;
+    if(!CheckSyscoinMintInternal(consensus, mintSyscoin, state, fJustCheck, fBridgeCanonicalActive,
                                 nHeight, setMintTxs, nAssetFromLog, outputAmount, witnessAddress, &payment_commitment)) {
         return false; // state filled in by CheckSyscoinMintInternal
     }
-    const auto& consensus{Params().GetConsensus()};
     if (p2mr::IsActive(consensus.nPQActivationHeight, nHeight) && !payment_commitment) {
         return FormatSyscoinErrorMessage(state, "mint-payment-commitment-required", fJustCheck);
     }
@@ -529,6 +741,20 @@ bool CheckSyscoinMint(
     return true;
 }
 
+bool CheckSyscoinMint(
+    const CTransaction &tx,
+    const uint256 &txHash,
+    TxValidationState &state,
+    const uint32_t &nHeight,
+    const bool &fJustCheck,
+    NEVMMintTxSet &setMintTxs,
+    CAssetsMap &mapAssetIn,
+    CAssetsMap &mapAssetOut
+) {
+    return CheckSyscoinMint(Params().GetConsensus(), tx, txHash, state, nHeight, fJustCheck,
+                            setMintTxs, mapAssetIn, mapAssetOut);
+}
+
 bool DisconnectMintAsset(const CTransaction &tx, NEVMMintTxSet &setMintTxs){
     CMintSyscoin mintSyscoin(tx);
     if(mintSyscoin.IsNull()) {
@@ -556,7 +782,7 @@ bool CheckSyscoinInputs(const Consensus::Params& params, const CTransaction& tx,
             }
         }
         if(IsSyscoinMintTx(tx.nVersion)) {
-            good = CheckSyscoinMint(tx, txHash, state, nHeight, fJustCheck, setMintTxs, mapAssetIn, mapAssetOut);
+            good = CheckSyscoinMint(params, tx, txHash, state, nHeight, fJustCheck, setMintTxs, mapAssetIn, mapAssetOut);
         }
         else if (IsAssetAllocationTx(tx.nVersion)) {
             good = CheckAssetAllocationInputs(tx, txHash, state, nHeight, fJustCheck, mapAssetIn, mapAssetOut);

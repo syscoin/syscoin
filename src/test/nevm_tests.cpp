@@ -1506,7 +1506,7 @@ struct PaymentMintSetup : TestingSetup {
     PaymentMintSetup()
         : TestingSetup{ChainType::REGTEST, {"-pqpreparationheight=550", "-pqactivationheight=1442",
               "-pqchainlockepochorigin=1440", "-pqregistrationcutoffblocks=144", "-pqfuturehorizonepochs=8",
-              "-clreceiptstartheight=550"}}
+              "-clreceiptstartheight=550", "-bridgev2startheight=1000"}}
     {
         pnevmtxrootsdb = std::make_unique<CNEVMTxRootsDB>(
             DBParams{.path = "payment_mint_roots", .cache_bytes = 1 << 20, .memory_only = true});
@@ -2107,7 +2107,8 @@ BOOST_FIXTURE_TEST_CASE(bridge_claim_height_selects_the_authenticated_payout_for
     const auto claim = [&](const ValidNEVMMintFixture& fixture, uint32_t height, std::string_view reason) {
         const CTransaction tx{fixture.tx};
         for (const bool just_check : {false, true}) {
-            CAssetsMap inputs, outputs{{1, 1}};
+            const auto& asset{tx.vout[0].assetInfo};
+            CAssetsMap inputs, outputs{{asset.nAsset, asset.nValue}};
             NEVMMintTxSet reserved;
             TxValidationState state;
             BOOST_CHECK_EQUAL(CheckSyscoinInputs(consensus, tx, tx.GetHash(), state, height,
@@ -2127,15 +2128,27 @@ BOOST_FIXTURE_TEST_CASE(bridge_claim_height_selects_the_authenticated_payout_for
     BOOST_REQUIRE_EQUAL(root, p2mr::ShrincsPaymentRoot(consensus.hashGenesisBlock, key));
     BOOST_CHECK_EQUAL(HexStr(root), "875bc2c4e0cdc22ebac158b6d5ce733d9ab0c82c1b124ebb9db95664a43ce4b8");
     const WitnessUnknown destination{2, {root.begin(), root.end()}};
-    auto post{MakeValidNEVMMintFixture(consensus, payout_height, destination, NEVMCacheTestKey(12), commitment)};
+    FrameMintWire wire;
+    std::copy(commitment.begin(), commitment.end(), wire.call_data.begin() + 100);
+    std::copy(commitment.begin(), commitment.end(), wire.event_data.begin() + 32);
+    ValidNEVMMintFixture post;
+    post.mint = wire.Make(NEVMCacheTestKey(12));
+    // The SDK computes a different Frame ID for this wallet's commitment.
+    post.mint.nTxHash = uint256{ParseHex("2778d9ff424cd920f45dbf88ae99938aee115829f7f6a8cb3c706f0c8a00374f")};
+    std::vector<unsigned char> mint_payload;
+    post.mint.SerializeData(mint_payload);
+    post.tx.nVersion = SYSCOIN_TX_VERSION_ALLOCATION_MINT;
+    post.tx.vout.emplace_back(10000, GetScriptForDestination(destination));
+    post.tx.vout.emplace_back(0, CScript{} << OP_RETURN << mint_payload);
+    post.tx.LoadAssets();
     const auto pre{MakeValidNEVMMintFixture(consensus, payout_height, WitnessV0KeyHash{uint160{}}, NEVMCacheTestKey(11))};
     // The legacy deposit was anchored before activation. Its claim must settle by A-1.
     anchor(pre, 2, 1);
     claim(pre, activation - 1, "");
-    claim(pre, activation, "mint-payment-commitment-required");
+    claim(pre, activation, "mint-frame-proof-required");
 
     anchor(post, 3, 2);
-    claim(post, activation - 1, "mint-missing-freeze-log");
+    claim(post, activation - 1, "mint-verify-tx-hash");
     claim(post, activation, "");
     claim(post, payout_height, "");
     {
@@ -2204,7 +2217,7 @@ BOOST_FIXTURE_TEST_CASE(bridge_claim_height_selects_the_authenticated_payout_for
         const CTransaction tx{post.tx};
         for (const bool first : {true, false}) {
             TxValidationState state;
-            CAssetsMap inputs, outputs{{1, 1}};
+            CAssetsMap inputs, outputs{{consensus.nSYSXAsset, COIN}};
             BOOST_REQUIRE_MESSAGE(CheckSyscoinInputs(consensus, tx, tx.GetHash(), state, payout_height,
                 just_check, reserved, inputs, outputs) == first, state.ToString());
             if (!first) BOOST_CHECK_EQUAL(state.GetRejectReason(), "mint-duplicate-transfer");
@@ -2220,25 +2233,27 @@ BOOST_FIXTURE_TEST_CASE(bridge_claim_height_selects_the_authenticated_payout_for
     // A legacy vault event may name a P2MR address. It still lacks an authenticated PAYMENT commitment.
     const auto legacy{MakeValidNEVMMintFixture(consensus, payout_height, destination, NEVMCacheTestKey(13))};
     anchor(legacy, 4, 3);
-    claim(legacy, payout_height, "mint-payment-commitment-required");
-    const auto empty{MakeValidNEVMMintFixture(consensus, payout_height, destination, NEVMCacheTestKey(14), uint256{})};
-    anchor(empty, 5, 4);
-    claim(empty, payout_height, "mint-log-invalid-payment-commitment");
+    claim(legacy, payout_height, "mint-frame-proof-required");
+    // Even the matching vault event and payment commitment cannot authorize a non-Frame mint.
+    const auto payment{MakeValidNEVMMintFixture(consensus, payout_height, destination, NEVMCacheTestKey(14), commitment)};
+    anchor(payment, 5, 4);
+    claim(payment, activation - 1, "mint-missing-freeze-log");
+    claim(payment, activation, "mint-frame-proof-required");
 
     const NEVMMintReceiptLayout creation{dev::bytes{}};
     const auto creation_payment{MakeValidNEVMMintFixture(consensus, payout_height, destination, NEVMCacheTestKey(15), commitment, creation)};
     anchor(creation_payment, 6, 5);
     claim(creation_payment, activation - 1, "mint-missing-freeze-log");
-    claim(creation_payment, activation, "mint-invalid-address-length");
+    claim(creation_payment, activation, "mint-frame-proof-required");
     const auto creation_legacy{MakeValidNEVMMintFixture(consensus, payout_height, destination, NEVMCacheTestKey(16), {}, creation)};
     anchor(creation_legacy, 7, 6);
     claim(creation_legacy, activation - 1, "mint-invalid-address-length");
-    claim(creation_legacy, activation, "mint-invalid-address-length");
+    claim(creation_legacy, activation, "mint-frame-proof-required");
 
     const NEVMMintReceiptLayout short_address{dev::bytes(19, 0x42)};
     const auto invalid_payment{MakeValidNEVMMintFixture(consensus, payout_height, destination, NEVMCacheTestKey(17), commitment, short_address)};
     anchor(invalid_payment, 8, 7);
-    claim(invalid_payment, activation, "mint-invalid-address-length");
+    claim(invalid_payment, activation, "mint-frame-proof-required");
 }
 
 BOOST_AUTO_TEST_CASE(root_undo_is_write_ahead_and_failed_writes_remain_retryable)

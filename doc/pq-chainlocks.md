@@ -2713,6 +2713,10 @@ The boundary has deliberately narrow meaning:
   non-BLS structure and deterministic state effects are still checked.
 - Block `A` and every descendant use only PQ provider authorization,
   root-qualified payments, deterministic PQ rosters, and PQ finality rules.
+- The same `A` requires [Frame proofs for NEVM mints](shrincs-payments.md#bridge-claims-at-activation).
+  The Syscoin claim block determines eligibility. Pause new deposits and
+  settle all legacy mints by `A-1`. From `A`, even a matching `TokenFreezeP2MR`
+  event from a non-Frame transaction is insufficient.
 - `A` alone carries no block hash or reconstructed-state root. The initial
   activation release uses locally validated legacy provenance. A subsequent
   bootstrap release may pin the now-known exact `A-1` block with

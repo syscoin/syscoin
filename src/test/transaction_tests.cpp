@@ -1978,29 +1978,201 @@ BOOST_FIXTURE_TEST_CASE(syscoin_mint_direct_vault_receipt, NEVMBurnChainSetup)
                                                        amount, address, &payment) == reason.empty(), state.ToString());
         BOOST_CHECK_EQUAL(state.GetRejectReason(), reason);
         if (reason.empty()) {
-            BOOST_CHECK(payment == commitment);
+            BOOST_CHECK(!payment);
             BOOST_CHECK_EQUAL(guid, 1U);
             BOOST_CHECK_EQUAL(amount, 1);
         }
     };
 
-    // Unrelated token logs before the vault event need no separate mint identity.
-    const NEVMMintReceiptLayout token_logs{std::nullopt, 10};
-    auto direct{make_proof(77, commitment, token_logs)};
-    check(direct, activation, "");
+    auto direct{make_proof(77, {}, {})};
+    check(direct, activation - 1, "");
+    check(direct, activation, "mint-frame-proof-required");
     const auto tx_hash{direct.nTxHash};
     direct.nTxHash = uint256{2};
-    check(direct, activation, "mint-verify-tx-hash");
+    check(direct, activation - 1, "mint-verify-tx-hash");
     direct.nTxHash = tx_hash;
-    pnevmtxmintdb->FlushDataToCache({direct.nTxHash});
-    check(direct, activation, "mint-exists");
 
     const NEVMMintReceiptLayout intermediary{dev::bytes(20, 0x42)};
     const auto indirect{make_proof(78, commitment, intermediary)};
-    check(indirect, activation, "mint-invalid-contract-manager");
+    check(indirect, activation, "mint-frame-proof-required");
     const auto legacy{make_proof(79, {}, intermediary)};
     check(legacy, activation - 1, "mint-invalid-contract-manager");
-    check(legacy, activation, "mint-invalid-contract-manager");
+    check(legacy, activation, "mint-frame-proof-required");
+    const auto eoa{make_proof(80, commitment, {})};
+    check(eoa, activation - 1, "mint-missing-freeze-log");
+    check(eoa, activation, "mint-frame-proof-required");
+
+    // The receipt layout changes above reuse the same transaction bytes.
+    pnevmtxmintdb->FlushDataToCache({direct.nTxHash});
+    check(direct, activation, "mint-exists");
+}
+
+BOOST_FIXTURE_TEST_CASE(syscoin_mint_frame_cutover, NEVMBurnChainSetup)
+{
+    // Use the same PQ activation that the node exposes as bridgeActivationHeight.
+    auto params{Params().GetConsensus()};
+    const auto height{static_cast<uint32_t>(params.nPQActivationHeight)};
+    params.nBridgeV2StartBlock = height - 1;
+    const FrameMintWire wire;
+    const uint256 commitment{wire.commitment};
+    const auto script = [&](const uint256& key) {
+        return CScript{} << OP_2 << ToByteVector(p2mr::ShrincsPaymentRootFromCommitment(params.hashGenesisBlock, key));
+    };
+    const auto check = [&](CMintSyscoin& mint, uint32_t at, const CScript& destination,
+                           NEVMMintTxSet& reserved, std::string_view reason) {
+        pnevmtxrootsdb->FlushDataToCache({{mint.nBlockHash, {mint.nTxRoot, mint.nReceiptRoot}}});
+        dev::bytes payload;
+        mint.SerializeData(payload);
+        CMutableTransaction mtx;
+        mtx.nVersion = SYSCOIN_TX_VERSION_ALLOCATION_MINT;
+        mtx.vout.emplace_back(10000, destination);
+        mtx.vout.emplace_back(0, CScript{} << OP_RETURN << payload);
+        mtx.LoadAssets();
+        const CTransaction tx{std::move(mtx)};
+        const auto& asset{tx.vout[0].assetInfo};
+        CAssetsMap in, out{{asset.nAsset, asset.nValue}};
+        TxValidationState state;
+        const auto before{reserved.size()};
+        const bool valid{CheckSyscoinInputs(params, tx, tx.GetHash(), state, at, true, reserved, in, out)};
+        BOOST_REQUIRE_MESSAGE(valid == reason.empty(), state.ToString() << " expected " << reason);
+        BOOST_CHECK_EQUAL(state.GetRejectReason(), reason);
+        BOOST_CHECK_EQUAL(reserved.size(), before + valid);
+        if (valid) BOOST_CHECK_EQUAL(reserved.count(mint.nTxHash), 1U);
+    };
+
+    NEVMMintTxSet reserved;
+    const WitnessV0KeyHash legacy{uint160{}};
+    auto old{MakeValidNEVMMintFixture(params, height - 1, legacy, uint256{1})};
+    check(old.mint, height - 1, GetScriptForDestination(legacy), reserved, "");
+    reserved.clear();
+    check(old.mint, height, script(commitment), reserved, "mint-frame-proof-required");
+    auto eoa{MakeValidNEVMMintFixture(params, height, legacy, uint256{3}, commitment)};
+    check(eoa.mint, height, script(commitment), reserved, "mint-frame-proof-required");
+    auto mint{wire.Make(uint256{2})};
+    check(mint, height - 1, script(commitment), reserved, "mint-verify-tx-hash");
+    params.nBridgeV2StartBlock = height + 1;
+    check(mint, height, script(commitment), reserved, "mint-frame-proof-required");
+    params.nBridgeV2StartBlock = height;
+    params.nCLReceiptStartBlock = height + 1;
+    check(mint, height, script(commitment), reserved, "mint-frame-proof-required");
+    params.nCLReceiptStartBlock = height;
+    check(mint, height, script(uint256{1}), reserved, "mint-mismatch-destination");
+    check(mint, height, script(commitment), reserved, "");
+    check(mint, height, script(commitment), reserved, "mint-duplicate-transfer");
+    reserved.clear();
+
+    uint8_t block{3};
+    const auto trial = [&](auto mutate, std::string_view reason = "mint-invalid-frame-deposit") {
+        auto candidate{wire};
+        mutate(candidate);
+        auto m{candidate.Make(uint256{block++})};
+        NEVMMintTxSet local;
+        check(m, height, script(commitment), local, reason);
+    };
+    trial([](auto& w) { w.chain = 57; });
+    trial([](auto& w) { w.tx_type = 2; }, "mint-frame-proof-required");
+    trial([](auto& w) { w.receipt_type = 1; }, "mint-frame-proof-required");
+    trial([](auto& w) { w.path = {0}; }, "mint-frame-proof-required");
+    trial([](auto& w) { w.path = {1}; }, "");
+    trial([](auto& w) { w.proofs = false; }, "");
+    trial([](auto& w) { w.witness_end ^= 1; }, "mint-verify-tx-hash");
+    trial([](auto& w) { w.duplicate_call = true; });
+    trial([](auto& w) { w.duplicate_log = true; });
+    trial([](auto& w) { w.misplaced = true; });
+    trial([](auto& w) { w.omit_result = true; });
+    trial([](auto& w) { w.no_event = true; });
+    trial([](auto& w) { w.failed_roll = true; }, "");
+    trial([](auto& w) { w.reverted_group = true; });
+    trial([](auto& w) { w.status = 0; });
+    trial([](auto& w) { w.status = 2; });
+    trial([](auto& w) { w.mode = 0; w.value = 0; });
+    trial([](auto& w) { w.sender.back() ^= 1; });
+    trial([](auto& w) { w.emitter.back() ^= 1; });
+    trial([](auto& w) { w.vault.back() ^= 1; });
+    trial([](auto& w) { w.freezer.front() = 1; });
+    trial([](auto& w) { w.freezer.back() ^= 1; });
+    trial([](auto& w) { w.guid.back() ^= 1; });
+    trial([](auto& w) { w.guid.front() = 1; });
+    trial([](auto& w) { w.event_data[31] ^= 1; });
+    trial([](auto& w) { w.event_data[32] ^= 1; });
+    trial([](auto& w) { w.value += 1; });
+    for (const size_t index : {0, 4, 35, 67, 99, 131}) {
+        trial([&](auto& w) { w.call_data[index] ^= 1; });
+    }
+    trial([](auto& w) { w.call_data.push_back(0); });
+    trial([](auto& w) { w.call_data.resize(100); });
+    trial([](auto& w) {
+        std::fill(w.call_data.begin() + 100, w.call_data.end(), 0);
+        std::fill(w.event_data.begin() + 32, w.event_data.end(), 0);
+    });
+    params.nNEVMChainID = 57;
+    trial([](auto& w) { w.chain = 57; }, "");
+    trial([](auto& w) { w.chain = 57; w.proofs = false; }, "");
+    params.nNEVMChainID = 5700;
+
+    // SYSCOIN: these Frame IDs were computed independently with the SDK.
+    // GUID 42 uses six decimals. Token 123 maps to index 7 for its registry.
+    const auto token = [&](uint64_t guid, uint64_t raw, uint64_t quantity, uint8_t token_id,
+                           const char* frame_id) {
+        auto t{wire};
+        t.value = 0;
+        std::fill(t.call_data.begin() + 48, t.call_data.begin() + 68, 0x66);
+        WriteBE64(t.call_data.data() + 28, raw);
+        t.call_data[99] = token_id;
+        WriteBE64(t.guid.data() + 24, guid);
+        WriteBE64(t.event_data.data() + 24, quantity);
+        const auto verify = [&](const FrameMintWire& input, uint64_t allocation, uint64_t amount,
+                                std::string_view reason) {
+            auto m{input.Make(uint256{block++})};
+            m.nTxHash = uint256{ParseHex(frame_id)};
+            m.voutAssets.clear();
+            m.voutAssets.emplace_back(allocation, std::vector<CAssetOutValue>{{0, amount}});
+            NEVMMintTxSet local;
+            check(m, height, script(commitment), local, reason);
+        };
+        verify(t, guid, quantity, "");
+        verify(t, params.nSYSXAsset, quantity, "mint-mismatch-destination");
+        verify(t, guid, quantity + 1, "mint-mismatch-destination");
+        for (const auto invalid : {uint64_t{0}, params.nSYSXAsset, token_id ? uint64_t{42} : (uint64_t{1} << 32) | 42}) {
+            auto bad{t};
+            WriteBE64(bad.guid.data() + 24, invalid);
+            verify(bad, guid, quantity, "mint-invalid-frame-deposit");
+        }
+        auto bad{t};
+        bad.value = 1;
+        verify(bad, guid, quantity, "mint-invalid-frame-deposit");
+        bad = t;
+        bad.call_data[36] = 1;
+        verify(bad, guid, quantity, "mint-invalid-frame-deposit");
+        if (token_id) {
+            bad = t;
+            WriteBE64(bad.event_data.data() + 24, quantity + 1);
+            verify(bad, guid, quantity + 1, "mint-invalid-frame-deposit");
+        }
+    };
+    token(42, 1000000, COIN, 0, "5e5e871a71cea614ff9e63e29afab76952235b1338e74386c7e6f1eedbebf163");
+    constexpr uint64_t nft{(uint64_t{7} << 32) | 42};
+    token(nft, 1, 1, 123, "acbb1235862944572f931a6529b32082ecfc1c76f19e9f031ae52a241eb9a0ef");
+    token(nft, 5, 5, 123, "ce8f5d314d490934db437cc29e797b1535f0b855b7f31f43d0363158c95f8234");
+
+    auto other_index{wire};
+    other_index.path = {1};
+    auto mismatched{other_index.Make(uint256{block++})};
+    mismatched.vchTxPath = wire.path;
+    mismatched.vchReceiptParentNodes = mint.vchReceiptParentNodes;
+    mismatched.nReceiptRoot = mint.nReceiptRoot;
+    check(mismatched, height, script(commitment), reserved, "mint-verify-tx-proof");
+    mint.vchTxPath = {1};
+    check(mint, height, script(commitment), reserved, "mint-verify-receipt-proof");
+    mint.vchTxPath = wire.path;
+    for (const auto offset : {mint.posTx, static_cast<uint16_t>(mint.posTx - 1)}) {
+        const auto& bytes{mint.vchTxParentNodes};
+        mint.nTxHash = uint256{dev::sha3(dev::bytesConstRef(bytes.data() + offset, bytes.size() - offset)).asBytes()};
+        check(mint, height, script(commitment), reserved, "mint-verify-tx-hash");
+    }
+    mint.nTxHash = wire.ExpectedID();
+    pnevmtxmintdb->FlushDataToCache({mint.nTxHash});
+    check(mint, height, script(commitment), reserved, "mint-exists");
 }
 
 BOOST_AUTO_TEST_CASE(syscoin_mint_authorization_survives_untrusted_representation_changes)

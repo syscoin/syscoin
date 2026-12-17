@@ -6,11 +6,15 @@
 #define SYSCOIN_TEST_UTIL_NEVM_MINT_H
 
 #include <addresstype.h>
+#include <consensus/amount.h>
 #include <consensus/params.h>
+#include <crypto/common.h>
 #include <key_io.h>
 #include <nevm/nevm.h>
+#include <nevm/rlp.h>
 #include <nevm/sha3.h>
 #include <primitives/transaction.h>
+#include <util/strencodings.h>
 
 #include <algorithm>
 #include <cassert>
@@ -127,5 +131,120 @@ inline ValidNEVMMintFixture MakeValidNEVMMintFixture(
     fixture.tx.LoadAssets();
     return fixture;
 }
+
+// Construct both tries independently. Changing a field here rebuilds the
+// authenticated root, so each negative reaches the intended consensus check.
+struct FrameMintWire {
+    dev::bytes vault = dev::bytes(20, 0x11);
+    dev::bytes sender = dev::bytes(20, 0x22);
+    dev::bytes commitment = dev::bytes(32, 0x33);
+    dev::bytes call_data = ParseHex("bb456cb8");
+    dev::bytes guid = dev::bytes(32);
+    dev::bytes freezer = dev::bytes(32);
+    dev::bytes event_data = dev::bytes(64);
+    dev::bytes emitter{vault};
+    dev::bytes path{0x80};
+    uint8_t tx_type{6}, receipt_type{6};
+    unsigned chain{5700}, mode{2}, status{1};
+    dev::u256 value{1000000000000000000ULL};
+    bool proofs{true}, duplicate_call{false}, duplicate_log{false}, misplaced{false}, omit_result{false};
+    bool failed_roll{false}, reverted_group{false}, no_event{false};
+    uint8_t witness_end{0xef};
+
+    FrameMintWire()
+    {
+        call_data.resize(100);
+        WriteBE64(call_data.data() + 28, 1000000000000000000ULL);
+        call_data.insert(call_data.end(), commitment.begin(), commitment.end());
+        WriteBE64(guid.data() + 24, 123456);
+        std::copy(sender.begin(), sender.end(), freezer.begin() + 12);
+        WriteBE64(event_data.data() + 24, COIN);
+        std::copy(commitment.begin(), commitment.end(), event_data.begin() + 32);
+    }
+
+    uint256 ExpectedID() const
+    {
+        // Independently computed with Pali's frameTransactionId on these
+        // exact fields. Cover the empty digest list and two distinct proofs.
+        if (chain == 57) {
+            return uint256{ParseHex(proofs ? "89a9f4af75398af18302326cf561c2647ee9fe63e90db5ae1ba5c3dffd607601"
+                                          : "c62c98bbeb374c0d365b204bddc49ab62324754b76e993c69acf7732f89c0a84")};
+        }
+        return uint256{ParseHex(proofs ? "03b2a75e0911e81771aadb7226607dab9a59c8a2728c7396bc2e0c26991c83bd"
+                                      : "09641dbc0078a8c4583fb1976ecff647f3b8ca730f67ccc72a0e1fa8c618d278")};
+    }
+
+    CMintSyscoin Make(uint256 block) const
+    {
+        dev::RLPStream event{3};
+        event.append(emitter).appendList(3).append(dev::sha3(std::string{"TokenFreezeP2MR(uint64,address,uint256,bytes32)"}))
+            .append(guid).append(freezer).append(event_data);
+        const size_t count{(proofs ? 6U : 4U) + duplicate_call + reverted_group};
+        dev::RLPStream tx{7}, receipt{3};
+        tx.append(chain).appendList(0).append(7U).append(sender).appendList(count);
+        // Sponsored payment, so the payer must not be used as the freezer.
+        receipt.append(380000U).append(dev::bytes(20, 0x77)).appendList(count - omit_result);
+        if (proofs) {
+            dev::bytes first(64, 0x44), second(64, 0x55);
+            first.insert(first.end(), {0xde, 0xad, 0xbe, witness_end});
+            second.resize(196, 0xab);
+            for (const auto* proof : {&first, &second}) {
+                tx.appendList(6).append(3U).append(0U).append(dev::bytes{}).appendList(2)
+                    .append(100000U).append(0U).append(0U).append(*proof);
+                receipt.appendList(3).append(1U).appendList(2).append(100000U).append(0U).appendList(0);
+            }
+        }
+        tx.appendList(6).append(1U).append(2U).append(dev::bytes{}).appendList(2)
+            .append(100000U).append(10000U).append(0U).append(dev::bytes{0x12, 0x34});
+        receipt.appendList(3).append(1U).appendList(2).append(20000U).append(0U).appendList(0);
+        tx.appendList(6).append(1U).append(1U).append(dev::bytes(20, 0x77)).appendList(2)
+            .append(100000U).append(10000U).append(0U).append(dev::bytes{0x56, 0x78});
+        receipt.appendList(3).append(1U).appendList(2).append(20000U).append(0U).appendList(0);
+        tx.appendList(6).append(2U).append(0U).append(dev::bytes{}).appendList(2)
+            .append(100000U).append(10000U).append(0U).append(dev::bytes{0x34, 0x56});
+        receipt.appendList(3).append(failed_roll ? 0U : 1U).appendList(2).append(20000U).append(0U)
+            .appendList(failed_roll ? 0 : 1);
+        if (misplaced) {
+            receipt.appendRaw(event.out());
+        } else if (!failed_roll) {
+            receipt.appendList(3).append(sender).appendList(0).append(dev::bytes{0x12, 0x34});
+        }
+        for (unsigned i{0}; i < (duplicate_call ? 2U : 1U); ++i) {
+            tx.appendList(6).append(mode).append(reverted_group ? 4U : 0U).append(vault).appendList(2)
+                .append(100000U).append(10000U).append(value).append(call_data);
+            if (omit_result) continue;
+            const bool emit{!misplaced && !no_event && i == 0};
+            receipt.appendList(3).append(status).appendList(2).append(20000U).append(0U)
+                .appendList(emit ? 1 + duplicate_log : 0);
+            if (emit) receipt.appendRaw(event.out());
+            if (duplicate_log) receipt.appendRaw(event.out());
+        }
+        if (reverted_group) {
+            tx.appendList(6).append(2U).append(0U).append(dev::bytes{}).appendList(2)
+                .append(100000U).append(10000U).append(0U).append(dev::bytes{});
+            receipt.appendList(3).append(0U).appendList(2).append(20000U).append(0U).appendList(0);
+        }
+        tx.appendList(2).append(1000000U).append(1U).appendList(0);
+        const auto proof = [&](uint8_t type, const dev::bytes& inner, uint16_t& pos, uint256& root) {
+            dev::bytes compact{0x20}, typed{type};
+            compact.insert(compact.end(), path.begin(), path.end());
+            typed.insert(typed.end(), inner.begin(), inner.end());
+            dev::RLPStream leaf{2}, parents{1};
+            leaf.append(compact).append(typed);
+            parents.appendRaw(leaf.out());
+            root = uint256{dev::sha3(leaf.out()).asBytes()};
+            pos = parents.out().size() - inner.size();
+            return dev::bytes{parents.out()};
+        };
+        CMintSyscoin mint;
+        mint.nBlockHash = block;
+        mint.nTxHash = ExpectedID();
+        mint.vchTxPath = path;
+        mint.vchTxParentNodes = proof(tx_type, tx.out(), mint.posTx, mint.nTxRoot);
+        mint.vchReceiptParentNodes = proof(receipt_type, receipt.out(), mint.posReceipt, mint.nReceiptRoot);
+        mint.voutAssets.emplace_back(123456, std::vector<CAssetOutValue>{{0, COIN}});
+        return mint;
+    }
+};
 
 #endif // SYSCOIN_TEST_UTIL_NEVM_MINT_H

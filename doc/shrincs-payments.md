@@ -15,7 +15,7 @@ disabled. The table applies to a candidate block at height h.
 | PQ preparation | P | `preparationActive` |
 | Native SHRINCS payment verification | S | `shrincsPaymentActive` |
 | SHRINCS Sentry owner verification | S | `shrincsOwnerActive` |
-| Mandatory P2MR bridge policy | A | `bridgeRequiresP2MR` |
+| Mandatory P2MR bridge policy and Frame-only NEVM mints | A | `bridgeRequiresP2MR` |
 
 Core selects the payment, owner and typed Sentry flags together in
 [`PaymentVerificationFlagsAtHeight`](../src/script/p2mr.cpp). Preparation
@@ -33,17 +33,42 @@ suite, a node version or an address prefix.
 
 ## Bridge claims at activation
 
-The Syscoin **claim height** selects the format. A legacy freeze must be
-claimed by A−1. From A onward Core requires an authenticated
-`TokenFreezeP2MR` event. It takes the nonzero 32-byte payment commitment
-from the event and derives the network's `0xc4` payment root. Neither a
-retired `0xc2` root nor a Sentry role root matches that payout.
+The Syscoin **claim height** determines which proof Core accepts. Before A,
+Core uses the historical mint rules. A legacy freeze must be claimed by A−1.
+A pending claim in the mempool does not meet that deadline.
 
-The vault selects its event format at the NEVM deposit block. Coordinate
-the vault schedule with A and allow outstanding legacy claims to settle
-before the switch. The [bridge regression](../src/test/nevm_tests.cpp)
-checks both sides of A and spends the resulting allocation with the same
-regtest payment key as the wallet fixture.
+Starting at A, a NEVM-to-Syscoin mint requires a type `0x06` Frame transaction
+and its type `0x06` receipt at the same trie index. A successful `SENDER`
+call to the V2 vault must match its `TokenFreezeP2MR` event, including the
+sender, amount and nonzero 32-byte payment commitment. A deposit from an
+externally owned account cannot qualify even if it emits that event. Core
+derives the network's `0xc4` payment root from the commitment and uses the
+canonical Frame transaction ID for replay protection. Neither the retired
+`0xc2` root nor a Sentry role root matches the payout.
+
+The launch vault accepts only native SYS in this path and credits SYSX.
+General Frame calls can still transact with token contracts. Support for an
+asset in the proof format does not open deposits for that asset.
+
+For a token-capable V2 vault, Core relies on the authenticated vault event
+for the registered GUID and scaled ERC-20 amount. It does not query token
+decimals or the underlying reserves. Before enabling a token, ensure every
+permitted burn quantity converts exactly to its underlying units and the
+destination can receive them. For example, scaling a six-decimal token up
+to eight decimals would make a burn of one allocation unit unpayable.
+
+For ERC-721 and ERC-1155, the GUID combines the contract registry
+ID in the low 32 bits and its token index in the high 32 bits. Quantities
+remain unscaled. Preserve both registry mappings on a vault upgrade. Only
+SYSX converts to native SYS on the UTXO side.
+
+Before A, pause new deposits and confirm that all outstanding legacy mints
+have settled on Syscoin. Coordinate the NEVM vault and wallet rollout with
+the same Syscoin deadline. The V2 vault and canonical receipt rules must
+already be in force for Core to accept a Frame mint. There is no second
+Syscoin activation height for Frames. The [bridge regression](../src/test/nevm_tests.cpp)
+checks both sides of A and spends the minted allocation with the regtest
+wallet's SHRINCS payment key.
 
 ## Scope
 
