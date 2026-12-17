@@ -2070,6 +2070,7 @@ enum class ProcessNEVMDataResult {
     VALID,
     CONSENSUS_INVALID,
     AUX_DATA_INVALID,
+    VERIFIER_UNAVAILABLE, //!< Local worker startup failed before verification.
 };
 ProcessNEVMDataResult ProcessNEVMData(const ChainstateManager& chainman, const CBlock& block, const CBlockIndex& index,
                                       PoDAMAPMemory& mapPoDA, bool* missing_data = nullptr, bool disk_replay = false) EXCLUSIVE_LOCKS_REQUIRED(cs_main);

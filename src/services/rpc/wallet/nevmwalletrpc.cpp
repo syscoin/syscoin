@@ -38,6 +38,15 @@ static std::vector<uint8_t> PublicationData(const UniValue& value)
     return data;
 }
 
+static bool CheckPublicationReceipt(const std::vector<uint8_t>& data, const std::vector<uint8_t>& digest)
+{
+    const auto result = CheckNativeReceipt(data, digest);
+    if (result == NativeProofResult::UNAVAILABLE) {
+        throw JSONRPCError(RPC_INTERNAL_ERROR, "Native proof verifier unavailable");
+    }
+    return result == NativeProofResult::VALID;
+}
+
 static CScript PublicationScript(const std::vector<uint8_t>& digest)
 {
     CNEVMData blob;
@@ -72,7 +81,7 @@ static RPCHelpMan syscoinpreparenevmblob()
             const bool native = !request.params[2].isNull();
             const auto digest = native ? ParseHexV(request.params[2], "native_receipt")
                                        : dev::blake2s(dev::bytesConstRef(&data)).asBytes();
-            if (native && !CheckNativeReceipt(data, digest)) {
+            if (native && !CheckPublicationReceipt(data, digest)) {
                 throw JSONRPCError(RPC_INVALID_PARAMETER, "Native proof does not match receipt");
             }
             const auto script = PublicationScript(digest);
@@ -178,7 +187,7 @@ static RPCHelpMan syscoinrelaynevmblob()
             const bool native = claim.nVersionHashType == NEVM_DATA_NATIVE_PROOF_VERSION_BYTE;
             const auto digest = native ? claim.vchVersionHash : dev::blake2s(dev::bytesConstRef(&data)).asBytes();
             if (output.nValue != 0 || output.scriptPubKey != PublicationScript(digest) ||
-                (native && !CheckNativeReceipt(data, digest))) {
+                (native && !CheckPublicationReceipt(data, digest))) {
                 throw JSONRPCError(RPC_INVALID_PARAMETER, "Signed PoDA output does not commit to the supplied bytes");
             }
             // SYSCOIN: RPC hex excludes out-of-band PoDA bytes. Reattach only after checking
@@ -257,7 +266,7 @@ static RPCHelpMan syscoincreaterawnevmblob()
             throw JSONRPCError(RPC_INVALID_PARAMS, "hash_type does not match versioned hash prefix");
         }
     }
-    if (decodedType == NEVM_DATA_NATIVE_PROOF_VERSION_BYTE && !CheckNativeReceipt(vchData, decodedDigest)) {
+    if (decodedType == NEVM_DATA_NATIVE_PROOF_VERSION_BYTE && !CheckPublicationReceipt(vchData, decodedDigest)) {
         throw JSONRPCError(RPC_INVALID_PARAMETER, "Native proof does not match receipt");
     }
     nevmData.vchVersionHash = decodedDigest;

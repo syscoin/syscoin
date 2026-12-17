@@ -75,6 +75,7 @@
 
 #include <algorithm>
 #include <array> // SYSCOIN: fixed managed-helper policy fields.
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <deque>
@@ -1043,6 +1044,7 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws, NEVMMintTxSet& mint
             m_active_chainstate.m_blockman, tx, tip_mtp,
             legacy ? TicksSinceEpoch<std::chrono::seconds>(chainman.m_options.adjusted_time_callback()) : tip_mtp,
             ws.mapPoDA, legacy);
+        if (poda_result == ProcessNEVMDataResult::VERIFIER_UNAVAILABLE) return state.Error("native-verifier-unavailable");
         if (poda_result == ProcessNEVMDataResult::AUX_DATA_INVALID) {
             return state.Invalid(TxValidationResult::TX_AUX_DATA_INVALID, "bad-txns-poda-invalid");
         }
@@ -3435,7 +3437,7 @@ bool ChainstateManager::CheckWinnerPoDA(const CBlockIndex& winner)
         bool missing{false};
         const auto result = ProcessNEVMData(*this, block, carrier, blobs, &missing);
         if (result == ProcessNEVMDataResult::VALID && !missing) return true;
-        if (result != ProcessNEVMDataResult::CONSENSUS_INVALID) {
+        if (result == ProcessNEVMDataResult::AUX_DATA_INVALID || (result == ProcessNEVMDataResult::VALID && missing)) {
             m_poda_repair = PoDARepair{winner.GetBlockHash(), carrier.GetBlockHash()};
         }
         return false;
@@ -6296,17 +6298,19 @@ class CBlobCheck
 {
 private:
     const CNEVMData* nevmData;
+    std::atomic_bool* m_verifier_unavailable;
 public:
-    CBlobCheck() {}
-    CBlobCheck(const CNEVMData* nevmDataIn) :
-        nevmData(nevmDataIn)  { };
+    CBlobCheck(const CNEVMData& data, std::atomic_bool& unavailable) :
+        nevmData(&data), m_verifier_unavailable(&unavailable) {}
 
     bool operator()() noexcept {
         if (!nevmData->vchNEVMData) {
             return false;
         }
         if (nevmData->nVersionHashType == NEVM_DATA_NATIVE_PROOF_VERSION_BYTE) {
-            return CheckNativeReceipt(*nevmData->vchNEVMData, nevmData->vchVersionHash);
+            const auto result = CheckNativeReceipt(*nevmData->vchNEVMData, nevmData->vchVersionHash);
+            if (result == NativeProofResult::UNAVAILABLE) m_verifier_unavailable->store(true);
+            return result == NativeProofResult::VALID;
         }
         if (nevmData->vchVersionHash.size() != NEVM_DATA_LEGACY_VERSIONHASH_SIZE) {
             return false;
@@ -6333,6 +6337,9 @@ static ProcessNEVMDataResult ProcessNEVMDataHelper(const std::vector<CNEVMData>&
         const auto* lock = llmq::chainLocksHandler->GetBestChainLockIndex();
         enforceNotHaveData = lock && lock->GetMedianTimePast() >= *reference - NEVM_DATA_ENFORCE_TIME_HAVE_DATA;
     }
+    // SYSCOIN: Queue workers share only a boolean verdict. Keep the local error
+    // separate for this batch and alive until the queue controller has joined.
+    std::atomic_bool verifier_unavailable{false};
     CCheckQueueControl<CBlobCheck> control(&blobcheckqueue);
     std::vector<CBlobCheck> vChecks;
     for (const auto &nevmDataPayload : vecNevmDataPayload) {
@@ -6349,7 +6356,7 @@ static ProcessNEVMDataResult ProcessNEVMDataHelper(const std::vector<CNEVMData>&
             return ProcessNEVMDataResult::AUX_DATA_INVALID;
         }
         if (have_data) {
-            vChecks.emplace_back(CBlobCheck(&nevmDataPayload));
+            vChecks.emplace_back(nevmDataPayload, verifier_unavailable);
         }
     }
     if(!vChecks.empty()) {
@@ -6358,7 +6365,11 @@ static ProcessNEVMDataResult ProcessNEVMDataHelper(const std::vector<CNEVMData>&
         const auto time_1{SteadyClock::now()};
         const auto nSizeChecks = vChecks.size();
         control.Add(std::move(vChecks));
-        if (!control.Wait()){
+        if (!control.Wait()) {
+            if (verifier_unavailable.load()) {
+                LogPrintf("ProcessNEVMDataHelper: native proof verifier unavailable\n");
+                return ProcessNEVMDataResult::VERIFIER_UNAVAILABLE;
+            }
             LogPrint(BCLog::SYS, "ProcessNEVMDataHelper: Invalid blob(s)\n");
             return ProcessNEVMDataResult::AUX_DATA_INVALID;
         }
@@ -6786,6 +6797,7 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
         const bool importing = !fJustCheck && m_chainman.m_blockman.LoadingBlocks() &&
                                !m_chainman.HasCompletedInitialBlockDownload();
         const auto poda_result = ProcessNEVMData(m_chainman, block, *pindex, mapPoDA, &missing_data, importing);
+        if (poda_result == ProcessNEVMDataResult::VERIFIER_UNAVAILABLE) return state.Error("native-verifier-unavailable");
         if (poda_result == ProcessNEVMDataResult::CONSENSUS_INVALID) {
             return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "poda-validation-failed");
         }
@@ -11638,6 +11650,7 @@ bool ChainstateManager::AcceptBlock(const std::shared_ptr<const CBlock>& pblock,
         PoDAMAPMemory mapPoDA;
         bool missing_data{false};
         const auto result = ProcessNEVMData(*this, block, *pindex, mapPoDA, &missing_data);
+        if (result == ProcessNEVMDataResult::VERIFIER_UNAVAILABLE) return state.Error("native-verifier-unavailable");
         if (result != ProcessNEVMDataResult::VALID || missing_data || mapPoDA.empty()) {
             return state.Invalid(BlockValidationResult::BLOCK_AUX_DATA_INVALID, "poda-aux-data-invalid");
         }
@@ -11690,6 +11703,7 @@ bool ChainstateManager::AcceptBlock(const std::shared_ptr<const CBlock>& pblock,
         const bool disk_replay = (dbp && fReindex) ||
             (from_disk && m_blockman.LoadingBlocks() && !HasCompletedInitialBlockDownload());
         const auto poda_result = ProcessNEVMData(*this, block, *pindex, mapPoDA, &missing_data, disk_replay);
+        if (poda_result == ProcessNEVMDataResult::VERIFIER_UNAVAILABLE) return state.Error("native-verifier-unavailable");
         if(poda_result == ProcessNEVMDataResult::CONSENSUS_INVALID) {
             state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "poda-validation-failed");
             UpdateBlockFailureFlags(*pindex, BLOCK_FAILED_VALID);
