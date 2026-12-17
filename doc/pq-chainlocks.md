@@ -2907,9 +2907,14 @@ global SHRINCS operator and scheduled SHRINCS child root while ChainLocks remain
 by spork. A preexisting operator registration is retained. The first eligible snapshots
 that include the new owner can select that operator. Sentries also need a registered
 PQ voting delegate for rewards. Their deterministic MN
-identities and historical commitment effects are reconstructed during replay;
-PQ enrollment transactions extend that state on the upgraded chain. The operator daemon uses
-`masternodeslhprivkey` and `masternodechainlockseed`. The owner wallet authorizes
+identities and historical commitments are reconstructed during replay.
+PQ enrollment transactions extend that state on the upgraded chain.
+
+Configure both seeds in the operator daemon's `syscoin.conf`. Set
+`masternodeoperatorseed` to the 48-byte SHRINCS operator seed and
+`masternodechainlockseed` to an independently generated 32-byte ChainLock
+seed. Encode each nonzero seed as hex. Never derive the ChainLock seed
+from the operator seed. The owner wallet authorizes
 enrollment and retains its separate owner credential.
 
 As registration reaches each round's cutoffs, later four-quorum sets become
