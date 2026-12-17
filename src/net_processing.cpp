@@ -8154,25 +8154,28 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
             LOCK(cs_main);
 
             const CBlockIndex* pindex = m_chainman.m_blockman.LookupBlockIndex(req.blockhash);
-            // The cached block may predate a covering lock. Use the same
-            // sidecar-free disk read as GETDATA without mutating the cache.
-            const bool omit_poda{pindex && OmitHistoricalPoDA(m_chainman, *pindex)};
+            // SYSCOIN BEGIN: Deep uncached requests defer PoDA policy to GETDATA.
+            const bool has_data{pindex && (pindex->nStatus & BLOCK_HAVE_DATA)};
+            const bool can_read_blocktxn{has_data && pindex->nHeight >= m_chainman.ActiveChain().Height() - MAX_BLOCKTXN_DEPTH};
+            // A cached block may predate a covering lock, even if no disk read is possible.
+            const bool omit_poda{pindex && (recent_block || can_read_blocktxn) && OmitHistoricalPoDA(m_chainman, *pindex)};
             if (recent_block && !omit_poda) {
                 SendBlockTransactions(pfrom, *peer, *recent_block, req);
                 return;
             }
-            if (!pindex || !(pindex->nStatus & BLOCK_HAVE_DATA)) {
+            if (!has_data) {
                 LogPrint(BCLog::NET, "Peer %d sent us a getblocktxn for a block we don't have\n", pfrom.GetId());
                 return;
             }
 
-            if (pindex->nHeight >= m_chainman.ActiveChain().Height() - MAX_BLOCKTXN_DEPTH) {
+            if (can_read_blocktxn) {
                 CBlock block;
                 const bool ret{m_chainman.m_blockman.ReadBlockFromDisk(block, *pindex, /*load_auxiliary_data=*/!omit_poda)};
                 assert(ret);
                 SendBlockTransactions(pfrom, *peer, block, req);
                 return;
             }
+            // SYSCOIN END: Deep uncached requests defer PoDA policy to GETDATA.
         }
 
         // If an older block is requested (should never happen in practice,
