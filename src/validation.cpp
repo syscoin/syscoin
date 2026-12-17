@@ -4329,6 +4329,9 @@ bool ChainstateManager::MaybeCompleteNEVMStartupPair(std::string& error)
         error = "Geth's applied pair changed during Core startup recovery";
         return false;
     }
+    // SYSCOIN: A stop may arrive while Geth answers. Keep the verified
+    // prefix gated so activation cannot start the next block during shutdown.
+    if (m_interrupt) return true;
     LogPrintf("Core recovered Geth's exact startup pair %s at height %d\n",
               pair.block_hash.ToString(), pair.height);
     m_nevm_startup_pair.reset();

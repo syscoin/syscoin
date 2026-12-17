@@ -345,6 +345,7 @@ struct StartupNEVMSubscriber final : CValidationInterface {
     std::size_t network_start_requests{0};
     std::function<bool()> network_start_response;
     std::string block_info_error;
+    std::function<void()> on_block_info;
     std::string connect_error;
     std::function<std::string(const uint256&, uint32_t)> connect_response;
     std::function<std::optional<NEVMBlockReject>(const uint256&)> connect_verdict;
@@ -603,6 +604,7 @@ struct StartupNEVMSubscriber final : CValidationInterface {
         state = block_info_error;
         if (state.empty()) {
             last_reported_pair = AppliedPair{count, hash};
+            if (on_block_info) on_block_info();
         }
     }
 };
@@ -18174,6 +18176,56 @@ BOOST_FIXTURE_TEST_CASE(nevm_startup_pair_zero_timeout_waits_for_exact_status,
     BOOST_CHECK(!chainman.HasPendingNEVMStartupPair());
     BOOST_CHECK(!chainman.IsInitialBlockDownload());
     BOOST_CHECK_EQUAL(nevm->connected_blocks.size(), 1U);
+}
+
+BOOST_FIXTURE_TEST_CASE(nevm_startup_pair_interrupted_status_preserves_suffix,
+                        StartupNEVMRecoverySetup)
+{
+    auto& chainman{*Assert(m_node.chainman)};
+    MineNEVMBlock();
+    const auto applied{MineNEVMBlock()};
+    const auto next{MineNEVMBlock()};
+    nevm->applied_count = 2;
+    nevm->applied_hash = applied->GetHash();
+    nevm->connected_blocks.resize(2);
+    RewindCore(101);
+    std::string error;
+    BOOST_REQUIRE_MESSAGE(WITH_LOCK(::cs_main, return chainman.InitializeNEVMStartupPair(
+        nevm->applied_count, nevm->applied_hash, error)), error);
+    nevm->block_info_error = "startup-test-status-unavailable";
+    BlockValidationState pending;
+    BOOST_REQUIRE(chainman.ActiveChainstate().ActivateBestChain(pending));
+    BOOST_REQUIRE(chainman.HasPendingNEVMStartupPair());
+    BOOST_REQUIRE(WITH_LOCK(::cs_main, return chainman.ActiveTip()->GetBlockHash()) == applied->GetHash());
+
+    // Stopping during the reply must not hide a contradictory engine tip.
+    nevm->block_info_error.clear();
+    nevm->on_block_info = [&] { m_node.kernel->interrupt(); };
+    nevm->reported_pair_override = StartupNEVMSubscriber::AppliedPair{2, next->GetHash()};
+    BlockValidationState mismatch;
+    BOOST_CHECK(!chainman.RetryNEVMStartupPair(mismatch));
+    BOOST_CHECK(chainman.m_interrupt);
+    m_node.kernel->interrupt.reset();
+    BOOST_CHECK_EQUAL(mismatch.GetRejectReason(), "Geth's applied pair changed during Core startup recovery");
+    BOOST_REQUIRE(chainman.HasPendingNEVMStartupPair());
+
+    // A stop may land during the successful retry, before delivery of the
+    // next indexed block. The startup worker treats a failed retry as fatal.
+    nevm->reported_pair_override.reset();
+    BlockValidationState interrupted;
+    const bool ok{chainman.RetryNEVMStartupPair(interrupted)};
+    nevm->on_block_info = {};
+    BOOST_CHECK(chainman.m_interrupt);
+    m_node.kernel->interrupt.reset();
+    BOOST_CHECK_MESSAGE(ok, interrupted.ToString());
+    BOOST_CHECK(interrupted.IsValid());
+    BOOST_CHECK(WITH_LOCK(::cs_main, return chainman.ActiveTip()->GetBlockHash()) == applied->GetHash());
+    BOOST_CHECK_EQUAL(nevm->connected_blocks.size(), 2U);
+    BlockValidationState resumed;
+    BOOST_REQUIRE_MESSAGE(chainman.RetryNEVMStartupPair(resumed), resumed.ToString());
+    BOOST_CHECK(WITH_LOCK(::cs_main, return chainman.ActiveTip()->GetBlockHash()) == next->GetHash());
+    BOOST_REQUIRE_EQUAL(nevm->connected_blocks.size(), 3U);
+    BOOST_CHECK(nevm->connected_blocks.back() == next->GetHash());
 }
 
 BOOST_FIXTURE_TEST_CASE(nevm_startup_pair_inside_known_suffix_resumes_delivery,
