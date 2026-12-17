@@ -2900,6 +2900,9 @@ restore, or enforce a PQ ChainLock.
 
 ### Upgrade and optional preparation
 
+See the [5.1.3 Sentry upgrade guide](sentry-migration-5.1.3.md) for the
+owner, hosting provider and self-hosted procedures at activation.
+
 An existing validated legacy datadir captures its exact `A-1` predecessor and
 rebuilds Core and paired Geth state through the migration described above.
 Operators can then confirm their first PQ owner enrollment and register their
