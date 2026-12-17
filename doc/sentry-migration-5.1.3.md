@@ -23,12 +23,14 @@ find the registration, use `protx_list_wallet 2`. Avoid detail level 1 on
 collateral outpoint and height, registration height, service, payout
 and `state.ownerAddress`.
 
-Use `getaddressinfo <ownerAddress>` and confirm you can sign with the
-existing ECDSA owner key. A watch-only entry can appear in the wallet's
-ownership report. If you lack this key, recover the owner wallet first.
-The collateral key, payout address and old BLS operator key cannot authorize
-enrollment. Back up the complete wallet. Set aside confirmed, spendable SYS
-for the owner's fee separately from collateral.
+Run `getwalletinfo` in the owner wallet. Check that `private_keys_enabled`
+is true and `external_signer` is false. Run `getaddressinfo <ownerAddress>`
+and confirm the wallet holds the existing ECDSA owner key locally. A
+watch-only entry can appear in the ownership report. If the key is
+missing, recover the owner wallet first. The collateral key, payout
+address and old BLS operator key cannot authorize enrollment. Leave
+separately held collateral in place. Back up the complete owner wallet
+and set aside confirmed, spendable SYS for fees.
 
 **Host and wallet operators.** Plan the handoff for every Core node,
 including the owner's wallet node and the provider's fee wallet node.
@@ -38,13 +40,17 @@ validated, unpruned 5.1.3 data directory with complete block files and the
 matching deterministic masternode database. Finish any snapshot validation.
 Allow space and time for a local rebuild of Core and paired Sysgeth. Arrange
 a clean stop at A−1 and disable automatic restarts of the old service.
+If still below A−1, you can start 5.1.3 with `-stopatheight=<height>`
+using the numeric height of A−1. This requests shutdown when a new tip
+reaches or exceeds that height. Verify where the node actually stopped.
 
 ## 2. Hand off at A−1
 
-1. Stop 5.1.3 cleanly at A−1. Check the block hash against an independent
-   synchronized node. Wait for Core and Sysgeth to exit. Preserve a cold
-   backup of the full data directory, any separate block or engine storage,
-   configuration and wallets.
+1. Stop 5.1.3 cleanly at A−1. Verify the height and block hash against an
+   independent synchronized node. Wait for Core and Sysgeth to exit.
+   Preserve a cold backup of the full data directory, any separate block
+   or engine storage, configuration and wallets. Remove any temporary
+   `-stopatheight` setting before starting the upgrade.
 2. Install the matching Core and Sysgeth release. Remove
    `masternodeblsprivkey` from configuration, included files and service
    arguments. A stale configuration can leave an ordinary node running.
@@ -75,19 +81,23 @@ owner and skip enrollment. A repeated update can change the owner. If
 only the voter is missing, use `protx_update_owner <proTxHash> "" <ownerFeeAddress> <votingAddress>`
 and verify the automatically rotated owner afterward.
 
-In the unlocked owner wallet, create an owner address. Create the voter in
-the voting wallet, which may be the same wallet or a delegate's. Each
-command returns a P2MR address. If delegating, obtain only the voting
-address from the delegate.
+Unlock the owner wallet to create the owner address. The voter can use
+that wallet or a separate voting wallet. In a separate wallet, check the
+same two `getwalletinfo` fields and unlock it before generating the voting
+key. Each command returns a P2MR address. If delegating, obtain only the
+voting address from the delegate.
 
 ```text
 protx_generate_owner_key
 protx_generate_voting_key
 ```
 
-Back up each affected wallet after key generation. In the owner wallet,
-substitute the two returned addresses and a funded payment address it
-controls. The existing owner signs this one-time transition.
+Each key holder, including any voting delegate, should run
+`backupwallet <destination>` locally after generating the keys. An older
+backup or a descriptor export cannot recover these independent keys.
+In the owner wallet, substitute the two returned addresses and a funded
+payment address it controls. The existing owner signs this one-time
+transition.
 
 ```text
 protx_update_owner <proTxHash> <newOwnerAddress> <ownerFeeAddress> <votingAddress>
@@ -132,6 +142,12 @@ pinned `btcheadernode` binaries or configure `-btcheadermanaged=0` with a
 valid `-btcheadercmd` executable and literal `-btcheaderarg` values.
 Restart with the new configuration. Preserve signing state from this first
 startup, even before voting.
+
+**Providers handling several Sentries.** Use a separately funded fee
+address for each outstanding request, or wait for confirmation before
+reusing an address. Preparation selects inputs without reserving them.
+Two requests using the same address can select the same coins. For P2MR
+fees, use a wallet PAYMENT address with confirmed, spendable funds.
 
 Unlock the provider's fee wallet on its synchronized node. Prepare locally
 through a private RPC client. For `syscoin-cli -stdin protx_register_operator_prepare`,
