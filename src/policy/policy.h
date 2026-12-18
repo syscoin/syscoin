@@ -26,7 +26,7 @@ static constexpr unsigned int DEFAULT_BLOCK_MIN_TX_FEE{1000};
 /** The maximum weight for transactions we're willing to relay/mine */
 static constexpr int32_t MAX_STANDARD_TX_WEIGHT{400000};
 /** A Frame mint carries the transaction and receipt trie paths in one output. */
-static constexpr unsigned int MAX_STANDARD_FRAME_MINT_SCRIPT_SIZE{20000};
+static constexpr unsigned int MAX_STANDARD_FRAME_MINT_SCRIPT_SIZE{40000};
 /** The minimum non-witness size for transactions we're willing to relay/mine: one larger than 64  */
 static constexpr unsigned int MIN_STANDARD_TX_NONWITNESS_SIZE{65};
 /** Maximum number of signature check operations in an IsStandard() P2SH script */

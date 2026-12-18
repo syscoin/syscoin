@@ -2086,7 +2086,7 @@ BOOST_FIXTURE_TEST_CASE(syscoin_frame_mint_large_receipt_proof, NEVMBurnChainSet
     const auto height{static_cast<uint32_t>(params.nPQActivationHeight)};
     params.nBridgeV2StartBlock = height;
     params.nCLReceiptStartBlock = height;
-    for (size_t log_bytes : {2U, 8192U, 18000U}) {
+    for (size_t log_bytes : {2U, 8192U, 18000U, 38000U}) {
         FrameMintWire wire;
         wire.unrelated_log_bytes = log_bytes;
         auto mint{wire.Make(uint256{static_cast<uint8_t>(log_bytes / 8192 + 2)})};
