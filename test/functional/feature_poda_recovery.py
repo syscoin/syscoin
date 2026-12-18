@@ -6,6 +6,8 @@
 from unittest.mock import patch
 
 from feature_nevm_data import NEVMDataTest
+from test_framework.authproxy import JSONRPCException
+from test_framework.auxpow_testing import createAuxBlockWithBTCPREVIfRequired
 from test_framework.messages import (
     CInv, MSG_BLOCK, MSG_WITNESS_BLOCK_NO_PODA, MSG_WITNESS_FLAG,
     NODE_NETWORK, NODE_NETWORK_LIMITED, msg_block, msg_generic, msg_getdata, msg_inv, ser_string,
@@ -47,6 +49,44 @@ class PoDARecoveryTest(NEVMDataTest):
             source.disconnect_p2ps()
             return prefix + ser_string(bytes.fromhex(payload)) + suffix
 
+    def mine_past_serving_window(self, source, carrier):
+        # Outside the 288 + 2 serving window, but inside the mandatory two hours.
+        carrier_height = source.getblockheader(carrier)["height"]
+        assert_equal(source.getblockcount(), carrier_height + 1)
+        target = carrier_height + 291
+        try:
+            self.generate(source, 290, sync_fun=self.no_op)
+        except JSONRPCException as error:
+            if (error.error["code"] != -1 or
+                    error.error["message"] != "Could not fetch NEVM block nevm-response-not-found"):
+                raise
+
+            # A missed mock status reply gates mining after a possibly partial
+            # batch. Wait for Core to verify the same parent before one retry.
+            tip = source.getbestblockhash()
+            height = source.getblockheader(tip)["height"]
+            assert carrier_height < height < target
+            self.log.warning("Waiting for NEVM recovery at height %d before mining to %d", height, target)
+
+            def mining_ready():
+                try:
+                    # Recovery can finish on a scheduled BTCPREV height.
+                    template = createAuxBlockWithBTCPREVIfRequired(
+                        source, source.get_deterministic_priv_key().address)
+                except JSONRPCException as pending:
+                    if (pending.error["code"] == -10 and
+                            pending.error["message"] == "NEVM block production is waiting for execution recovery"):
+                        return False
+                    raise
+                assert_equal(template["previousblockhash"], tip)
+                return True
+
+            self.wait_until(mining_ready)
+            assert_equal(source.getblockhash(carrier_height), carrier)
+            assert_equal(len(self._zmq_applied_syshashes), height - self._nevm_start_height + 1)
+            assert_equal(self._zmq_applied_syshashes[-1], int(tip, 16))
+            self.generate(source, target - height, sync_fun=self.no_op)
+
     def run_test(self):
         self.extra_args[0].extend(["-prune=550", "-txindex=0"])
         with self.nevm_network():
@@ -61,8 +101,7 @@ class PoDARecoveryTest(NEVMDataTest):
             carrier = tx["blockhash"]
             self.check_sidecar_requests(source, tx, payload)
             self.generate_helper(source, 1)
-            # Outside the 288 + 2 serving window, but inside the mandatory two hours.
-            self.generate(source, 290, sync_fun=self.no_op)
+            self.mine_past_serving_window(source, carrier)
             self.sync_without_finality(timeout=600)
             tip = source.getbestblockhash()
             assert_equal(source.getblockcount() - source.getblockheader(carrier)["height"], 291)
