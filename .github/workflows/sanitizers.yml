@@ -9,6 +9,7 @@ on:
   push:
     branches:
       - '**'
+      - '!codex/native-linux-managed-probe'
     tags-ignore:
       - '**'
 

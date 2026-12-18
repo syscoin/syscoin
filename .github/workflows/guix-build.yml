@@ -1,216 +1,90 @@
-name: Guix Build
-
-permissions:
-  contents: read
+# Diagnostic branch only. Never merge into release or default branches.
+name: Native Linux managed package check
+run-name: Native Linux package probe on ${{ github.sha }}
 
 on:
-  push:
-    branches-ignore: ['codex/launch-integration-*']
-    tags: ['**']
   workflow_dispatch:
     inputs:
-      clean_build:
-        description: Rebuild the builder image and skip restored build caches
-        required: false
-        default: false
-        type: boolean
+      expected_sha:
+        description: Reviewed 40-character diagnostic branch commit
+        required: true
+        type: string
+
+permissions:
+  actions: read
+  contents: read
 
 jobs:
-  build-image:
-    runs-on: ubuntu-24.04-arm
-    permissions:
-      contents: read
-      packages: write
-    outputs:
-      image-tag: ${{ steps.prepare.outputs.image-tag }}
-      repo-name: ${{ steps.prepare.outputs.repo-name }}
-      image-digest: ${{ steps.builder.outputs.digest }}
+  managed:
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'syscoin/syscoin' &&
+      github.event.repository.private == false &&
+      github.ref == 'refs/heads/codex/native-linux-managed-probe' &&
+      inputs.expected_sha == github.sha
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-        with:
-          path: syscoin
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
-
-      - name: Commit variables
-        id: prepare
+      - name: Verify runner and dispatch identity
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
         run: |
-          echo "hash=$(sha256sum ./syscoin/contrib/containers/guix/Dockerfile | cut -d ' ' -f1)" >> $GITHUB_OUTPUT
-          echo "host_user_id=$(id -u)" >> $GITHUB_OUTPUT
-          echo "host_group_id=$(id -g)" >> $GITHUB_OUTPUT
-          BRANCH_NAME=$(echo "${GITHUB_REF##*/}" | tr '[:upper:]' '[:lower:]')
-          REPO_NAME=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
-          echo "image-tag=${BRANCH_NAME}" >> $GITHUB_OUTPUT
-          echo "repo-name=${REPO_NAME}" >> $GITHUB_OUTPUT
+          set -euo pipefail
+          [[ "$EXPECTED_SHA" == "$GITHUB_SHA" && "$GITHUB_REF" == refs/heads/codex/native-linux-managed-probe ]]
+          [[ "$RUNNER_ARCH" == X64 && "$(uname -sm)" == "Linux x86_64" ]]
+          . /etc/os-release
+          [[ "$ID" == ubuntu && "$VERSION_ID" == 24.04 ]]
+          echo "probe=$GITHUB_SHA platform=$(uname -sm) $PRETTY_NAME"
+          for tool in gh ip mount python3 setpriv sudo timeout unshare; do command -v "$tool"; done
 
-      - name: Login to GitHub Container Registry
-        uses: docker/login-action@v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Build Docker image
-        id: builder
-        uses: docker/build-push-action@v7
-        with:
-          context: ${{ github.workspace }}/syscoin
-          build-args: |
-            USER_ID=${{ steps.prepare.outputs.host_user_id }}
-            GROUP_ID=${{ steps.prepare.outputs.host_group_id }}
-          build-contexts: |
-            docker_root=${{ github.workspace }}/syscoin/contrib/containers/guix
-          file: ./syscoin/contrib/containers/guix/Dockerfile
-          push: true
-          no-cache: ${{ inputs.clean_build == true }}
-          tags: |
-            ghcr.io/${{ steps.prepare.outputs.repo-name }}/syscoin-guix-builder:${{ steps.prepare.outputs.image-tag }}
-            ghcr.io/${{ steps.prepare.outputs.repo-name }}/syscoin-guix-builder:latest
-          cache-from: type=registry,ref=ghcr.io/${{ steps.prepare.outputs.repo-name }}/syscoin-guix-builder:latest
-          cache-to: type=inline,mode=max
-
-  build:
-    needs: build-image
-    # runs-on: [ "self-hosted", "linux", "x64", "ubuntu-core" ]
-    runs-on: ubuntu-24.04-arm
-    permissions:
-      contents: read
-      packages: read
-      id-token: write
-      attestations: write
-    strategy:
-      # SYSCOIN: Retain every release target's result after a dependency failure.
-      fail-fast: false
-      matrix:
-        build_target: [x86_64-linux-gnu, arm-linux-gnueabihf, aarch64-linux-gnu, riscv64-linux-gnu, powerpc64-linux-gnu, x86_64-w64-mingw32, x86_64-apple-darwin, arm64-apple-darwin]
-
-    timeout-minutes: 480
-    steps:
-      - name: Disable apparmor user namespace restrictions
+      - name: Fetch pinned helpers and verify the completed Guix package
+        shell: bash
+        timeout-minutes: 2
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          set -euo pipefail
+          umask 077
+          mkdir "$RUNNER_TEMP/managed"
+          cd "$RUNNER_TEMP/managed"
+          repo=repos/syscoin/syscoin
+          for file in managed-package-input.py managed-package.py; do
+            gh api -H 'Accept: application/vnd.github.raw+json' "$repo/contents/ci/test/$file?ref=$GITHUB_SHA" > "$file"
+          done
+          sha256sum -c - <<'SUMS'
+          165e741ecc248dd2c9d0cdd3cb1868d98379bed8cb889b412d048f4d841a6406  managed-package-input.py
+          2cdcdb7d4831de9ebe29eed7ea95422ea404ab7d9cb76bbf79c9a936bb3bec2b  managed-package.py
+          SUMS
+          gh api "$repo/actions/runs/50368129094" > run.json
+          gh api "$repo/actions/jobs/155388534582" > job.json
+          gh api "$repo/actions/artifacts/17265892355" > artifact.json
+          gh api "$repo/actions/artifacts/17265892355/zip" > artifact.zip
+          python3 -IB managed-package-input.py
 
-      - name: Checkout
-        uses: actions/checkout@v7
-        with:
-          path: syscoin
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Cache depends sources
-        if: ${{ inputs.clean_build != true }}
-        uses: actions/cache@v6
-        with:
-          path: syscoin/depends/sources
-          key: depends-sources-${{ hashFiles('syscoin/depends/packages/*') }}
-          restore-keys: |
-            depends-sources-
-
-      # The offline Guix container has neither a network nor a Docker daemon.
-      - uses: docker/setup-qemu-action@v3
-        if: matrix.build_target == 'x86_64-linux-gnu'
-        with:
-          platforms: amd64
-      - name: Stage matched Sysgeth
-        if: matrix.build_target == 'x86_64-linux-gnu'
-        run: syscoin/contrib/sysgeth.sh
-
-      - name: Cache Guix and depends
-        if: ${{ inputs.clean_build != true }}
-        id: guix-cache-restore
-        uses: actions/cache@v6
-        with:
-          path: |
-            ${{ github.workspace }}/.cache
-            ${{ github.workspace }}/syscoin/depends/built
-            ${{ github.workspace }}/syscoin/depends/work
-          # SYSCOIN: Build intermediates are specific to the native builder architecture.
-          key: ${{ runner.os }}-${{ runner.arch }}-guix-v2-${{ matrix.build_target }}-${{ github.sha }}
-          restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-guix-v2-${{ matrix.build_target }}-
-            ${{ runner.os }}-${{ runner.arch }}-guix-v2-
-
-      - name: Create .cache folder if missing
-        run: mkdir -p .cache
-
-      - name: Login to GitHub Container Registry
-        uses: docker/login-action@v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      # SYSCOIN: Use this run's immutable builder image rather than a mutable branch tag.
-      - name: Run Guix build
-        id: guix_build
-        timeout-minutes: 480
+      - name: Exercise automatic testnet genesis and RPC-managed regtest cold reopen
+        shell: bash
         run: |
-          docker run --privileged -d --rm -t \
-            --name guix-daemon \
-            -v ${{ github.workspace }}/syscoin:/src/syscoin \
-            -v ${{ github.workspace }}/.cache:/home/ubuntu/.cache \
-            -w /src/syscoin \
-            ghcr.io/${{ needs.build-image.outputs.repo-name }}/syscoin-guix-builder@${{ needs.build-image.outputs.image-digest }} && \
-          docker exec guix-daemon bash -c 'HOSTS=${{ matrix.build_target }} /usr/local/bin/guix-start /src/syscoin'
-
-      # SYSCOIN: Preserve the dependency builder's error before its container is discarded.
-      - name: Collect failed Guix dependency logs
-        if: ${{ failure() && steps.guix_build.outcome == 'failure' }}
-        continue-on-error: true
-        run: |
-          mkdir -p "$RUNNER_TEMP/guix-logs"
-          docker inspect --format '{{.Image}}' guix-daemon > "$RUNNER_TEMP/guix-logs/image-id.txt" 2>&1 || true
-          docker logs guix-daemon > "$RUNNER_TEMP/guix-logs/container.log" 2>&1 || true
-          docker cp guix-daemon:/var/log/guix.log "$RUNNER_TEMP/guix-logs/daemon.log" || true
-          docker cp guix-daemon:/var/log/guix/drvs "$RUNNER_TEMP/guix-logs/derivations" || true
-
-      - name: Upload failed Guix dependency logs
-        if: ${{ failure() && steps.guix_build.outcome == 'failure' }}
-        continue-on-error: true
-        uses: actions/upload-artifact@v7
-        with:
-          name: guix-failure-logs-${{ matrix.build_target }}
-          path: ${{ runner.temp }}/guix-logs
-          if-no-files-found: warn
-
-      - name: Ensure build passes
-        run: |
-          if [[ $? != 0 ]]; then
-            echo "Guix build failed!"
-            exit 1
-          fi
-
-      - name: Logout from GitHub Container Registry
-        run: docker logout ghcr.io
-
-      - name: Upload build artifacts
-        uses: actions/upload-artifact@v7
-        with:
-          name: guix-artifacts-${{ matrix.build_target }}
-          # SYSCOIN: Keep the Apple and Windows signing inputs alongside the release binaries.
-          path: |
-            ${{ github.workspace }}/syscoin/guix-build*/output/${{ matrix.build_target }}/syscoin-*${{ matrix.build_target }}.tar.gz
-            ${{ github.workspace }}/syscoin/guix-build*/output/${{ matrix.build_target }}/syscoin-*-win64.zip
-            ${{ github.workspace }}/syscoin/guix-build*/output/${{ matrix.build_target }}/syscoin-*-win64-setup-unsigned.exe
-            ${{ github.workspace }}/syscoin/guix-build*/output/${{ matrix.build_target }}/syscoin-*${{ matrix.build_target }}-unsigned.zip
-            ${{ github.workspace }}/syscoin/guix-build*/output/${{ matrix.build_target }}/syscoin-*-unsigned.tar.gz
-            ${{ github.workspace }}/syscoin/guix-build*/output/dist-archive/syscoin-*.tar.gz
-            ${{ github.workspace }}/syscoin/guix-build*/output/${{ matrix.build_target }}/SHA256SUMS.part
-          if-no-files-found: error
-
-      - name: Attest build provenance
-        uses: actions/attest-build-provenance@v4
-        with:
-          # SYSCOIN: Attest the same files, including both unsigned signing archives.
-          subject-path: |
-            ${{ github.workspace }}/syscoin/guix-build*/output/${{ matrix.build_target }}/syscoin-*${{ matrix.build_target }}.tar.gz
-            ${{ github.workspace }}/syscoin/guix-build*/output/${{ matrix.build_target }}/syscoin-*-win64.zip
-            ${{ github.workspace }}/syscoin/guix-build*/output/${{ matrix.build_target }}/syscoin-*-win64-setup-unsigned.exe
-            ${{ github.workspace }}/syscoin/guix-build*/output/${{ matrix.build_target }}/syscoin-*${{ matrix.build_target }}-unsigned.zip
-            ${{ github.workspace }}/syscoin/guix-build*/output/${{ matrix.build_target }}/syscoin-*-unsigned.tar.gz
-            ${{ github.workspace }}/syscoin/guix-build*/output/dist-archive/syscoin-*.tar.gz
-            ${{ github.workspace }}/syscoin/guix-build*/output/${{ matrix.build_target }}/SHA256SUMS.part
+          set -euo pipefail
+          umask 077
+          ulimit -c 0
+          cd "$RUNNER_TEMP/managed"
+          status=0
+          for mode in automatic regtest; do
+            echo "Starting isolated $mode"
+            # Each mode gets its own loopback, PID 1 supervisor and read-only package.
+            # Leave the host untouched and drop privilege before running any test code.
+            result=0
+            sudo -n /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin \
+              /usr/bin/unshare --net --mount --propagation private --pid --fork --kill-child --mount-proc \
+              /bin/bash -euc '
+                ip link set lo up
+                mount --bind "$PWD/bundle" "$PWD/bundle"
+                mount -o remount,bind,ro "$PWD/bundle"
+                exec setpriv --reuid="$1" --regid="$2" --clear-groups --no-new-privs \
+                  timeout --kill-after=15s 330s python3 -IB managed-package.py "$PWD/bundle" "$PWD/$3" "$3"
+              ' probe "$(id -u)" "$(id -g)" "$mode" || result=$?
+            echo "$mode exit=$result"
+            if (( result != 0 )); then status=1; fi
+          done
+          exit "$status"
