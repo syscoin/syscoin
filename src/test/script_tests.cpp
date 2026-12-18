@@ -1950,15 +1950,14 @@ BOOST_AUTO_TEST_CASE(p2mr_commitment_vector)
 
 BOOST_AUTO_TEST_CASE(p2mr_native_tree)
 {
-    // BIP360 validates the Merkle path before applying the leaf version or
-    // depth-zero rule. Syscoin's typed collateral always uses depth one.
+    // BIP360 validates the Merkle path before applying the leaf version.
+    // Syscoin's typed collateral always uses depth one.
     const CScript good_leaf{CScript{} << OP_TRUE};
     const CScript dead_leaf{CScript{} << OP_RETURN};
     const uint256 good_hash{ComputeTapleafHash(TAPROOT_LEAF_TAPSCRIPT, good_leaf)};
     const uint256 dead_hash{ComputeTapleafHash(TAPROOT_LEAF_TAPSCRIPT, dead_leaf)};
     const uint256 root{ComputeTapbranchHash(good_hash, dead_hash)};
     const CScript output{CScript{} << OP_2 << ToByteVector(root)};
-    const CScript depth_zero{CScript{} << OP_2 << ToByteVector(dead_hash)};
     const unsigned int flags{SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_WITNESS | SCRIPT_VERIFY_P2MR};
     CScriptWitness witness;
     const auto set_leaf = [&](const CScript& leaf, const uint256& sibling) {
@@ -1974,8 +1973,6 @@ BOOST_AUTO_TEST_CASE(p2mr_native_tree)
     BOOST_CHECK(!VerifyScript({}, output, &witness, flags, BaseSignatureChecker{}));
     witness.stack.back().resize(1);
     BOOST_CHECK(!VerifyScript({}, output, &witness, flags, BaseSignatureChecker{}));
-    BOOST_CHECK(VerifyScript({}, depth_zero, &witness, flags, BaseSignatureChecker{}));
-    BOOST_CHECK(!VerifyScript({}, depth_zero, &witness, STANDARD_SCRIPT_VERIFY_FLAGS, BaseSignatureChecker{}));
     witness.stack = {{OP_TRUE}, {ANNEX_TAG}};
     BOOST_CHECK(!VerifyScript({}, output, &witness, flags, BaseSignatureChecker{}));
 
@@ -1987,6 +1984,24 @@ BOOST_AUTO_TEST_CASE(p2mr_native_tree)
     BOOST_CHECK(!IsStandardTx(CTransaction{funding}, MAX_OP_RETURN_RELAY, true, dust, reason, false));
     BOOST_CHECK_EQUAL(reason, "premature-p2mr");
     BOOST_CHECK(IsStandardTx(CTransaction{funding}, MAX_OP_RETURN_RELAY, true, dust, reason, true));
+}
+
+BOOST_AUTO_TEST_CASE(p2mr_depth_zero_script_execution)
+{
+    const unsigned int flags{SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_WITNESS | SCRIPT_VERIFY_P2MR};
+    const auto verify_leaf = [&](const CScript& leaf, unsigned int verify_flags) {
+        const uint256 root{ComputeTapleafHash(TAPROOT_LEAF_TAPSCRIPT, leaf)};
+        const CScript output{CScript{} << OP_2 << ToByteVector(root)};
+        CScriptWitness witness;
+        witness.stack = {ToByteVector(leaf), {static_cast<unsigned char>(TAPROOT_LEAF_TAPSCRIPT | 1)}};
+        return VerifyScript({}, output, &witness, verify_flags, BaseSignatureChecker{});
+    };
+
+    BOOST_CHECK(verify_leaf(CScript{} << OP_TRUE, flags));
+    BOOST_CHECK(!verify_leaf(CScript{} << OP_FALSE, flags));
+    BOOST_CHECK(!verify_leaf(CScript{} << OP_RETURN, flags));
+    BOOST_CHECK(!verify_leaf(CScript{} << OP_TRUE, STANDARD_SCRIPT_VERIFY_FLAGS));
+    BOOST_CHECK(verify_leaf(CScript{} << OP_FALSE, flags & ~SCRIPT_VERIFY_P2MR));
 }
 
 BOOST_AUTO_TEST_CASE(p2mr_owner_and_voting_spends)

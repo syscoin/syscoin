@@ -1994,12 +1994,9 @@ static bool VerifyWitnessProgram(const CScriptWitness& witness, int witversion, 
                 if (leaf_version == p2mr::SHRINCS_PAYMENT_LEAF && typed_sentry && (!shrincs || control.size() == base_size)) {
                     return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
                 }
-                // BIP360 reserves other depth-zero paths for future rules.
-                if (control.size() == base_size) {
-                    if (flags & SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_TAPROOT_VERSION)
-                        return set_error(serror, SCRIPT_ERR_DISCOURAGE_UPGRADABLE_TAPROOT_VERSION);
-                    return set_success(serror);
-                }
+                // Relay still discourages depth-zero P2MR, but consensus executes its leaf.
+                if (control.size() == base_size && (flags & SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_TAPROOT_VERSION))
+                    return set_error(serror, SCRIPT_ERR_DISCOURAGE_UPGRADABLE_TAPROOT_VERSION);
                 if (shrincs) {
                     if (execdata.m_annex_present || stack.size() != 2 || script.empty()) return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
                     const auto& sig{stack.front()};
