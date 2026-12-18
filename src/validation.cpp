@@ -7701,15 +7701,18 @@ bool Chainstate::FlushStateToDisk(
             // SYSCOIN END: Move Bitcoin's unlink step after durable coins and pruning indexes.
             // SYSCOIN
             const bool sys_sync_flush = mode == FlushStateMode::ALWAYS;
-            if (pnevmdatadb &&
+            // SYSCOIN: Initialization can fail before a tip exists. Its height
+            // and expiry clock must not be inferred from an empty chain.
+            const CBlockIndex* auxiliary_tip{m_chain.Tip()};
+            if (pnevmdatadb && auxiliary_tip &&
                 !pnevmdatadb->FlushCacheToDisk(
-                    m_chain.Tip()->GetMedianTimePast(), sys_sync_flush,
+                    auxiliary_tip->GetMedianTimePast(), sys_sync_flush,
                     /*allow_legacy_testnet_expiry=*/m_chain.Height() <
                         PoDAHistoryStart(m_chainman.GetConsensus()))) {
                 return FatalError(m_chainman.GetNotifications(), state, "Failed to commit PoDA");
             }
-            if (pblockindexdb &&
-                !pblockindexdb->FlushCacheToDisk((uint32_t)m_chain.Height(), /*CHUNK_ITEMS=*/100000, sys_sync_flush)) {
+            if (pblockindexdb && auxiliary_tip &&
+                !pblockindexdb->FlushCacheToDisk(static_cast<uint32_t>(auxiliary_tip->nHeight), /*CHUNK_ITEMS=*/100000, sys_sync_flush)) {
                 return FatalError(m_chainman.GetNotifications(), state, "Failed to commit to block index db");
             }
             // SYSCOIN: The root cache can reach disk on a metadata-only

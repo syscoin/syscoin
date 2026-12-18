@@ -10628,6 +10628,38 @@ llmq::pq::RecoveryUniverseCapsulePtr MakeRecoveryUniverseFixture(
 
 } // namespace
 
+// SYSCOIN: Shutdown can force a flush before genesis has been activated.
+BOOST_FIXTURE_TEST_CASE(nevm_shutdown_flush_before_genesis_activation, ChainTestingSetup)
+{
+    auto& chainman = *Assert(m_node.chainman);
+    node::ChainstateLoadOptions options;
+    options.mempool = Assert(m_node.mempool.get());
+    options.block_tree_db_in_memory = true;
+    options.coins_db_in_memory = true;
+    options.connman = Assert(m_node.connman.get());
+    options.banman = Assert(m_node.banman.get());
+    options.peerman = Assert(m_node.peerman.get());
+    const auto [status, error] = node::LoadChainstate(chainman, m_cache_sizes, options);
+    BOOST_REQUIRE_MESSAGE(status == node::ChainstateLoadStatus::SUCCESS, error.original);
+
+    LOCK(::cs_main);
+    auto& chainstate = chainman.ActiveChainstate();
+    BOOST_REQUIRE(pnevmdatadb);
+    BOOST_REQUIRE(chainstate.CanFlushToDisk());
+    BOOST_REQUIRE(!chainstate.m_chain.Tip());
+    BOOST_REQUIRE(chainstate.CoinsTip().GetBestBlock().IsNull());
+    BOOST_REQUIRE(pblockindexdb);
+    const uint256 cached_txid{uint256::ONEV};
+    pblockindexdb->FlushDataToCache({{cached_txid, 0}});
+    chainstate.ForceFlushStateToDisk();
+    BOOST_CHECK(!chainstate.m_chain.Tip());
+    BOOST_CHECK(chainstate.CoinsTip().GetBestBlock().IsNull());
+    uint32_t cached_height{1};
+    BOOST_CHECK(!pblockindexdb->Read(cached_txid, cached_height));
+    BOOST_REQUIRE(pblockindexdb->ReadBlockHeight(cached_txid, cached_height));
+    BOOST_CHECK_EQUAL(cached_height, 0);
+}
+
 BOOST_FIXTURE_TEST_CASE(persisted_reindex_marker_forces_clean_block_index, ChainTestingSetup)
 {
     struct ReindexFlagsGuard {
