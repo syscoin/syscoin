@@ -951,12 +951,16 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws, NEVMMintTxSet& mint
     // SYSCOIN END: Public PQ activation provider-mempool gate.
 
     // SYSCOIN: Check the spending rules for the block this transaction can enter.
-    const bool p2mr_active{p2mr::IsActive(m_active_chainstate.m_chainman.GetConsensus().nPQPreparationHeight,
-                                           m_active_chainstate.m_chain.Height() + 1)};
+    const auto& consensus{m_active_chainstate.m_chainman.GetConsensus()};
+    const int next_height{m_active_chainstate.m_chain.Height() + 1};
+    const bool p2mr_active{p2mr::IsActive(consensus.nPQPreparationHeight, next_height)};
+    const bool frame_mint_active{p2mr::IsActive(consensus.nPQActivationHeight, next_height) &&
+                                 p2mr::IsActive(consensus.nBridgeV2StartBlock, next_height) &&
+                                 p2mr::IsActive(consensus.nCLReceiptStartBlock, next_height)};
     // Rather not work on nonstandard transactions (unless -testnet/-regtest)
     std::string reason;
     if (m_pool.m_require_standard && !IsStandardTx(tx, m_pool.m_max_datacarrier_bytes, m_pool.m_permit_bare_multisig, m_pool.m_dust_relay_feerate, reason, p2mr_active,
-            (p2mr::ExtraPaymentVerificationFlags(m_active_chainstate.m_chainman.GetConsensus(), m_active_chainstate.m_chain.Height()) & SCRIPT_VERIFY_SHRINCS_OWNER) != 0)) {
+            (p2mr::ExtraPaymentVerificationFlags(consensus, m_active_chainstate.m_chain.Height()) & SCRIPT_VERIFY_SHRINCS_OWNER) != 0, frame_mint_active)) {
         return state.Invalid(TxValidationResult::TX_NOT_STANDARD, reason);
     }
 

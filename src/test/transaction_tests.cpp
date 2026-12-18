@@ -2007,6 +2007,113 @@ BOOST_FIXTURE_TEST_CASE(syscoin_mint_direct_vault_receipt, NEVMBurnChainSetup)
     check(direct, activation, "mint-exists");
 }
 
+BOOST_FIXTURE_TEST_CASE(syscoin_frame_mint_relay_carrier, TestingSetup)
+{
+    const FrameMintWire wire;
+    auto mint{wire.Make(uint256{1})};
+    const auto encode = [&] {
+        dev::bytes payload;
+        mint.SerializeData(payload);
+        return CScript{} << OP_RETURN << payload;
+    };
+    const auto pad_to = [&](size_t size) {
+        auto script{encode()};
+        BOOST_REQUIRE_LE(script.size(), size);
+        mint.vchTxParentNodes.resize(mint.vchTxParentNodes.size() + size - script.size(), 0);
+        script = encode();
+        while (script.size() > size) {
+            mint.vchTxParentNodes.pop_back();
+            script = encode();
+        }
+        while (script.size() < size) {
+            mint.vchTxParentNodes.push_back(0);
+            script = encode();
+        }
+        BOOST_REQUIRE_EQUAL(script.size(), size);
+        return script;
+    };
+    const auto carrier = [](const CScript& script) {
+        CMutableTransaction tx;
+        tx.nVersion = SYSCOIN_TX_VERSION_ALLOCATION_MINT;
+        tx.vin.emplace_back(COutPoint{uint256{2}, 0});
+        tx.vout.emplace_back(CENT, GetScriptForDestination(WitnessV0KeyHash{uint160{}}));
+        tx.vout.emplace_back(0, script);
+        tx.LoadAssets();
+        return tx;
+    };
+    const auto standard = [](const CMutableTransaction& tx, bool active, std::optional<unsigned> limit = MAX_OP_RETURN_RELAY) {
+        std::string reason;
+        return IsStandardTx(CTransaction{tx}, limit, g_bare_multi, g_dust, reason, true, false, active);
+    };
+
+    // Only the carrier policy is under test; consensus authenticates the trie.
+    auto tx{carrier(pad_to(MAX_SCRIPT_SIZE + 1))};
+    BOOST_CHECK(standard(tx, true));
+    BOOST_CHECK(!standard(tx, false));
+    BOOST_CHECK(!standard(tx, true, std::nullopt));
+    tx = carrier(pad_to(MAX_STANDARD_FRAME_MINT_SCRIPT_SIZE));
+    BOOST_CHECK(standard(tx, true));
+    CMutableTransaction decoded;
+    BOOST_REQUIRE(DecodeHexTx(decoded, EncodeHexTx(CTransaction{tx}), true, true));
+    BOOST_REQUIRE_EQUAL(decoded.vout.size(), 2U);
+    BOOST_CHECK_EQUAL(decoded.vout[1].scriptPubKey.size(), MAX_STANDARD_FRAME_MINT_SCRIPT_SIZE);
+    auto other{tx};
+    other.nVersion = 2;
+    BOOST_CHECK(!standard(other, true));
+    tx = carrier(pad_to(MAX_STANDARD_FRAME_MINT_SCRIPT_SIZE + 1));
+    BOOST_CHECK(!standard(tx, true));
+
+    mint = wire.Make(uint256{1});
+    tx = carrier(pad_to(MAX_SCRIPT_SIZE + 1));
+    mint.vchReceiptParentNodes[mint.posReceipt - 1] = 0x02;
+    BOOST_CHECK(!standard(carrier(encode()), true));
+    mint = wire.Make(uint256{1});
+    pad_to(MAX_SCRIPT_SIZE + 1);
+    dev::bytes payload;
+    mint.SerializeData(payload);
+    CScript noncanonical;
+    noncanonical << OP_RETURN << OP_PUSHDATA4;
+    for (unsigned shift{0}; shift < 32; shift += 8) {
+        noncanonical.push_back(static_cast<unsigned char>(payload.size() >> shift));
+    }
+    noncanonical.insert(noncanonical.end(), payload.begin(), payload.end());
+    BOOST_CHECK(!standard(carrier(noncanonical), true));
+}
+
+BOOST_FIXTURE_TEST_CASE(syscoin_frame_mint_large_receipt_proof, NEVMBurnChainSetup)
+{
+    auto params{Params().GetConsensus()};
+    const auto height{static_cast<uint32_t>(params.nPQActivationHeight)};
+    params.nBridgeV2StartBlock = height;
+    params.nCLReceiptStartBlock = height;
+    for (size_t log_bytes : {2U, 8192U, 18000U}) {
+        FrameMintWire wire;
+        wire.unrelated_log_bytes = log_bytes;
+        auto mint{wire.Make(uint256{static_cast<uint8_t>(log_bytes / 8192 + 2)})};
+        pnevmtxrootsdb->FlushDataToCache({{mint.nBlockHash, {mint.nTxRoot, mint.nReceiptRoot}}});
+        dev::bytes payload;
+        mint.SerializeData(payload);
+        const auto script{CScript{} << OP_RETURN << payload};
+        BOOST_REQUIRE_LE(script.size(), MAX_STANDARD_FRAME_MINT_SCRIPT_SIZE);
+        if (log_bytes == 18000U) BOOST_REQUIRE_GT(script.size(), MAX_SCRIPT_SIZE);
+        const uint256 commitment{wire.commitment};
+        CMutableTransaction mtx;
+        mtx.nVersion = SYSCOIN_TX_VERSION_ALLOCATION_MINT;
+        mtx.vin.emplace_back(COutPoint{uint256{4}, 0});
+        mtx.vout.emplace_back(CENT, CScript{} << OP_2 << ToByteVector(p2mr::ShrincsPaymentRootFromCommitment(params.hashGenesisBlock, commitment)));
+        mtx.vout.emplace_back(0, script);
+        mtx.LoadAssets();
+        const CTransaction tx{mtx};
+        const auto& asset{tx.vout[0].assetInfo};
+        std::string reason;
+        BOOST_REQUIRE(IsStandardTx(tx, MAX_OP_RETURN_RELAY, g_bare_multi, g_dust, reason, true, false, true));
+        NEVMMintTxSet reserved;
+        TxValidationState state;
+        CAssetsMap in, out{{asset.nAsset, asset.nValue}};
+        BOOST_REQUIRE_MESSAGE(CheckSyscoinInputs(params, tx, tx.GetHash(), state, height, true, reserved, in, out), state.ToString());
+    }
+}
+
 BOOST_FIXTURE_TEST_CASE(syscoin_mint_frame_cutover, NEVMBurnChainSetup)
 {
     // Use the same PQ activation that the node exposes as bridgeActivationHeight.

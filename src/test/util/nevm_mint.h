@@ -150,6 +150,7 @@ struct FrameMintWire {
     bool proofs{true}, duplicate_call{false}, duplicate_log{false}, misplaced{false}, omit_result{false};
     bool failed_roll{false}, reverted_group{false}, no_event{false};
     uint8_t witness_end{0xef};
+    size_t unrelated_log_bytes{2};
 
     FrameMintWire()
     {
@@ -207,7 +208,9 @@ struct FrameMintWire {
         if (misplaced) {
             receipt.appendRaw(event.out());
         } else if (!failed_roll) {
-            receipt.appendList(3).append(sender).appendList(0).append(dev::bytes{0x12, 0x34});
+            dev::bytes unrelated_log{0x12, 0x34};
+            unrelated_log.resize(unrelated_log_bytes, 0x12);
+            receipt.appendList(3).append(sender).appendList(0).append(unrelated_log);
         }
         for (unsigned i{0}; i < (duplicate_call ? 2U : 1U); ++i) {
             tx.appendList(6).append(mode).append(reverted_group ? 4U : 0U).append(vault).appendList(2)

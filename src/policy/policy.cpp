@@ -119,7 +119,25 @@ static bool IsPQOwnerDataOutput(const CTransaction& tx, const CTxOut& output, bo
     return canonical == output.scriptPubKey;
 }
 
-bool IsStandardTx(const CTransaction& tx, const std::optional<unsigned>& max_datacarrier_bytes, bool permit_bare_multisig, const CFeeRate& dust_relay_fee, std::string& reason, bool p2mr_active, bool shrincs_owner_active)
+// The signed Frame is fixed before mining, while its two trie paths depend on
+// the surrounding NEVM block. Keep the larger carrier exclusive to the
+// postactivation typed mint; CheckSyscoinInputs authenticates both proofs.
+static bool IsFrameMintDataOutput(const CTransaction& tx, const CTxOut& output, bool frame_mint_active)
+{
+    if (!frame_mint_active || tx.nVersion != SYSCOIN_TX_VERSION_ALLOCATION_MINT || output.nValue != 0 ||
+        output.scriptPubKey.size() <= MAX_SCRIPT_SIZE ||
+        output.scriptPubKey.size() > MAX_STANDARD_FRAME_MINT_SCRIPT_SIZE) return false;
+    std::vector<unsigned char> payload;
+    if (!GetSyscoinData(output.scriptPubKey, payload)) return false;
+    if ((CScript{} << OP_RETURN << payload) != output.scriptPubKey) return false;
+    CMintSyscoin mint;
+    if (mint.UnserializeFromData(payload) != 0 || mint.IsNull() ||
+        mint.posTx == 0 || mint.posReceipt == 0) return false;
+    return mint.vchTxParentNodes[mint.posTx - 1] == 0x06 &&
+           mint.vchReceiptParentNodes[mint.posReceipt - 1] == 0x06;
+}
+
+bool IsStandardTx(const CTransaction& tx, const std::optional<unsigned>& max_datacarrier_bytes, bool permit_bare_multisig, const CFeeRate& dust_relay_fee, std::string& reason, bool p2mr_active, bool shrincs_owner_active, bool frame_mint_active)
 {
     // SYSCOIN
     const bool isSysTx = tx.HasAssets();
@@ -178,11 +196,14 @@ bool IsStandardTx(const CTransaction& tx, const std::optional<unsigned>& max_dat
         // Original Syscoin call: IsStandard(txout.scriptPubKey,
         //     max_datacarrier_bytes, whichType, isSysTx || IsMnTx).
         const bool pq_owner_data{max_datacarrier_bytes && IsPQOwnerDataOutput(tx, txout, shrincs_owner_active)};
-        const std::optional<unsigned> data_limit{pq_owner_data
+        const bool frame_mint_data{max_datacarrier_bytes && IsFrameMintDataOutput(tx, txout, frame_mint_active)};
+        const std::optional<unsigned> data_limit{frame_mint_data
+            ? std::optional<unsigned>{MAX_STANDARD_FRAME_MINT_SCRIPT_SIZE}
+            : pq_owner_data
             ? std::optional<unsigned>{llmq::pq::GlobalKeyTxPayload::MAX_WIRE_SIZE + 4}
             : max_datacarrier_bytes};
         if (!::IsStandard(txout.scriptPubKey, data_limit, whichType,
-                          (isSysTx || IsMnTx) && !pq_owner_data)) {
+                          (isSysTx || IsMnTx) && !pq_owner_data && !frame_mint_data)) {
             reason = "scriptpubkey";
             return false;
         }
