@@ -9,6 +9,14 @@ on:
         description: Reviewed 40-character diagnostic branch commit
         required: true
         type: string
+      scope:
+        description: Check the original Guix package or both Blockbook backend profiles
+        required: false
+        default: package
+        type: choice
+        options:
+          - package
+          - backend
 
 permissions:
   actions: read
@@ -49,12 +57,13 @@ jobs:
           mkdir "$RUNNER_TEMP/managed"
           cd "$RUNNER_TEMP/managed"
           repo=repos/syscoin/syscoin
-          for file in managed-package-input.py managed-package.py; do
+          for file in managed-package-input.py managed-package.py managed-backend.py; do
             gh api -H 'Accept: application/vnd.github.raw+json' "$repo/contents/ci/test/$file?ref=$GITHUB_SHA" > "$file"
           done
           sha256sum -c - <<'SUMS'
           165e741ecc248dd2c9d0cdd3cb1868d98379bed8cb889b412d048f4d841a6406  managed-package-input.py
           2cdcdb7d4831de9ebe29eed7ea95422ea404ab7d9cb76bbf79c9a936bb3bec2b  managed-package.py
+          6ba621d2acefaf7da27d1ace29d9dd75de2ee619d423f35c2900a0c58af6351c  managed-backend.py
           SUMS
           gh api "$repo/actions/runs/50368129094" > run.json
           gh api "$repo/actions/jobs/155388534582" > job.json
@@ -63,6 +72,7 @@ jobs:
           python3 -IB managed-package-input.py
 
       - name: Exercise automatic testnet genesis and RPC-managed regtest cold reopen
+        if: inputs.scope != 'backend'
         shell: bash
         run: |
           set -euo pipefail
@@ -85,6 +95,60 @@ jobs:
                   timeout --kill-after=15s 330s python3 -IB managed-package.py "$PWD/bundle" "$PWD/$3" "$3"
               ' probe "$(id -u)" "$(id -g)" "$mode" || result=$?
             echo "$mode exit=$result"
+            if (( result != 0 )); then status=1; fi
+          done
+          exit "$status"
+
+      - name: Match the two public Blockbook backend packages
+        if: inputs.scope == 'backend'
+        shell: bash
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$RUNNER_TEMP/managed"
+          mkdir backend
+          # SYSCOIN: Pin Blockbook #41 and the binary hashes from its actual Debian output.
+          book=125b897d2caa914ea424c10a5436ac19cbb15934
+          for coin in syscoin syscoin_testnet; do
+            curl -fsSL --max-time 30 "https://raw.githubusercontent.com/syscoin/blockbook/$book/configs/coins/$coin.json" -o "$coin.json"
+          done
+          strip --version
+          for name in syscoind syscoin-cli sysgeth; do
+            strip --remove-section=.comment --remove-section=.note --strip-unneeded -o "backend/$name" "bundle/bin/$name"
+            chmod 500 "backend/$name"
+          done
+          sha256sum -c - <<'SUMS'
+          ed930d5d9df479af6f60fafc39d002475af7b787a962edb8d8055034f3e6616f  syscoin.json
+          d7154bf52edac7d50875b46ef9957b83596fa8c38d6fcd8cd67dbb14f854b847  syscoin_testnet.json
+          5bfae4096d9b6fe50471eb6c77819243003e204ddb3e5cc239cb0935bc5367be  backend/syscoind
+          b76b6f79af1a6aacf379bcfff844aea76778ed0ef568f0f2df65bab407867515  backend/syscoin-cli
+          4bd811fd05e4c43e0b68caeed3b5481fdc5e0f916dab8df2906f28001a758d94  backend/sysgeth
+          SUMS
+
+      - name: Check both backend profiles on fresh state and reopen
+        if: inputs.scope == 'backend'
+        shell: bash
+        timeout-minutes: 8
+        run: |
+          set -euo pipefail
+          umask 077
+          ulimit -c 0
+          cd "$RUNNER_TEMP/managed"
+          status=0
+          for coin in syscoin syscoin_testnet; do
+            result=0
+            # SYSCOIN: The unprivileged check must be PID 1 to reap the daemonized backend.
+            sudo -n /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin \
+              timeout --kill-after=10s 210s /usr/bin/unshare --net --mount --propagation private --pid --fork --kill-child --mount-proc \
+              /bin/bash -euc '
+                ip link set lo up
+                mount --bind "$PWD/backend" "$PWD/backend"
+                mount -o remount,bind,ro "$PWD/backend"
+                exec setpriv --reuid="$1" --regid="$2" --clear-groups --no-new-privs \
+                  python3 -IB managed-backend.py "$3"
+              ' probe "$(id -u)" "$(id -g)" "$coin" || result=$?
+            echo "$coin exit=$result"
             if (( result != 0 )); then status=1; fi
           done
           exit "$status"
