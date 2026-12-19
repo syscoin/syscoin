@@ -133,7 +133,8 @@ jobs:
             run_unit_tests: 'false'
             run_functional_tests: 'true'
           # SYSCOIN: Persistence took 224 minutes after a 55-minute setup.
-          # Leave a separate runner for registry and the other Boost roots.
+          # The remaining runner also takes the two historical base replays
+          # to leave time for the rest of the handler and integration tests.
           - name: MSan (ChainLock handler and integration)
             file_env: ./ci/test/00_setup_env_native_msan.sh
             unit_tests_shard: 'handler-integration'

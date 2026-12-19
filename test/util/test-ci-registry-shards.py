@@ -2,7 +2,7 @@
 # Copyright (c) 2026 The Syscoin Core developers
 # Distributed under the MIT software license, see the accompanying
 # file COPYING or http://www.opensource.org/licenses/mit-license.php.
-"""Offline source-inventory and real-recipe checks for the registry case split.
+"""Offline checks for registry and MemorySanitizer test selection.
 
 These tests inspect the exact source and mock only the test executable. They do
 not claim to replace the compiled Boost --list_content inventory or execute any
@@ -284,6 +284,58 @@ class TestCIDispatch(unittest.TestCase):
         result, record = self.dispatch('registry-population', RUN_UNIT_TESTS='false')
         self.assertEqual(result.returncode, 0)
         self.assertIsNone(record)
+
+
+class TestMSanDispatch(unittest.TestCase):
+    handler = 'pq_chainlock_handler_tests'
+    integration = 'pq_chainlock_integration_tests'
+    persistence = 'pq_chainlock_persistence_tests'
+    first = 'payment_preseal_signed_historical_base_replays_without_audit_archives'
+    second = 'payment_preseal_historical_base_does_not_cover_later_audit'
+    moved = f'{handler}/{first},{second}'
+    listing = (f'{handler}*\n    {first}*\n    fresh_case*\n    {second}*\n    disabled_case \n'
+               f'{integration}*\n    integrated*\n{persistence}*\n    persisted*\nother_root*\n')
+
+    def dispatch(self, shard, listing=None, fail=False):
+        text = (ROOT / 'ci/test/06_script_b.sh').read_text()
+        start = text.index('if [ "$RUN_UNIT_TESTS_SEQUENTIAL" = "true" ]; then')
+        end = text.index('if [ "$RUN_FUNCTIONAL_TESTS"', start)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            binary = root / 'bin/test_syscoin'
+            binary.parent.mkdir()
+            binary.write_text('#!/usr/bin/env bash\n'
+                              'if [ "$1" = --list_content ]; then printf "%s" "$LISTING" >&2; exit; fi\n'
+                              'shift 3\n'
+                              'test "$#" = 1 || exit 12\n'
+                              'echo "$1" >> calls\n'
+                              'if [ "$1" = "$FAIL_FILTER" ]; then exit 9; fi\n')
+            binary.chmod(0o755)
+            env = dict(PATH=os.environ['PATH'], BASE_OUTDIR=tmp, BASE_SCRATCH_DIR=tmp,
+                       USE_MEMORY_SANITIZER='true', RUN_UNIT_TESTS_SEQUENTIAL='true',
+                       CI_UNIT_TESTS_SHARD=shard, LISTING=listing or self.listing,
+                       FAIL_FILTER='--run_test=' + self.moved if fail else '')
+            result = subprocess.run(['bash', '-ec', text[start:end]], env=env, cwd=tmp, capture_output=True)
+            calls = root / 'calls'
+            return result.returncode, calls.read_text().splitlines() if calls.exists() else []
+
+    def test_only_two_enabled_replays_move_to_remaining(self):
+        h, i, p = self.handler, self.integration, self.persistence
+        original = [f'--run_test=!{i},{p},other_root', f'--run_test=!{h},{p},other_root',
+                    f'--run_test=!{h},{i},other_root', f'--run_test=!{h},{i},{p}']
+        self.assertEqual(self.dispatch(''), (0, original))
+        self.assertEqual(self.dispatch('persistence'), (0, [original[2]]))
+        self.assertEqual(self.dispatch('handler-integration'), (0, [original[0] + ':!' + self.moved, original[1]]))
+        self.assertEqual(self.dispatch('remaining'), (0, [original[3], '--run_test=' + self.moved]))
+        self.assertEqual(self.dispatch('remaining', fail=True)[0], 9)
+
+    def test_missing_disabled_duplicate_or_misplaced_replays_stop_dispatch(self):
+        for shard in ('handler-integration', 'remaining'):
+            for replacement in ('renamed*', self.second, self.second + '*\n    ' + self.second + '*',
+                                'renamed*\nother_suite*\n    ' + self.second + '*'):
+                with self.subTest(shard=shard, replacement=replacement):
+                    listing = self.listing.replace(self.second + '*', replacement)
+                    self.assertEqual(self.dispatch(shard, listing), (1, []))
 
 
 if __name__ == '__main__':
