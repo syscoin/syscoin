@@ -3,11 +3,13 @@
 # Distributed under the MIT software license, see the accompanying
 # file COPYING or http://www.opensource.org/licenses/mit-license.php.
 """Check that it's not possible to start a second syscoind instance using the same datadir or wallet."""
+import json
 import random
 import string
 
 from test_framework.test_framework import SyscoinTestFramework
 from test_framework.test_node import ErrorMatch
+from test_framework.util import assert_equal
 
 class FilelockTest(SyscoinTestFramework):
     def add_options(self, parser):
@@ -22,13 +24,38 @@ class FilelockTest(SyscoinTestFramework):
         self.nodes[0].start()
         self.nodes[0].wait_for_rpc_connection()
 
+    def check_datadir(self, pid, settings, extra_args):
+        owner, duplicate = self.nodes
+        cookie = owner.chain_path / '.cookie'
+        original = cookie.read_bytes()
+        pid_text = pid.read_bytes()
+        assert_equal(int(pid_text), owner.process.pid)
+        # A redundant write normalizes whitespace even if the values are unchanged.
+        marker = (' \n' + json.dumps(json.loads(settings.read_text(encoding='utf-8'))) + '\n\n').encode()
+        settings.write_bytes(marker)
+        expected_msg = f"Error: Cannot obtain a lock on data directory {owner.chain_path}. {self.config['environment']['PACKAGE_NAME']} is probably already running."
+        # Start through node 1 so TestNode cleans only its own stale cookie.
+        duplicate.assert_start_raises_init_error(
+            extra_args=[f'-datadir={owner.datadir_path}', '-noserver', *extra_args],
+            expected_msg=expected_msg)
+        assert owner.process.poll() is None
+        assert original == cookie.read_bytes()
+        assert_equal(pid_text, pid.read_bytes())
+        assert_equal(marker, settings.read_bytes())
+        if self.is_cli_compiled():
+            assert_equal(owner.cli('-regtest', '-rpcclienttimeout=10').getblockcount(), owner.getblockcount())
+        self.stop_node(0)
+        assert not pid.exists() and not cookie.exists()
+
     def run_test(self):
         datadir = self.nodes[0].chain_path
-        self.log.info(f"Using datadir {datadir}")
-
-        self.log.info("Check that we can't start a second syscoind instance using the same datadir")
-        expected_msg = f"Error: Cannot obtain a lock on data directory {datadir}. {self.config['environment']['PACKAGE_NAME']} is probably already running."
-        self.nodes[1].assert_start_raises_init_error(extra_args=[f'-datadir={self.nodes[0].datadir_path}', '-noserver'], expected_msg=expected_msg)
+        self.log.info("Check that a rejected second daemon leaves the owner's files intact")
+        self.check_datadir(datadir / 'syscoind.pid', datadir / 'settings.json', [])
+        pid, settings = datadir / 'alternate.pid', datadir / 'alternate-settings.json'
+        args = [f'-pid={pid}', f'-settings={settings}']
+        self.start_node(0, extra_args=args)
+        self.check_datadir(pid, settings, args)
+        self.start_node(0)
 
         if self.is_wallet_compiled():
             def check_wallet_filelock(descriptors):

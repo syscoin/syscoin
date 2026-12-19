@@ -11,6 +11,7 @@
 #include <consensus/validation.h>
 #include <primitives/transaction.h>
 #include <script/interpreter.h>
+#include <script/p2mr.h>
 #include <util/check.h>
 #include <util/moneystr.h>
 
@@ -127,44 +128,43 @@ unsigned int GetLegacySigOpCount(const CTransaction& tx)
     return nSigOps;
 }
 
+// SYSCOIN BEGIN: Both counts use the same prevout. Keep their original units until the final weighting.
+static std::pair<unsigned int, int64_t> CountInputSigOps(const CTransaction& tx, const CCoinsViewCache& inputs, uint32_t flags)
+{
+    if (tx.IsCoinBase()) return {};
+
+    unsigned int p2sh{0};
+    int64_t witness{0};
+    for (const auto& in : tx.vin) {
+        const Coin& coin = inputs.AccessCoin(in.prevout);
+        assert(!coin.IsSpent());
+        const auto& script = coin.out.scriptPubKey;
+        if ((flags & SCRIPT_VERIFY_P2SH) && script.IsPayToScriptHash()) {
+            p2sh += script.GetSigOpCount(in.scriptSig);
+        }
+        if (flags & SCRIPT_VERIFY_WITNESS) {
+            witness += CountWitnessSigOps(in.scriptSig, script, &in.scriptWitness, flags);
+        }
+    }
+    return {p2sh, witness};
+}
+
 unsigned int GetP2SHSigOpCount(const CTransaction& tx, const CCoinsViewCache& inputs)
 {
-    if (tx.IsCoinBase())
-        return 0;
-
-    unsigned int nSigOps = 0;
-    for (unsigned int i = 0; i < tx.vin.size(); i++)
-    {
-        const Coin& coin = inputs.AccessCoin(tx.vin[i].prevout);
-        assert(!coin.IsSpent());
-        const CTxOut &prevout = coin.out;
-        if (prevout.scriptPubKey.IsPayToScriptHash())
-            nSigOps += prevout.scriptPubKey.GetSigOpCount(tx.vin[i].scriptSig);
-    }
-    return nSigOps;
+    return CountInputSigOps(tx, inputs, SCRIPT_VERIFY_P2SH).first;
 }
 
 int64_t GetTransactionSigOpCost(const CTransaction& tx, const CCoinsViewCache& inputs, uint32_t flags)
 {
-    int64_t nSigOps = GetLegacySigOpCount(tx) * WITNESS_SCALE_FACTOR;
-
-    if (tx.IsCoinBase())
-        return nSigOps;
-
-    if (flags & SCRIPT_VERIFY_P2SH) {
-        nSigOps += GetP2SHSigOpCount(tx, inputs) * WITNESS_SCALE_FACTOR;
-    }
-
-    for (unsigned int i = 0; i < tx.vin.size(); i++)
-    {
-        const Coin& coin = inputs.AccessCoin(tx.vin[i].prevout);
-        assert(!coin.IsSpent());
-        const CTxOut &prevout = coin.out;
-        nSigOps += CountWitnessSigOps(tx.vin[i].scriptSig, prevout.scriptPubKey, &tx.vin[i].scriptWitness, flags);
-    }
-    return nSigOps;
+    const int64_t legacy{GetLegacySigOpCount(tx) * WITNESS_SCALE_FACTOR};
+    const auto [p2sh, witness] = CountInputSigOps(tx, inputs, flags);
+    return legacy + p2sh * WITNESS_SCALE_FACTOR + witness;
 }
-bool Consensus::CheckTxInputs(const CTransaction& tx, TxValidationState& state, const CCoinsViewCache &inputs, int nSpendHeight, CAmount& txfee, CAssetsMap &mapAssetIn, CAssetsMap &mapAssetOut)
+// SYSCOIN END: One prevout lookup per input.
+// SYSCOIN BEGIN: Extend Bitcoin's input-validation signature with asset totals.
+// bool Consensus::CheckTxInputs(const CTransaction& tx, TxValidationState& state, const CCoinsViewCache& inputs, int nSpendHeight, CAmount& txfee)
+bool Consensus::CheckTxInputs(const CTransaction& tx, TxValidationState& state, const CCoinsViewCache &inputs, int nSpendHeight, CAmount& txfee, CAssetsMap &mapAssetIn, CAssetsMap &mapAssetOut, const Consensus::Params& params)
+// SYSCOIN END: Extend the input-validation signature with asset totals.
 {
     // are the actual inputs available?
     if (!inputs.HaveInputs(tx)) {
@@ -172,17 +172,26 @@ bool Consensus::CheckTxInputs(const CTransaction& tx, TxValidationState& state, 
                          strprintf("%s: inputs missing/spent", __func__));
     }
     CAmount nValueIn = 0;
+    // SYSCOIN BEGIN: Select asset input accounting for this transaction.
     bool hasAssets = tx.HasAssets();
+    // SYSCOIN END: Select asset input accounting.
+    const bool require_payment{tx.nVersion == SYSCOIN_TX_VERSION_ALLOCATION_BURN_TO_NEVM &&
+                               p2mr::IsActive(params.nPQActivationHeight, nSpendHeight)};
     for (unsigned int i = 0; i < tx.vin.size(); ++i) {
         const COutPoint &prevout = tx.vin[i].prevout;
         const Coin& coin = inputs.AccessCoin(prevout);
         assert(!coin.IsSpent());
+
+        if (require_payment && !p2mr::IsValidNEVMBurnInput(params.hashGenesisBlock, coin.out, tx.vin[i])) {
+            return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-nevm-burn-payment-input");
+        }
 
         // If prev is coinbase, check that it's matured
         if (coin.IsCoinBase() && nSpendHeight - coin.nHeight < COINBASE_MATURITY) {
             return state.Invalid(TxValidationResult::TX_PREMATURE_SPEND, "bad-txns-premature-spend-of-coinbase",
                 strprintf("tried to spend coinbase at depth %d", nSpendHeight - coin.nHeight));
         }
+        // SYSCOIN BEGIN: Validate and accumulate each asset's input amount.
         if (hasAssets && !coin.out.assetInfo.IsNull()) {
             const CAmount& nAssetValue = coin.out.assetInfo.nValue;
             // Same form as GetValueOut / Bitcoin: range-check before mutating total.
@@ -192,6 +201,7 @@ bool Consensus::CheckTxInputs(const CTransaction& tx, TxValidationState& state, 
             }
             it->second += nAssetValue;
         }
+        // SYSCOIN END: Validate and accumulate asset input amounts.
         // Check for negative or overflow input values
         if (!MoneyRange(coin.out.nValue) || !MoneyRange(nValueIn + coin.out.nValue)) {
             return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-txns-inputvalues-outofrange");

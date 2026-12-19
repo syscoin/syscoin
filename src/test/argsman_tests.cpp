@@ -3,6 +3,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <common/args.h>
+#include <init.h> // SYSCOIN: InitParameterInteraction
 #include <sync.h>
 #include <test/util/logging.h>
 #include <test/util/setup_common.h>
@@ -637,6 +638,30 @@ BOOST_AUTO_TEST_CASE(util_GetArg)
     BOOST_CHECK_EQUAL(testArgs.GetArg("pritest2", "default"), "a");
     BOOST_CHECK_EQUAL(testArgs.GetArg("pritest3", "default"), "a");
     BOOST_CHECK_EQUAL(testArgs.GetArg("pritest4", "default"), "b");
+}
+
+// SYSCOIN: Operator defaults must agree for both ways of selecting regtest.
+BOOST_AUTO_TEST_CASE(masternode_listen_chain_selection)
+{
+    const auto check = [](const char* chain, const char* listen, bool expected) {
+        ArgsManager args;
+        SetupServerArgs(args);
+        std::vector<const char*> argv{"syscoind", chain, "-masternodeoperatorseed=unused", "-connect=0"};
+        if (listen) argv.push_back(listen);
+        std::string error;
+        BOOST_REQUIRE_MESSAGE(args.ParseParameters(argv.size(), argv.data(), error), error);
+        InitParameterInteraction(args);
+        BOOST_TEST_INFO(chain << " " << (listen ? listen : "default listen"));
+        BOOST_CHECK_EQUAL(args.GetArg("-listen", ""), expected ? "1" : "0");
+        BOOST_CHECK(!args.GetBoolArg("-dnsseed", true));
+    };
+
+    for (const auto* chain : {"-regtest", "-chain=regtest"}) {
+        check(chain, nullptr, false);
+        check(chain, "-listen=0", false);
+        check(chain, "-listen=1", true);
+    }
+    check("-chain=main", nullptr, true);
 }
 
 BOOST_AUTO_TEST_CASE(util_GetChainTypeString)

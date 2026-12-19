@@ -2,10 +2,16 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 #include <rpc/util.h>
+#include <core_io.h>
+#include <interfaces/chain.h>
+#include <util/translation.h>
+#include <wallet/receive.h>
+#include <wallet/spend.h>
 #include <wallet/wallet.h>
 #include <wallet/rpc/util.h>
 #include <wallet/rpc/wallet.h>
 #include <consensus/validation.h>
+#include <txmempool.h>
 #include <validation.h>
 #include <services/nevmconsensus.h>
 #include <rpc/auxpow_miner.h>
@@ -13,9 +19,193 @@
 #include <rpc/server.h>
 #include <wallet/coincontrol.h>
 #include <nevm/sha3.h>
+#include <native/proof.h>
 #include <util/strencodings.h>
 #include <util/string.h>
+
+#include <algorithm>
+#include <map>
+#include <optional>
+
 using namespace wallet;
+
+static std::vector<uint8_t> PublicationData(const UniValue& value)
+{
+    auto data = ParseHexV(value, "data");
+    if (data.empty() || data.size() > MAX_NEVM_DATA_BLOB) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid PoDA blob size");
+    }
+    return data;
+}
+
+static bool CheckPublicationReceipt(const std::vector<uint8_t>& data, const std::vector<uint8_t>& digest)
+{
+    const auto result = CheckNativeReceipt(data, digest);
+    if (result == NativeProofResult::UNAVAILABLE) {
+        throw JSONRPCError(RPC_INTERNAL_ERROR, "Native proof verifier unavailable");
+    }
+    return result == NativeProofResult::VALID;
+}
+
+static CScript PublicationScript(const std::vector<uint8_t>& digest)
+{
+    CNEVMData blob;
+    blob.nVersionHashType = digest.size() == NEVM_DATA_VERSIONED_HASH_SIZE
+        ? NEVM_DATA_NATIVE_PROOF_VERSION_BYTE : NEVM_DATA_BLAKE2S_VERSION_BYTE;
+    blob.vchVersionHash = digest;
+    std::vector<unsigned char> encoded;
+    blob.SerializeData(encoded);
+    return CScript() << OP_RETURN << encoded;
+}
+
+static RPCHelpMan syscoinpreparenevmblob()
+{
+    return RPCHelpMan{"syscoinpreparenevmblob",
+        "Prepare a signed BLAKE2s blob or native proof transaction without committing or broadcasting it.",
+        {
+            {"data", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Blob bytes"},
+            {"recover_only", RPCArg::Type::BOOL, RPCArg::Optional::NO, "Only return an existing wallet publication"},
+            {"native_receipt", RPCArg::Type::STR_HEX, RPCArg::Optional::OMITTED, "Expected 02-prefixed native proof receipt"},
+        },
+        RPCResult{RPCResult::Type::OBJ, "", "", {
+            {RPCResult::Type::STR_HEX, "versionhash", "BLAKE2s digest or typed proof receipt"},
+            {RPCResult::Type::STR_HEX, "txid", "Transaction ID"},
+            {RPCResult::Type::STR_HEX, "hex", "Signed transaction without the sidecar"},
+        }},
+        RPCExamples{HelpExampleCli("syscoinpreparenevmblob", "\"abcd\" false")},
+        [&](const RPCHelpMan&, const node::JSONRPCRequest& request) -> UniValue {
+            const auto wallet = GetWalletForJSONRPCRequest(request);
+            if (!wallet) return NullUniValue;
+            wallet->BlockUntilSyncedToCurrentChain();
+            const auto data = PublicationData(request.params[0]);
+            const bool native = !request.params[2].isNull();
+            const auto digest = native ? ParseHexV(request.params[2], "native_receipt")
+                                       : dev::blake2s(dev::bytesConstRef(&data)).asBytes();
+            if (native && !CheckPublicationReceipt(data, digest)) {
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Native proof does not match receipt");
+            }
+            const auto script = PublicationScript(digest);
+            CTransactionRef tx;
+            LOCK(wallet->cs_wallet);
+            // SYSCOIN: A legacy publisher may have lost its reply after wallet commit. Recover
+            // only a signed outgoing transaction whose actual output commits to these bytes.
+            if (request.params[1].get_bool()) {
+                for (const auto& [hash, wtx] : wallet->mapWallet) {
+                    if (!IsSyscoinNEVMDataTx(wtx.tx->nVersion)) continue;
+                    const int index = GetSyscoinDataOutput(*wtx.tx);
+                    if (index < 0 || wtx.tx->vout[index].scriptPubKey != script || wtx.tx->vout[index].nValue != 0) continue;
+                    // Transactions learned from relay callbacks may have no wallet commit flag.
+                    if (!wtx.fFromMe && (wallet->IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS) ||
+                        !AllInputsMine(*wallet, *wtx.tx, ISMINE_SPENDABLE))) continue;
+                    if (tx) throw JSONRPCError(RPC_WALLET_ERROR, "Multiple wallet transactions match the PoDA blob");
+                    tx = wtx.tx;
+                }
+                if (!tx) throw JSONRPCError(RPC_WALLET_ERROR, "Legacy PoDA claim has no matching transaction in this wallet");
+            } else {
+                EnsureWalletIsUnlocked(*wallet);
+                if (wallet->IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS)) {
+                    throw JSONRPCError(RPC_WALLET_ERROR, "Private keys are disabled for this wallet");
+                }
+                CCoinControl control;
+                control.m_version = SYSCOIN_TX_VERSION_NEVM_DATA_SHA3;
+                control.m_nevmdata = data;
+                CTxDestination dest;
+                ExtractDestination(script, dest);
+                auto created = CreateTransaction(*wallet, {CRecipient{dest, 0, false}}, -1, control, true);
+                if (!created) throw JSONRPCError(RPC_WALLET_INSUFFICIENT_FUNDS, util::ErrorString(created).original);
+                tx = created->tx;
+            }
+            UniValue result(UniValue::VOBJ);
+            result.pushKV("versionhash", HexStr(digest));
+            result.pushKV("txid", tx->GetHash().GetHex());
+            result.pushKV("hex", EncodeHexTx(*tx));
+            return result;
+        }};
+}
+
+static bool IsMinedPublication(CWallet& wallet, const CTransaction& tx)
+{
+    const uint256& txid = tx.GetHash();
+    uint256 wallet_tip;
+    uint256 confirmed_block;
+    {
+        LOCK(wallet.cs_wallet);
+        wallet_tip = wallet.GetLastBlockHash();
+        if (const auto* wtx = wallet.GetWalletTx(txid)) {
+            if (const auto* confirmed = wtx->state<TxStateConfirmed>()) {
+                confirmed_block = confirmed->confirmed_block_hash;
+            }
+        }
+    }
+    bool active{false};
+    if (!confirmed_block.IsNull() && wallet.chain().findBlock(confirmed_block, interfaces::FoundBlock().inActiveChain(active)) && active) return true;
+
+    // SYSCOIN: A relay wallet may not own the inputs. Check an unspent mined
+    // output or the exact transaction in the active block when its change was spent.
+    std::map<COutPoint, Coin> outputs;
+    for (uint32_t i = 0; i < tx.vout.size(); ++i) {
+        if (!tx.vout[i].scriptPubKey.IsUnspendable()) outputs.try_emplace(COutPoint{txid, i});
+    }
+    wallet.chain().findCoins(outputs);
+    for (const auto& [outpoint, coin] : outputs) {
+        if (!coin.IsSpent() && coin.nHeight != MEMPOOL_HEIGHT) return true;
+    }
+    uint32_t height;
+    {
+        LOCK(cs_main);
+        if (!pblockindexdb || !pblockindexdb->ReadBlockHeight(txid, height)) return false;
+    }
+    CBlock block;
+    return wallet.chain().findAncestorByHeight(wallet_tip, height, interfaces::FoundBlock().inActiveChain(active).data(block)) &&
+        active && std::any_of(block.vtx.begin(), block.vtx.end(), [&](const auto& entry) { return entry->GetHash() == txid; });
+}
+
+static RPCHelpMan syscoinrelaynevmblob()
+{
+    return RPCHelpMan{"syscoinrelaynevmblob",
+        "Validate and relay a prepared signed blob transaction with its original sidecar.",
+        {
+            {"hex", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Signed transaction"},
+            {"txid", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Expected transaction ID"},
+            {"data", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Blob bytes"},
+        },
+        RPCResult{RPCResult::Type::STR_HEX, "", "Transaction ID"},
+        RPCExamples{HelpExampleCli("syscoinrelaynevmblob", "\"hex\" \"txid\" \"data\"")},
+        [&](const RPCHelpMan&, const node::JSONRPCRequest& request) -> UniValue {
+            const auto wallet = GetWalletForJSONRPCRequest(request);
+            if (!wallet) return NullUniValue;
+            auto data = PublicationData(request.params[2]);
+            CMutableTransaction tx;
+            if (!DecodeHexTx(tx, request.params[0].get_str()) || !IsSyscoinNEVMDataTx(tx.nVersion)
+                || tx.GetHash() != ParseHashV(request.params[1], "txid")) {
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid prepared PoDA transaction identity");
+            }
+            const int index = GetSyscoinDataOutput(tx);
+            if (index < 0) throw JSONRPCError(RPC_INVALID_PARAMETER, "Missing PoDA commitment");
+            const auto& output = tx.vout[index];
+            const CNEVMData claim(output.scriptPubKey);
+            const bool native = claim.nVersionHashType == NEVM_DATA_NATIVE_PROOF_VERSION_BYTE;
+            const auto digest = native ? claim.vchVersionHash : dev::blake2s(dev::bytesConstRef(&data)).asBytes();
+            if (output.nValue != 0 || output.scriptPubKey != PublicationScript(digest) ||
+                (native && !CheckPublicationReceipt(data, digest))) {
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Signed PoDA output does not commit to the supplied bytes");
+            }
+            // SYSCOIN: RPC hex excludes out-of-band PoDA bytes. Reattach only after checking
+            // the signed commitment; the wallet's original inputs, fees and signatures survive.
+            tx.vout[index].vchNEVMData = std::move(data);
+            const auto signed_tx = MakeTransactionRef(std::move(tx));
+            if (!wallet->GetBroadcastTransactions()) throw JSONRPCError(RPC_WALLET_ERROR, "Wallet broadcast disabled");
+            std::string error;
+            const bool relayed = wallet->chain().broadcastTransaction(signed_tx, wallet->m_default_max_tx_fee, true, error);
+            // SYSCOIN: The next prepare can immediately select new inputs. Drain notifications
+            // even when the chain tip did not change so its wallet sees this mempool spend.
+            wallet->chain().waitForNotificationsIfTipChanged({});
+            if (!relayed && !IsMinedPublication(*wallet, *signed_tx)) {
+                throw JSONRPCError(RPC_TRANSACTION_ERROR, "Cannot relay PoDA transaction " + signed_tx->GetHash().GetHex() + ": " + error);
+            }
+            return signed_tx->GetHash().GetHex();
+        }};
+}
 
 static RPCHelpMan syscoincreaterawnevmblob()
 {
@@ -76,6 +266,9 @@ static RPCHelpMan syscoincreaterawnevmblob()
             throw JSONRPCError(RPC_INVALID_PARAMS, "hash_type does not match versioned hash prefix");
         }
     }
+    if (decodedType == NEVM_DATA_NATIVE_PROOF_VERSION_BYTE && !CheckPublicationReceipt(vchData, decodedDigest)) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Native proof does not match receipt");
+    }
     nevmData.vchVersionHash = decodedDigest;
     std::vector<unsigned char> data;
     nevmData.SerializeData(data);
@@ -100,7 +293,7 @@ static RPCHelpMan syscoincreatenevmblob()
         "\nCreate NEVM blob data used by rollups\n",
         {
             {"data", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "blob in hex"},
-            {"overwrite_existing", RPCArg::Type::BOOL, RPCArg::Default{true}, "true to overwrite an existing blob if it exists, false to return versionhash of data on duplicate."},
+            {"overwrite_existing", RPCArg::Type::BOOL, RPCArg::Default{false}, "When false, return only versionhash for known data. When true, create a new publication transaction."},
             {"hash_type", RPCArg::Type::STR, RPCArg::Default{"keccak"}, "\"blake2s\" for versioned 33-byte hash (0x01 || blake2s), \"keccak\" for legacy 32-byte hash"},
         },
         RPCResult{RPCResult::Type::ANY, "", ""},
@@ -297,15 +490,17 @@ static RPCHelpMan getauxblock()
 {
     return RPCHelpMan{"getauxblock",
                 "\nCreates or submits a merge-mined block.\n"
-                "\nWithout arguments, creates a new block and returns information\n"
-                "required to merge-mine it.  With arguments, submits a solved\n"
-                "auxpow for a previously returned block.\n",
+                "\nWith zero arguments, creates a block and auto-selects BTCPREV from\n"
+                "-btcheadercmd when required and policy is enabled. With one argument,\n"
+                "creates a PQ BTCC candidate bound to that policy-checked Bitcoin\n"
+                "parent-prev hash. With two arguments, submits a solved auxpow for a\n"
+                "previously returned block.\n",
                 {
-                    {"hash", RPCArg::Type::STR_HEX, RPCArg::Optional::OMITTED, "Hash of the block to submit"},
+                    {"hash", RPCArg::Type::STR_HEX, RPCArg::Optional::OMITTED, "Bitcoin parent-prev hash in one-argument create mode, or Syscoin block hash in two-argument submit mode"},
                     {"auxpow", RPCArg::Type::STR_HEX, RPCArg::Optional::OMITTED, "Serialised auxpow found"},
                 },
                 {
-                    RPCResult{"without arguments",
+                    RPCResult{"with zero or one argument",
                         RPCResult::Type::OBJ, "", "",
                         {
                             {RPCResult::Type::STR_HEX, "hash", "hash of the created block"},
@@ -316,7 +511,7 @@ static RPCHelpMan getauxblock()
                             {RPCResult::Type::STR, "bits", "compressed target of the block"},
                             {RPCResult::Type::NUM, "height", "height of the block"},
                             {RPCResult::Type::STR_HEX, "_target", "target in reversed byte order, deprecated"},
-                            {RPCResult::Type::STR_HEX, "_btcprevhash", /*optional=*/true, "BTCPREV committed into the template when required for BTCC sign-offset blocks"},
+                            {RPCResult::Type::STR_HEX, "_btcprevhash", /*optional=*/true, "BTCPREV committed into the template at PQ BTCC candidate heights"},
                         },
                     },
                     RPCResult{"with arguments",
@@ -325,13 +520,14 @@ static RPCHelpMan getauxblock()
                 },
                 RPCExamples{
                     HelpExampleCli("getauxblock", "")
+                    + HelpExampleCli("getauxblock", "\"bitcoin parent-prev hash\"")
                     + HelpExampleCli("getauxblock", "\"hash\" \"serialised auxpow\"")
                     + HelpExampleRpc("getauxblock", "")
                 },
     [&](const RPCHelpMan& self, const node::JSONRPCRequest& request) -> UniValue
 {
-    /* RPCHelpMan::Check is not applicable here since we have the
-       custom branching for create (0 args) and submit (2 args).  */
+    /* RPCHelpMan::Check is not applicable here since we have custom
+       create (0/1 args) and submit (2 args) modes. */
     std::shared_ptr<CWallet> const wallet = GetWalletForJSONRPCRequest(request);
     if (!wallet) return NullUniValue;
     CWallet* const pwallet = wallet.get();
@@ -341,16 +537,25 @@ static RPCHelpMan getauxblock()
     LOCK(g_mining_keys.cs);
     const size_t param_count = request.params.size();
     /* Create a new block. */
-    if (param_count == 0) {
+    if (param_count <= 1) {
+        std::optional<uint256> btc_prev_hash;
+        if (param_count == 1) {
+            if (request.params[0].isNull()) {
+                throw JSONRPCError(RPC_INVALID_PARAMETER,
+                                   "getauxblock create mode requires a non-null btcprevhash");
+            }
+            btc_prev_hash = ParseHashV(request.params[0], "btcprevhash");
+        }
         const CScript coinbaseScript = g_mining_keys.GetCoinbaseScript(pwallet);
-        UniValue res = AuxpowMiner::get().createAuxBlock(request, coinbaseScript);
+        UniValue res = AuxpowMiner::get().createAuxBlock(
+            request, coinbaseScript, btc_prev_hash);
         g_mining_keys.AddBlockHash(pwallet, res["hash"].get_str ());
         return res;
     }
 
     /* Submit a block instead.  */
     if (param_count != 2) {
-        throw JSONRPCError(RPC_INVALID_PARAMETER, "getauxblock expects 0 or 2 arguments");
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "getauxblock expects 0, 1, or 2 arguments");
     }
     if (request.params[0].isNull() || request.params[1].isNull()) {
         throw JSONRPCError(RPC_INVALID_PARAMETER, "getauxblock submit mode requires non-null hash and auxpow");
@@ -373,6 +578,8 @@ Span<const CRPCCommand> wallet::GetNEVMWalletRPCCommands()
 {
     static const CRPCCommand commands[]{ 
         {"syscoinwallet", &syscoincreatenevmblob},
+        {"syscoinwallet", &syscoinpreparenevmblob},
+        {"syscoinwallet", &syscoinrelaynevmblob},
         {"syscoinwallet", &syscoincreaterawnevmblob},
         /** Auxpow wallet functions */
         {"syscoinwallet", &getauxblock},

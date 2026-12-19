@@ -57,6 +57,28 @@ and examples](#common-guix-build-invocation-patterns-and-examples) section below
 before starting a build. For a full list of customization options, see the
 [recognized environment variables][env-vars-list] section.*
 
+On an x86_64 or aarch64 Linux builder, install Python 3 for the first source
+fetch. The script stages Cargo from the pinned Rust nightly.
+The build caches the locked verifier sources and Rust distribution components
+in `$SOURCES_PATH/native` (default `depends/sources/native`). The offline phase
+rechecks the hashes and uses the pinned compiler inside the container. When
+updating the verifier, refresh `native_vendor_sha256` in `libexec/native.bash`.
+That digest selects a new source directory while reusing the Rust downloads.
+The digest includes Cargo's source replacement config and both generated
+trees, `verifier/src/generated` and `circuit_defs/setups/generated`. A new
+Git revision changes the config even when every vendored file is identical.
+Recreate the bundle in an empty directory with the pinned Cargo, then check
+the full digest using the same ordering as `native_inputs`.
+Check Rust component hashes against the dated Rust distribution manifest.
+
+Linux x86-64 packages include the managed Sysgeth client. Run
+`contrib/sysgeth.sh` to pre-stage it in `$SOURCES_PATH` (default
+`depends/sources`). The first build needs Docker with Linux amd64 support.
+The helper uses the pinned Geth revision and Go image and checks the static
+binary's SHA-256. Both `make install` and Guix use the same check. Guix
+stages it before isolation and verifies it again at installation. When
+updating the engine, update the revision and digest together.
+
 To build Syscoin Core reproducibly with all default options, invoke the
 following from the top of a clean repository:
 

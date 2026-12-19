@@ -24,4 +24,32 @@ private Q_SLOTS:
     void walletTests();
 };
 
+// SYSCOIN: Run payment recovery with its own QtTest watchdog.
+class PQPaymentBalanceTests : public QObject
+{
+    Q_OBJECT
+public:
+    explicit PQPaymentBalanceTests(interfaces::Node& node) : m_node(node) {}
+
+private Q_SLOTS:
+    void blankPQReceive(); // SYSCOIN: P2MR does not require receive descriptors.
+    void livePQPaymentBalance();
+
+private:
+    interfaces::Node& m_node;
+};
+
+class PQCoinControlTests : public QObject
+{
+    Q_OBJECT
+public:
+    explicit PQCoinControlTests(interfaces::Node& node) : m_node(node) {}
+
+private Q_SLOTS:
+    void pqCoinControlSend();
+
+private:
+    interfaces::Node& m_node;
+};
+
 #endif // SYSCOIN_QT_TEST_WALLETTESTS_H

@@ -9,8 +9,10 @@
 #include <interfaces/chain.h>
 #include <interfaces/handler.h>
 #include <policy/fees.h>
+#include <policy/policy.h>
 #include <primitives/transaction.h>
 #include <rpc/server.h>
+#include <script/p2mr.h>
 #include <support/allocators/secure.h>
 #include <sync.h>
 #include <uint256.h>
@@ -28,7 +30,10 @@
 #include <wallet/spend.h>
 #include <wallet/wallet.h>
 
+#include <chrono>
+#include <future>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -67,9 +72,10 @@ WalletTx MakeWalletTx(CWallet& wallet, const CWalletTx& wtx)
     result.txout_is_mine.reserve(wtx.tx->vout.size());
     result.txout_address.reserve(wtx.tx->vout.size());
     result.txout_address_is_mine.reserve(wtx.tx->vout.size());
-    for (const auto& txout : wtx.tx->vout) {
+    for (size_t i{0}; i < wtx.tx->vout.size(); ++i) {
+        const auto& txout{wtx.tx->vout[i]};
         result.txout_is_mine.emplace_back(wallet.IsMine(txout));
-        result.txout_is_change.push_back(OutputIsChange(wallet, txout));
+        result.txout_is_change.push_back(OutputIsChange(wallet, wtx, i));
         result.txout_address.emplace_back();
         result.txout_address_is_mine.emplace_back(ExtractDestination(txout.scriptPubKey, result.txout_address.back()) ?
                                                       wallet.IsMine(result.txout_address.back()) :
@@ -135,14 +141,31 @@ class WalletImpl : public Wallet
 {
 public:
     explicit WalletImpl(WalletContext& context, const std::shared_ptr<CWallet>& wallet) : m_context(context), m_wallet(wallet) {}
+    ~WalletImpl() override { m_cancel_payment_recovery = true; }
 
-    bool encryptWallet(const SecureString& wallet_passphrase) override
+    bool encryptWallet(const SecureString& wallet_passphrase, bilingual_str& warning) override
     {
-        return m_wallet->EncryptWallet(wallet_passphrase);
+        return m_wallet->EncryptWallet(wallet_passphrase, &warning);
     }
     bool isCrypted() override { return m_wallet->IsCrypted(); }
     bool lock() override { return m_wallet->Lock(); }
-    bool unlock(const SecureString& wallet_passphrase) override { return m_wallet->Unlock(wallet_passphrase); }
+    bool unlock(const SecureString& wallet_passphrase) override
+    {
+        LOCK(m_wallet->m_unlock_mutex);
+        WalletUnlockGuard relock_on_failure{*m_wallet};
+        if (!m_wallet->Unlock(wallet_passphrase)) {
+            relock_on_failure.dismiss();
+            return false;
+        }
+        // SYSCOIN: Complete the same payment discovery as an RPC wallet unlock.
+        std::string error;
+        if (!m_wallet->RecoverPQPaymentsOnUnlock(error)) {
+            m_wallet->WalletLogPrintf("P2MR payment recovery failed: %s\n", error);
+            throw std::runtime_error(error);
+        }
+        relock_on_failure.dismiss();
+        return true;
+    }
     bool isLocked() override { return m_wallet->IsLocked(); }
     bool changeWalletPassphrase(const SecureString& old_wallet_passphrase,
         const SecureString& new_wallet_passphrase) override
@@ -154,6 +177,8 @@ public:
     std::string getWalletName() override { return m_wallet->GetName(); }
     util::Result<CTxDestination> getNewDestination(const OutputType type, const std::string& label) override
     {
+        // SYSCOIN: Include already-connected blocks when reserving a P2MR address.
+        if (type == OutputType::P2MR) m_wallet->BlockUntilSyncedToCurrentChain(/*recover_payments=*/false);
         LOCK(m_wallet->cs_wallet);
         return m_wallet->GetNewDestination(type, label);
     }
@@ -298,6 +323,7 @@ public:
         int& change_pos,
         CAmount& fee) override
     {
+        SyncForPQChange(coin_control);
         LOCK(m_wallet->cs_wallet);
         auto res = CreateTransaction(*m_wallet, recipients, change_pos,
                                      coin_control, sign);
@@ -311,10 +337,10 @@ public:
     }
     void commitTransaction(CTransactionRef tx,
         WalletValueMap value_map,
-        WalletOrderForm order_form) override
+        WalletOrderForm order_form, int change_pos) override
     {
         LOCK(m_wallet->cs_wallet);
-        m_wallet->CommitTransaction(std::move(tx), std::move(value_map), std::move(order_form));
+        m_wallet->CommitTransaction(std::move(tx), std::move(value_map), std::move(order_form), change_pos);
     }
     bool transactionCanBeAbandoned(const uint256& txid) override { return m_wallet->TransactionCanBeAbandoned(txid); }
     bool abandonTransaction(const uint256& txid) override
@@ -331,18 +357,19 @@ public:
         std::vector<bilingual_str>& errors,
         CAmount& old_fee,
         CAmount& new_fee,
-        CMutableTransaction& mtx) override
+        CMutableTransaction& mtx, int& change_pos) override
     {
+        SyncForPQChange(coin_control);
         std::vector<CTxOut> outputs; // just an empty list of new recipients for now
-        return feebumper::CreateRateBumpTransaction(*m_wallet.get(), txid, coin_control, errors, old_fee, new_fee, mtx, /* require_mine= */ true, outputs) == feebumper::Result::OK;
+        return feebumper::CreateRateBumpTransaction(*m_wallet.get(), txid, coin_control, errors, old_fee, new_fee, mtx, change_pos, /* require_mine= */ true, outputs) == feebumper::Result::OK;
     }
     bool signBumpTransaction(CMutableTransaction& mtx) override { return feebumper::SignTransaction(*m_wallet.get(), mtx); }
     bool commitBumpTransaction(const uint256& txid,
         CMutableTransaction&& mtx,
         std::vector<bilingual_str>& errors,
-        uint256& bumped_txid) override
+        uint256& bumped_txid, int change_pos) override
     {
-        return feebumper::CommitTransaction(*m_wallet.get(), txid, std::move(mtx), errors, bumped_txid) ==
+        return feebumper::CommitTransaction(*m_wallet.get(), txid, std::move(mtx), errors, bumped_txid, change_pos) ==
                feebumper::Result::OK;
     }
     CTransactionRef getTx(const uint256& txid) override
@@ -432,14 +459,50 @@ public:
         }
         return result;
     }
-    bool tryGetBalances(WalletBalances& balances, uint256& block_hash) override
+    bool tryGetBalances(WalletBalances& balances, uint256& block_hash, bool refresh_balances, std::optional<std::string>& recovery) override
     {
         TRY_LOCK(m_wallet->cs_wallet, locked_wallet);
         if (!locked_wallet) {
             return false;
         }
-        block_hash = m_wallet->GetLastBlockHash();
-        balances = getBalances();
+        // SYSCOIN: Poll a live restore without running a history scan on the GUI thread.
+        if (m_payment_recovery.valid() && m_payment_recovery.wait_for(std::chrono::seconds{0}) == std::future_status::ready) {
+            auto [result, error] = m_payment_recovery.get();
+            m_payment_recovery_error = std::move(error);
+            m_retry_payment_recovery = result == CWallet::PQPaymentRecovery::FAILED
+                ? std::chrono::steady_clock::now() + std::chrono::minutes{1}
+                : std::chrono::steady_clock::time_point::max();
+        }
+        if (const auto height{m_wallet->PQPaymentRescanHeight()}) {
+            recovery.emplace();
+            if (m_wallet->IsLocked()) {
+                recovery = strprintf("Unlock the wallet to recover P2MR payment history from height %d.", *height);
+                m_payment_recovery_error.clear();
+            } else if (!m_payment_recovery_error.empty() && std::chrono::steady_clock::now() < m_retry_payment_recovery) {
+                recovery = m_payment_recovery_error;
+            } else if (!m_payment_recovery.valid() && !m_wallet->IsScanning()) {
+                m_payment_recovery = std::async(std::launch::async, [wallet = m_wallet, &cancelled = m_cancel_payment_recovery] {
+                    using Result = CWallet::PQPaymentRecovery;
+                    // An unlock performs its own recovery before returning to the caller.
+                    TRY_LOCK(wallet->m_unlock_mutex, unlock_lock);
+                    if (!unlock_lock || cancelled) return std::make_pair(Result::BUSY, std::string{});
+                    std::string error;
+                    try {
+                        const auto result{wallet->RecoverPQPaymentHistory(error, &cancelled)};
+                        if (result == Result::BUSY) error.clear();
+                        return std::make_pair(result, std::move(error));
+                    } catch (const std::exception& e) {
+                        return std::make_pair(Result::FAILED, std::string{e.what()});
+                    }
+                });
+            }
+        } else {
+            recovery.reset();
+            m_payment_recovery_error.clear();
+        }
+        const auto tip{m_wallet->GetLastBlockHash()};
+        if (refresh_balances || tip != block_hash || !recovery) balances = getBalances();
+        block_hash = tip;
         return true;
     }
     CAmount getBalance() override { return GetBalance(*m_wallet).m_mine_trusted; }
@@ -505,7 +568,7 @@ public:
         for (const auto& output : outputs) {
             result.emplace_back();
             auto it = m_wallet->mapWallet.find(output.hash);
-            if (it != m_wallet->mapWallet.end()) {
+            if (it != m_wallet->mapWallet.end() && output.n < it->second.tx->vout.size()) {
                 int depth = m_wallet->GetTxDepthInMainChain(it->second);
                 if (depth >= 0) {
                     result.back() = MakeWalletTxOut(*m_wallet, it->second, output.n, depth);
@@ -526,6 +589,105 @@ public:
         if (returned_target) *returned_target = fee_calc.returnedTarget;
         if (reason) *reason = fee_calc.reason;
         return result;
+    }
+    std::optional<interfaces::CoinControlEstimate> estimateCoinControl(const std::vector<COutPoint>& inputs,
+        const std::vector<CRecipient>& recipients, const CCoinControl& coin_control) override
+    {
+        LOCK(m_wallet->cs_wallet);
+        if (inputs.empty() || recipients.empty()) return {};
+        CMutableTransaction tx;
+        tx.nVersion = coin_control.m_version;
+        if (tx.nVersion < 1 || tx.nVersion > TX_MAX_STANDARD_VERSION) return {};
+
+        std::vector<CTxOut> prevouts;
+        std::vector<COutPoint> unconfirmed;
+        CAmount available{0};
+        bool pq_input{false};
+        for (const auto& input : inputs) {
+            const auto it{m_wallet->mapWallet.find(input.hash)};
+            if (it == m_wallet->mapWallet.end() || input.n >= it->second.tx->vout.size() ||
+                m_wallet->IsSpent(input) || m_wallet->IsLockedCoin(input)) return {};
+            const int depth{m_wallet->GetTxDepthInMainChain(it->second)};
+            if (depth < 0 || m_wallet->GetTxBlocksToMaturity(it->second) > 0) return {};
+            if (depth == 0) unconfirmed.push_back(input);
+            const CTxOut& prevout{it->second.tx->vout[input.n]};
+            if (!prevout.assetInfo.IsNull() || !MoneyRange(prevout.nValue) || !MoneyRange(available + prevout.nValue)) return {};
+            available += prevout.nValue;
+            pq_input |= p2mr::IsOutput(prevout.scriptPubKey);
+            tx.vin.emplace_back(input);
+            prevouts.push_back(prevout);
+        }
+
+        CAmount payment{0};
+        bool subtract_fee{false};
+        for (const auto& recipient : recipients) {
+            if (!MoneyRange(recipient.nAmount) || !MoneyRange(payment + recipient.nAmount)) return {};
+            payment += recipient.nAmount;
+            subtract_fee |= recipient.fSubtractFeeFromAmount;
+            tx.vout.emplace_back(recipient.nAmount, GetScriptForDestination(recipient.dest));
+        }
+
+        FeeCalculation fee_calc;
+        const CFeeRate rate{GetMinimumFeeRate(*m_wallet, coin_control, &fee_calc)};
+        if ((coin_control.m_feerate && rate > *coin_control.m_feerate) ||
+            (fee_calc.reason == FeeReason::FALLBACK && !m_wallet->m_allow_fallback_fee)) return {};
+        const auto bump_fee{unconfirmed.empty() ? std::optional<CAmount>{0} :
+            m_wallet->chain().CalculateCombinedBumpFee(unconfirmed, rate)};
+        if (!bump_fee) return {};
+
+        const auto estimate = [&] {
+            const auto size{CalculateMaximumSignedTxSize(CTransaction(tx), m_wallet.get(), prevouts, &coin_control)};
+            if (size.vsize <= 0 || size.weight > MAX_STANDARD_TX_WEIGHT) return interfaces::CoinControlEstimate{0, 0, 0};
+            const CAmount fee{rate.GetFee(size.vsize) + *bump_fee};
+            return interfaces::CoinControlEstimate{size.vsize, fee, available - payment - (subtract_fee ? 0 : fee)};
+        };
+
+        auto without_change{estimate()};
+        if (without_change.vsize == 0) return {};
+        if (without_change.change <= 0) return without_change;
+
+        const bool custom_change{!std::holds_alternative<CNoDestination>(coin_control.destChange)};
+        const auto forced_type{coin_control.m_change_type ? coin_control.m_change_type : m_wallet->m_default_change_type};
+        OutputType change_type{m_wallet->TransactionChangeType(forced_type, recipients)};
+        CScript change_script;
+        if (custom_change) {
+            change_script = GetScriptForDestination(coin_control.destChange);
+            if (pq_input && !m_wallet->IsPaymentP2MRScript(change_script)) return {};
+        } else {
+            if (pq_input && forced_type && *forced_type != OutputType::P2MR) return {};
+            if (pq_input) change_type = OutputType::P2MR;
+            // Size-only prototypes. No address is derived, reserved or exposed by a preview.
+            switch (change_type) {
+            case OutputType::LEGACY: change_script = GetScriptForDestination(PKHash{}); break;
+            case OutputType::P2SH_SEGWIT: change_script = GetScriptForDestination(ScriptHash{uint160{}}); break;
+            case OutputType::BECH32: change_script = GetScriptForDestination(WitnessV0KeyHash{}); break;
+            case OutputType::BECH32M: change_script = GetScriptForDestination(WitnessV1Taproot{}); break;
+            case OutputType::P2MR: change_script = GetScriptForDestination(WitnessUnknown{2, std::vector<unsigned char>(32)}); break;
+            case OutputType::UNKNOWN: return {};
+            }
+        }
+
+        tx.vout.emplace_back(0, change_script);
+        auto with_change{estimate()};
+        if (with_change.vsize == 0) return {};
+        const auto discard_rate{GetDiscardRate(*m_wallet)};
+        CAmount minimum_change{GetDustThreshold(tx.vout.back(), discard_rate)};
+        if (p2mr::IsOutput(change_script)) {
+            // The wallet's generated P2MR payment output uses the authority-size SHRINCS opening.
+            const auto weight{custom_change ? m_wallet->PQInputWeight(change_script) : p2mr::AUTHORITY_INPUT_WEIGHT};
+            if (!weight) return {};
+            minimum_change = std::max(minimum_change, discard_rate.GetFee(GetVirtualTransactionSize(*weight, 0, 0)) + 1);
+        } else {
+            const int spend_size{CalculateMaximumSignedInputSize(tx.vout.back(), m_wallet.get(), nullptr)};
+            minimum_change = std::max(minimum_change, discard_rate.GetFee(spend_size < 0 ? DUMMY_NESTED_P2WPKH_INPUT_SIZE : spend_size) + 1);
+        }
+        if (with_change.change >= minimum_change) return with_change;
+
+        // Don't guess whether a small PQ remainder will be rejected or dropped by construction.
+        if (pq_input || change_type == OutputType::P2MR || p2mr::IsOutput(change_script)) return {};
+        if (!subtract_fee) without_change.fee += without_change.change;
+        without_change.change = 0;
+        return without_change;
     }
     unsigned int getConfirmTarget() override { return m_wallet->m_confirm_target; }
     bool hdEnabled() override { return m_wallet->IsHDEnabled(); }
@@ -577,8 +739,20 @@ public:
     }
     CWallet* wallet() override { return m_wallet.get(); }
 
+    // SYSCOIN: Fresh P2MR change also depends on notifications about payments to this wallet.
+    void SyncForPQChange(const CCoinControl& control)
+    {
+        const auto type{control.m_change_type.value_or(m_wallet->m_default_change_type.value_or(m_wallet->m_default_address_type))};
+        if (type == OutputType::P2MR) m_wallet->BlockUntilSyncedToCurrentChain(/*recover_payments=*/false);
+    }
+
     WalletContext& m_context;
     std::shared_ptr<CWallet> m_wallet;
+    // SYSCOIN: Accessed only by the GUI balance poll. The worker owns its wallet until it finishes.
+    std::atomic<bool> m_cancel_payment_recovery{false}; // Outlives the future's join.
+    std::future<std::pair<CWallet::PQPaymentRecovery, std::string>> m_payment_recovery;
+    std::string m_payment_recovery_error;
+    std::chrono::steady_clock::time_point m_retry_payment_recovery{};
 };
 
 class WalletLoaderImpl : public WalletLoader

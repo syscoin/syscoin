@@ -33,11 +33,11 @@ from unittest.mock import patch
 from test_framework.siphash import siphash256
 from test_framework.util import assert_equal
 # SYSCOIN
-from collections import namedtuple
 MAX_LOCATOR_SZ = 101
 MAX_BLOCK_WEIGHT = 4000000
 MAX_BLOOM_FILTER_SIZE = 36000
 MAX_BLOOM_HASH_FUNCS = 50
+SYSCOIN_TX_VERSION_NEVM_DATA_SHA3 = 137
 MAX_NEVM_DATA_BLOB = 2097152
 MAX_DATA_BLOBS = 32
 NEVM_DATA_SCALE_FACTOR = 0.01
@@ -76,14 +76,10 @@ MSG_WITNESS_TX = MSG_TX | MSG_WITNESS_FLAG
 MSG_SPORK = 11
 MSG_GOVERNANCE_OBJECT = 12
 MSG_GOVERNANCE_OBJECT_VOTE = 13
-MSG_QUORUM_FINAL_COMMITMENT = 14
-MSG_QUORUM_CONTRIB = 15
-MSG_QUORUM_COMPLAINT = 16
-MSG_QUORUM_JUSTIFICATION = 17
-MSG_QUORUM_PREMATURE_COMMITMENT = 18
-MSG_QUORUM_RECOVERED_SIG = 19
 MSG_CLSIG = 20
-MSG_BTCCSIG = 21
+MSG_PQPOSECERT = 22
+MSG_WITNESS_BLOCK_NO_PODA = 23 | MSG_WITNESS_FLAG
+PQ_MNAUTH_PROTO_VERSION = 70018
 VERSION_NEVM = (1 << 7)
 # Constants for the auxpow block version.
 VERSION_AUXPOW = (1 << 8)
@@ -292,6 +288,9 @@ class CNEVMAddressEntry:
         self.address = deser_string(f)
         self.collateralHeight = struct.unpack("<I", f.read(4))[0]
 
+    def serialize(self):
+        return ser_string(self.address) + struct.pack("<I", self.collateralHeight)
+
     def __repr__(self):
         return "CNEVMAddressEntry(address=%s, collateralHeight=%d)" % (self.address.hex(), self.collateralHeight)
 
@@ -306,6 +305,10 @@ class CNEVMAddressUpdateEntry:
         self.newAddress = deser_string(f)
         self.collateralHeight = struct.unpack("<I", f.read(4))[0]
         
+    def serialize(self):
+        return (ser_string(self.oldAddress) + ser_string(self.newAddress) +
+                struct.pack("<I", self.collateralHeight))
+
     def __repr__(self):
         return "CNEVMAddressUpdateEntry(oldAddress=%s, newAddress=%s, collateralHeight=%d)" % (self.oldAddress.hex(), self.newAddress.hex(), self.collateralHeight)
 
@@ -316,6 +319,9 @@ class CNEVMRemoveEntry:
     def deserialize(self, f):
         self.address = deser_string(f)
         
+    def serialize(self):
+        return ser_string(self.address)
+
     def __repr__(self):
         return "CNEVMRemoveEntry(address=%s)" % (self.address.hex())
           
@@ -337,6 +343,10 @@ class CDeterministicMNListNEVMAddressDiff:
         # Deserialize removedMNNEVM as a list of addresses
         self.removedMNNEVM = deser_vector(f, CNEVMRemoveEntry)
 
+    def serialize(self):
+        return (ser_vector(self.addedMNNEVM) + ser_vector(self.updatedMNNEVM) +
+                ser_vector(self.removedMNNEVM))
+
     def __repr__(self):
         return "CDeterministicMNListNEVMAddressDiff(addedMNNEVM=%s, updatedMNNEVM=%s, removedMNNEVM=%s)" % (
             repr(self.addedMNNEVM), repr(self.updatedMNNEVM), repr(self.removedMNNEVM)
@@ -347,10 +357,10 @@ class NEVMDataVec:
         self.data = []
 
     def deserialize(self, f):
-        self.data = deser_vector(f, deser_string)
+        self.data = deser_string_vector(f)
 
     def serialize(self):
-        return ser_vector(self.data, ser_string)
+        return ser_string_vector(self.data)
 
     def __repr__(self):
         return "NEVMDataVec(data=%s)" % repr(self.data)
@@ -434,6 +444,23 @@ class CNEVMBlockConnect:
     def __repr__(self):
         return "CNEVMBlockConnect(evmBlock=%s, sysblockhash=%064x, NEVMDataVecOut=%s, diff=%s, btcprevhash=%064x)" % (
             repr(self.evmBlock), self.sysblockhash, repr(self.NEVMDataVecOut), repr(self.diff), self.btcprevhash)
+
+class CNEVMBlockConnectPair(CNEVMBlockConnect):
+    __slots__ = ("number", "parent_syshash")
+
+    def __init__(self):
+        super().__init__()
+        self.number = 0
+        self.parent_syshash = 0
+
+    def deserialize(self, f):
+        self.number = struct.unpack("<Q", f.read(8))[0]
+        self.parent_syshash = deser_uint256(f)
+        super().deserialize(f)
+
+    def serialize(self):
+        return struct.pack("<Q", self.number) + ser_uint256(self.parent_syshash) + super().serialize()
+
 
 class CNEVMBlockDisconnect:
     __slots__ = ("sysblockhash", "diff")
@@ -611,14 +638,9 @@ class CInv:
         MSG_SPORK: "spork",
         MSG_GOVERNANCE_OBJECT: "govobj",
         MSG_GOVERNANCE_OBJECT_VOTE: "govobjvote",
-        MSG_QUORUM_FINAL_COMMITMENT: "qfcommit",
-        MSG_QUORUM_CONTRIB: "qcontrib",
-        MSG_QUORUM_COMPLAINT: "qcomplaint",
-        MSG_QUORUM_JUSTIFICATION: "qjustify",
-        MSG_QUORUM_PREMATURE_COMMITMENT: "qpcommit",
-        MSG_QUORUM_RECOVERED_SIG: "qsigrec",
         MSG_CLSIG: "clsig",
-        MSG_BTCCSIG: "btccsig",
+        MSG_PQPOSECERT: "pqposecert",
+        MSG_WITNESS_BLOCK_NO_PODA: "WitnessBlockNoPoDA",
     }
 
     def __init__(self, t=0, h=0):
@@ -715,11 +737,24 @@ class CTxIn:
 
 
 class CTxOut:
-    __slots__ = ("nValue", "scriptPubKey")
+    __slots__ = ("nValue", "scriptPubKey", "vchNEVMData")
 
     def __init__(self, nValue=0, scriptPubKey=b""):
         self.nValue = nValue
         self.scriptPubKey = scriptPubKey
+        self.vchNEVMData = b""
+
+    # SYSCOIN: CTxOut includes a CompactSize vector even for omitted PoDA on the wire.
+    def is_unspendable(self):
+        return self.scriptPubKey.startswith(b"\x6a") or len(self.scriptPubKey) > 10000
+
+    def deserialize_poda(self, f):
+        self.deserialize(f)
+        if self.is_unspendable():
+            self.vchNEVMData = deser_string(f)
+
+    def serialize_poda(self):
+        return self.serialize() + (ser_string(self.vchNEVMData) if self.is_unspendable() else b"")
 
     def deserialize(self, f):
         self.nValue = struct.unpack("<q", f.read(8))[0]
@@ -827,8 +862,9 @@ class CTransaction:
             self.hash = tx.hash
             self.wit = copy.deepcopy(tx.wit)
 
-    def deserialize(self, f):
+    def deserialize(self, f, *, network=False):
         self.nVersion = struct.unpack("<i", f.read(4))[0]
+        output = "deserialize_poda" if network and self.nVersion == SYSCOIN_TX_VERSION_NEVM_DATA_SHA3 else None
         self.vin = deser_vector(f, CTxIn)
         flags = 0
         if len(self.vin) == 0:
@@ -837,9 +873,9 @@ class CTransaction:
             # matches the implementation in syscoind
             if (flags != 0):
                 self.vin = deser_vector(f, CTxIn)
-                self.vout = deser_vector(f, CTxOut)
+                self.vout = deser_vector(f, CTxOut, output)
         else:
-            self.vout = deser_vector(f, CTxOut)
+            self.vout = deser_vector(f, CTxOut, output)
         if flags != 0:
             self.wit.vtxinwit = [CTxInWitness() for _ in range(len(self.vin))]
             self.wit.deserialize(f)
@@ -850,17 +886,20 @@ class CTransaction:
         self.hash = None
 
     def serialize_without_witness(self):
-        r = b""
-        r += struct.pack("<i", self.nVersion)
-        r += ser_vector(self.vin)
-        r += ser_vector(self.vout)
-        r += struct.pack("<I", self.nLockTime)
-        return r
+        return self._serialize(with_witness=False)
 
-    # Only serialize with witness when explicitly called for
     def serialize_with_witness(self):
+        return self._serialize(with_witness=True)
+
+    # SYSCOIN: RPC, txid and wtxid all omit PoDA. Preserve custom witness encoders in other tests.
+    def serialize_network(self, with_witness=True):
+        if self.nVersion == SYSCOIN_TX_VERSION_NEVM_DATA_SHA3:
+            return self._serialize(with_witness, with_poda=True)
+        return self.serialize_with_witness() if with_witness else self.serialize_without_witness()
+
+    def _serialize(self, with_witness, *, with_poda=False):
         flags = 0
-        if not self.wit.is_null():
+        if with_witness and not self.wit.is_null():
             flags |= 1
         r = b""
         r += struct.pack("<i", self.nVersion)
@@ -869,7 +908,7 @@ class CTransaction:
             r += ser_vector(dummy)
             r += struct.pack("<B", flags)
         r += ser_vector(self.vin)
-        r += ser_vector(self.vout)
+        r += ser_vector(self.vout, "serialize_poda" if with_poda else None)
         if flags & 1:
             if (len(self.wit.vtxinwit) != len(self.vin)):
                 # vtxinwit must have the same length as vin
@@ -947,17 +986,18 @@ class CAuxPow(CTransaction):
         self.nIndex = struct.unpack("<I", f.read(4))[0]
         self.vChainMerkleBranch = deser_uint256_vector(f)
         self.nChainIndex = struct.unpack("<I", f.read(4))[0]
-        self.parentBlock.deserialize(f)
+        # SYSCOIN: A Bitcoin parent's version bits cannot extend its 80-byte header.
+        self.parentBlock.deserialize_pure(f)
 
-    def serialize(self):
-        r = b""
-        r += super(CAuxPow, self).serialize()
+    # SYSCOIN: The witness flag also applies to the parent coinbase.
+    def serialize(self, with_witness=True):
+        r = self.serialize_with_witness() if with_witness else self.serialize_without_witness()
         r += ser_uint256(self.hashBlock)
         r += ser_uint256_vector(self.vMerkleBranch)
         r += struct.pack("<I", self.nIndex)
         r += ser_uint256_vector(self.vChainMerkleBranch)
         r += struct.pack("<I", self.nChainIndex)
-        r += self.parentBlock.serialize()
+        r += self.parentBlock.serialize_pure()
         return r
 
 
@@ -1008,23 +1048,26 @@ class CBlockHeader:
     def is_nevm(self):
         return (self.nVersion & VERSION_NEVM) > 0
 
-    def deserialize(self, f):
+    # SYSCOIN BEGIN: Share CPureBlockHeader encoding with AuxPoW and block hashing.
+    def deserialize_pure(self, f):
         self.nVersion = struct.unpack("<i", f.read(4))[0]
         self.hashPrevBlock = deser_uint256(f)
         self.hashMerkleRoot = deser_uint256(f)
         self.nTime = struct.unpack("<I", f.read(4))[0]
         self.nBits = struct.unpack("<I", f.read(4))[0]
         self.nNonce = struct.unpack("<I", f.read(4))[0]
-        if self.is_auxpow():
-            self.auxpow = CAuxPow()
-            self.auxpow.deserialize(f)
-        elif self.is_nevm():
-            # SYSCOIN read 1 byte for nevm data, note auxpow has parent header which puts the extra byte at the end of auxpow
-            f.read(1)
+        self.auxpow = None
         self.sha256 = None
         self.hash = None
 
-    def serialize(self):
+    def deserialize(self, f):
+        self.deserialize_pure(f)
+        # SYSCOIN: Only AuxPoW extends the header. NEVM data follows the transactions.
+        if self.is_auxpow():
+            self.auxpow = CAuxPow()
+            self.auxpow.deserialize(f)
+
+    def serialize_pure(self):
         r = b""
         r += struct.pack("<i", self.nVersion)
         r += ser_uint256(self.hashPrevBlock)
@@ -1032,24 +1075,20 @@ class CBlockHeader:
         r += struct.pack("<I", self.nTime)
         r += struct.pack("<I", self.nBits)
         r += struct.pack("<I", self.nNonce)
+        return r
+
+    def serialize(self, with_witness=True):
+        r = self.serialize_pure()
         if self.is_auxpow():
-            r += self.auxpow.serialize()
-        elif self.is_nevm():
-            # SYSCOIN nevm data, note auxpow reads one extra byte from parent block header so no need to read it if auxpow here
-            r += struct.pack("<b", 0)
+            r += self.auxpow.serialize(with_witness)
         return r
 
     def calc_sha256(self):
         if self.sha256 is None:
-            r = b""
-            r += struct.pack("<i", self.nVersion)
-            r += ser_uint256(self.hashPrevBlock)
-            r += ser_uint256(self.hashMerkleRoot)
-            r += struct.pack("<I", self.nTime)
-            r += struct.pack("<I", self.nBits)
-            r += struct.pack("<I", self.nNonce)
-            self.sha256 = uint256_from_str(hash256(r))
-            self.hash = hash256(r)[::-1].hex()
+            digest = hash256(self.serialize_pure())
+            self.sha256 = uint256_from_str(digest)
+            self.hash = digest[::-1].hex()
+    # SYSCOIN END: Shared pure header encoding.
 
     def rehash(self):
         self.sha256 = None
@@ -1065,19 +1104,25 @@ BLOCK_HEADER_SIZE = len(CBlockHeader().serialize())
 assert_equal(BLOCK_HEADER_SIZE, 80)
 
 class CBlock(CBlockHeader):
-    __slots__ = ("vtx",)
+    # SYSCOIN BEGIN: Keep explicit replay payloads outside the raw block prefix.
+    __slots__ = ("vtx", "vchNEVMBlockData")
 
     def __init__(self, header=None):
         super().__init__(header)
         self.vtx = []
+        self.vchNEVMBlockData = b""
 
-    def deserialize(self, f):
+    def deserialize(self, f, *, with_nevm=False):
         super().deserialize(f)
         self.vtx = deser_vector(f, CTransaction)
+        self.vchNEVMBlockData = deser_string(f) if with_nevm and self.is_nevm() else b""
+
+    def serialize_nevm(self):
+        return ser_string(self.vchNEVMBlockData) if self.is_nevm() else b""
 
     def serialize(self, with_witness=True):
-        r = b""
-        r += super().serialize()
+        r = super().serialize(with_witness)
+        # SYSCOIN END: Keep explicit replay payloads outside the raw block prefix.
         if with_witness:
             r += ser_vector(self.vtx, "serialize_with_witness")
         else:
@@ -1548,80 +1593,14 @@ class CGovernanceVote:
         return r
 
 
-class CRecoveredSig:
-    __slots__ = ("quorumHash", "id", "msgHash", "sig")
-
-    def __init__(self):
-        self.quorumHash = 0
-        self.id = 0
-        self.msgHash = 0
-        self.sig = b'\x00' * 96
-
-    def deserialize(self, f):
-        self.quorumHash = deser_uint256(f)
-        self.id = deser_uint256(f)
-        self.msgHash = deser_uint256(f)
-        self.sig = f.read(96)
-
-    def serialize(self):
-        r = b""
-        r += ser_uint256(self.quorumHash)
-        r += ser_uint256(self.id)
-        r += ser_uint256(self.msgHash)
-        r += self.sig
-        return r
-
-
-class CSigShare:
-    __slots__ = ("quorumHash", "quorumMember", "id", "msgHash", "sigShare")
-
-    def __init__(self):
-        self.quorumHash = 0
-        self.quorumMember = 0
-        self.id = 0
-        self.msgHash = 0
-        self.sigShare = b'\x00' * 96
-
-    def deserialize(self, f):
-        self.quorumHash = deser_uint256(f)
-        self.quorumMember = struct.unpack("<H", f.read(2))[0]
-        self.id = deser_uint256(f)
-        self.msgHash = deser_uint256(f)
-        self.sigShare = f.read(96)
-
-    def serialize(self):
-        r = b""
-        r += ser_uint256(self.quorumHash)
-        r += struct.pack("<H", self.quorumMember)
-        r += ser_uint256(self.id)
-        r += ser_uint256(self.msgHash)
-        r += self.sigShare
-        return r
-
-class msg_qsigshare:
-    msgtype = b"qsigshare"
-
-    def __init__(self, sig_shares=None):
-        if sig_shares is None:
-            self.sig_shares = []
-        else:
-            self.sig_shares = sig_shares
-
-    def deserialize(self, f):
-        self.sig_shares = deser_vector(f, CSigShare)
-
-    def serialize(self):
-        r = b""
-        r += ser_vector(self.sig_shares)
-        return r
-
-    def __repr__(self):
-        return "msg_qsigshare(sigShares=%d)" % (len(self.sig_shares))
-
 # Objects that correspond to messages on the wire
 class msg_version:
+    # SYSCOIN: PQ MNAUTH binds the masternode identity to the VERSION transcript.
     __slots__ = ("addrFrom", "addrTo", "nNonce", "relay", "nServices",
-                 "nStartingHeight", "nTime", "nVersion", "strSubVer", "receivedMNAuthChallenge", "fOtherMasternode")
+                 "nStartingHeight", "nTime", "nVersion", "strSubVer",
+                 "receivedMNAuthChallenge", "fOtherMasternode",
+                 "mnAuthVersion", "mnAuthProTxHash",
+                 "mnAuthGlobalKeyVersion", "mnAuthCookie")
     msgtype = b"version"
 
     def __init__(self):
@@ -1630,13 +1609,18 @@ class msg_version:
         self.nTime = int(time.time())
         self.addrTo = CAddress()
         self.addrFrom = CAddress()
-        self.nNonce = random.getrandbits(64)
+        # SYSCOIN: Zero is reserved and cannot bind an MNAUTH transcript.
+        self.nNonce = random.randrange(1, 1 << 64)
         self.strSubVer = ''
         self.nStartingHeight = -1
         self.relay = 0
         # SYSCOIN
-        self.receivedMNAuthChallenge = 0
+        self.receivedMNAuthChallenge = random.randrange(1, 1 << 256)
         self.fOtherMasternode = 0
+        self.mnAuthVersion = 1
+        self.mnAuthProTxHash = 0
+        self.mnAuthGlobalKeyVersion = 0
+        self.mnAuthCookie = random.randrange(1, 1 << 256)
 
 
     def deserialize(self, f):
@@ -1659,8 +1643,14 @@ class msg_version:
             self.relay = struct.unpack("<b", f.read(1))[0]
         except struct.error:
             self.relay = 0
+        # SYSCOIN: Decode the legacy challenge/role and protocol-gated PQ suffix.
         self.receivedMNAuthChallenge = deser_uint256(f)
         self.fOtherMasternode = struct.unpack("<b", f.read(1))[0]
+        if self.nVersion >= PQ_MNAUTH_PROTO_VERSION:
+            self.mnAuthVersion = struct.unpack("<H", f.read(2))[0]
+            self.mnAuthProTxHash = deser_uint256(f)
+            self.mnAuthGlobalKeyVersion = struct.unpack("<I", f.read(4))[0]
+            self.mnAuthCookie = deser_uint256(f)
 
     def serialize(self):
         r = b""
@@ -1673,8 +1663,14 @@ class msg_version:
         r += ser_string(self.strSubVer.encode('utf-8'))
         r += struct.pack("<i", self.nStartingHeight)
         r += struct.pack("<b", self.relay)
+        # SYSCOIN: Serialize the same role-scoped transcript consumed by Core.
         r += ser_uint256(self.receivedMNAuthChallenge)
         r += struct.pack("<b", self.fOtherMasternode)
+        if self.nVersion >= PQ_MNAUTH_PROTO_VERSION:
+            r += struct.pack("<H", self.mnAuthVersion)
+            r += ser_uint256(self.mnAuthProTxHash)
+            r += struct.pack("<I", self.mnAuthGlobalKeyVersion)
+            r += ser_uint256(self.mnAuthCookie)
         return r
 
     def __repr__(self):
@@ -1817,14 +1813,14 @@ class msg_tx:
     __slots__ = ("tx",)
     msgtype = b"tx"
 
-    def __init__(self, tx=CTransaction()):
-        self.tx = tx
+    def __init__(self, tx=None):
+        self.tx = tx if tx is not None else CTransaction()
 
     def deserialize(self, f):
-        self.tx.deserialize(f)
+        self.tx.deserialize(f, network=True)
 
     def serialize(self):
-        return self.tx.serialize_with_witness()
+        return self.tx.serialize_network()
 
     def __repr__(self):
         return "msg_tx(tx=%s)" % (repr(self.tx))
@@ -1850,7 +1846,7 @@ class msg_no_witness_tx(msg_tx):
     __slots__ = ()
 
     def serialize(self):
-        return self.tx.serialize_without_witness()
+        return self.tx.serialize_network(with_witness=False)
 
 
 class msg_block:
@@ -1864,19 +1860,25 @@ class msg_block:
             self.block = block
 
     def deserialize(self, f):
-        self.block.deserialize(f)
+        # SYSCOIN: Only a full wire message consumes the trailing NEVM vector.
+        self.block.deserialize(f, with_nevm=True)
 
     def serialize(self):
-        return self.block.serialize()
+        return self.block.serialize() + self.block.serialize_nevm()
 
     def __repr__(self):
         return "msg_block(block=%s)" % (repr(self.block))
 
 
+class msg_blocknopoda(msg_block):
+    msgtype = b"blocknopoda"
+
+
 # for cases where a user needs tighter control over what is sent over the wire
 # note that the user must supply the name of the msgtype, and the data
 class msg_generic:
-    __slots__ = ("data")
+    # SYSCOIN: malformed PQ-message tests need the documented dynamic command.
+    __slots__ = ("data", "msgtype")
 
     def __init__(self, msgtype, data=None):
         self.msgtype = msgtype
@@ -1892,7 +1894,8 @@ class msg_generic:
 class msg_no_witness_block(msg_block):
     __slots__ = ()
     def serialize(self):
-        return self.block.serialize(with_witness=False)
+        # SYSCOIN: Stripping witnesses does not strip the NEVM vector.
+        return self.block.serialize(with_witness=False) + self.block.serialize_nevm()
 
 
 class msg_getaddr:
@@ -2039,14 +2042,20 @@ class msg_headers:
         self.headers = headers if headers is not None else []
 
     def deserialize(self, f):
-        # comment in syscoind indicates these should be deserialized as blocks
-        blocks = deser_vector(f, CBlock)
-        for x in blocks:
-            self.headers.append(CBlockHeader(x))
+        # SYSCOIN: HEADERS encodes empty blocks, including an empty payload on NEVM.
+        for _ in range(deser_compact_size(f)):
+            header = CBlockHeader()
+            header.deserialize(f)
+            header.calc_sha256()
+            deser_compact_size(f)  # Transaction count
+            if header.is_nevm():
+                deser_compact_size(f)  # NEVM payload length
+            self.headers.append(header)
 
     def serialize(self):
-        blocks = [CBlock(x) for x in self.headers]
-        return ser_vector(blocks)
+        return ser_compact_size(len(self.headers)) + b"".join(
+            CBlockHeader.serialize(h) + (b"\x00\x00" if h.is_nevm() else b"\x00")
+            for h in self.headers)
 
     def __repr__(self):
         return "msg_headers(headers=%s)" % repr(self.headers)
@@ -2257,103 +2266,255 @@ class msg_getmnlistd():
     def __repr__(self):
         return "msg_getmnlistd(baseBlockHash=%064x, blockHash=%064x)" % (self.baseBlockHash, self.blockHash)
 
-QuorumId = namedtuple('QuorumId', ['quorumHash'])
-
-class msg_qsendrecsigs():
-    __slots__ = ()
-    msgtype = b"qsendrecsigs"
-
-    def __init__(self):
-        pass
-
-    def deserialize(self, f):
-        pass
-
-    def serialize(self):
-        return b""
-
-    def __repr__(self):
-        return "msg_qsendrecsigs()"
-
+# SYSCOIN: GETCLSIG supports either an empty best-certificate request or one
+# exact logical ID for a targeted retry.
 class msg_getclsig:
-    __slots__ = ()
+    __slots__ = ("logical_id",)
     msgtype = b"getclsig"
 
+    def __init__(self, logical_id=None):
+        self.logical_id = logical_id
+
     def deserialize(self, f):
-        pass
+        payload = f.read()
+        assert len(payload) in (0, 32)
+        self.logical_id = None if not payload else uint256_from_str(payload)
 
     def serialize(self):
-        return b""
+        return b"" if self.logical_id is None else ser_uint256(self.logical_id)
 
     def __repr__(self):
-        return "msg_getclsig()"
+        if self.logical_id is None:
+            return "msg_getclsig(best=True)"
+        return "msg_getclsig(logical_id=%064x)" % self.logical_id
 
 
-class msg_clsig():
+# SYSCOIN BEGIN: Post-quantum ChainLock and payment-audit wire messages.
+class msg_clann:
+    """A final ChainLock's exact witness and scheduled signer set."""
+    msgtype = b"clann"
+    wire = struct.Struct("<32s32si32s32sB200s")
+
+    def __init__(self, logical_id=0, witness_id=0, height=0, block_hash=0,
+                 quorum_context_hash=0, selected_quorum_mask=0, signer_bitmaps=bytes(200)):
+        self.logical_id = logical_id
+        self.witness_id = witness_id
+        self.height = height
+        self.block_hash = block_hash
+        self.quorum_context_hash = quorum_context_hash
+        self.selected_quorum_mask = selected_quorum_mask
+        self.signer_bitmaps = signer_bitmaps
+
+    def deserialize(self, f):
+        logical, witness, self.height, block, context, self.selected_quorum_mask, self.signer_bitmaps = self.wire.unpack(f.read())
+        self.logical_id = uint256_from_str(logical)
+        self.witness_id = uint256_from_str(witness)
+        self.block_hash = uint256_from_str(block)
+        self.quorum_context_hash = uint256_from_str(context)
+
+    def serialize(self):
+        assert len(self.signer_bitmaps) == 200
+        return self.wire.pack(ser_uint256(self.logical_id), ser_uint256(self.witness_id),
+                              self.height, ser_uint256(self.block_hash), ser_uint256(self.quorum_context_hash),
+                              self.selected_quorum_mask, self.signer_bitmaps)
+
+    def __repr__(self):
+        return "msg_clann(logical_id=%064x, witness_id=%064x, height=%d)" % (
+            self.logical_id, self.witness_id, self.height)
+
+
+class msg_getcldata:
+    """Request an exact ChainLock witness. CLNOTFOUND echoes the attempt ID."""
+    msgtype = b"getcldata"
+    wire = struct.Struct("<32s32sBQ")
+    FULL = 0
+    COMPACT = 1
+    PARTIAL_FULL = 2
+    PARTIAL_COMPACT = 3
+
+    def __init__(self, logical_id=0, witness_id=0, encoding=FULL, attempt_id=1, missing=b""):
+        self.logical_id = logical_id
+        self.witness_id = witness_id
+        self.encoding = encoding
+        self.attempt_id = attempt_id
+        self.missing = missing
+
+    def deserialize(self, f):
+        logical, witness, self.encoding, self.attempt_id = self.wire.unpack(f.read(self.wire.size))
+        self.logical_id = uint256_from_str(logical)
+        self.witness_id = uint256_from_str(witness)
+        self.missing = f.read(200) if self.encoding in (self.PARTIAL_FULL, self.PARTIAL_COMPACT) else b""
+        assert not f.read()
+        self.serialize()
+
+    def serialize(self):
+        assert len(self.missing) == (200 if self.encoding in (self.PARTIAL_FULL, self.PARTIAL_COMPACT) else 0)
+        return (self.wire.pack(ser_uint256(self.logical_id), ser_uint256(self.witness_id), self.encoding, self.attempt_id)
+                + self.missing)
+
+    def __repr__(self):
+        return "%s(logical_id=%064x, witness_id=%064x, encoding=%d, attempt_id=%d)" % (
+            type(self).__name__, self.logical_id, self.witness_id, self.encoding, self.attempt_id)
+
+
+class msg_clnotfound(msg_getcldata):
+    """The exact witness requested is unavailable."""
+    msgtype = b"clnotfound"
+
+
+class msg_pqclshare:
+    """Opaque fixed-width post-quantum ChainLock share."""
+    msgtype = b"pqclshare"
+
+    def __init__(self, payload=b""):
+        self.payload = payload
+
+    def deserialize(self, f):
+        self.payload = f.read()
+
+    def serialize(self):
+        return self.payload
+
+    def __repr__(self):
+        return "msg_pqclshare(bytes=%d)" % len(self.payload)
+
+class msg_pqclbatch(msg_pqclshare):
+    msgtype = b"pqclbatch"
+
+    @classmethod
+    def from_shares(cls, shares):
+        assert 2 <= len(shares) <= 8
+        statement = shares[0][:32]
+        forms = {694: 0, 1254: 1}
+        assert all(share[:32] == statement for share in shares)
+        return cls(statement + bytes([len(shares)]) +
+                   b"".join(bytes([forms[len(share)]]) + share[32:] for share in shares))
+
+
+class msg_pqclack(msg_pqclshare):
+    msgtype = b"pqclack"
+
+
+class _OpaqueChainLockMessage:
+
+    def __init__(self, payload=b""):
+        self.payload = payload
+
+    def deserialize(self, f):
+        self.payload = f.read()
+
+    def serialize(self):
+        return self.payload
+
+    def __repr__(self):
+        return "%s(bytes=%d)" % (type(self).__name__, len(self.payload))
+
+
+class msg_clsig(_OpaqueChainLockMessage):
+    """Full certificate returned for an exact witness and request attempt."""
     msgtype = b"clsig"
+    prefix = struct.Struct("<32sQ")
 
-    def __init__(self, height=0, blockHash=0, sig=b'\\x0' * 96, signers=None):
-        self.height = height
-        self.blockHash = blockHash
-        self.sig = sig
-        if signers is None:
-            signers = []
-        self.signers = signers
+    def __init__(self, payload=b"", witness_id=0, attempt_id=0):
+        super().__init__(payload)
+        self.witness_id = witness_id
+        self.attempt_id = attempt_id
 
-    def deserialize(self, f):
-        self.height = struct.unpack('<i', f.read(4))[0]
-        self.blockHash = deser_uint256(f)
-        self.sig = f.read(96)
-        self.signers = deser_dyn_bitset(f, False)
-
-
-    def serialize(self):
-        r = b""
-        r += struct.pack('<i', self.height)
-        r += ser_uint256(self.blockHash)
-        r += self.sig
-        r += ser_dyn_bitset(self.signers, False)
-        return r
-
-    def __repr__(self):
-        return "msg_clsig(height=%d, blockHash=%064x)" % (self.height, self.blockHash)
-
-class msg_btccsig():
-    """
-    CBTCCheckpointSig wire format (used as an in-block receipt, not a P2P message).
-
-    Serialized fields match the C++ struct:
-      int32 nHeight
-      uint256 sysHash
-      bytes[96] sig
-      dyn_bitset signers
-    """
-    msgtype = b"btccsig"
-
-    def __init__(self, height=0, sysHash=0, sig=b'\x00' * 96, signers=None):
-        self.height = height
-        self.sysHash = sysHash
-        self.sig = sig
-        if signers is None:
-            signers = []
-        self.signers = signers
+    @classmethod
+    def for_request(cls, request, payload):
+        return cls(payload, request.witness_id, request.attempt_id)
 
     def deserialize(self, f):
-        self.height = struct.unpack('<i', f.read(4))[0]
-        self.sysHash = deser_uint256(f)
-        self.sig = f.read(96)
-        self.signers = deser_dyn_bitset(f, False)
+        witness, self.attempt_id = self.prefix.unpack(f.read(self.prefix.size))
+        self.witness_id = uint256_from_str(witness)
+        super().deserialize(f)
 
     def serialize(self):
-        r = b""
-        r += struct.pack('<i', self.height)
-        r += ser_uint256(self.sysHash)
-        r += self.sig
-        r += ser_dyn_bitset(self.signers, False)
-        return r
+        return self.prefix.pack(ser_uint256(self.witness_id), self.attempt_id) + self.payload
+
+
+class msg_cmpclsig(_OpaqueChainLockMessage):
+    """One-sibling ChainLock certificate."""
+    msgtype = b"cmpclsig"
+
+
+class msg_partclsig:
+    """Exact requested signatures in roster and member order."""
+    msgtype = b"partclsig"
+    prefix = struct.Struct("<32s32sQ")
+
+    def __init__(self, logical_id=0, witness_id=0, attempt_id=1, signatures=b""):
+        self.logical_id = logical_id
+        self.witness_id = witness_id
+        self.attempt_id = attempt_id
+        self.signatures = signatures
+
+    def deserialize(self, f):
+        logical, witness, self.attempt_id = self.prefix.unpack(f.read(self.prefix.size))
+        self.logical_id = uint256_from_str(logical)
+        self.witness_id = uint256_from_str(witness)
+        self.signatures = f.read()
+
+    def serialize(self):
+        return self.prefix.pack(ser_uint256(self.logical_id), ser_uint256(self.witness_id), self.attempt_id) + self.signatures
 
     def __repr__(self):
-        return "msg_btccsig(height=%d, sysHash=%064x)" % (self.height, self.sysHash)
+        return "msg_partclsig(witness_id=%064x, attempt_id=%d, bytes=%d)" % (
+            self.witness_id, self.attempt_id, len(self.signatures))
+
+
+class msg_cldesc(_OpaqueChainLockMessage):
+    """Public reconstruction data for one authenticated roster member."""
+    msgtype = b"cldesc"
+
+
+class msg_getcldesc(_OpaqueChainLockMessage):
+    """One roster ID and a bitmap of requested descriptors."""
+    msgtype = b"getcldesc"
+
+
+class msg_clcache(_OpaqueChainLockMessage):
+    """Per-roster descriptor availability for a peer."""
+    msgtype = b"clcache"
+
+
+class msg_getpqpose:
+    """Request one exact payment-audit witness from durable storage."""
+    __slots__ = ("witness_id",)
+    msgtype = b"getpqpose"
+
+    def __init__(self, witness_id=0):
+        self.witness_id = witness_id
+
+    def deserialize(self, f):
+        self.witness_id = deser_uint256(f)
+        assert not f.read()
+
+    def serialize(self):
+        return ser_uint256(self.witness_id)
+
+    def __repr__(self):
+        return "msg_getpqpose(witness_id=%064x)" % self.witness_id
+
+
+class msg_pqposecert:
+    """Opaque fixed-width final payment-audit certificate."""
+    __slots__ = ("payload",)
+    msgtype = b"pqposecert"
+
+    def __init__(self, payload=b""):
+        self.payload = payload
+
+    def deserialize(self, f):
+        self.payload = f.read()
+
+    def serialize(self):
+        return self.payload
+
+    def __repr__(self):
+        return "msg_pqposecert(bytes=%d)" % len(self.payload)
+
+# SYSCOIN END: Post-quantum ChainLock and payment-audit wire messages.
 
 class msg_no_witness_blocktxn(msg_blocktxn):
     __slots__ = ()
@@ -2535,6 +2696,128 @@ class msg_sendtxrcncl:
             (self.version, self.salt)
 
 class TestFrameworkScript(unittest.TestCase):
+    # SYSCOIN: v137 sends PoDA alongside each unspendable output, before witness data.
+    def test_poda_transactions(self):
+        tx = CTransaction()
+        tx.nVersion = SYSCOIN_TX_VERSION_NEVM_DATA_SHA3
+        tx.vin = [CTxIn()]
+        tx.vout = [CTxOut(0, b"\x6a\x01a"), CTxOut(1, b"\x51"), CTxOut(0, b"\x6a\x01b")]
+        tx.wit.vtxinwit = [CTxInWitness()]
+        tx.wit.vtxinwit[0].scriptWitness.stack = [b"witness"]
+        first, change, last = [out.serialize() for out in tx.vout]
+        for kind, raw in ((msg_tx, tx.serialize()), (msg_no_witness_tx, tx.serialize_without_witness())):
+            for data in (b"", bytes(253)):
+                outputs = first + ser_string(data) + change + last + b"\x00"
+                wire = raw.replace(first + change + last, outputs)
+                stream = BytesIO(wire + b"next")
+                message = kind()
+                message.deserialize(stream)
+                self.assertEqual(stream.read(), b"next")
+                self.assertEqual(message.serialize(), wire)
+                self.assertEqual([out.vchNEVMData for out in message.tx.vout], [data, b"", b""])
+                self.assertEqual(message.tx.serialize(), raw)
+                self.assertEqual(message.tx.rehash(), tx.rehash())
+                self.assertEqual(message.tx.getwtxid(), hash256(raw)[::-1].hex())
+
+    # SYSCOIN: Keep the header, transaction count and trailing NEVM field distinct.
+    def test_nevm_header_boundaries(self):
+        raw = struct.pack("<i", 4 | VERSION_NEVM) + bytes(76)
+        tx = CTransaction()
+        tx.vin = [CTxIn()]
+        body = b"\x01" + tx.serialize()
+        payload = ser_string(b"nevmblock")
+        stream = BytesIO(raw + body + payload)
+        block = CBlock()
+        block.deserialize(stream)
+        self.assertEqual(CBlockHeader(block).serialize(), raw)
+        self.assertEqual(block.serialize(), raw + body)
+        self.assertEqual(stream.read(), payload)
+
+        mixed = b"\x02" + raw + b"\x00\x00" + CBlockHeader().serialize() + b"\x00"
+        stream = BytesIO(mixed)
+        headers = msg_headers()
+        headers.deserialize(stream)
+        self.assertEqual(stream.read(), b"")
+        self.assertEqual(headers.serialize(), mixed)
+        self.assertEqual(msg_headers([block]).serialize(), b"\x01" + raw + b"\x00\x00")
+
+        # SYSCOIN: Both flag bits may also occur in a Bitcoin parent's version.
+        parent = struct.pack("<i", 0x20000180) + bytes(range(76))
+        child = struct.pack("<i", 4 | VERSION_AUXPOW | VERSION_NEVM) + bytes(76)
+        proof = tx.serialize() + bytes(32 + 1 + 4 + 1 + 4) + parent
+        stream = BytesIO(child + proof + body + payload)
+        block.deserialize(stream)
+        self.assertEqual(block.serialize(), child + proof + body)
+        self.assertEqual(stream.read(), payload)
+        self.assertEqual(block.rehash(), uint256_from_str(hash256(child)))
+        self.assertEqual(block.auxpow.parentBlock.rehash(), uint256_from_str(hash256(parent)))
+
+    # SYSCOIN: P2P owns the NEVM suffix. Raw replay tests supply it separately.
+    def test_nevm_block_messages(self):
+        tx = CTransaction()
+        tx.vin = [CTxIn()]
+        tx.wit.vtxinwit = [CTxInWitness()]
+        tx.wit.vtxinwit[0].scriptWitness.stack = [bytes(32)]
+        parent = struct.pack("<I", 0x20000180) + bytes(76)
+
+        def wire(flags, encoded):
+            raw = struct.pack("<i", 4 | flags) + bytes(76)
+            aux = encoded + bytes(42) + parent if flags & VERSION_AUXPOW else b""
+            suffix = ser_string(bytes(253)) if flags & VERSION_NEVM else b""
+            return raw + aux + b"\x01" + encoded + suffix
+
+        for flags in (0, VERSION_AUXPOW, VERSION_NEVM, VERSION_AUXPOW | VERSION_NEVM):
+            full = wire(flags, tx.serialize())
+            stripped = wire(flags, tx.serialize_without_witness())
+            for kind in (msg_block, msg_blocknopoda, msg_no_witness_block):
+                data = stripped if kind is msg_no_witness_block else full
+                stream = BytesIO(data + b"next")
+                message = kind()
+                message.deserialize(stream)
+                self.assertEqual(stream.read(), b"next")
+                self.assertEqual(message.serialize(), data)
+                self.assertEqual(msg_no_witness_block(message.block).serialize(), stripped)
+                self.assertEqual(message.block.rehash(), uint256_from_str(hash256(data[:80])))
+
+    def test_nevm_connect_serialization(self):
+        def string(raw):
+            n = len(raw)
+            return (bytes([n]) if n < 253 else b"\xfd" + struct.pack("<H", n)) + raw
+
+        def roundtrip(cls, raw):
+            stream = BytesIO(raw)
+            obj = cls()
+            obj.deserialize(stream)
+            self.assertEqual(stream.read(), b"")
+            self.assertEqual(obj.serialize(), raw)
+            return obj
+
+        a, b, c = bytes(range(20)), b"\x22" * 20, b"\x33" * 20
+        diff = (b"\x01" + string(a) + struct.pack("<I", 0xffffffff)
+                + b"\x01" + string(b) + string(c) + struct.pack("<I", 257)
+                + b"\x01" + string(c))
+        decoded = roundtrip(CDeterministicMNListNEVMAddressDiff, diff)
+        self.assertEqual(decoded.addedMNNEVM[0].collateralHeight, 0xffffffff)
+        self.assertEqual(decoded.updatedMNNEVM[0].oldAddress, b)
+        self.assertEqual(decoded.updatedMNNEVM[0].newAddress, c)
+        self.assertEqual(decoded.removedMNNEVM[0].address, c)
+        roundtrip(CDeterministicMNListNEVMAddressDiff, b"\x00" * 3)
+
+        blobs = [b"", b"abc", bytes(range(253))]
+        data = b"\x03" + b"".join(string(blob) for blob in blobs)
+        self.assertEqual(roundtrip(NEVMDataVec, data).data, blobs)
+        roundtrip(NEVMDataVec, b"\xfd\xfd\x00" + b"\x00" * 253)
+
+        # Synthetic wire data, not an execution-valid block.
+        execution = b"\x11" * 32 + b"\x22" * 32 + b"\x33" * 32 + string(b"\xc0")
+        sys_hash, btc_hash = b"\x44" * 32, b"\x55" * 32
+        payload = execution + sys_hash + data + diff + btc_hash
+        roundtrip(CNEVMBlockConnect, payload)
+        paired = roundtrip(CNEVMBlockConnectPair, struct.pack("<Q", 2) + b"\x66" * 32 + payload)
+        self.assertEqual(paired.number, 2)
+        self.assertEqual(paired.parent_syshash, int.from_bytes(b"\x66" * 32, "little"))
+        roundtrip(CNEVMBlockConnect, execution + sys_hash + b"\x00" * 4 + btc_hash)
+
     def test_getclsig_receive_dispatch(self):
         from test_framework.p2p import P2PInterface
 

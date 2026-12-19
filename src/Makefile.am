@@ -2,13 +2,15 @@
 # Distributed under the MIT software license, see the accompanying
 # file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+# SYSCOIN: Legacy BLS and GMP are absent from the post-quantum build graph.
 # Pattern rule to print variables, e.g. make print-top_srcdir
 print-%: FORCE
 	@echo '$*'='$($*)'
 
-DIST_SUBDIRS = secp256k1 dashbls
+DIST_SUBDIRS = secp256k1
 
 AM_LDFLAGS = $(LIBTOOL_LDFLAGS) $(HARDENED_LDFLAGS) $(GPROF_LDFLAGS) $(SANITIZER_LDFLAGS) $(CORE_LDFLAGS)
+AM_CFLAGS = $(SANITIZER_CFLAGS)
 AM_CXXFLAGS = $(DEBUG_CXXFLAGS) $(HARDENED_CXXFLAGS) $(WARN_CXXFLAGS) $(NOWARN_CXXFLAGS) $(ERROR_CXXFLAGS) $(GPROF_CXXFLAGS) $(SANITIZER_CXXFLAGS) $(CORE_CXXFLAGS)
 AM_CPPFLAGS = $(DEBUG_CPPFLAGS) $(HARDENED_CPPFLAGS) $(CORE_CPPFLAGS)
 AM_LIBTOOLFLAGS = --preserve-dup-deps
@@ -24,19 +26,25 @@ check_PROGRAMS =
 TESTS =
 BENCHMARKS =
 
+# SYSCOIN: The common include and library aliases deliberately omit retired
+# Dash BLS, RELIC, mimalloc, and GMP paths.
 SYSCOIN_INCLUDES=-I$(builddir) -I$(srcdir)/$(MINISKETCH_INCLUDE_DIR_INT) -I$(srcdir)/secp256k1/include -I$(srcdir)/$(UNIVALUE_INCLUDE_DIR_INT)
-SYSCOIN_INCLUDES+=-I$(srcdir)/dashbls/include -I$(srcdir)/dashbls/depends/relic/include -I$(srcdir)/dashbls/depends/mimalloc/include
 SYSCOIN_INCLUDES+=-I$(srcdir)/immer
 
 
-LIBSYSCOIN_NODE=libsyscoin_node.a
+LIBSYSCOIN_NODE=libsyscoin_node.a native/libsyscoin_native.a
+# Automake would otherwise infer a C source for this Cargo-built archive.
+native_libsyscoin_native_a_SOURCES =
+NATIVE_INPUTS = native/Cargo.toml native/Cargo.lock native/rust-toolchain.toml native/src/lib.rs native/src/signer.rs native/build.sh
+native/libsyscoin_native.a: $(NATIVE_INPUTS)
+	$(AM_V_at)$(MKDIR_P) native
+	$(AM_V_at)$(SHELL) $(srcdir)/native/build.sh "$(abs_builddir)/native" "$(host)"
 LIBSYSCOIN_COMMON=libsyscoin_common.a
 LIBSYSCOIN_CONSENSUS=libsyscoin_consensus.a
 LIBSYSCOIN_CLI=libsyscoin_cli.a
 LIBSYSCOIN_UTIL=libsyscoin_util.a
 LIBSYSCOIN_CRYPTO_BASE=crypto/libsyscoin_crypto_base.la
 LIBSYSCOINQT=qt/libsyscoinqt.a
-LIBDASHBLS=dashbls/libdashbls.la
 LIBSECP256K1=secp256k1/libsecp256k1.la
 LIBNEVM=nevm/libnevm.a
 if ENABLE_ZMQ
@@ -70,9 +78,7 @@ LIBSYSCOIN_CRYPTO += $(LIBSYSCOIN_CRYPTO_ARM_SHANI)
 endif
 noinst_LTLIBRARIES += $(LIBSYSCOIN_CRYPTO)
 
-$(LIBDASHBLS):
-	$(AM_V_at)$(MAKE) $(AM_MAKEFLAGS) -C $(@D)
-
+# SYSCOIN: secp256k1 is the only remaining bundled cryptographic subproject.
 $(LIBSECP256K1): $(wildcard secp256k1/src/*.h) $(wildcard secp256k1/src/*.c) $(wildcard secp256k1/include/*)
 	$(AM_V_at)$(MAKE) $(AM_MAKEFLAGS) -C $(@D) $(@F)
 
@@ -118,7 +124,8 @@ endif
 endif
 
 .PHONY: FORCE check-symbols check-security
-# syscoin core #
+# SYSCOIN: Fork-owned headers are interleaved with inherited core headers in
+# this contiguous manifest.
 SYSCOIN_CORE_H = \
   addresstype.h \
   services/nevmconsensus.h \
@@ -131,6 +138,9 @@ SYSCOIN_CORE_H = \
   governance/governancecommon.h \
   governance/governanceexceptions.h \
   governance/governanceobject.h \
+  governance/governancepages.h \
+  governance/pq_governance_auth.h \
+  governance/pq_governance_auth_interface.h \
   governance/governancevalidators.h \
   governance/governancevote.h \
   governance/governancevotedb.h \
@@ -138,11 +148,17 @@ SYSCOIN_CORE_H = \
   evo/deterministicmns.h \
   evo/evodb.h \
   evo/mnauth.h \
+  evo/mnauth_types.h \
   evo/dmnstate.h \
   evo/providertx.h \
-  evo/providertx_signaturecache.h \
+  evo/pq_registry.h \
+  evo/pq_voting_key.h \
+  evo/pq_owner_key.h \
+  evo/pq_role_types.h \
+  evo/specialtx_payload.h \
   evo/specialtx.h \
   masternode/activemasternode.h \
+  masternode/pq_operatorkeys.h \
   masternode/masternodemeta.h \
   masternode/masternodepayments.h \
   masternode/masternodesync.h \
@@ -185,8 +201,10 @@ SYSCOIN_CORE_H = \
   common/system.h \
   node/connection_types.h \
   consensus/consensus.h \
+  consensus/pq_migration_config.h \
   consensus/tx_check.h \
   consensus/tx_verify.h \
+  crypto/legacy_bls.h \
   core_io.h \
   core_memusage.h \
   cuckoocache.h \
@@ -235,18 +253,10 @@ SYSCOIN_CORE_H = \
   kernel/validation_cache_sizes.h \
   key.h \
   key_io.h \
-  llmq/quorums.h \
   llmq/quorums_blockprocessor.h \
   llmq/quorums_commitment.h \
   llmq/quorums_chainlocks.h \
-  llmq/quorums_btccheckpoints.h \
-  llmq/quorums_debug.h \
-  llmq/quorums_dkgsessionhandler.h \
-  llmq/quorums_dkgsessionmgr.h \
-  llmq/quorums_dkgsession.h \
   llmq/quorums_init.h \
-  llmq/quorums_signing.h \
-  llmq/quorums_signing_shares.h \
   llmq/quorums_utils.h \
   logging.h \
   logging/timer.h \
@@ -266,6 +276,7 @@ SYSCOIN_CORE_H = \
   node/blockconnection.h \
   node/blockmanager_args.h \
   node/blockstorage.h \
+  node/btcheader_state.h \
   node/caches.h \
   node/chainstate.h \
   node/chainstatemanager_args.h \
@@ -283,6 +294,10 @@ SYSCOIN_CORE_H = \
   node/miner.h \
   node/mini_miner.h \
   node/minisketchwrapper.h \
+  node/pq_activation_handoff.h \
+  node/pq_legacy_database.h \
+  node/pq_legacy_migration.h \
+  node/pq_legacy_upgrade.h \
   node/peerman_args.h \
   node/psbt.h \
   node/transaction.h \
@@ -406,6 +421,8 @@ SYSCOIN_CORE_H = \
   wallet/feebumper.h \
   wallet/fees.h \
   wallet/load.h \
+  wallet/pq_key_schedule.h \
+  wallet/pqkey.h \
   wallet/receive.h \
   wallet/rpc/util.h \
   wallet/rpc/wallet.h \
@@ -414,6 +431,7 @@ SYSCOIN_CORE_H = \
   wallet/scriptpubkeyman.h \
   wallet/spend.h \
   wallet/sqlite.h \
+  wallet/shrincs_slot_journal.h \
   wallet/transaction.h \
   wallet/types.h \
   wallet/wallet.h \
@@ -450,6 +468,7 @@ libsyscoin_util_a-clientversion.$(OBJEXT): obj/build.h
   nevm/exceptions.h \
   nevm/fixedhash.cpp \
   nevm/fixedhash.h \
+  nevm/response.h \
   nevm/rlp.cpp \
   nevm/rlp.h \
   nevm/sha3.cpp \
@@ -460,7 +479,8 @@ libsyscoin_util_a-clientversion.$(OBJEXT): obj/build.h
 
 
 
-# node #
+# SYSCOIN: Fork-owned services are interleaved with inherited node sources in
+# this contiguous archive manifest.
 libsyscoin_node_a_CPPFLAGS = $(AM_CPPFLAGS) $(SYSCOIN_INCLUDES) $(LEVELDB_CPPFLAGS) $(BOOST_CPPFLAGS) $(MINIUPNPC_CPPFLAGS) $(NATPMP_CPPFLAGS) $(EVENT_CFLAGS) $(EVENT_PTHREADS_CFLAGS)
 libsyscoin_node_a_CXXFLAGS = $(AM_CXXFLAGS) $(PIE_FLAGS)
 libsyscoin_node_a_SOURCES = \
@@ -474,29 +494,96 @@ libsyscoin_node_a_SOURCES = \
   governance/governanceclasses.cpp \
   governance/governancecommon.cpp \
   governance/governanceobject.cpp \
+  governance/pq_governance_auth.cpp \
   governance/governanceexceptions.cpp \
   governance/governancevalidators.cpp \
   governance/governancevote.cpp \
   governance/governancevotedb.cpp \
+  evo/auxiliary_history_gc.cpp \
+  evo/auxiliary_history_gc.h \
   evo/deterministicmns.cpp \
   evo/mnauth.cpp \
   evo/dmnstate.cpp \
+  evo/provider_revoke_payload.h \
   evo/providertx.cpp \
+  evo/pq_providertx.cpp \
+  evo/pq_providertx.h \
+  evo/pq_payment_probation.cpp \
+  evo/pq_payment_probation.h \
+  evo/pq_payment_probation_db.cpp \
+  evo/pq_payment_probation_db.h \
+  evo/pq_registry.cpp \
+  evo/pq_registry.h \
   evo/specialtx.cpp \
-  llmq/quorums.cpp \
   llmq/quorums_blockprocessor.cpp \
   llmq/quorums_commitment.cpp \
   llmq/quorums_chainlocks.cpp \
-  llmq/quorums_btccheckpoints.cpp \
-  llmq/quorums_debug.cpp \
-  llmq/quorums_dkgsessionhandler.cpp \
-  llmq/quorums_dkgsessionmgr.cpp \
-  llmq/quorums_dkgsession.cpp \
   llmq/quorums_init.cpp \
-  llmq/quorums_signing.cpp \
-  llmq/quorums_signing_shares.cpp \
   llmq/quorums_utils.cpp \
+  llmq/legacy_quorum_commitment.cpp \
+  llmq/legacy_quorum_commitment.h \
+  llmq/btc_header_policy.cpp \
+  llmq/btc_header_policy.h \
+  llmq/pq_chainlock_relay.cpp \
+  llmq/pq_chainlock_relay.h \
+  llmq/pq_chainlock_types.cpp \
+  llmq/pq_chainlock_types.h \
+  llmq/pq_chainlock_collector.cpp \
+  llmq/pq_chainlock_collector.h \
+  llmq/pq_chainlock_persistence.cpp \
+  llmq/pq_chainlock_persistence.h \
+  llmq/pq_chainlock_test_fixture.cpp \
+  llmq/pq_chainlock_test_fixture.h \
+  llmq/pq_coinbase.cpp \
+  llmq/pq_coinbase.h \
+  llmq/pq_btcc.cpp \
+  llmq/pq_btcc.h \
+  llmq/pq_payment_audit.cpp \
+  llmq/pq_payment_audit.h \
+  llmq/pq_payment_audit_collector.cpp \
+  llmq/pq_payment_audit_collector.h \
+  llmq/pq_payment_audit_signer.cpp \
+  llmq/pq_payment_audit_signer.h \
+  llmq/pq_payment_audit_staging_store.cpp \
+  llmq/pq_payment_audit_staging_store.h \
+  llmq/pq_payment_audit_store.cpp \
+  llmq/pq_payment_audit_store.h \
+  llmq/pq_payment_audit_verify.cpp \
+  llmq/pq_payment_audit_verify.h \
+  llmq/pq_chainlock_schedule.cpp \
+  llmq/pq_chainlock_schedule.h \
+  llmq/pq_chainlock_store.cpp \
+  llmq/pq_chainlock_store.h \
+  llmq/pq_child_key_derivation.h \
+  llmq/pq_scheduled_signer.cpp \
+  llmq/pq_scheduled_signer.h \
+  llmq/pq_scheduled_share.cpp \
+  llmq/pq_scheduled_share.h \
+  llmq/pq_child_key_tree.cpp \
+  llmq/pq_child_key_tree.h \
+  llmq/pq_chainlock_signer.cpp \
+  llmq/pq_chainlock_signer.h \
+  llmq/pq_chainlock_verify.cpp \
+  llmq/pq_chainlock_verify.h \
+  llmq/pq_global_auth.cpp \
+  llmq/pq_global_auth.h \
+  llmq/pq_mnauth.cpp \
+  llmq/pq_mnauth.h \
+  llmq/pq_operator_key_state.cpp \
+  llmq/pq_operator_key_state.h \
+  llmq/pq_recovery_refresh.cpp \
+  llmq/pq_recovery_refresh.h \
+  llmq/pq_roster_beacon.cpp \
+  llmq/pq_roster_beacon.h \
+  llmq/pq_quorum_builder.cpp \
+  llmq/pq_quorum_builder.h \
+  llmq/pq_quorum_overlay.cpp \
+  llmq/pq_quorum_overlay.h \
+  llmq/pq_signer_journal.cpp \
+  llmq/pq_signer_journal.h \
   masternode/activemasternode.cpp \
+  masternode/pq_operatorkeys.cpp \
+  masternode/pq_operatorkeys.h \
   masternode/masternodemeta.cpp \
   masternode/masternodepayments.cpp \
   masternode/masternodesync.cpp \
@@ -556,6 +643,9 @@ libsyscoin_node_a_SOURCES = \
   node/mini_miner.cpp \
   node/minisketchwrapper.cpp \
   node/peerman_args.cpp \
+  node/pq_legacy_database.cpp \
+  node/pq_legacy_migration.cpp \
+  node/pq_legacy_upgrade.cpp \
   node/psbt.cpp \
   node/transaction.cpp \
   node/interface_ui.cpp \
@@ -613,7 +703,8 @@ endif
 
 # zmq #
 if ENABLE_ZMQ
-libsyscoin_zmq_a_CPPFLAGS = $(AM_CPPFLAGS) $(SYSCOIN_INCLUDES) $(ZMQ_CFLAGS)
+# SYSCOIN: Paired-state notifications include validation data with Boost indexes.
+libsyscoin_zmq_a_CPPFLAGS = $(AM_CPPFLAGS) $(SYSCOIN_INCLUDES) $(BOOST_CPPFLAGS) $(ZMQ_CFLAGS)
 libsyscoin_zmq_a_CXXFLAGS = $(AM_CXXFLAGS) $(PIE_FLAGS)
 libsyscoin_zmq_a_SOURCES = \
   zmq/zmqabstractnotifier.cpp \
@@ -639,6 +730,7 @@ libsyscoin_wallet_a_SOURCES = \
   wallet/fees.cpp \
   wallet/interfaces.cpp \
   wallet/load.cpp \
+  wallet/pqkey.cpp \
   wallet/receive.cpp \
   wallet/rpc/addresses.cpp \
   wallet/rpc/backup.cpp \
@@ -692,6 +784,8 @@ crypto_libsyscoin_crypto_base_la_CPPFLAGS = $(AM_CPPFLAGS)
 crypto_libsyscoin_crypto_base_la_CXXFLAGS = $(AM_CXXFLAGS) $(PIE_FLAGS) -static
 crypto_libsyscoin_crypto_base_la_LDFLAGS = $(AM_LDFLAGS) -static
 
+# SYSCOIN: Fork-only cryptography sources are grouped at the tail
+# of this contiguous list because the MSVC project generator consumes it whole.
 crypto_libsyscoin_crypto_base_la_SOURCES = \
   crypto/aes.cpp \
   crypto/aes.h \
@@ -721,7 +815,9 @@ crypto_libsyscoin_crypto_base_la_SOURCES = \
   crypto/sha512.cpp \
   crypto/sha512.h \
   crypto/siphash.cpp \
-  crypto/siphash.h
+  crypto/siphash.h \
+  crypto/shrincs_dev.cpp \
+  crypto/shrincs_dev.h
 
 if USE_ASM
 crypto_libsyscoin_crypto_base_la_SOURCES += crypto/sha256_sse4.cpp
@@ -764,13 +860,12 @@ crypto_libsyscoin_crypto_arm_shani_la_CPPFLAGS += -DENABLE_ARM_SHANI
 crypto_libsyscoin_crypto_arm_shani_la_SOURCES = crypto/sha256_arm_shani.cpp
 
 # consensus #
+# SYSCOIN: Historical BLS is opaque replay data, not linked consensus code.
 libsyscoin_consensus_a_CPPFLAGS = $(AM_CPPFLAGS) $(SYSCOIN_INCLUDES)
 libsyscoin_consensus_a_CXXFLAGS = $(AM_CXXFLAGS) $(PIE_FLAGS)
 libsyscoin_consensus_a_SOURCES = \
   arith_uint256.cpp \
   arith_uint256.h \
-  bls/bls.cpp \
-  bls/bls.h \
   consensus/amount.h \
   consensus/merkle.cpp \
   consensus/merkle.h \
@@ -791,6 +886,8 @@ libsyscoin_consensus_a_SOURCES = \
   script/syscoinconsensus.cpp \
   script/interpreter.cpp \
   script/interpreter.h \
+  script/p2mr.cpp \
+  script/p2mr.h \
   script/script.cpp \
   script/script.h \
   script/script_error.cpp \
@@ -868,14 +965,10 @@ endif
 #
 
 # util #
+# SYSCOIN: Live BLS verification and worker utilities are retired.
 libsyscoin_util_a_CPPFLAGS = $(AM_CPPFLAGS) $(SYSCOIN_INCLUDES)
 libsyscoin_util_a_CXXFLAGS = $(AM_CXXFLAGS) $(PIE_FLAGS)
 libsyscoin_util_a_SOURCES = \
-  bls/bls_batchverifier.h \
-  bls/bls_ies.cpp \
-  bls/bls_ies.h \
-  bls/bls_worker.cpp \
-  bls/bls_worker.h \
   support/lockedpool.cpp \
   chainparamsbase.cpp \
   clientversion.cpp \
@@ -938,6 +1031,7 @@ if TARGET_WINDOWS
 syscoin_daemon_sources += syscoind-res.rc
 endif
 # SYSCOIN need getauxwork and mempool stuff inside of wallet so server needs linking here for now but order has to be after wallet
+# SYSCOIN: Node binaries link PQ crypto without the retired BLS/GMP closure.
 syscoin_bin_ldadd = \
   $(LIBSYSCOIN_WALLET) \
   $(LIBSYSCOIN_NODE) \
@@ -947,14 +1041,12 @@ syscoin_bin_ldadd = \
   $(LIBSYSCOIN_ZMQ) \
   $(LIBSYSCOIN_CONSENSUS) \
   $(LIBSYSCOIN_CRYPTO) \
-  $(LIBDASHBLS) \
   $(LIBLEVELDB) \
   $(LIBMEMENV) \
   $(LIBSECP256K1) \
-  $(LIBNEVM) \
-  $(LIBDASHBLS)
+  $(LIBNEVM)
 
-syscoin_bin_ldadd += $(BDB_LIBS) $(MINIUPNPC_LIBS) $(NATPMP_LIBS) $(EVENT_PTHREADS_LIBS) $(EVENT_LIBS) $(ZMQ_LIBS) $(SQLITE_LIBS) $(GMP_LIBS)
+syscoin_bin_ldadd += $(BDB_LIBS) $(MINIUPNPC_LIBS) $(NATPMP_LIBS) $(EVENT_PTHREADS_LIBS) $(EVENT_LIBS) $(ZMQ_LIBS) $(SQLITE_LIBS)
 
 syscoind_SOURCES = $(syscoin_daemon_sources) init/syscoind.cpp
 syscoind_CPPFLAGS = $(syscoin_bin_cppflags)
@@ -979,6 +1071,7 @@ syscoin_cli_SOURCES += syscoin-cli-res.rc
 endif
 
 
+# SYSCOIN: The CLI has no legacy BLS runtime dependency.
 syscoin_cli_LDADD = \
   $(LIBSYSCOIN_CLI) \
   $(LIBUNIVALUE) \
@@ -986,7 +1079,7 @@ syscoin_cli_LDADD = \
   $(LIBSYSCOIN_UTIL) \
   $(LIBSYSCOIN_CRYPTO)
 
-syscoin_cli_LDADD += $(EVENT_LIBS) $(LIBDASHBLS)
+syscoin_cli_LDADD += $(EVENT_LIBS)
 #
 
 # syscoin-tx binary #
@@ -999,6 +1092,7 @@ if TARGET_WINDOWS
 syscoin_tx_SOURCES += syscoin-tx-res.rc
 endif
 
+# SYSCOIN: Offline transaction tooling uses the BLS-free consensus closure.
 syscoin_tx_LDADD = \
   $(LIBUNIVALUE) \
   $(LIBSYSCOIN_COMMON) \
@@ -1007,11 +1101,8 @@ syscoin_tx_LDADD = \
   $(LIBSYSCOIN_CRYPTO) \
   $(LIBLEVELDB) \
   $(LIBMEMENV) \
-  $(LIBDASHBLS) \
   $(LIBSECP256K1) \
-  $(LIBNEVM) \
-  $(LIBDASHBLS) \
-  $(GMP_LIBS)
+  $(LIBNEVM)
 #
 
 # syscoin-util binary #
@@ -1024,17 +1115,15 @@ if TARGET_WINDOWS
 syscoin_util_SOURCES += syscoin-util-res.rc
 endif
 
+# SYSCOIN: Utility binaries use the BLS-free consensus closure.
 syscoin_util_LDADD = \
   $(LIBSYSCOIN_COMMON) \
   $(LIBSYSCOIN_UTIL) \
   $(LIBSYSCOIN_CONSENSUS) \
   $(LIBSYSCOIN_CRYPTO) \
-  $(LIBDASHBLS) \
   $(LIBSECP256K1) \
   $(LIBNEVM) \
-  $(LIBDASHBLS) \
-  $(LIBUNIVALUE) \
-  $(GMP_LIBS)
+  $(LIBUNIVALUE)
 #
 
 # syscoin-wallet binary #
@@ -1055,34 +1144,66 @@ if BUILD_SYSCOIN_LIBS
 lib_LTLIBRARIES += $(LIBSYSCOINCONSENSUS)
 
 include_HEADERS = script/syscoinconsensus.h
-libsyscoinconsensus_la_SOURCES = support/cleanse.cpp $(crypto_libsyscoin_crypto_base_la_SOURCES) $(libsyscoin_consensus_a_SOURCES)
+# SYSCOIN: Keep the public script-verification library crypto closure explicit.
+# Witness v2 requires the SHRINCS verifier but no quorum or transport algorithms.
+libsyscoinconsensus_la_SOURCES = \
+  support/cleanse.cpp \
+  crypto/hmac_sha512.cpp \
+  crypto/ripemd160.cpp \
+  crypto/sha1.cpp \
+  crypto/sha256.cpp \
+  crypto/sha512.cpp \
+  crypto/shrincs_dev.cpp \
+  crypto/shrincs_dev.h \
+  $(libsyscoin_consensus_a_SOURCES)
+
+if USE_ASM
+libsyscoinconsensus_la_SOURCES += crypto/sha256_sse4.cpp
+endif
 
 
 libsyscoinconsensus_la_LDFLAGS = $(AM_LDFLAGS) -no-undefined $(RELDFLAGS)
-libsyscoinconsensus_la_LIBADD = $(LIBDASHBLS) $(LIBSECP256K1) $(GMP_LIBS)
+# SYSCOIN: Windows exports the public API through dllexport. Its static-runtime
+# DLL link command in configure.ac is used when no libtool export list is supplied.
+if !TARGET_WINDOWS
+libsyscoinconsensus_la_LDFLAGS += -export-symbols-regex '^_?syscoinconsensus_'
+endif
+libsyscoinconsensus_la_LIBADD = $(LIBSECP256K1)
 libsyscoinconsensus_la_CPPFLAGS = $(AM_CPPFLAGS) -I$(builddir)/obj -I$(srcdir)/secp256k1/include -DBUILD_SYSCOIN_INTERNAL
-libsyscoinconsensus_la_CPPFLAGS += -I$(srcdir)/dashbls/include -I$(srcdir)/dashbls/depends/relic/include -I$(srcdir)/dashbls/depends/mimalloc/include
 libsyscoinconsensus_la_CPPFLAGS += -I$(srcdir)/immer
 libsyscoinconsensus_la_CXXFLAGS = $(AM_CXXFLAGS) $(PIE_FLAGS)
 
 endif
 
-#
-# syscoin pre-built binaries #
-dist_bin_SCRIPTS =
+# SYSCOIN: Only Linux x86-64 installs the managed engine. Keep ordinary
+# compilation independent of the separate, checksum-pinned static build.
+if INSTALL_SYSGETH
+install-exec-local:
+	$(AM_V_at)$(MKDIR_P) "$(DESTDIR)$(bindir)"
+	$(AM_V_at)"$(top_srcdir)/contrib/sysgeth.sh" "$(DESTDIR)$(bindir)/sysgeth"
+
+uninstall-local:
+	$(AM_V_at)rm -f "$(DESTDIR)$(bindir)/sysgeth"
+endif
+
 nodist_bin_SCRIPTS =
-if TARGET_X86_64_LINUX
-dist_bin_SCRIPTS += bin/linux/x86_64/sysgeth
+# SYSCOIN: Package the managed Bitcoin-header helper and its license.
+btcheadernodedocdir = $(docdir)/btcheadernode
+nodist_btcheadernodedoc_DATA =
+# SYSCOIN: release builds enable this helper on every supported Linux/macOS
+# architecture. Developer builds retain an explicit configure opt-out.
 if ENABLE_BTCHEADERNODE_BUILD
 BTCHEADERNODE_BIN_STAMP = bin/btcheadernode/.build-stamp
 nodist_bin_SCRIPTS += \
   bin/btcheadernode/bin/bitcoind \
   bin/btcheadernode/bin/bitcoin-cli
+nodist_btcheadernodedoc_DATA += bin/btcheadernode/COPYING.bitcoin-core
 
 $(BTCHEADERNODE_BIN_STAMP): $(top_srcdir)/contrib/btcheadernode/build-bitcoin-header-node.sh \
 	$(top_srcdir)/contrib/btcheadernode/bitcoin.lock \
+	$(top_srcdir)/contrib/btcheadernode/COPYING.bitcoin-core \
 	$(top_srcdir)/contrib/btcheadernode/patches/headers-only.diff
-	$(AM_V_at)CC="$(CC)" CXX="$(CXX)" CPPFLAGS="$(CPPFLAGS)" CFLAGS="$(CFLAGS)" CXXFLAGS="$(CXXFLAGS)" LDFLAGS="$(LDFLAGS)" $(top_srcdir)/contrib/btcheadernode/build-bitcoin-header-node.sh --src-root "$(abs_top_srcdir)" --build-root "$(abs_top_builddir)"
+	$(AM_V_at)HOST="$(host)" CC="$(CC)" CXX="$(CXX)" AR="$(AR)" RANLIB="$(RANLIB)" NM="$(NM)" STRIP="$(STRIP)" CPPFLAGS="$(CPPFLAGS)" CFLAGS="$(CFLAGS)" CXXFLAGS="$(CXXFLAGS)" LDFLAGS="$(LDFLAGS)" $(top_srcdir)/contrib/btcheadernode/build-bitcoin-header-node.sh --src-root "$(abs_top_srcdir)" --build-root "$(abs_top_builddir)"
 	$(AM_V_at)mkdir -p "$(dir $@)"
 	$(AM_V_at)touch "$@"
 
@@ -1091,15 +1212,10 @@ bin/btcheadernode/bin/bitcoind: $(BTCHEADERNODE_BIN_STAMP)
 
 bin/btcheadernode/bin/bitcoin-cli: $(BTCHEADERNODE_BIN_STAMP)
 	@test -x "$@"
-endif
-endif
-# if TARGET_ARM_LINUX
-# dist_bin_SCRIPTS += bin/linux/arm/sysgeth
-# endif
-# if TARGET_AARCH64_LINUX
-# dist_bin_SCRIPTS += bin/linux/aarch64/sysgeth
-# endif
 
+bin/btcheadernode/COPYING.bitcoin-core: $(BTCHEADERNODE_BIN_STAMP)
+	@test -f "$@"
+endif
 
 CTAES_DIST =  crypto/ctaes/bench.c
 CTAES_DIST += crypto/ctaes/ctaes.c
@@ -1107,13 +1223,14 @@ CTAES_DIST += crypto/ctaes/ctaes.h
 CTAES_DIST += crypto/ctaes/README.md
 CTAES_DIST += crypto/ctaes/test.c
 
+# The native signer uses the same pinned implementation on every supported host.
+shrincsdocdir = $(docdir)/pq-crypto/shrincs
+dist_shrincsdoc_DATA = native/LICENSE.shrincs
+
 CLEANFILES = $(EXTRA_LIBRARIES)
-if TARGET_X86_64_LINUX
 if ENABLE_BTCHEADERNODE_BUILD
 CLEANFILES += bin/btcheadernode/.build-stamp
 endif
-endif
-
 CLEANFILES += *.gcda *.gcno
 CLEANFILES += compat/*.gcda compat/*.gcno
 CLEANFILES += consensus/*.gcda consensus/*.gcno
@@ -1135,13 +1252,10 @@ CLEANFILES += zmq/*.gcda zmq/*.gcno
 CLEANFILES += obj/build.h
 
 
-IMMER_DIST = immer/immer
-LIBDASHBLS_DIST = dashbls
-
-EXTRA_DIST = \
+IMMER_DIST = immer/immer immer/LICENSE immer/README.syscoin
+EXTRA_DIST = $(NATIVE_INPUTS) native/proof.h \
   $(CTAES_DIST)   \
-  $(IMMER_DIST)   \
-  $(LIBDASHBLS_DIST)
+  $(IMMER_DIST)
 
 config/syscoin-config.h: config/stamp-h1
 	@$(MAKE) -C $(top_builddir) $(subdir)/$(@)
@@ -1150,8 +1264,8 @@ config/stamp-h1: $(top_srcdir)/$(subdir)/config/syscoin-config.h.in $(top_buildd
 $(top_srcdir)/$(subdir)/config/syscoin-config.h.in:  $(am__configure_deps)
 	$(AM_V_at)$(MAKE) -C $(top_srcdir) $(subdir)/config/syscoin-config.h.in
 
+# SYSCOIN: Legacy BLS no longer has a nested build tree to clean.
 clean-local:
-	-$(MAKE) -C dashbls clean
 	-$(MAKE) -C secp256k1 clean
 	-rm -f leveldb/*/*.gcda leveldb/*/*.gcno leveldb/helpers/memenv/*.gcda leveldb/helpers/memenv/*.gcno
 	-rm -f config.h

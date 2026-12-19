@@ -3,12 +3,60 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <psbt.h>
+#include <chainparams.h>
 
+#include <crypto/shrincs_dev.h>
 #include <policy/policy.h>
+#include <script/p2mr.h> // SYSCOIN: verify pending P2MR witnesses on finalization.
 #include <script/signingprovider.h>
+#include <script/solver.h>
 #include <util/check.h>
 #include <util/strencodings.h>
 
+#include <algorithm>
+
+namespace {
+// SYSCOIN: BIP174 proprietary input key, identifier "syscoin", subtype 1, no key data.
+const PSBTProprietary& P2MRPartialKey()
+{
+    static const PSBTProprietary key{
+        1, {'s','y','s','c','o','i','n'}, {PSBT_IN_PROPRIETARY, 7, 's','y','s','c','o','i','n', 1}, {}};
+    return key;
+}
+
+bool VerifyPendingP2MRWitness(const PSBTProprietary& entry, const CMutableTransaction& tx, unsigned int index,
+                              const CTxOut& utxo, const PrecomputedTransactionData& txdata, CScriptWitness& witness,
+                              unsigned extra_flags)
+{
+    // The control byte and the fixed-size signature determine the split.
+    // VerifyScript authenticates the actual role, key, leaf, control and prevout.
+    constexpr size_t control_size{p2mr::CONTROL_BASE_SIZE + uint256::size()};
+    constexpr size_t key_size{sizeof(shrincs_dev::PublicKey)};
+    if (entry.value.size() <= control_size + key_size || !(extra_flags & SCRIPT_VERIFY_SHRINCS_PAYMENT)) return false;
+    const auto start{entry.value.begin()}, control{entry.value.end() - control_size};
+    if (*control != (p2mr::SHRINCS_PAYMENT_LEAF | 1)) return false;
+    const size_t sig_size{shrincs_dev::SignatureSize(*start)};
+    if (entry.value.size() <= sig_size + control_size + key_size) return false;
+    const auto key{start + sig_size}, leaf{key + key_size};
+    if (control - leaf != 67 && control - leaf != 68 && control - leaf != p2mr::BOUND_COLLATERAL_LEAF_SIZE) return false;
+    witness.stack = {{start, key}, {key, leaf}, {leaf, control}, {control, entry.value.end()}};
+    const MutableTransactionSignatureChecker checker{&tx, index, utxo.nValue, txdata, MissingDataBehavior::FAIL};
+    return VerifyScript({}, utxo.scriptPubKey, &witness, STANDARD_SCRIPT_VERIFY_FLAGS | extra_flags, checker, nullptr, &Params().GetConsensus().hashGenesisBlock);
+}
+} // namespace
+
+bool PSBTInput::HasP2MRPartialWitness() const
+{
+    return m_proprietary.contains(P2MRPartialKey());
+}
+
+void PSBTInput::SetP2MRPartialWitness(const CScriptWitness& witness)
+{
+    PSBTProprietary entry{P2MRPartialKey()};
+    for (const auto& item : witness.stack) entry.value.insert(entry.value.end(), item.begin(), item.end());
+    m_proprietary.erase(entry);
+    m_proprietary.insert(std::move(entry));
+}
 
 PartiallySignedTransaction::PartiallySignedTransaction(const CMutableTransaction& tx) : tx(tx)
 {
@@ -53,6 +101,7 @@ bool PartiallySignedTransaction::AddInput(const CTxIn& txin, PSBTInput& psbtin)
     }
     tx->vin.push_back(txin);
     psbtin.partial_sigs.clear();
+    psbtin.m_proprietary.erase(P2MRPartialKey()); // SYSCOIN: a pending witness signs the prior transaction.
     psbtin.final_script_sig.clear();
     psbtin.final_script_witness.SetNull();
     inputs.push_back(psbtin);
@@ -84,6 +133,15 @@ bool PartiallySignedTransaction::GetInputUTXO(CTxOut& utxo, int input_index) con
         return false;
     }
     return true;
+}
+
+bool PSBTInput::WitnessUTXOMatches(const CTxOut& prevout) const
+{
+    // Spendable witness UTXOs encode only value and script. The full parent
+    // reconstructs asset balances from a separate allocation output.
+    return witness_utxo.IsNull() || (witness_utxo.nValue == prevout.nValue &&
+           witness_utxo.scriptPubKey == prevout.scriptPubKey && witness_utxo.vchNEVMData == prevout.vchNEVMData &&
+           (witness_utxo.assetInfo.IsNull() || witness_utxo.assetInfo == prevout.assetInfo));
 }
 
 bool PSBTInput::IsNull() const
@@ -203,6 +261,10 @@ void PSBTInput::Merge(const PSBTInput& input)
     }
 
     partial_sigs.insert(input.partial_sigs.begin(), input.partial_sigs.end());
+    // SYSCOIN: carry an unfinalized opening across combinepsbt.
+    if (const auto pending{input.m_proprietary.find(P2MRPartialKey())}; pending != input.m_proprietary.end()) {
+        m_proprietary.insert(*pending);
+    }
     ripemd160_preimages.insert(input.ripemd160_preimages.begin(), input.ripemd160_preimages.end());
     sha256_preimages.insert(input.sha256_preimages.begin(), input.sha256_preimages.end());
     hash160_preimages.insert(input.hash160_preimages.begin(), input.hash160_preimages.end());
@@ -295,7 +357,7 @@ bool PSBTInputSigned(const PSBTInput& input)
     return !input.final_script_sig.empty() || !input.final_script_witness.IsNull();
 }
 
-bool PSBTInputSignedAndVerified(const PartiallySignedTransaction psbt, unsigned int input_index, const PrecomputedTransactionData* txdata)
+bool PSBTInputSignedAndVerified(const PartiallySignedTransaction& psbt, unsigned int input_index, const PrecomputedTransactionData* txdata, unsigned extra_flags)
 {
     CTxOut utxo;
     assert(psbt.inputs.size() >= input_index);
@@ -318,9 +380,9 @@ bool PSBTInputSignedAndVerified(const PartiallySignedTransaction psbt, unsigned 
     }
 
     if (txdata) {
-        return VerifyScript(input.final_script_sig, utxo.scriptPubKey, &input.final_script_witness, STANDARD_SCRIPT_VERIFY_FLAGS, MutableTransactionSignatureChecker{&(*psbt.tx), input_index, utxo.nValue, *txdata, MissingDataBehavior::FAIL});
+        return VerifyScript(input.final_script_sig, utxo.scriptPubKey, &input.final_script_witness, STANDARD_SCRIPT_VERIFY_FLAGS | extra_flags, MutableTransactionSignatureChecker{&(*psbt.tx), input_index, utxo.nValue, *txdata, MissingDataBehavior::FAIL}, nullptr, &Params().GetConsensus().hashGenesisBlock);
     } else {
-        return VerifyScript(input.final_script_sig, utxo.scriptPubKey, &input.final_script_witness, STANDARD_SCRIPT_VERIFY_FLAGS, MutableTransactionSignatureChecker{&(*psbt.tx), input_index, utxo.nValue, MissingDataBehavior::FAIL});
+        return VerifyScript(input.final_script_sig, utxo.scriptPubKey, &input.final_script_witness, STANDARD_SCRIPT_VERIFY_FLAGS | extra_flags, MutableTransactionSignatureChecker{&(*psbt.tx), input_index, utxo.nValue, MissingDataBehavior::FAIL}, nullptr, &Params().GetConsensus().hashGenesisBlock);
     }
 }
 
@@ -372,15 +434,65 @@ PrecomputedTransactionData PrecomputePSBTData(const PartiallySignedTransaction& 
     return txdata;
 }
 
-bool SignPSBTInput(const SigningProvider& provider, PartiallySignedTransaction& psbt, int index, const PrecomputedTransactionData* txdata, int sighash,  SignatureData* out_sigdata, bool finalize)
+bool PSBTSighashesMatch(const PartiallySignedTransaction& psbt, int requested, bool allow_legacy_all)
+{
+    for (size_t i = 0; i < psbt.inputs.size(); ++i) {
+        const auto& input{psbt.inputs[i]};
+        if (!input.sighash_type || PSBTInputSigned(input)) continue;
+        // An offline cosigner can lack the other signer's UTXO. Only a known
+        // script can justify treating DEFAULT as a different explicit type.
+        if (requested != SIGHASH_DEFAULT || (!input.non_witness_utxo && input.witness_utxo.IsNull())) {
+            if (*input.sighash_type != requested) return false;
+            continue;
+        }
+
+        // DEFAULT is an RPC choice. Only Taproot and P2MR actually sign with
+        // zero. BASE and WITNESS_V0 signatures always encode a nonzero mode.
+        CTxOut prevout;
+        if (!psbt.GetInputUTXO(prevout, i) || !input.WitnessUTXOMatches(prevout)) return false;
+        std::vector<std::vector<unsigned char>> solutions;
+        const auto type{Solver(prevout.scriptPubKey, solutions)};
+        if (type == TxoutType::WITNESS_V1_TAPROOT || p2mr::IsOutput(prevout.scriptPubKey)) {
+            if (*input.sighash_type != SIGHASH_DEFAULT) return false;
+        } else if (!allow_legacy_all || *input.sighash_type != SIGHASH_ALL ||
+                   (type != TxoutType::PUBKEY && type != TxoutType::PUBKEYHASH && type != TxoutType::SCRIPTHASH &&
+                    type != TxoutType::MULTISIG && type != TxoutType::WITNESS_V0_KEYHASH && type != TxoutType::WITNESS_V0_SCRIPTHASH)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool SignPSBTInput(const SigningProvider& provider, PartiallySignedTransaction& psbt, int index, const PrecomputedTransactionData* txdata, int sighash,  SignatureData* out_sigdata, bool finalize, unsigned extra_flags)
 {
     PSBTInput& input = psbt.inputs.at(index);
     const CMutableTransaction& tx = *psbt.tx;
 
-    if (PSBTInputSignedAndVerified(psbt, index, txdata)) {
+    if (PSBTInputSignedAndVerified(psbt, index, txdata, extra_flags)) {
         return true;
     }
 
+    // A final P2MR witness must pass script verification before it can be
+    // considered complete. Generic signature merging may preserve final fields.
+    if (PSBTInputSigned(input)) {
+        CTxOut previous;
+        if (psbt.GetInputUTXO(previous, index) && p2mr::IsOutput(previous.scriptPubKey)) return false;
+    }
+    if (const auto pending{input.m_proprietary.find(P2MRPartialKey())}; pending != input.m_proprietary.end()) {
+        CTxOut utxo;
+        if (psbt.GetInputUTXO(utxo, index) && p2mr::IsOutput(utxo.scriptPubKey)) {
+            CScriptWitness witness;
+            if (!txdata || !txdata->m_spent_outputs_ready || input.sighash_type.value_or(SIGHASH_DEFAULT) != SIGHASH_DEFAULT ||
+                !input.WitnessUTXOMatches(utxo) ||
+                !VerifyPendingP2MRWitness(*pending, tx, index, utxo, *txdata, witness, extra_flags)) return false;
+            if (finalize) {
+                input.final_script_sig.clear();
+                input.final_script_witness = std::move(witness);
+                input.m_proprietary.erase(pending);
+            }
+            return true;
+        }
+    }
     // Fill SignatureData with input info
     SignatureData sigdata;
     input.FillSignatureData(sigdata);
@@ -465,6 +577,9 @@ void RemoveUnnecessaryTransactions(PartiallySignedTransaction& psbtx, const int&
                 to_drop.clear();
                 break;
             }
+            // SYSCOIN: an offline owner signer needs the matching funding transaction.
+            // The witness program conceals the role until its pending or final opening.
+            if (p2mr::IsOutput(input.witness_utxo.scriptPubKey) && !PSBTInputSigned(input) && !input.HasP2MRPartialWitness()) continue;
             if (input.non_witness_utxo) {
                 to_drop.push_back(i);
             }
@@ -477,7 +592,7 @@ void RemoveUnnecessaryTransactions(PartiallySignedTransaction& psbtx, const int&
     }
 }
 
-bool FinalizePSBT(PartiallySignedTransaction& psbtx)
+bool FinalizePSBT(PartiallySignedTransaction& psbtx, unsigned extra_flags)
 {
     // Finalize input signatures -- in case we have partial signatures that add up to a complete
     //   signature, but have not combined them yet (e.g. because the combiner that created this
@@ -486,17 +601,17 @@ bool FinalizePSBT(PartiallySignedTransaction& psbtx)
     bool complete = true;
     const PrecomputedTransactionData txdata = PrecomputePSBTData(psbtx);
     for (unsigned int i = 0; i < psbtx.tx->vin.size(); ++i) {
-        complete &= SignPSBTInput(DUMMY_SIGNING_PROVIDER, psbtx, i, &txdata, SIGHASH_ALL, nullptr, true);
+        complete &= SignPSBTInput(DUMMY_SIGNING_PROVIDER, psbtx, i, &txdata, SIGHASH_ALL, nullptr, true, extra_flags);
     }
 
     return complete;
 }
 
-bool FinalizeAndExtractPSBT(PartiallySignedTransaction& psbtx, CMutableTransaction& result)
+bool FinalizeAndExtractPSBT(PartiallySignedTransaction& psbtx, CMutableTransaction& result, unsigned extra_flags)
 {
     // It's not safe to extract a PSBT that isn't finalized, and there's no easy way to check
     //   whether a PSBT is finalized without finalizing it, so we just do this.
-    if (!FinalizePSBT(psbtx)) {
+    if (!FinalizePSBT(psbtx, extra_flags)) {
         return false;
     }
 

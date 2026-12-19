@@ -183,6 +183,7 @@ enum class DatabaseFormat {
 struct DatabaseOptions {
     bool require_existing = false;
     bool require_create = false;
+    bool reset_shrincs_compact_binding = false; //!< A restored wallet does not inherit local compact grants.
     std::optional<DatabaseFormat> require_format;
     uint64_t create_flags = 0;
     SecureString create_passphrase;

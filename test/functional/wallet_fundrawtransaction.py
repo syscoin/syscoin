@@ -9,6 +9,7 @@ from decimal import Decimal
 from itertools import product
 from math import ceil
 
+from test_framework.address import program_to_witness
 from test_framework.descriptors import descsum_create
 from test_framework.messages import (
     COIN,
@@ -277,6 +278,11 @@ class RawTransactionsTest(SyscoinTestFramework):
         assert_equal(utx['txid'], dec_tx['vin'][0]['txid'])
 
         assert_raises_rpc_error(-5, "Change address must be a valid syscoin address", self.nodes[2].fundrawtransaction, rawtx, changeAddress='foobar')
+        # A well-formed P2MR address still requires activation before the wallet
+        # creates any output to it, including an explicitly requested change output.
+        premature = program_to_witness(2, bytes(range(32)))
+        assert_raises_rpc_error(-4, "P2MR is not active at the next block height",
+                                self.nodes[2].fundrawtransaction, rawtx, changeAddress=premature)
 
     def test_valid_change_address(self):
         self.log.info("Test fundrawtxn with a provided change address")

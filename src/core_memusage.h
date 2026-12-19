@@ -26,7 +26,8 @@ static inline size_t RecursiveDynamicUsage(const CTxIn& in) {
 }
 
 static inline size_t RecursiveDynamicUsage(const CTxOut& out) {
-    return RecursiveDynamicUsage(out.scriptPubKey);
+    // SYSCOIN: Include retained PoDA payload allocation in the mempool budget.
+    return RecursiveDynamicUsage(out.scriptPubKey) + memusage::DynamicUsage(out.vchNEVMData);
 }
 
 static inline size_t RecursiveDynamicUsage(const CTransaction& tx) {

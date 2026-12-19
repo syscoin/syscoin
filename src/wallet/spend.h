@@ -78,6 +78,8 @@ struct CoinFilterParams {
     bool include_immature_coinbase{false};
     // By default, skip locked UTXOs
     bool skip_locked{true};
+    // SYSCOIN: Asset-bearing outputs are inventory, not automatic SYS funding.
+    bool include_assets{false};
 };
 
 /**
@@ -171,6 +173,9 @@ struct PreSelectedInputs
         coins.insert(std::make_shared<COutput>(output));
     }
 };
+
+// SYSCOIN: wallet-created transactions apply the spending rules of the next block.
+bool IsPrematureP2MROutput(const CWallet& wallet, const CScript& script) EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet);
 
 /**
  * Fetch and validate coin control selected inputs.

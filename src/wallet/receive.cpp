@@ -5,6 +5,7 @@
 #include <consensus/amount.h>
 #include <consensus/consensus.h>
 #include <wallet/receive.h>
+#include <script/p2mr.h> // SYSCOIN
 #include <wallet/transaction.h>
 #include <wallet/wallet.h>
 
@@ -50,6 +51,14 @@ CAmount TxGetCredit(const CWallet& wallet, const CTransaction& tx, const isminef
 
 bool ScriptIsChange(const CWallet& wallet, const CScript& script)
 {
+    AssertLockHeld(wallet.cs_wallet);
+    if (p2mr::IsOutput(script)) {
+        CTxDestination address;
+        if (!wallet.IsPaymentP2MRScript(script) || !ExtractDestination(script, address)) return false;
+        // SYSCOIN: Selective backups carry the PAYMENT key without its wallet-local change purpose.
+        const auto* entry{wallet.FindAddressBookEntry(address, /*allow_change=*/true)};
+        return entry && entry->IsChange() && entry->purpose == AddressPurpose::CHANGE;
+    }
     // TODO: fix handling of 'change' outputs. The assumption is that any
     // payment to a script that is ours, but is not in the address book
     // is change. That assumption is likely to break when we implement multisignature
@@ -57,7 +66,6 @@ bool ScriptIsChange(const CWallet& wallet, const CScript& script)
     // a better way of identifying which outputs are 'the send' and which are
     // 'the change' will need to be implemented (maybe extend CWalletTx to remember
     // which output, if any, was change).
-    AssertLockHeld(wallet.cs_wallet);
     if (wallet.IsMine(script))
     {
         CTxDestination address;
@@ -70,30 +78,27 @@ bool ScriptIsChange(const CWallet& wallet, const CScript& script)
     return false;
 }
 
-bool OutputIsChange(const CWallet& wallet, const CTxOut& txout)
+bool OutputIsChange(const CWallet& wallet, const CWalletTx& wtx, size_t index)
 {
-    return ScriptIsChange(wallet, txout.scriptPubKey);
+    const auto& script{wtx.tx->vout.at(index).scriptPubKey};
+    // SYSCOIN: a reserved PAYMENT address can also be an explicit recipient. Only the
+    // wallet's recorded output index establishes change; older or external transactions
+    // preserve their PAYMENT outputs unless the caller designates change when bumping.
+    if (p2mr::IsOutput(script)) return wtx.m_p2mr_change_index == index && wallet.IsPaymentP2MRScript(script);
+    return ScriptIsChange(wallet, script);
 }
 
-CAmount OutputGetChange(const CWallet& wallet, const CTxOut& txout)
-{
-    AssertLockHeld(wallet.cs_wallet);
-    if (!MoneyRange(txout.nValue))
-        throw std::runtime_error(std::string(__func__) + ": value out of range");
-    return (OutputIsChange(wallet, txout) ? txout.nValue : 0);
-}
-
-CAmount TxGetChange(const CWallet& wallet, const CTransaction& tx)
+static CAmount TxGetChange(const CWallet& wallet, const CWalletTx& wtx)
 {
     LOCK(wallet.cs_wallet);
-    CAmount nChange = 0;
-    for (const CTxOut& txout : tx.vout)
-    {
-        nChange += OutputGetChange(wallet, txout);
-        if (!MoneyRange(nChange))
-            throw std::runtime_error(std::string(__func__) + ": value out of range");
+    CAmount change{0};
+    for (size_t i{0}; i < wtx.tx->vout.size(); ++i) {
+        const auto value{wtx.tx->vout[i].nValue};
+        if (!MoneyRange(value)) throw std::runtime_error(std::string(__func__) + ": value out of range");
+        if (OutputIsChange(wallet, wtx, i)) change += value;
+        if (!MoneyRange(change)) throw std::runtime_error(std::string(__func__) + ": value out of range");
     }
-    return nChange;
+    return change;
 }
 
 static CAmount GetCachableAmount(const CWallet& wallet, const CWalletTx& wtx, CWalletTx::AmountType type, const isminefilter& filter)
@@ -140,7 +145,7 @@ CAmount CachedTxGetChange(const CWallet& wallet, const CWalletTx& wtx)
 {
     if (wtx.fChangeCached)
         return wtx.nChangeCached;
-    wtx.nChangeCached = TxGetChange(wallet, *wtx.tx);
+    wtx.nChangeCached = TxGetChange(wallet, wtx);
     wtx.fChangeCached = true;
     return wtx.nChangeCached;
 }
@@ -219,7 +224,7 @@ void CachedTxGetAmounts(const CWallet& wallet, const CWalletTx& wtx,
         //   2) the output is to us (received)
         if (nDebit > 0)
         {
-            if (!include_change && OutputIsChange(wallet, txout))
+            if (!include_change && OutputIsChange(wallet, wtx, i))
                 continue;
         }
         else if (!(fIsMine & filter))
@@ -385,11 +390,11 @@ std::set< std::set<CTxDestination> > GetAddressGroupings(const CWallet& wallet)
             // group change with input addresses
             if (any_mine)
             {
-               for (const CTxOut& txout : wtx.tx->vout)
-                   if (OutputIsChange(wallet, txout))
+               for (size_t i{0}; i < wtx.tx->vout.size(); ++i)
+                   if (OutputIsChange(wallet, wtx, i))
                    {
                        CTxDestination txoutAddr;
-                       if(!ExtractDestination(txout.scriptPubKey, txoutAddr))
+                       if(!ExtractDestination(wtx.tx->vout[i].scriptPubKey, txoutAddr))
                            continue;
                        grouping.insert(txoutAddr);
                    }

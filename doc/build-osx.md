@@ -6,6 +6,10 @@ This guide describes how to build syscoind, command-line utilities, and GUI on m
 
 ## Preparation
 
+Install [rustup](https://rustup.rs/) before building the node. The native PoDA
+verifier uses the pinned nightly in `src/native/rust-toolchain.toml` and links
+into the node. To prefetch dependencies, run `(cd src/native && cargo fetch --locked)`.
+
 The commands in this guide should be executed in a Terminal application.
 macOS comes with a built-in Terminal located in:
 
@@ -48,7 +52,7 @@ See [dependencies.md](dependencies.md) for a complete overview.
 To install, run the following from your terminal:
 
 ``` bash
-brew install automake libtool boost pkg-config libevent curl-openssl gmp cmake
+brew install automake libtool boost pkg-config libevent curl-openssl cmake
 ```
 
 ### 4. Clone Syscoin repository

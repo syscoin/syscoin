@@ -5,22 +5,22 @@
 #ifndef SYSCOIN_QT_COINCONTROLDIALOG_H
 #define SYSCOIN_QT_COINCONTROLDIALOG_H
 
-#include <consensus/amount.h>
-
 #include <QAbstractButton>
 #include <QAction>
 #include <QDialog>
-#include <QList>
 #include <QMenu>
 #include <QPoint>
 #include <QString>
 #include <QTreeWidgetItem>
+
+#include <vector>
 
 class PlatformStyle;
 class WalletModel;
 
 namespace wallet {
 class CCoinControl;
+struct CRecipient;
 } // namespace wallet
 
 namespace Ui {
@@ -44,14 +44,13 @@ class CoinControlDialog : public QDialog
     Q_OBJECT
 
 public:
-    explicit CoinControlDialog(wallet::CCoinControl& coin_control, WalletModel* model, const PlatformStyle *platformStyle, QWidget *parent = nullptr);
+    explicit CoinControlDialog(wallet::CCoinControl& coin_control, WalletModel* model, const PlatformStyle* platformStyle,
+        std::vector<wallet::CRecipient> recipients, QWidget* parent = nullptr);
     ~CoinControlDialog();
 
     // static because also called from sendcoinsdialog
-    static void updateLabels(wallet::CCoinControl& m_coin_control, WalletModel*, QDialog*);
-
-    static QList<CAmount> payAmounts;
-    static bool fSubtractFeeFromAmount;
+    static void updateLabels(wallet::CCoinControl& m_coin_control, WalletModel*, QDialog*,
+        const std::vector<wallet::CRecipient>& recipients);
 
 protected:
     void changeEvent(QEvent* e) override;
@@ -60,6 +59,7 @@ private:
     Ui::CoinControlDialog *ui;
     wallet::CCoinControl& m_coin_control;
     WalletModel *model;
+    const std::vector<wallet::CRecipient> m_recipients;
     int sortColumn;
     Qt::SortOrder sortOrder;
 

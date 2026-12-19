@@ -33,6 +33,7 @@ from test_framework.messages import (
     msg_addr,
     msg_addrv2,
     msg_block,
+    msg_blocknopoda,
     MSG_BLOCK,
     msg_blocktxn,
     msg_cfcheckpt,
@@ -50,6 +51,9 @@ from test_framework.messages import (
     msg_getcfheaders,
     msg_getcfilters,
     msg_getdata,
+    # SYSCOIN: post-quantum ChainLock retrieval.
+    msg_getclsig,
+    msg_getpqpose,
     msg_getheaders,
     msg_headers,
     msg_inv,
@@ -71,12 +75,24 @@ from test_framework.messages import (
     msg_wtxidrelay,
     NODE_NETWORK,
     NODE_WITNESS,
+    PQ_MNAUTH_PROTO_VERSION,  # SYSCOIN: transcript-bound MNAUTH version.
     sha256,
-    # Syscoin Specific
-    msg_btccsig,
+    # SYSCOIN BEGIN: ChainLock and payment-audit imports.
+    msg_clann,
+    msg_clcache,
+    msg_clnotfound,
+    msg_getcldata,
+    msg_cldesc,
+    msg_getcldesc,
     msg_clsig,
+    msg_cmpclsig,
+    msg_partclsig,
+    msg_pqclshare,
+    msg_pqclbatch,
+    msg_pqclack,
+    msg_pqposecert,
     msg_getclsig,
-    msg_qsendrecsigs,
+    # SYSCOIN END: ChainLock and payment-audit imports.
 )
 from test_framework.util import (
     MAX_NODES,
@@ -88,8 +104,8 @@ logger = logging.getLogger("TestFramework.p2p")
 # The minimum P2P version that this test framework supports
 MIN_P2P_VERSION_SUPPORTED = 60001
 # The P2P version that this test framework implements and sends in its `version` message
-# SYSCOIN: Match the minimum protocol supported by Syscoin 5.1.
-P2P_VERSION = 70017
+# SYSCOIN: Version 70018 binds MNAUTH to the complete connection transcript.
+P2P_VERSION = PQ_MNAUTH_PROTO_VERSION
 # The services that this test framework offers in its `version` message
 P2P_SERVICES = NODE_NETWORK | NODE_WITNESS
 # The P2P user agent string that this test framework sends in its `version` message
@@ -111,6 +127,7 @@ MESSAGEMAP = {
     b"addr": msg_addr,
     b"addrv2": msg_addrv2,
     b"block": msg_block,
+    b"blocknopoda": msg_blocknopoda,
     b"blocktxn": msg_blocktxn,
     b"cfcheckpt": msg_cfcheckpt,
     b"cfheaders": msg_cfheaders,
@@ -127,6 +144,9 @@ MESSAGEMAP = {
     b"getcfheaders": msg_getcfheaders,
     b"getcfilters": msg_getcfilters,
     b"getdata": msg_getdata,
+    # SYSCOIN: post-quantum ChainLock retrieval.
+    b"getclsig": msg_getclsig,
+    b"getpqpose": msg_getpqpose,
     b"getheaders": msg_getheaders,
     b"headers": msg_headers,
     b"inv": msg_inv,
@@ -143,15 +163,27 @@ MESSAGEMAP = {
     b"verack": msg_verack,
     b"version": msg_version,
     b"wtxidrelay": msg_wtxidrelay,
-    # Syscoin Specific
-    b"btccsig": msg_btccsig,
+    # SYSCOIN BEGIN: Fork-specific P2P commands.
+    b"clann": msg_clann,
+    b"clcache": msg_clcache,
+    b"clnotfound": msg_clnotfound,
+    b"getcldata": msg_getcldata,
+    b"cldesc": msg_cldesc,
+    b"getcldesc": msg_getcldesc,
     b"clsig": msg_clsig,
+    b"cmpclsig": msg_cmpclsig,
+    b"partclsig": msg_partclsig,
+    # SYSCOIN: Generic test peers intentionally ignore bounded governance pages.
+    b"getgovpage": None,
     b"getclsig": msg_getclsig,
     b"getsporks": None,
-    b"govsync": None,
-    b"qfcommit": None,
-    b"qsendrecsigs": msg_qsendrecsigs,
+    b"govpage": None,
+    b"pqclshare": msg_pqclshare,
+    b"pqclbatch": msg_pqclbatch,
+    b"pqclack": msg_pqclack,
+    b"pqposecert": msg_pqposecert,
     b"spork": None,
+    # SYSCOIN END: Fork-specific P2P commands.
 }
 
 MAGIC_BYTES = {
@@ -432,6 +464,7 @@ class P2PInterface(P2PConnection):
     def on_addr(self, message): pass
     def on_addrv2(self, message): pass
     def on_block(self, message): pass
+    def on_blocknopoda(self, message): pass
     def on_blocktxn(self, message): pass
     def on_cfcheckpt(self, message): pass
     def on_cfheaders(self, message): pass
@@ -445,6 +478,9 @@ class P2PInterface(P2PConnection):
     def on_getblocks(self, message): pass
     def on_getblocktxn(self, message): pass
     def on_getdata(self, message): pass
+    # SYSCOIN: post-quantum ChainLock retrieval.
+    def on_getclsig(self, message): pass
+    def on_getpqpose(self, message): pass
     def on_getheaders(self, message): pass
     def on_headers(self, message): pass
     def on_mempool(self, message): pass
@@ -458,11 +494,25 @@ class P2PInterface(P2PConnection):
     def on_tx(self, message): pass
     def on_wtxidrelay(self, message): pass
 
-    # SYSCOIN
+    # SYSCOIN BEGIN: ChainLock and payment-audit callbacks.
+    def on_clann(self, message):
+        self.send_message(msg_getcldata(message.logical_id, message.witness_id, attempt_id=self.message_count["clann"]))
+
+    def on_clcache(self, message): pass
+    def on_clnotfound(self, message): pass
+    def on_getcldata(self, message): pass
+    def on_cldesc(self, message): pass
+    def on_getcldesc(self, message): pass
     def on_clsig(self, message): pass
+    def on_cmpclsig(self, message): pass
+    def on_partclsig(self, message): pass
+    def on_pqclshare(self, message): pass
+    def on_pqclbatch(self, message): pass
+    def on_pqclack(self, message): pass
+    def on_pqposecert(self, message): pass
     def on_getclsig(self, message): pass
-    def on_btccsig(self, message): pass
-    def on_qsendrecsigs(self, message): pass
+    # SYSCOIN END: ChainLock and payment-audit callbacks.
+
     def on_inv(self, message):
         want = msg_getdata()
         for i in message.inv:

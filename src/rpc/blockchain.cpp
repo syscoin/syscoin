@@ -34,6 +34,7 @@
 #include <rpc/server_util.h>
 #include <rpc/util.h>
 #include <script/descriptor.h>
+#include <script/p2mr.h>
 #include <streams.h>
 #include <sync.h>
 #include <txdb.h>
@@ -57,10 +58,6 @@
 // SYSCOIN
 #include <wallet/context.h>
 #include <llmq/quorums_chainlocks.h>
-#include <llmq/quorums_btccheckpoints.h>
-#include <llmq/quorums_utils.h>
-#include <llmq/quorums.h>
-#include <llmq/quorums_commitment.h>
 #include <key_io.h>
 
 using kernel::CCoinsStats;
@@ -112,6 +109,7 @@ static int ComputeNextBlockAndDepth(const CBlockIndex* tip, const CBlockIndex* b
     next = nullptr;
     return blockindex == tip ? 1 : -1;
 }
+// SYSCOIN BEGIN: Describe the AuxPoW coinbase and merged-mining proof in JSON.
 UniValue AuxpowToJSON(const CAuxPow& auxpow, Chainstate& chainstate)
 {
     UniValue result(UniValue::VOBJ);
@@ -146,6 +144,7 @@ UniValue AuxpowToJSON(const CAuxPow& auxpow, Chainstate& chainstate)
 
     return result;
 }
+// SYSCOIN END: Describe the AuxPoW coinbase and merged-mining proof in JSON.
 static const CBlockIndex* ParseHashOrHeight(const UniValue& param, ChainstateManager& chainman) {
     LOCK(::cs_main);
     CChain& active_chain = chainman.ActiveChain();
@@ -287,42 +286,133 @@ static RPCHelpMan getbestblockhash()
 }
 
 
+// SYSCOIN: Expose the fixed PQ certificate identity, signer geometry, and
+// accepted Bitcoin cursor rather than the removed recoverable-BLS signature
+// fields, so callers can distinguish statements from concrete witnesses.
+static UniValue BuildPQChainLockRPC(const llmq::pq::FinalChainLock& chainlock,
+                                    ChainstateManager& chainman)
+{
+    UniValue result{UniValue::VOBJ};
+    const uint256& genesis_hash{chainman.GetConsensus().hashGenesisBlock};
+
+    result.pushKV("blockhash", chainlock.statement.block_hash.GetHex());
+    result.pushKV("height", chainlock.statement.height);
+    result.pushKV("logicalid", chainlock.GetLogicalId(genesis_hash).GetHex());
+    result.pushKV("witnessid", chainlock.GetWitnessId(genesis_hash).GetHex());
+    result.pushKV("previous_height", chainlock.statement.previous_chainlock_height);
+    result.pushKV("previous_blockhash",
+                  chainlock.statement.previous_chainlock_hash.GetHex());
+    result.pushKV("quorum_context_hash",
+                  chainlock.statement.quorum_context_hash.GetHex());
+    result.pushKV("selected_quorum_mask",
+                  static_cast<uint64_t>(chainlock.selected_quorum_mask));
+
+    UniValue signer_bitmaps{UniValue::VARR};
+    for (const auto& bitmap : chainlock.signer_bitmaps) {
+        signer_bitmaps.push_back(HexStr(Span{bitmap}));
+    }
+    result.pushKV("signer_bitmaps", signer_bitmaps);
+    result.pushKV("signature_count",
+                  static_cast<uint64_t>(chainlock.signatures.size()));
+
+    UniValue btcc_cursor{UniValue::VOBJ};
+    btcc_cursor.pushKV("sysheight",
+                       chainlock.statement.accepted_btcc_cursor.sys_height);
+    btcc_cursor.pushKV("syshash",
+                       chainlock.statement.accepted_btcc_cursor.sys_hash.GetHex());
+    btcc_cursor.pushKV("btchash",
+                       chainlock.statement.accepted_btcc_cursor.btc_hash.GetHex());
+    result.pushKV("accepted_btcc_cursor", btcc_cursor);
+    result.pushKV("btcc_advance",
+                  chainlock.statement.btcc_advance == llmq::pq::BTCCAdvance::ADVANCE
+                      ? "advance"
+                      : "keep");
+
+    UniValue audit_state{UniValue::VOBJ};
+    audit_state.pushKV(
+        "carrier_height",
+        chainlock.statement.payment_audit_receipt_state.cursor.carrier_height);
+    audit_state.pushKV(
+        "epoch",
+        static_cast<uint64_t>(
+            chainlock.statement.payment_audit_receipt_state.cursor.epoch));
+    audit_state.pushKV(
+        "seal_blockhash",
+        chainlock.statement.payment_audit_receipt_state.cursor
+            .seal_block_hash.GetHex());
+    audit_state.pushKV(
+        "audit_logicalid",
+        chainlock.statement.payment_audit_receipt_state.cursor
+            .audit_logical_id.GetHex());
+    audit_state.pushKV(
+        "audit_witnessid",
+        chainlock.statement.payment_audit_receipt_state.cursor
+            .audit_witness_id.GetHex());
+    audit_state.pushKV(
+        "cumulative_hash",
+        chainlock.statement.payment_audit_receipt_state.cumulative_hash
+            .GetHex());
+    result.pushKV("payment_audit_receipt_state", audit_state);
+    result.pushKV(
+        "payment_probation_state_hash",
+        chainlock.statement.payment_probation_state_hash.GetHex());
+
+    {
+        LOCK(cs_main);
+        result.pushKV("known_block",
+                      chainman.BlockIndex().count(chainlock.statement.block_hash) > 0);
+    }
+    return result;
+}
+
+static std::vector<RPCResult> PQChainLockRPCResultFields()
+{
+    return {
+        {RPCResult::Type::STR_HEX, "blockhash", "Block hash"},
+        {RPCResult::Type::NUM, "height", "Block height"},
+        {RPCResult::Type::STR_HEX, "logicalid", "Statement identifier"},
+        {RPCResult::Type::STR_HEX, "witnessid", "Certificate identifier"},
+        {RPCResult::Type::NUM, "previous_height", "Predecessor height"},
+        {RPCResult::Type::STR_HEX, "previous_blockhash", "Predecessor hash"},
+        {RPCResult::Type::STR_HEX, "quorum_context_hash", "Quorum context"},
+        {RPCResult::Type::NUM, "selected_quorum_mask", "Selected quorum slots"},
+        {RPCResult::Type::ARR, "signer_bitmaps", "Signer bitmaps",
+         {{RPCResult::Type::STR_HEX, "", "Signer bitmap"}}},
+        {RPCResult::Type::NUM, "signature_count", "Child signature count"},
+        {RPCResult::Type::OBJ, "accepted_btcc_cursor", "Accepted BTC cursor",
+         {{RPCResult::Type::NUM, "sysheight", "Syscoin candidate height"},
+          {RPCResult::Type::STR_HEX, "syshash", "Syscoin candidate hash"},
+          {RPCResult::Type::STR_HEX, "btchash", "Bitcoin parent hash"}}},
+        {RPCResult::Type::STR, "btcc_advance", "keep or advance"},
+        {RPCResult::Type::OBJ, "payment_audit_receipt_state",
+         "Payment-audit receipt accumulator signed by this ChainLock",
+         {{RPCResult::Type::NUM, "carrier_height", "Latest receipt carrier height, or -1"},
+          {RPCResult::Type::NUM, "epoch", "Latest accepted audit epoch, or 0"},
+          {RPCResult::Type::STR_HEX, "seal_blockhash", "Finalized audit seal block"},
+          {RPCResult::Type::STR_HEX, "audit_logicalid", "Accepted audit certificate identifier"},
+          {RPCResult::Type::STR_HEX, "audit_witnessid", "Exact accepted audit report witness identifier"},
+          {RPCResult::Type::STR_HEX, "cumulative_hash", "Ordered receipt accumulator"}}},
+        {RPCResult::Type::STR_HEX, "payment_probation_state_hash",
+         "Payment-only probation state root"},
+        {RPCResult::Type::BOOL, "known_block", "Whether the block is known"},
+    };
+}
+
 static RPCHelpMan getchainlocks()
 {
     return RPCHelpMan{"getchainlocks",
-            "\nReturns information about the active and the most recent chainlocks.\n"
-            "The active chainlock is the one that has enough signatures and the block\n"
-            "it tries to lock is known by our node. The recent chainlock might not have\n"
-            "enough signatures or its block might not be known by our node yet.\n"
+            "\nReturns information about the best verified post-quantum ChainLock.\n"
+            "The recent and active fields are retained for RPC compatibility and refer\n"
+            "to the same accepted final certificate.\n"
             "Throws an error if there is no known chainlock yet.\n",
-            {
-            },
+            {},
             RPCResult{
                 RPCResult::Type::OBJ, "", "",
                 {
                     {RPCResult::Type::OBJ, "recent_chainlock", "Most recent chainlock information",
-                    {
-                        {RPCResult::Type::STR_HEX, "blockhash", "Block Hash"},
-                        {RPCResult::Type::NUM, "height", "Block Height"},
-                        {RPCResult::Type::STR_HEX, "signature", "Signature"},
-                        {RPCResult::Type::BOOL, "known_block", "Block Known"}
-                    }},
+                     PQChainLockRPCResultFields()},
                     {RPCResult::Type::OBJ, "active_chainlock", "Active chainlock information",
-                    {
-                        {RPCResult::Type::STR_HEX, "blockhash", "Block Hash"},
-                        {RPCResult::Type::NUM, "height", "Block Height"},
-                        {RPCResult::Type::STR, "signers", "Signer"},
-                        {RPCResult::Type::STR_HEX, "signature", "Signature"},
-                        {RPCResult::Type::ARR, "shares", "",
-                        {
-                            {RPCResult::Type::OBJ, "shares", "Shares information",
-                            {
-                                {RPCResult::Type::STR_HEX, "quorumHash", "Quorum Hash"},
-                                {RPCResult::Type::STR, "signers", "Signers"},
-                                {RPCResult::Type::STR_HEX, "signature", "Signature"}
-                            }}
-                        }}
-                    }}
+                     PQChainLockRPCResultFields()}
                 }},
             RPCExamples{
                 HelpExampleCli("getchainlocks", "")
@@ -331,144 +421,15 @@ static RPCHelpMan getchainlocks()
     [&](const RPCHelpMan& self, const node::JSONRPCRequest& request) -> UniValue
 {
     ChainstateManager& chainman = EnsureAnyChainman(request.context);
-    UniValue result(UniValue::VOBJ);
-    UniValue recentChainlock(UniValue::VOBJ);
-    UniValue activeChainlock(UniValue::VOBJ);
-    UniValue activeChainlockShares(UniValue::VARR);
-
-    llmq::CChainLockSig clsigRecent = llmq::chainLocksHandler->GetMostRecentChainLock();
-    recentChainlock.pushKV("blockhash", clsigRecent.blockHash.GetHex());
-    recentChainlock.pushKV("height", clsigRecent.nHeight);
-    recentChainlock.pushKV("signature", clsigRecent.sig.ToString());
-
-    {
-        LOCK(cs_main);
-        recentChainlock.pushKV("known_block", chainman.BlockIndex().count(clsigRecent.blockHash) > 0);
-    }
-    result.pushKV("recent_chainlock", recentChainlock);
-
-    llmq::CChainLockSig clsigActive = llmq::chainLocksHandler->GetBestChainLock();
-    if (clsigRecent.IsNull() && clsigActive.IsNull()) {
+    const auto chainlock = llmq::chainLocksHandler
+        ? llmq::chainLocksHandler->GetBestChainLock()
+        : nullptr;
+    if (!chainlock) {
         throw JSONRPCError(RPC_INTERNAL_ERROR, "Unable to find any chainlock");
     }
-    if (clsigActive.IsNull()) {
-        activeChainlock.pushKV("shares", activeChainlockShares);
-        result.pushKV("active_chainlock", activeChainlock);
-        return result;
-    }
-
-    activeChainlock.pushKV("blockhash", clsigActive.blockHash.GetHex());
-    activeChainlock.pushKV("height", clsigActive.nHeight);
-    activeChainlock.pushKV("signers", llmq::CLLMQUtils::ToHexStr(clsigActive.signers));
-    activeChainlock.pushKV("signature", clsigActive.sig.ToString());
-
-    const auto& clsigsShares = llmq::chainLocksHandler->GetBestChainLockShares();
-    if (clsigsShares.empty()) {
-        activeChainlock.pushKV("shares", activeChainlockShares);
-        result.pushKV("active_chainlock", activeChainlock);
-        return result;
-    }
-
-    for (const auto& pair : clsigsShares) {
-        UniValue sig(UniValue::VOBJ);
-        sig.pushKV("quorumHash", pair.first->qc->quorumHash.GetHex());
-        sig.pushKV("signers", llmq::CLLMQUtils::ToHexStr(pair.second->signers));
-        sig.pushKV("signature", pair.second->sig.ToString());
-        activeChainlockShares.push_back(sig);
-    }
-    activeChainlock.pushKV("shares", activeChainlockShares);
-    result.pushKV("active_chainlock", activeChainlock);
-    return result;
-},
-    };
-}
-
-static RPCHelpMan getbtccheckpoints()
-{
-    return RPCHelpMan{"getbtccheckpoints",
-            "\nReturns information about the active and the most recent BTC checkpoint attestations (btcc).\n"
-            "Throws an error if there is no known btcc yet.\n",
-            {},
-            RPCResult{
-                RPCResult::Type::OBJ, "", "",
-                {
-                    {RPCResult::Type::OBJ, "recent_btccheckpoint", "Most recent btcc information",
-                    {
-                        {RPCResult::Type::STR_HEX, "syshash", "Syscoin block hash"},
-                        {RPCResult::Type::NUM, "height", "Syscoin block height"},
-                        {RPCResult::Type::STR_HEX, "signature", "Signature"},
-                        {RPCResult::Type::BOOL, "known_block", "Block Known"}
-                    }},
-                    {RPCResult::Type::OBJ, "active_btccheckpoint", "Active btcc information",
-                    {
-                        {RPCResult::Type::STR_HEX, "syshash", "Syscoin block hash"},
-                        {RPCResult::Type::NUM, "height", "Syscoin block height"},
-                        {RPCResult::Type::STR, "signers", "Signers"},
-                        {RPCResult::Type::STR_HEX, "signature", "Signature"},
-                        {RPCResult::Type::ARR, "shares", "",
-                        {
-                            {RPCResult::Type::OBJ, "shares", "Shares information",
-                            {
-                                {RPCResult::Type::STR_HEX, "quorumHash", "Quorum Hash"},
-                                {RPCResult::Type::STR, "signers", "Signers"},
-                                {RPCResult::Type::STR_HEX, "signature", "Signature"}
-                            }}
-                        }}
-                    }}
-                }},
-            RPCExamples{
-                HelpExampleCli("getbtccheckpoints", "")
-        + HelpExampleRpc("getbtccheckpoints", "")
-            },
-    [&](const RPCHelpMan& self, const node::JSONRPCRequest& request) -> UniValue
-{
-    ChainstateManager& chainman = EnsureAnyChainman(request.context);
-    if (!llmq::btcCheckpointsHandler) {
-        throw JSONRPCError(RPC_INTERNAL_ERROR, "BTC checkpoint handler not available");
-    }
-
-    UniValue result(UniValue::VOBJ);
-    UniValue recent(UniValue::VOBJ);
-    UniValue active(UniValue::VOBJ);
-    UniValue activeShares(UniValue::VARR);
-
-    llmq::CBTCCheckpointSig sigRecent = llmq::btcCheckpointsHandler->GetMostRecentBTCCheckpoint();
-    if (!sigRecent.IsNull()) {
-        recent.pushKV("syshash", sigRecent.sysHash.GetHex());
-        recent.pushKV("height", sigRecent.nHeight);
-        recent.pushKV("signature", sigRecent.sig.ToString());
-        {
-            LOCK(cs_main);
-            recent.pushKV("known_block", chainman.BlockIndex().count(sigRecent.sysHash) > 0);
-        }
-    }
-    result.pushKV("recent_btccheckpoint", recent);
-
-    llmq::CBTCCheckpointSig sigActive = llmq::btcCheckpointsHandler->GetBestBTCCheckpoint();
-    if (sigRecent.IsNull() && sigActive.IsNull()) {
-        throw JSONRPCError(RPC_INTERNAL_ERROR, "Unable to find any btccheckpoint");
-    }
-    if (sigActive.IsNull()) {
-        active.pushKV("shares", activeShares);
-        result.pushKV("active_btccheckpoint", active);
-        return result;
-    }
-
-    active.pushKV("syshash", sigActive.sysHash.GetHex());
-    active.pushKV("height", sigActive.nHeight);
-    active.pushKV("signers", llmq::CLLMQUtils::ToHexStr(sigActive.signers));
-    active.pushKV("signature", sigActive.sig.ToString());
-
-    const auto shares = llmq::btcCheckpointsHandler->GetBestBTCCheckpointShares();
-    for (const auto& pair : shares) {
-        UniValue s(UniValue::VOBJ);
-        s.pushKV("quorumHash", pair.first->qc->quorumHash.GetHex());
-        s.pushKV("signers", llmq::CLLMQUtils::ToHexStr(pair.second->signers));
-        s.pushKV("signature", pair.second->sig.ToString());
-        activeShares.push_back(s);
-    }
-    active.pushKV("shares", activeShares);
-    result.pushKV("active_btccheckpoint", active);
+    UniValue result{UniValue::VOBJ};
+    result.pushKV("recent_chainlock", BuildPQChainLockRPC(*chainlock, chainman));
+    result.pushKV("active_chainlock", BuildPQChainLockRPC(*chainlock, chainman));
     return result;
 },
     };
@@ -662,6 +623,7 @@ static RPCHelpMan getblockfrompeer()
         "getblockfrompeer",
         "Attempt to fetch block from a given peer.\n\n"
         "We must have the header for this block, e.g. using submitheader.\n"
+        "An active block with unchecked PoDA can be fetched again to recover its missing data.\n"
         "Subsequent calls for the same block may cause the response from the previous peer to be ignored.\n"
         "Peers generally ignore requests for a stale block that they never fully verified, or one that is more than a month old.\n"
         "When a peer does not respond with a block, we will disconnect.\n"
@@ -697,7 +659,9 @@ static RPCHelpMan getblockfrompeer()
         throw JSONRPCError(RPC_MISC_ERROR, "In prune mode, only blocks that the node has already synced previously can be fetched from a peer");
     }
 
-    const bool block_has_data = WITH_LOCK(::cs_main, return index->nStatus & BLOCK_HAVE_DATA);
+    const bool block_has_data = WITH_LOCK(::cs_main, return (index->nStatus & BLOCK_HAVE_DATA) &&
+        chainman.GetPendingPoDARepair() != index &&
+        (!(index->nStatus & BLOCK_PODA_UNCHECKED) || !chainman.ActiveChain().Contains(index)));
     if (block_has_data) {
         throw JSONRPCError(RPC_MISC_ERROR, "Block already downloaded");
     }
@@ -802,7 +766,7 @@ static RPCHelpMan getblockheader()
     {
         // SYSCOIN
         CDataStream ssBlock(SER_NETWORK, PROTOCOL_VERSION);
-        ssBlock << pblockindex->GetBlockHeader(chainman);
+        ssBlock << pblockindex->GetBlockHeader(chainman.m_blockman);
         std::string strHex = HexStr(ssBlock);
         return strHex;
     }
@@ -1361,7 +1325,7 @@ static RPCHelpMan gettxout()
 static RPCHelpMan verifychain()
 {
     return RPCHelpMan{"verifychain",
-                "\nVerifies blockchain database.\n",
+                "\nVerifies blockchain database. Check level 4 is unavailable after PQ activation; use check levels 0 through 3.\n",
                 {
                     {"checklevel", RPCArg::Type::NUM, RPCArg::DefaultHint{strprintf("%d, range=0-4", DEFAULT_CHECKLEVEL)},
                         strprintf("How thorough the block verification is:\n%s", MakeUnorderedList(CHECKLEVEL_DOC))},
@@ -1382,8 +1346,15 @@ static RPCHelpMan verifychain()
     LOCK(cs_main);
 
     Chainstate& active_chainstate = chainman.ActiveChainstate();
-    return CVerifyDB(chainman.GetNotifications()).VerifyDB(
-               active_chainstate, chainman.GetParams().GetConsensus(), active_chainstate.CoinsTip(), check_level, check_depth) == VerifyDBResult::SUCCESS;
+    // SYSCOIN BEGIN: Report unsupported verification levels after PQ activation.
+    const auto result = CVerifyDB(chainman.GetNotifications()).VerifyDB(
+        active_chainstate, chainman.GetParams().GetConsensus(), active_chainstate.CoinsTip(), check_level, check_depth);
+    if (result == VerifyDBResult::UNSUPPORTED_CHECK_LEVEL) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER,
+            "Check level 4 is unavailable after PQ activation; use check levels 0 through 3");
+    }
+    return result == VerifyDBResult::SUCCESS;
+    // SYSCOIN END: Report unsupported verification levels after PQ activation.
 },
     };
 }
@@ -1487,6 +1458,17 @@ RPCHelpMan getblockchaininfo()
                 {RPCResult::Type::NUM, "blocks", "the height of the most-work fully-validated chain. The genesis block has height 0"},
                 {RPCResult::Type::NUM, "headers", "the current number of headers we have validated"},
                 {RPCResult::Type::STR, "bestblockhash", "the hash of the currently best block"},
+                {RPCResult::Type::OBJ, "p2mr", "P2MR payment capability at this tip", {
+                    {RPCResult::Type::STR_HEX, "genesisHash", "Network genesis hash"},
+                    {RPCResult::Type::NUM, "nextBlockHeight", "Height for payment spending rules"},
+                    {RPCResult::Type::BOOL, "preparationActive", "Whether P2MR payment spends are active for the next block"},
+                    {RPCResult::Type::BOOL, "shrincsOwnerActive", "Whether the next block enforces SHA-256 SHRINCS Sentry owners and owner spends"},
+                    {RPCResult::Type::BOOL, "shrincsPaymentActive", "Whether the next block enforces SHA-256 SHRINCS payment spends"},
+                    {RPCResult::Type::STR, "paymentSignatureSuite", /*optional=*/true, "Active compiled release payment suite for the next block"},
+                    {RPCResult::Type::NUM, "bridgeActivationHeight", "Syscoin bridge fork height, or zero when disabled"},
+                    {RPCResult::Type::NUM, "nevmStartHeight", "Syscoin height corresponding to NEVM execution block one"},
+                    {RPCResult::Type::BOOL, "bridgeRequiresP2MR", "Whether new bridge transfers require P2MR on the Syscoin side in the next block"},
+                }},
                 {RPCResult::Type::NUM, "difficulty", "the current difficulty"},
                 {RPCResult::Type::NUM_TIME, "time", "The block time expressed in " + UNIX_EPOCH_TIME},
                 {RPCResult::Type::NUM_TIME, "mediantime", "The median block time expressed in " + UNIX_EPOCH_TIME},
@@ -1517,6 +1499,25 @@ RPCHelpMan getblockchaininfo()
     obj.pushKV("blocks", height);
     obj.pushKV("headers", chainman.m_best_header ? chainman.m_best_header->nHeight : -1);
     obj.pushKV("bestblockhash", tip.GetBlockHash().GetHex());
+    const auto& consensus{chainman.GetParams().GetConsensus()};
+    const int64_t next_height{int64_t{height} + 1};
+    UniValue payment(UniValue::VOBJ);
+    payment.pushKV("genesisHash", consensus.hashGenesisBlock.GetHex());
+    payment.pushKV("nextBlockHeight", next_height);
+    const bool preparation_active{next_height <= std::numeric_limits<int>::max() &&
+        p2mr::IsActive(consensus.nPQPreparationHeight, static_cast<int>(next_height))};
+    payment.pushKV("preparationActive", preparation_active);
+    const unsigned payment_flags{p2mr::ExtraPaymentVerificationFlags(consensus, height)};
+    payment.pushKV("shrincsOwnerActive", (payment_flags & SCRIPT_VERIFY_SHRINCS_OWNER) != 0);
+    payment.pushKV("shrincsPaymentActive", (payment_flags & SCRIPT_VERIFY_SHRINCS_PAYMENT) != 0);
+    if (payment_flags & SCRIPT_VERIFY_SHRINCS_PAYMENT) {
+        payment.pushKV("paymentSignatureSuite", "shrincs-sha256-v1");
+    }
+    payment.pushKV("bridgeActivationHeight", consensus.nPQActivationHeight == std::numeric_limits<int>::max() ? 0 : consensus.nPQActivationHeight);
+    payment.pushKV("nevmStartHeight", consensus.nNEVMStartBlock);
+    payment.pushKV("bridgeRequiresP2MR", next_height <= std::numeric_limits<int>::max() &&
+        p2mr::IsActive(consensus.nPQActivationHeight, static_cast<int>(next_height)));
+    obj.pushKV("p2mr", std::move(payment));
     obj.pushKV("difficulty", GetDifficulty(&tip));
     obj.pushKV("time", tip.GetBlockTime());
     obj.pushKV("mediantime", tip.GetMedianTimePast());
@@ -3182,7 +3183,6 @@ void RegisterBlockchainRPCCommands(CRPCTable& t)
         {"blockchain", &getchainstates},
         // SYSCOIN
         {"blockchain", &getchainlocks},
-        {"blockchain", &getbtccheckpoints},
         {"hidden", &invalidateblock},
         {"hidden", &reconsiderblock},
         {"hidden", &waitfornewblock},

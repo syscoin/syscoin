@@ -114,7 +114,11 @@ bool ExternalSigner::SignTransaction(PartiallySignedTransaction& psbtx, std::str
         return false;
     }
 
-    psbtx = signer_psbtx;
+    if (!signer_psbtx.tx || !psbtx.tx || signer_psbtx.tx->GetHash() != psbtx.tx->GetHash()) {
+        error = "Signer returned a different unsigned transaction";
+        return false;
+    }
+    psbtx = std::move(signer_psbtx);
 
     return true;
 }

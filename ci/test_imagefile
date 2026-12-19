@@ -10,6 +10,10 @@ FROM ${CI_IMAGE_NAME_TAG}
 ARG FILE_ENV
 ENV FILE_ENV=${FILE_ENV}
 
+# The native consensus verifier selects its own toolchain via rust-toolchain.toml.
+COPY --from=rust:1.90-slim-bookworm /usr/local/cargo/bin/rustup /usr/local/bin/rustup
+RUN ln -s rustup /usr/local/bin/cargo && ln -s rustup /usr/local/bin/rustc
+
 COPY ./ci/retry/retry /usr/bin/retry
 COPY ./ci/test/00_setup_env.sh ./${FILE_ENV} ./ci/test/01_base_install.sh /ci_container_base/ci/test/
 

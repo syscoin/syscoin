@@ -36,6 +36,9 @@ public:
 
     CAmount getTotalTransactionAmount() const;
 
+    // SYSCOIN: preserve the output designated as wallet change when committing.
+    int change_pos{-1};
+
     void reassignAmounts(int nChangePosRet); // needed for the subtract-fee-from-amount feature
 
 private:

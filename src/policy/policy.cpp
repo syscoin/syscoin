@@ -6,11 +6,15 @@
 // NOTE: This file is intended to be customised by the end user, and includes only local node policy logic
 
 #include <policy/policy.h>
+#include <evo/specialtx_payload.h> // SYSCOIN
+#include <evo/pq_providertx.h> // SYSCOIN
+#include <script/p2mr.h> // SYSCOIN
 
 #include <coins.h>
 #include <consensus/amount.h>
 #include <consensus/consensus.h>
 #include <consensus/validation.h>
+#include <crypto/common.h> // SYSCOIN
 #include <policy/feerate.h>
 #include <primitives/transaction.h>
 #include <script/interpreter.h>
@@ -91,7 +95,49 @@ bool IsStandard(const CScript& scriptPubKey, const std::optional<unsigned>& max_
 
     return true;
 }
-bool IsStandardTx(const CTransaction& tx, const std::optional<unsigned>& max_datacarrier_bytes, bool permit_bare_multisig, const CFeeRate& dust_relay_fee, std::string& reason)
+
+// SYSCOIN: rotating a Sentry with a PQ owner carries up to three signatures.
+// The larger envelope is reserved for a strictly decoded, input-bound update.
+static bool IsPQOwnerDataOutput(const CTransaction& tx, const CTxOut& output, bool shrincs_owner_active)
+{
+    // Registrar updates carry one owner signature and fit the default limit.
+    // A rotating operator also needs the incumbent and successor signatures.
+    if (!shrincs_owner_active || tx.nVersion != SYSCOIN_TX_VERSION_PQ_GLOBAL_KEY || output.nValue != 0 ||
+        output.scriptPubKey.size() <= MAX_SCRIPT_SIZE ||
+        output.scriptPubKey.size() > llmq::pq::GlobalKeyTxPayload::MAX_WIRE_SIZE + 4) return false;
+    auto cursor{output.scriptPubKey.begin()};
+    opcodetype opcode;
+    std::vector<unsigned char> payload;
+    if (!output.scriptPubKey.GetOp(cursor, opcode) || opcode != OP_RETURN ||
+        !output.scriptPubKey.GetOp(cursor, opcode, payload) ||
+        cursor != output.scriptPubKey.end() || payload.size() < 2) return false;
+    llmq::pq::GlobalKeyTxPayload global;
+    if (!llmq::pq::DecodeGlobalKeyTxPayload(payload, global) ||
+        global.transaction_inputs_hash != CalcTxInputsHash(tx)) return false;
+    CScript canonical;
+    canonical << OP_RETURN << payload;
+    return canonical == output.scriptPubKey;
+}
+
+// The signed Frame is fixed before mining, while its two trie paths depend on
+// the surrounding NEVM block. Keep the larger carrier exclusive to the
+// postactivation typed mint; CheckSyscoinInputs authenticates both proofs.
+static bool IsFrameMintDataOutput(const CTransaction& tx, const CTxOut& output, bool frame_mint_active)
+{
+    if (!frame_mint_active || tx.nVersion != SYSCOIN_TX_VERSION_ALLOCATION_MINT || output.nValue != 0 ||
+        output.scriptPubKey.size() <= MAX_SCRIPT_SIZE ||
+        output.scriptPubKey.size() > MAX_STANDARD_FRAME_MINT_SCRIPT_SIZE) return false;
+    std::vector<unsigned char> payload;
+    if (!GetSyscoinData(output.scriptPubKey, payload)) return false;
+    if ((CScript{} << OP_RETURN << payload) != output.scriptPubKey) return false;
+    CMintSyscoin mint;
+    if (mint.UnserializeFromData(payload) != 0 || mint.IsNull() ||
+        mint.posTx == 0 || mint.posReceipt == 0) return false;
+    return mint.vchTxParentNodes[mint.posTx - 1] == 0x06 &&
+           mint.vchReceiptParentNodes[mint.posReceipt - 1] == 0x06;
+}
+
+bool IsStandardTx(const CTransaction& tx, const std::optional<unsigned>& max_datacarrier_bytes, bool permit_bare_multisig, const CFeeRate& dust_relay_fee, std::string& reason, bool p2mr_active, bool shrincs_owner_active, bool frame_mint_active)
 {
     // SYSCOIN
     const bool isSysTx = tx.HasAssets();
@@ -142,7 +188,22 @@ bool IsStandardTx(const CTransaction& tx, const std::optional<unsigned>& max_dat
     TxoutType whichType;
     for (const CTxOut& txout : tx.vout) {
         // SYSCOIN
-        if (!::IsStandard(txout.scriptPubKey, max_datacarrier_bytes, whichType, isSysTx || IsMnTx)) {
+        // Do not relay funding to a v2 root before its spending rules apply.
+        if (!p2mr_active && p2mr::IsOutput(txout.scriptPubKey)) {
+            reason = "premature-p2mr";
+            return false;
+        }
+        // Original Syscoin call: IsStandard(txout.scriptPubKey,
+        //     max_datacarrier_bytes, whichType, isSysTx || IsMnTx).
+        const bool pq_owner_data{max_datacarrier_bytes && IsPQOwnerDataOutput(tx, txout, shrincs_owner_active)};
+        const bool frame_mint_data{max_datacarrier_bytes && IsFrameMintDataOutput(tx, txout, frame_mint_active)};
+        const std::optional<unsigned> data_limit{frame_mint_data
+            ? std::optional<unsigned>{MAX_STANDARD_FRAME_MINT_SCRIPT_SIZE}
+            : pq_owner_data
+            ? std::optional<unsigned>{llmq::pq::GlobalKeyTxPayload::MAX_WIRE_SIZE + 4}
+            : max_datacarrier_bytes};
+        if (!::IsStandard(txout.scriptPubKey, data_limit, whichType,
+                          (isSysTx || IsMnTx) && !pq_owner_data && !frame_mint_data)) {
             reason = "scriptpubkey";
             return false;
         }
@@ -185,7 +246,7 @@ bool IsStandardTx(const CTransaction& tx, const std::optional<unsigned>& max_dat
  *
  * Note that only the non-witness portion of the transaction is checked here.
  */
-bool AreInputsStandard(const CTransaction& tx, const CCoinsViewCache& mapInputs)
+bool AreInputsStandard(const CTransaction& tx, const CCoinsViewCache& mapInputs, bool p2mr_active)
 {
     if (tx.IsCoinBase()) {
         return true; // Coinbases don't use vin normally
@@ -196,7 +257,8 @@ bool AreInputsStandard(const CTransaction& tx, const CCoinsViewCache& mapInputs)
 
         std::vector<std::vector<unsigned char> > vSolutions;
         TxoutType whichType = Solver(prev.scriptPubKey, vSolutions);
-        if (whichType == TxoutType::NONSTANDARD || whichType == TxoutType::WITNESS_UNKNOWN) {
+        if (whichType == TxoutType::NONSTANDARD || (whichType == TxoutType::WITNESS_UNKNOWN &&
+            !(p2mr_active && p2mr::IsOutput(prev.scriptPubKey)))) { // SYSCOIN
             // WITNESS_UNKNOWN failures are typically also caught with a policy
             // flag in the script interpreter, but it can be helpful to catch
             // this type of NONSTANDARD transaction earlier in transaction
@@ -272,7 +334,8 @@ bool IsWitnessStandard(const CTransaction& tx, const CCoinsViewCache& mapInputs)
         // Check policy limits for Taproot spends:
         // - MAX_STANDARD_TAPSCRIPT_STACK_ITEM_SIZE limit for stack item size
         // - No annexes
-        if (witnessversion == 1 && witnessprogram.size() == WITNESS_V1_TAPROOT_SIZE && !p2sh) {
+        if ((witnessversion == 1 || witnessversion == 2) && witnessprogram.size() == WITNESS_V1_TAPROOT_SIZE && !p2sh) {
+            // SYSCOIN: BIP360 tapscript leaves have the same relay limits.
             // Taproot spend (non-P2SH-wrapped, version 1, witness program size 32; see BIP 341)
             Span stack{tx.vin[i].scriptWitness.stack};
             if (stack.size() >= 2 && !stack.back().empty() && stack.back()[0] == ANNEX_TAG) {

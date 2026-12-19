@@ -145,6 +145,14 @@ void SendCoinsDialog::setClientModel(ClientModel *_clientModel)
 void SendCoinsDialog::setModel(WalletModel *_model)
 {
     this->model = _model;
+    // SYSCOIN: Show the recovery status beside the known wallet balance.
+    disconnect(m_payment_recovery_connection);
+    const auto show_recovery = [label = ui->labelPaymentRecovery](const QString& status) {
+        label->setText(status);
+        label->setVisible(!status.isEmpty());
+    };
+    if (model) m_payment_recovery_connection = connect(model, &WalletModel::paymentRecoveryStatusChanged, ui->labelPaymentRecovery, show_recovery);
+    show_recovery(model ? model->getPaymentRecoveryStatus() : QString{});
 
     if(_model && _model->getOptionsModel())
     {
@@ -593,6 +601,7 @@ SendCoinsEntry *SendCoinsDialog::addEntry()
     ui->entries->addWidget(entry);
     connect(entry, &SendCoinsEntry::removeEntry, this, &SendCoinsDialog::removeEntry);
     connect(entry, &SendCoinsEntry::useAvailableBalance, this, &SendCoinsDialog::useAvailableBalance);
+    connect(entry, &SendCoinsEntry::payToChanged, this, &SendCoinsDialog::coinControlUpdateLabels);
     connect(entry, &SendCoinsEntry::payAmountChanged, this, &SendCoinsDialog::coinControlUpdateLabels);
     connect(entry, &SendCoinsEntry::subtractFeeFromAmountChanged, this, &SendCoinsDialog::coinControlUpdateLabels);
 
@@ -939,7 +948,7 @@ void SendCoinsDialog::coinControlFeatureChanged(bool checked)
 // Coin Control: button inputs -> show actual coin control dialog
 void SendCoinsDialog::coinControlButtonClicked()
 {
-    auto dlg = new CoinControlDialog(*m_coin_control, model, platformStyle);
+    auto dlg = new CoinControlDialog(*m_coin_control, model, platformStyle, coinControlRecipients());
     connect(dlg, &QDialog::finished, this, &SendCoinsDialog::coinControlUpdateLabels);
     GUIUtil::ShowModalDialogAsynchronously(dlg);
 }
@@ -957,6 +966,7 @@ void SendCoinsDialog::coinControlChangeChecked(int state)
         coinControlChangeEdited(ui->lineEditCoinControlChange->text());
 
     ui->lineEditCoinControlChange->setEnabled((state == Qt::Checked));
+    if (state == Qt::Unchecked) coinControlUpdateLabels();
 }
 
 // Coin Control: custom change address changed
@@ -1010,37 +1020,36 @@ void SendCoinsDialog::coinControlChangeEdited(const QString& text)
                 m_coin_control->destChange = dest;
             }
         }
+        coinControlUpdateLabels();
     }
 }
 
-// Coin Control: update labels
-void SendCoinsDialog::coinControlUpdateLabels()
+std::vector<wallet::CRecipient> SendCoinsDialog::coinControlRecipients() const
 {
-    if (!model || !model->getOptionsModel())
-        return;
-
-    updateCoinControlState();
-
-    // set pay amounts
-    CoinControlDialog::payAmounts.clear();
-    CoinControlDialog::fSubtractFeeFromAmount = false;
-
-    for(int i = 0; i < ui->entries->count(); ++i)
-    {
-        SendCoinsEntry *entry = qobject_cast<SendCoinsEntry*>(ui->entries->itemAt(i)->widget());
-        if(entry && !entry->isHidden())
-        {
-            SendCoinsRecipient rcp = entry->getValue();
-            CoinControlDialog::payAmounts.append(rcp.amount);
-            if (rcp.fSubtractFeeFromAmount)
-                CoinControlDialog::fSubtractFeeFromAmount = true;
+    std::vector<wallet::CRecipient> recipients;
+    for (int i{0}; i < ui->entries->count(); ++i) {
+        auto* entry{qobject_cast<SendCoinsEntry*>(ui->entries->itemAt(i)->widget())};
+        if (entry && !entry->isHidden()) {
+            const auto payment{entry->getValue()};
+            const auto destination{DecodeDestination(payment.address.toStdString())};
+            // Before the recipient is entered, allow for a 34-byte payment script.
+            recipients.push_back({
+                IsValidDestination(destination) ? destination : CTxDestination{WitnessV1Taproot{}},
+                payment.amount, payment.fSubtractFeeFromAmount});
         }
     }
+    return recipients;
+}
+
+void SendCoinsDialog::coinControlUpdateLabels()
+{
+    if (!model || !model->getOptionsModel()) return;
+    updateCoinControlState();
 
     if (m_coin_control->HasSelected())
     {
         // actual coin control calculation
-        CoinControlDialog::updateLabels(*m_coin_control, model, this);
+        CoinControlDialog::updateLabels(*m_coin_control, model, this, coinControlRecipients());
 
         // show coin control stats
         ui->labelCoinControlAutomaticallySelected->hide();

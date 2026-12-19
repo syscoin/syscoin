@@ -59,6 +59,9 @@ int CheckActorsInTransactionGraph(const CTxMemPool& mempool, const uint256& look
                 return ZDAG_WARNING_NOT_ZDAG_TX;
         }  
     }
+    // SYSCOIN: Preserve specific conflict warnings before reporting incomplete evidence.
+    if (mempool.IsZDAGVerificationIncomplete())
+        return ZDAG_WARNING_VERIFICATION_INCOMPLETE;
     return ZDAG_STATUS_OK;
 }
 
@@ -72,13 +75,17 @@ int VerifyTransactionGraph(const CTxMemPool& mempool, const uint256& lookForTxHa
 
 static RPCHelpMan assetallocationverifyzdag()
 {
+    // SYSCOIN: Document all existing ZDAG statuses and the bounded-evidence warning.
     return RPCHelpMan{"assetallocationverifyzdag",
         "\nShow status as it pertains to any current Z-DAG conflicts or warnings related to a ZDAG transaction.\n"
-        "Return value is in the status field and can represent 3 levels(0, 1 or 2)\n"
-        "Level -1 means not found, not a ZDAG transaction, perhaps it is already confirmed.\n"
+        "Return value is in the status field.\n"
+        "Level -1 means not found, perhaps it is already confirmed.\n"
         "Level 0 means OK.\n"
-        "Level 1 means warning (checked that in the mempool there are more spending balances than current POW sender balance). An active stance should be taken and perhaps a deeper analysis as to potential conflicts related to the sender.\n"
-        "Level 2 means an active double spend was found and any depending asset allocation sends are also flagged as dangerous and should wait for POW confirmation before proceeding.\n",
+        "Level 1 warns that the transaction or an ancestor signals replacement.\n"
+        "Level 2 means the transaction or an ancestor is not a ZDAG transaction.\n"
+        "Level 3 warns that the transaction or an ancestor exceeds ZDAG size policy.\n"
+        "Level 4 means a double spend was found; wait for POW confirmation.\n"
+        "Level 5 means conflict verification is incomplete after the evidence budget was exhausted; wait for POW confirmation. This warning persists until the node restarts.\n",
         {
             {"txid", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The transaction id of the ZDAG transaction."}
         },
@@ -173,6 +180,7 @@ static RPCHelpMan syscoingettxroots()
     RPCResult{
         RPCResult::Type::OBJ, "", "",
         {
+            {RPCResult::Type::STR_HEX, "blockhash", "The NEVM block hash"},
             {RPCResult::Type::STR_HEX, "txroot", "The transaction merkle root"},
             {RPCResult::Type::STR_HEX, "receiptroot", "The receipt merkle root"},
         }},
@@ -206,14 +214,15 @@ static RPCHelpMan syscoingettxroots()
 static RPCHelpMan syscoincheckmint()
 {
     return RPCHelpMan{"syscoincheckmint",
-    "\nGet the Syscoin mint transaction by looking up using NEVM tx hash (This is no the txid, it is the sha3 of the transaction bytes value).\n",
+    "\nCheck whether an NEVM transaction hash has already been used to mint on Syscoin.\n"
+    "The lookup uses the NEVM mint proof hash, not the Syscoin transaction ID.\n",
     {
         {"nevm_txhash", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "NEVM Tx Hash used to burn funds to move to Syscoin."}
     },
     RPCResult{
         RPCResult::Type::OBJ, "", "",
         {
-            {RPCResult::Type::STR_HEX, "txid", "The transaction id"},
+            {RPCResult::Type::BOOL, "minted", "Whether this NEVM transaction hash has already been minted"},
         }},
     RPCExamples{
         HelpExampleCli("syscoincheckmint", "d8ac75c7b4084c85a89d6e28219ff162661efb8b794d4b66e6e9ea52b4139b10")
@@ -223,12 +232,13 @@ static RPCHelpMan syscoincheckmint()
 {
     std::string strTxHash = request.params[0].get_str();
     strTxHash = RemovePrefix(strTxHash, "0x");  // strip 0x
-    uint256 sysTxid;
-    if(!pnevmtxmintdb || !pnevmtxmintdb->Read(uint256S(strTxHash), sysTxid)){
-       throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Could not read Syscoin txid using mint transaction hash");
+    const uint256 nevmTxHash{uint256S(strTxHash)};
+    LOCK(cs_main);
+    if (!pnevmtxmintdb) {
+        throw JSONRPCError(RPC_INTERNAL_ERROR, "NEVM mint database is not available");
     }
     UniValue output(UniValue::VOBJ);
-    output.pushKV("txid", sysTxid.GetHex());
+    output.pushKV("minted", pnevmtxmintdb->ExistsTx(nevmTxHash));
     return output;
 },
     };

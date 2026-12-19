@@ -5,9 +5,147 @@
 #ifndef SYSCOIN_NODE_GETH_STARTUP_H
 #define SYSCOIN_NODE_GETH_STARTUP_H
 
+#include <util/fs.h>
+#include <util/syserror.h>
+
+#include <algorithm>
+#include <cerrno>
 #include <chrono>
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+#ifndef WIN32
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+class ChainstateManager;
 
 namespace node {
+
+// SYSCOIN: Sysgeth's Go BoolFlags accept one or two dashes, a bare
+// flag means true, and the last assignment wins. Sysgeth rejects invalid
+// values at startup. Only strconv.ParseBool's true spellings enable a flag.
+[[nodiscard]] inline bool ManagedGethBoolFlag(const std::vector<std::string>& args, std::string_view name)
+{
+    // SYSCOIN: A separate identity consumes the next word, even "--".
+    // Keep the raw scan when another option could consume a flag as data.
+    const bool known_arity{std::adjacent_find(args.begin(), args.end(), [name](std::string_view a, std::string_view b) {
+        if (!a.starts_with('-') || !b.starts_with('-') || a.find('=') != std::string_view::npos) return false;
+        a.remove_prefix(a.starts_with("--") ? 2 : 1);
+        return !a.empty() && a != "identity" && a != name;
+    }) == args.end()};
+    bool enabled{false};
+    auto it{args.begin()};
+    while (it != args.end()) {
+        std::string_view arg{*it++};
+        if (arg == "--" || arg == "-") break;
+        if (!arg.starts_with('-')) continue;
+        arg.remove_prefix(arg.starts_with("--") ? 2 : 1);
+        if (known_arity && arg == "identity" && it != args.end()) {
+            ++it;
+            continue;
+        }
+        const auto split{arg.find('=')};
+        if (arg.substr(0, split) != name) continue;
+        const auto value{split == std::string_view::npos ? "true" : arg.substr(split + 1)};
+        enabled = value == "1" || value == "t" || value == "T" ||
+                  value == "true" || value == "True" || value == "TRUE";
+    }
+    return enabled;
+}
+
+// SYSCOIN: Apply managed tip alignment only to a verified, nonempty execution tip.
+[[nodiscard]] bool ShouldAlignToManagedGethTip(const ChainstateManager& chainman, uint64_t geth_count);
+
+// SYSCOIN: Bind a lifecycle request to the engine using this Core network directory.
+[[nodiscard]] bool RequestManagedGethControl(const fs::path& data_dir, bool stop);
+#ifndef WIN32
+// The caller serializes operations on this direct child's PID.
+[[nodiscard]] bool StopOwnedGethProcess(pid_t& pid, bool force);
+#endif
+
+// Preserve keys in place. An old copy/restore attempt may have left its only
+// complete key set in a temporary path; neither path establishes authority.
+inline bool PrepareGethDataDirectory(const fs::path& data_dir, bool reindex, std::string& error,
+                                    std::function<bool()> stop_owner = {},
+                                    std::chrono::milliseconds shutdown_timeout = std::chrono::seconds{40})
+{
+    error.clear();
+    try {
+        for (const auto* name : {"keystoretmp", "nodekeytmp"}) {
+            const auto backup = data_dir / name;
+            if (fs::symlink_status(backup).type() != fs::file_type::not_found) {
+                error = "Geth key backup requires manual recovery: " + fs::PathToString(backup) +
+                    ". Original and backup key files were left untouched.";
+                return false;
+            }
+        }
+        if (!reindex && !stop_owner) return true;
+#ifdef WIN32
+        error = "Managed Geth startup is not supported on WIN32 builds";
+        return false;
+#else
+        const auto geth_dir = data_dir / "geth";
+        // Refuse ambiguous directory aliases before deleting any chain data.
+        for (const auto& dir : {geth_dir, geth_dir / "geth"}) {
+            const auto status = fs::symlink_status(dir);
+            if (status.type() != fs::file_type::not_found && !fs::is_directory(status)) {
+                error = "Managed Geth requires a directory at " + fs::PathToString(dir);
+                return false;
+            }
+        }
+        const auto instance_dir = geth_dir / "geth";
+        fs::create_directories(instance_dir);
+        const auto lock_path = instance_dir / "LOCK";
+        // Geth's gofrs/flock uses flock, not Core's fcntl FileLock. Keep the
+        // same lock inode and hold ownership until both removals finish.
+        struct InstanceLock {
+            const int fd;
+            ~InstanceLock() { if (fd >= 0) ::close(fd); }
+        };
+        const InstanceLock instance_lock{::open(lock_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600)};
+        const auto lock_error = [&](const std::string& reason) {
+            error = "Unable to exclusively lock Geth database at " + fs::PathToString(lock_path) + ": " + reason;
+            return false;
+        };
+        if (instance_lock.fd < 0) return lock_error(SysErrorString(errno));
+        struct stat lock_stat{};
+        if (::fstat(instance_lock.fd, &lock_stat) != 0) return lock_error(SysErrorString(errno));
+        if (!S_ISREG(lock_stat.st_mode)) return lock_error("instance lock is not a regular file");
+        if (::flock(instance_lock.fd, LOCK_EX | LOCK_NB) != 0) {
+            const int lock_errno{errno};
+            if ((lock_errno != EWOULDBLOCK && lock_errno != EAGAIN) || !stop_owner) {
+                return lock_error(SysErrorString(lock_errno));
+            }
+            if (!stop_owner()) return lock_error("Unable to request Geth shutdown");
+            const auto deadline = std::chrono::steady_clock::now() + shutdown_timeout;
+            while (::flock(instance_lock.fd, LOCK_EX | LOCK_NB) != 0) {
+                const int retry_errno{errno};
+                if (retry_errno != EWOULDBLOCK && retry_errno != EAGAIN) return lock_error(SysErrorString(retry_errno));
+                const auto now = std::chrono::steady_clock::now();
+                if (now >= deadline) return lock_error("Geth did not release its instance lock before the shutdown timeout");
+                std::this_thread::sleep_until(std::min(deadline, now + std::chrono::milliseconds{100}));
+            }
+        }
+        if (!reindex) return true;
+        // Paired NEVM state and default ancients live in this database. Geth
+        // also recognizes the older location directly below its data directory.
+        fs::remove_all(geth_dir / "geth" / "chaindata");
+        fs::remove_all(geth_dir / "chaindata");
+        return true;
+#endif
+    } catch (const fs::filesystem_error& e) {
+        error = "Unable to prepare Geth data directory: " + std::string{e.what()};
+        return false;
+    }
+}
 
 class GethStartupWaitState
 {

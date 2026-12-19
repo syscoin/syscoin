@@ -15,6 +15,7 @@
 #include <vector>
 #include <stdint.h>
 
+namespace p2mr { enum class Role : uint8_t; }
 class CPubKey;
 class XOnlyPubKey;
 class CScript;
@@ -140,6 +141,12 @@ enum : uint32_t {
 
     // Making unknown public key versions (in BIP 342 scripts) non-standard
     SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_PUBKEYTYPE = (1U << 20),
+
+    // SYSCOIN: Native witness v2 P2MR activates at PQ preparation.
+    SCRIPT_VERIFY_P2MR = (1U << 21),
+    SCRIPT_VERIFY_SHRINCS_PAYMENT = (1U << 22),
+    SCRIPT_VERIFY_SHRINCS_OWNER = (1U << 23),
+    SCRIPT_VERIFY_P2MR_TYPED_SENTRY = (1U << 24),
 
     // Constants to point to the highest flag in use. Add new flags above this line.
     //
@@ -271,6 +278,10 @@ public:
         return false;
     }
 
+    // SYSCOIN: The witness authenticates the leaf version used to verify this spend.
+    virtual bool CheckP2MRSignature(p2mr::Role role, Span<const unsigned char> sig, Span<const unsigned char> pubkey,
+                                    ScriptExecutionData& execdata) const { return false; }
+
     virtual bool CheckLockTime(const CScriptNum& nLockTime) const
     {
          return false;
@@ -310,12 +321,16 @@ private:
 protected:
     virtual bool VerifyECDSASignature(const std::vector<unsigned char>& vchSig, const CPubKey& vchPubKey, const uint256& sighash) const;
     virtual bool VerifySchnorrSignature(Span<const unsigned char> sig, const XOnlyPubKey& pubkey, const uint256& sighash) const;
+    // SYSCOIN: Allow the node's signature cache to reuse a successful SHRINCS check within one role.
+    virtual bool VerifyP2MRSignature(p2mr::Role role, Span<const unsigned char> sig, Span<const unsigned char> pubkey, const uint256& digest) const;
 
 public:
     GenericTransactionSignatureChecker(const T* txToIn, unsigned int nInIn, const CAmount& amountIn, MissingDataBehavior mdb) : txTo(txToIn), m_mdb(mdb), nIn(nInIn), amount(amountIn), txdata(nullptr) {}
     GenericTransactionSignatureChecker(const T* txToIn, unsigned int nInIn, const CAmount& amountIn, const PrecomputedTransactionData& txdataIn, MissingDataBehavior mdb) : txTo(txToIn), m_mdb(mdb), nIn(nInIn), amount(amountIn), txdata(&txdataIn) {}
     bool CheckECDSASignature(const std::vector<unsigned char>& scriptSig, const std::vector<unsigned char>& vchPubKey, const CScript& scriptCode, SigVersion sigversion) const override;
     bool CheckSchnorrSignature(Span<const unsigned char> sig, Span<const unsigned char> pubkey, SigVersion sigversion, ScriptExecutionData& execdata, ScriptError* serror = nullptr) const override;
+    bool CheckP2MRSignature(p2mr::Role role, Span<const unsigned char> sig, Span<const unsigned char> pubkey,
+                            ScriptExecutionData& execdata) const override;
     bool CheckLockTime(const CScriptNum& nLockTime) const override;
     bool CheckSequence(const CScriptNum& nSequence) const override;
 };
@@ -341,6 +356,12 @@ public:
         return m_checker.CheckSchnorrSignature(sig, pubkey, sigversion, execdata, serror);
     }
 
+    bool CheckP2MRSignature(p2mr::Role role, Span<const unsigned char> sig, Span<const unsigned char> pubkey,
+                            ScriptExecutionData& execdata) const override
+    {
+        return m_checker.CheckP2MRSignature(role, sig, pubkey, execdata);
+    }
+
     bool CheckLockTime(const CScriptNum& nLockTime) const override
     {
         return m_checker.CheckLockTime(nLockTime);
@@ -362,7 +383,7 @@ uint256 ComputeTaprootMerkleRoot(Span<const unsigned char> control, const uint25
 
 bool EvalScript(std::vector<std::vector<unsigned char> >& stack, const CScript& script, unsigned int flags, const BaseSignatureChecker& checker, SigVersion sigversion, ScriptExecutionData& execdata, ScriptError* error = nullptr);
 bool EvalScript(std::vector<std::vector<unsigned char> >& stack, const CScript& script, unsigned int flags, const BaseSignatureChecker& checker, SigVersion sigversion, ScriptError* error = nullptr);
-bool VerifyScript(const CScript& scriptSig, const CScript& scriptPubKey, const CScriptWitness* witness, unsigned int flags, const BaseSignatureChecker& checker, ScriptError* serror = nullptr);
+bool VerifyScript(const CScript& scriptSig, const CScript& scriptPubKey, const CScriptWitness* witness, unsigned int flags, const BaseSignatureChecker& checker, ScriptError* serror = nullptr, const uint256* p2mr_genesis = nullptr);
 
 size_t CountWitnessSigOps(const CScript& scriptSig, const CScript& scriptPubKey, const CScriptWitness* witness, unsigned int flags);
 

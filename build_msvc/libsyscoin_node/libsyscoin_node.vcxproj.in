@@ -7,7 +7,19 @@
   <PropertyGroup Label="Configuration">
     <ConfigurationType>StaticLibrary</ConfigurationType>
   </PropertyGroup>
-    <ItemGroup>
+  <PropertyGroup>
+    <NativeDir>$(MSBuildProjectDirectory)\..\..\src\native</NativeDir>
+  </PropertyGroup>
+  <Target Name="BuildNativeVerifier" BeforeTargets="Lib">
+    <Exec WorkingDirectory="$(NativeDir)" EnvironmentVariables="RUSTFLAGS=-C target-feature=+crt-static"
+          Command="cargo build --locked --release --target x86_64-pc-windows-msvc --target-dir &quot;$(NativeDir)\target&quot;" />
+  </Target>
+  <ItemDefinitionGroup>
+    <Lib>
+      <AdditionalDependencies>$(NativeDir)\target\x86_64-pc-windows-msvc\release\syscoin_native.lib;%(AdditionalDependencies)</AdditionalDependencies>
+    </Lib>
+  </ItemDefinitionGroup>
+  <ItemGroup>
 @SOURCE_FILES@
     <ClCompile Include="..\..\src\wallet\init.cpp">
       <ObjectFileName>$(IntDir)wallet_init.obj</ObjectFileName>

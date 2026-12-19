@@ -1,0 +1,12 @@
+dc052e084d541f667419bcac2413848c156b8986138b87d0d8ac2d46e14e6992  cargo-nightly-x86_64-unknown-linux-gnu.tar.xz
+8374fc9a520d11f8695d7bb1f6acf2d91ff696342116f87297a21d50685cc243  rustc-nightly-x86_64-unknown-linux-gnu.tar.xz
+a0f1353589e65c9ccdc69e0aadeb5bab2ddfc2a19f201259e1a737f3dda8cfe4  rust-std-nightly-x86_64-unknown-linux-gnu.tar.xz
+a6a589f1152f462abc0a9b16853100691b158b0c195ba9bf416cde3f475d041f  rust-std-nightly-arm-unknown-linux-gnueabihf.tar.xz
+5434ccc8e4898c9fe7bd000127e38aae972bf6b3f00d9198b2d2ec0b09bb335c  rust-std-nightly-aarch64-unknown-linux-gnu.tar.xz
+72da657a15f24647cb35a280374b5385302dcc8c539157f84a970400e33dcd10  rust-std-nightly-riscv64gc-unknown-linux-gnu.tar.xz
+a7c0c0ca268ab65f200dda503032fff41f4c47f344d61f6082a15aa39eec91f0  rust-std-nightly-powerpc64-unknown-linux-gnu.tar.xz
+34e86f65bcee4c1a9c07d7abfe3da54bc56787a5402c47d5624523cda10cd5ed  rust-std-nightly-x86_64-pc-windows-gnu.tar.xz
+bc27285ad8582782e3a63884b1b863e9730abf06adab3d6c3b9fc678335cc089  rust-std-nightly-x86_64-apple-darwin.tar.xz
+434385ce54fac451aff0dd4ca28a06eb81cf83582d9c33160d8ab9ca703f5e3c  rust-std-nightly-aarch64-apple-darwin.tar.xz
+5b1c40be8c21a73bd26af2350436d09802e827b6008fe1e7e1f9865cd79f7caf  cargo-nightly-aarch64-unknown-linux-gnu.tar.xz
+0c20cba158ef2e55dd03d892f8e36edbc5ae187370a1c17584561989ad012eef  rustc-nightly-aarch64-unknown-linux-gnu.tar.xz

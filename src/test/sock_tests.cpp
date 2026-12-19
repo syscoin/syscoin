@@ -105,6 +105,9 @@ BOOST_AUTO_TEST_CASE(wait_many_urgent_data_respects_receive_interest)
     BOOST_REQUIRE(sender->IsSelectable());
     const int inline_urgent{0};
     BOOST_REQUIRE_EQUAL(receiver->SetSockOpt(SOL_SOCKET, SO_OOBINLINE, &inline_urgent, sizeof(inline_urgent)), 0);
+    // Put the urgent mark after ordinary data. BSD TCP can omit exceptional
+    // readiness when an out-of-band byte is the first byte in the stream.
+    BOOST_REQUIRE_EQUAL(sender->Send("x", 1, 0), 1);
     BOOST_REQUIRE_EQUAL(sender->Send("!", 1, MSG_OOB), 1);
 
     // Wait for a real TCP exception before checking that a paused receiver

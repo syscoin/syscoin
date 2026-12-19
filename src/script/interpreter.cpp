@@ -10,6 +10,8 @@
 #include <crypto/sha256.h>
 #include <pubkey.h>
 #include <script/script.h>
+#include <crypto/shrincs_dev.h>
+#include <script/p2mr.h> // SYSCOIN
 #include <uint256.h>
 
 
@@ -1409,7 +1411,8 @@ void PrecomputedTransactionData::Init(const T& txTo, std::vector<CTxOut>&& spent
     for (size_t inpos = 0; inpos < txTo.vin.size() && !(uses_bip143_segwit && uses_bip341_taproot); ++inpos) {
         if (!txTo.vin[inpos].scriptWitness.IsNull()) {
             if (m_spent_outputs_ready && m_spent_outputs[inpos].scriptPubKey.size() == 2 + WITNESS_V1_TAPROOT_SIZE &&
-                m_spent_outputs[inpos].scriptPubKey[0] == OP_1) {
+                (m_spent_outputs[inpos].scriptPubKey[0] == OP_1 || p2mr::IsOutput(m_spent_outputs[inpos].scriptPubKey))) {
+                // SYSCOIN: P2MR uses the same BIP341 transaction midstates.
                 // Treat every witness-bearing spend with 34-byte scriptPubKey that starts with OP_1 as a Taproot
                 // spend. This only works if spent_outputs was provided as well, but if it wasn't, actual validation
                 // will fail anyway. Note that this branch may trigger for scriptPubKeys that aren't actually segwit
@@ -1710,6 +1713,33 @@ bool GenericTransactionSignatureChecker<T>::CheckSchnorrSignature(Span<const uns
     return true;
 }
 
+// SYSCOIN: The typed SHRINCS leaf fixes SIGHASH_DEFAULT, without ANYONECANPAY or a
+// caller-selected hash type. The leaf commits to its network and key role.
+template <class T>
+bool GenericTransactionSignatureChecker<T>::CheckP2MRSignature(p2mr::Role role, Span<const unsigned char> sig,
+                                                             Span<const unsigned char> pubkey,
+                                                             ScriptExecutionData& execdata) const
+{
+    uint256 digest;
+    if (!txdata || !SignatureHashSchnorr(digest, execdata, *txTo, nIn, SIGHASH_DEFAULT, SigVersion::TAPSCRIPT,
+                                         *txdata, m_mdb)) return false;
+    return VerifyP2MRSignature(role, sig, pubkey, digest);
+}
+
+template <class T>
+bool GenericTransactionSignatureChecker<T>::VerifyP2MRSignature(p2mr::Role role, Span<const unsigned char> sig,
+                                                               Span<const unsigned char> pubkey, const uint256& digest) const
+{
+    const Span<const unsigned char> message{digest};
+    switch (role) {
+    case p2mr::Role::PAYMENT: return shrincs_dev::VerifyPayment(pubkey, message, sig);
+    case p2mr::Role::OWNER: return shrincs_dev::VerifyOwnerSpend(pubkey, message, sig);
+    case p2mr::Role::VOTING: return shrincs_dev::VerifyVotingSpend(pubkey, message, sig);
+    case p2mr::Role::COLLATERAL: return shrincs_dev::VerifyColdCollateralSpend(pubkey, message, sig);
+    }
+    return false;
+}
+
 template <class T>
 bool GenericTransactionSignatureChecker<T>::CheckLockTime(const CScriptNum& nLockTime) const
 {
@@ -1883,12 +1913,14 @@ static bool VerifyTaprootCommitment(const std::vector<unsigned char>& control, c
     return q.CheckTapTweak(p, merkle_root, control[0] & 1);
 }
 
-static bool VerifyWitnessProgram(const CScriptWitness& witness, int witversion, const std::vector<unsigned char>& program, unsigned int flags, const BaseSignatureChecker& checker, ScriptError* serror, bool is_p2sh)
+static bool VerifyWitnessProgram(const CScriptWitness& witness, int witversion, const std::vector<unsigned char>& program, unsigned int flags, const BaseSignatureChecker& checker, ScriptError* serror, bool is_p2sh, const uint256* p2mr_genesis)
 {
     CScript exec_script; //!< Actually executed script (last stack item in P2WSH; implied P2PKH script in P2WPKH; leaf script in P2TR)
     Span stack{witness.stack};
     ScriptExecutionData execdata;
 
+    // SYSCOIN: Only native 32-byte v2 programs receive BIP360 semantics.
+    const bool is_p2mr{witversion == 2 && program.size() == uint256::size() && !is_p2sh && (flags & SCRIPT_VERIFY_P2MR)};
     if (witversion == 0) {
         if (program.size() == WITNESS_V0_SCRIPTHASH_SIZE) {
             // BIP141 P2WSH: 32-byte witness v0 program (which encodes SHA256(script))
@@ -1913,9 +1945,9 @@ static bool VerifyWitnessProgram(const CScriptWitness& witness, int witversion, 
         } else {
             return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_WRONG_LENGTH);
         }
-    } else if (witversion == 1 && program.size() == WITNESS_V1_TAPROOT_SIZE && !is_p2sh) {
+    } else if ((witversion == 1 && program.size() == WITNESS_V1_TAPROOT_SIZE && !is_p2sh) || is_p2mr) {
         // BIP341 Taproot: 32-byte non-P2SH witness v1 program (which encodes a P2C-tweaked pubkey)
-        if (!(flags & SCRIPT_VERIFY_TAPROOT)) return set_success(serror);
+        if (!is_p2mr && !(flags & SCRIPT_VERIFY_TAPROOT)) return set_success(serror);
         if (stack.size() == 0) return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_WITNESS_EMPTY);
         if (stack.size() >= 2 && !stack.back().empty() && stack.back()[0] == ANNEX_TAG) {
             // Drop annex (this is non-standard; see IsWitnessStandard)
@@ -1926,6 +1958,7 @@ static bool VerifyWitnessProgram(const CScriptWitness& witness, int witversion, 
             execdata.m_annex_present = false;
         }
         execdata.m_annex_init = true;
+        if (is_p2mr && stack.size() < 2) return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
         if (stack.size() == 1) {
             // Key path spending (stack size is 1 after removing optional annex)
             if (!checker.CheckSchnorrSignature(stack.front(), program, SigVersion::TAPROOT, execdata, serror)) {
@@ -1936,15 +1969,76 @@ static bool VerifyWitnessProgram(const CScriptWitness& witness, int witversion, 
             // Script path spending (stack size is >1 after removing optional annex)
             const valtype& control = SpanPopBack(stack);
             const valtype& script = SpanPopBack(stack);
-            if (control.size() < TAPROOT_CONTROL_BASE_SIZE || control.size() > TAPROOT_CONTROL_MAX_SIZE || ((control.size() - TAPROOT_CONTROL_BASE_SIZE) % TAPROOT_CONTROL_NODE_SIZE) != 0) {
+            const size_t base_size{is_p2mr ? p2mr::CONTROL_BASE_SIZE : TAPROOT_CONTROL_BASE_SIZE};
+            if (control.size() < base_size || control.size() > base_size + TAPROOT_CONTROL_NODE_SIZE * TAPROOT_CONTROL_MAX_NODE_COUNT ||
+                (control.size() - base_size) % TAPROOT_CONTROL_NODE_SIZE != 0) {
                 return set_error(serror, SCRIPT_ERR_TAPROOT_WRONG_CONTROL_SIZE);
             }
-            execdata.m_tapleaf_hash = ComputeTapleafHash(control[0] & TAPROOT_LEAF_MASK, script);
-            if (!VerifyTaprootCommitment(control, program, execdata.m_tapleaf_hash)) {
+            const uint8_t leaf_version{static_cast<uint8_t>(control[0] & TAPROOT_LEAF_MASK)}; // SYSCOIN
+            execdata.m_tapleaf_hash = ComputeTapleafHash(leaf_version, script);
+            execdata.m_tapleaf_hash_init = true;
+            if (is_p2mr) {
+                // SYSCOIN: BIP360 omits the internal key and requires odd parity.
+                if (!(control[0] & 1)) return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
+                uint256 root{execdata.m_tapleaf_hash};
+                for (size_t offset = base_size; offset < control.size(); offset += TAPROOT_CONTROL_NODE_SIZE) {
+                    root = ComputeTapbranchHash(root, Span{control}.subspan(offset, TAPROOT_CONTROL_NODE_SIZE));
+                }
+                if (root != uint256{program}) return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
+                const bool typed_sentry{(flags & SCRIPT_VERIFY_P2MR_TYPED_SENTRY) != 0};
+                if (typed_sentry && leaf_version == p2mr::RETIRED_LEAF) {
+                    // A retired leaf must not inherit forward-compatible success.
+                    return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
+                }
+                const bool shrincs{leaf_version == p2mr::SHRINCS_PAYMENT_LEAF && (flags & SCRIPT_VERIFY_SHRINCS_PAYMENT)};
+                if (leaf_version == p2mr::SHRINCS_PAYMENT_LEAF && typed_sentry && (!shrincs || control.size() == base_size)) {
+                    return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
+                }
+                // Relay still discourages depth-zero P2MR, but consensus executes its leaf.
+                if (control.size() == base_size && (flags & SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_TAPROOT_VERSION))
+                    return set_error(serror, SCRIPT_ERR_DISCOURAGE_UPGRADABLE_TAPROOT_VERSION);
+                if (shrincs) {
+                    if (execdata.m_annex_present || stack.size() != 2 || script.empty()) return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
+                    const auto& sig{stack.front()};
+                    const auto& key{stack.back()};
+                    p2mr::Role role;
+                    switch (script.front()) {
+                    case OP_3:
+                        if (!shrincs_dev::HasValidSignatureSize(sig) || !p2mr::CheckShrincsPaymentLeaf(script, control, key)) {
+                            return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
+                        }
+                        role = p2mr::Role::PAYMENT;
+                        break;
+                    case OP_1:
+                        if (!(flags & SCRIPT_VERIFY_SHRINCS_OWNER) || !shrincs_dev::HasValidSignatureSize(sig) ||
+                            !p2mr::CheckShrincsOwnerLeaf(script, control, key)) {
+                            return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
+                        }
+                        role = p2mr::Role::OWNER;
+                        break;
+                    case OP_2:
+                    case OP_4:
+                    case uint256::size():
+                        // Governance and collateral deposits remain spendable under separate stateless contexts.
+                        role = script.front() == OP_2 ? p2mr::Role::VOTING : p2mr::Role::COLLATERAL;
+                        if (!typed_sentry || !p2mr_genesis || !shrincs_dev::HasStatelessSignatureEncoding(sig) ||
+                            !(role == p2mr::Role::VOTING ? p2mr::CheckShrincsVotingOpening(*p2mr_genesis, root, script, control, key)
+                                                        : p2mr::CheckShrincsCollateralLeaf(*p2mr_genesis, script, control, key))) {
+                            return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
+                        }
+                        break;
+                    default:
+                        return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
+                    }
+                    execdata.m_codeseparator_pos = std::numeric_limits<uint32_t>::max();
+                    execdata.m_codeseparator_pos_init = true;
+                    if (!checker.CheckP2MRSignature(role, sig, key, execdata)) return set_error(serror, SCRIPT_ERR_EVAL_FALSE);
+                    return set_success(serror);
+                }
+            } else if (!VerifyTaprootCommitment(control, program, execdata.m_tapleaf_hash)) {
                 return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
             }
-            execdata.m_tapleaf_hash_init = true;
-            if ((control[0] & TAPROOT_LEAF_MASK) == TAPROOT_LEAF_TAPSCRIPT) {
+            if (leaf_version == TAPROOT_LEAF_TAPSCRIPT) {
                 // Tapscript (leaf version 0xc0)
                 exec_script = CScript(script.begin(), script.end());
                 execdata.m_validation_weight_left = ::GetSerializeSize(witness.stack, PROTOCOL_VERSION) + VALIDATION_WEIGHT_OFFSET;
@@ -1966,7 +2060,7 @@ static bool VerifyWitnessProgram(const CScriptWitness& witness, int witversion, 
     // There is intentionally no return statement here, to be able to use "control reaches end of non-void function" warnings to detect gaps in the logic above.
 }
 
-bool VerifyScript(const CScript& scriptSig, const CScript& scriptPubKey, const CScriptWitness* witness, unsigned int flags, const BaseSignatureChecker& checker, ScriptError* serror)
+bool VerifyScript(const CScript& scriptSig, const CScript& scriptPubKey, const CScriptWitness* witness, unsigned int flags, const BaseSignatureChecker& checker, ScriptError* serror, const uint256* p2mr_genesis)
 {
     static const CScriptWitness emptyWitness;
     if (witness == nullptr) {
@@ -2006,7 +2100,7 @@ bool VerifyScript(const CScript& scriptSig, const CScript& scriptPubKey, const C
                 // The scriptSig must be _exactly_ CScript(), otherwise we reintroduce malleability.
                 return set_error(serror, SCRIPT_ERR_WITNESS_MALLEATED);
             }
-            if (!VerifyWitnessProgram(*witness, witnessversion, witnessprogram, flags, checker, serror, /*is_p2sh=*/false)) {
+            if (!VerifyWitnessProgram(*witness, witnessversion, witnessprogram, flags, checker, serror, /*is_p2sh=*/false, p2mr_genesis)) {
                 return false;
             }
             // Bypass the cleanstack check at the end. The actual stack is obviously not clean
@@ -2051,7 +2145,7 @@ bool VerifyScript(const CScript& scriptSig, const CScript& scriptPubKey, const C
                     // reintroduce malleability.
                     return set_error(serror, SCRIPT_ERR_WITNESS_MALLEATED_P2SH);
                 }
-                if (!VerifyWitnessProgram(*witness, witnessversion, witnessprogram, flags, checker, serror, /*is_p2sh=*/true)) {
+                if (!VerifyWitnessProgram(*witness, witnessversion, witnessprogram, flags, checker, serror, /*is_p2sh=*/true, p2mr_genesis)) {
                     return false;
                 }
                 // Bypass the cleanstack check at the end. The actual stack is obviously not clean

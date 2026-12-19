@@ -5,9 +5,11 @@
 #ifndef SYSCOIN_COMMON_INIT_H
 #define SYSCOIN_COMMON_INIT_H
 
+#include <util/fs.h>
 #include <util/translation.h>
 
 #include <functional>
+#include <map>
 #include <optional>
 #include <string>
 #include <vector>
@@ -32,8 +34,22 @@ struct ConfigError {
 //! overwrite the file.
 using SettingsAbortFn = std::function<bool(const bilingual_str& message, const std::vector<std::string>& details)>;
 
-/* Read config files, and create datadir and settings.json if they don't exist. */
-std::optional<ConfigError> InitConfig(ArgsManager& args, SettingsAbortFn settings_abort_fn = nullptr);
+//! The settings used for daemon initialization before acquiring the retained lock.
+struct SettingsSnapshot {
+    std::optional<fs::path> path;
+    bool existed{false};
+    std::map<std::string, std::string> values;
+};
+
+//! Read without publishing. Only use a snapshot after a successful read.
+std::optional<ConfigError> ReadDeferredSettings(ArgsManager& args, SettingsSnapshot& snapshot);
+//! The caller must hold the retained datadir lock. Refuse stale snapshots.
+std::optional<ConfigError> WriteDeferredSettings(ArgsManager& args, const SettingsSnapshot& snapshot);
+
+/* Read config files, and create datadir and settings.json if they don't exist.
+ * If deferred_settings is supplied, defer publication until the retained lock.
+ */
+std::optional<ConfigError> InitConfig(ArgsManager& args, SettingsAbortFn settings_abort_fn = nullptr, SettingsSnapshot* deferred_settings = nullptr);
 } // namespace common
 
 #endif // SYSCOIN_COMMON_INIT_H

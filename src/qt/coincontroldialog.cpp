@@ -18,10 +18,11 @@
 
 #include <interfaces/node.h>
 #include <key_io.h>
-#include <policy/policy.h>
 #include <wallet/coincontrol.h>
-#include <wallet/coinselection.h>
 #include <wallet/wallet.h>
+
+#include <algorithm>
+#include <utility>
 
 #include <QApplication>
 #include <QCheckBox>
@@ -34,9 +35,6 @@
 
 using wallet::CCoinControl;
 
-QList<CAmount> CoinControlDialog::payAmounts;
-bool CoinControlDialog::fSubtractFeeFromAmount = false;
-
 bool CCoinControlWidgetItem::operator<(const QTreeWidgetItem &other) const {
     int column = treeWidget()->sortColumn();
     if (column == CoinControlDialog::COLUMN_AMOUNT || column == CoinControlDialog::COLUMN_DATE || column == CoinControlDialog::COLUMN_CONFIRMATIONS)
@@ -44,11 +42,13 @@ bool CCoinControlWidgetItem::operator<(const QTreeWidgetItem &other) const {
     return QTreeWidgetItem::operator<(other);
 }
 
-CoinControlDialog::CoinControlDialog(CCoinControl& coin_control, WalletModel* _model, const PlatformStyle *_platformStyle, QWidget *parent) :
+CoinControlDialog::CoinControlDialog(CCoinControl& coin_control, WalletModel* _model, const PlatformStyle* _platformStyle,
+                                      std::vector<wallet::CRecipient> recipients, QWidget* parent) :
     QDialog(parent, GUIUtil::dialog_flags),
     ui(new Ui::CoinControlDialog),
     m_coin_control(coin_control),
     model(_model),
+    m_recipients(std::move(recipients)),
     platformStyle(_platformStyle)
 {
     ui->setupUi(this);
@@ -126,7 +126,7 @@ CoinControlDialog::CoinControlDialog(CCoinControl& coin_control, WalletModel* _m
     {
         updateView();
         updateLabelLocked();
-        CoinControlDialog::updateLabels(m_coin_control, _model, this);
+        CoinControlDialog::updateLabels(m_coin_control, _model, this, m_recipients);
     }
 }
 
@@ -166,7 +166,7 @@ void CoinControlDialog::buttonSelectAllClicked()
     ui->treeWidget->setEnabled(true);
     if (state == Qt::Unchecked)
         m_coin_control.UnSelectAll(); // just to be sure
-    CoinControlDialog::updateLabels(m_coin_control, model, this);
+    CoinControlDialog::updateLabels(m_coin_control, model, this, m_recipients);
 }
 
 // context menu
@@ -357,7 +357,7 @@ void CoinControlDialog::viewItemChanged(QTreeWidgetItem* item, int column)
 
         // selection changed -> update labels
         if (ui->treeWidget->isEnabled()) // do not update on every click for (un)select all
-            CoinControlDialog::updateLabels(m_coin_control, model, this);
+            CoinControlDialog::updateLabels(m_coin_control, model, this, m_recipients);
     }
 }
 
@@ -374,130 +374,37 @@ void CoinControlDialog::updateLabelLocked()
     else ui->labelLocked->setVisible(false);
 }
 
-void CoinControlDialog::updateLabels(CCoinControl& m_coin_control, WalletModel *model, QDialog* dialog)
+void CoinControlDialog::updateLabels(CCoinControl& m_coin_control, WalletModel* model, QDialog* dialog,
+                                     const std::vector<wallet::CRecipient>& recipients)
 {
     if (!model)
         return;
 
-    // nPayAmount
-    CAmount nPayAmount = 0;
-    for (const CAmount &amount : CoinControlDialog::payAmounts) {
-        nPayAmount += amount;
+    const bool has_payment{std::any_of(recipients.begin(), recipients.end(), [](const auto& recipient) { return recipient.nAmount > 0; })};
+
+    CAmount nAmount{0};
+    std::vector<COutPoint> inputs;
+    bool all_inputs_known{true};
+    const auto selection{m_coin_control.ListSelected()};
+    const auto coins{model->wallet().getCoins(selection)};
+    for (size_t i{0}; i < coins.size(); ++i) {
+        const auto& out{coins[i]};
+        if (out.depth_in_main_chain < 0) {
+            all_inputs_known = false;
+        } else if (out.is_spent) {
+            m_coin_control.UnSelect(selection[i]);
+        } else {
+            nAmount += out.txout.nValue;
+            inputs.push_back(selection[i]);
+        }
     }
 
-    CAmount nAmount             = 0;
-    CAmount nPayFee             = 0;
-    CAmount nAfterFee           = 0;
-    CAmount nChange             = 0;
-    unsigned int nBytes         = 0;
-    unsigned int nBytesInputs   = 0;
-    unsigned int nQuantity      = 0;
-    bool fWitness               = false;
-
-    auto vCoinControl{m_coin_control.ListSelected()};
-
-    size_t i = 0;
-    for (const auto& out : model->wallet().getCoins(vCoinControl)) {
-        if (out.depth_in_main_chain < 0) continue;
-
-        // unselect already spent, very unlikely scenario, this could happen
-        // when selected are spent elsewhere, like rpc or another computer
-        const COutPoint& outpt = vCoinControl[i++];
-        if (out.is_spent)
-        {
-            m_coin_control.UnSelect(outpt);
-            continue;
-        }
-
-        // Quantity
-        nQuantity++;
-
-        // Amount
-        nAmount += out.txout.nValue;
-
-        // Bytes
-        CTxDestination address;
-        int witnessversion = 0;
-        std::vector<unsigned char> witnessprogram;
-        if (out.txout.scriptPubKey.IsWitnessProgram(witnessversion, witnessprogram))
-        {
-            // add input skeleton bytes (outpoint, scriptSig size, nSequence)
-            nBytesInputs += (32 + 4 + 1 + 4);
-
-            if (witnessversion == 0) { // P2WPKH
-                // 1 WU (witness item count) + 72 WU (ECDSA signature with len byte) + 34 WU (pubkey with len byte)
-                nBytesInputs += 107 / WITNESS_SCALE_FACTOR;
-            } else if (witnessversion == 1) { // P2TR key-path spend
-                // 1 WU (witness item count) + 65 WU (Schnorr signature with len byte)
-                nBytesInputs += 66 / WITNESS_SCALE_FACTOR;
-            } else {
-                // not supported, should be unreachable
-                throw std::runtime_error("Trying to spend future segwit version script");
-            }
-            fWitness = true;
-        }
-        else if(ExtractDestination(out.txout.scriptPubKey, address))
-        {
-            CPubKey pubkey;
-            PKHash* pkhash = std::get_if<PKHash>(&address);
-            if (pkhash && model->wallet().getPubKey(out.txout.scriptPubKey, ToKeyID(*pkhash), pubkey))
-            {
-                nBytesInputs += (pubkey.IsCompressed() ? 148 : 180);
-            }
-            else
-                nBytesInputs += 148; // in all error cases, simply assume 148 here
-        }
-        else nBytesInputs += 148;
-    }
-
-    // calculation
-    if (nQuantity > 0)
-    {
-        // Bytes
-        nBytes = nBytesInputs + ((CoinControlDialog::payAmounts.size() > 0 ? CoinControlDialog::payAmounts.size() + 1 : 2) * 34) + 10; // always assume +1 output for change here
-        if (fWitness)
-        {
-            // there is some fudging in these numbers related to the actual virtual transaction size calculation that will keep this estimate from being exact.
-            // usually, the result will be an overestimate within a couple of satoshis so that the confirmation dialog ends up displaying a slightly smaller fee.
-            // also, the witness stack size value is a variable sized integer. usually, the number of stack items will be well under the single byte var int limit.
-            nBytes += 2; // account for the serialized marker and flag bytes
-            nBytes += nQuantity; // account for the witness byte that holds the number of stack items for each input.
-        }
-
-        // in the subtract fee from amount case, we can tell if zero change already and subtract the bytes, so that fee calculation afterwards is accurate
-        if (CoinControlDialog::fSubtractFeeFromAmount)
-            if (nAmount - nPayAmount == 0)
-                nBytes -= 34;
-
-        // Fee
-        nPayFee = model->wallet().getMinimumFee(nBytes, m_coin_control, /*returned_target=*/nullptr, /*reason=*/nullptr);
-
-        if (nPayAmount > 0)
-        {
-            nChange = nAmount - nPayAmount;
-            if (!CoinControlDialog::fSubtractFeeFromAmount)
-                nChange -= nPayFee;
-
-            if (nChange > 0) {
-                // Assumes a p2pkh script size
-                CTxOut txout(nChange, CScript() << std::vector<unsigned char>(24, 0));
-                // Never create dust outputs; if we would, just add the dust to the fee.
-                if (IsDust(txout, model->node().getDustRelayFee()))
-                {
-                    nPayFee += nChange;
-                    nChange = 0;
-                    if (CoinControlDialog::fSubtractFeeFromAmount)
-                        nBytes -= 34; // we didn't detect lack of change above
-                }
-            }
-
-            if (nChange == 0 && !CoinControlDialog::fSubtractFeeFromAmount)
-                nBytes -= 34;
-        }
-
-        // after fee
-        nAfterFee = std::max<CAmount>(nAmount - nPayFee, 0);
-    }
+    // Use the same signed-weight estimator as Send; this never signs or takes a change key.
+    const auto fallback{std::vector<wallet::CRecipient>{{WitnessV1Taproot{}, 0, false}}};
+    const auto estimate{all_inputs_known && !inputs.empty() ?
+        model->wallet().estimateCoinControl(inputs, recipients.empty() ? fallback : recipients, m_coin_control) :
+        std::nullopt};
+    const bool unavailable{!estimate && (!inputs.empty() || !all_inputs_known)};
 
     // actually update labels
     SyscoinUnit nDisplayUnit = SyscoinUnit::SYS;
@@ -512,41 +419,33 @@ void CoinControlDialog::updateLabels(CCoinControl& m_coin_control, WalletModel *
     QLabel *l8 = dialog->findChild<QLabel *>("labelCoinControlChange");
 
     // enable/disable "change"
-    dialog->findChild<QLabel *>("labelCoinControlChangeText")   ->setEnabled(nPayAmount > 0);
-    dialog->findChild<QLabel *>("labelCoinControlChange")       ->setEnabled(nPayAmount > 0);
+    dialog->findChild<QLabel *>("labelCoinControlChangeText")   ->setEnabled(has_payment);
+    dialog->findChild<QLabel *>("labelCoinControlChange")       ->setEnabled(has_payment);
 
-    // stats
-    l1->setText(QString::number(nQuantity));                                 // Quantity
-    l2->setText(SyscoinUnits::formatWithUnit(nDisplayUnit, nAmount));        // Amount
-    l3->setText(SyscoinUnits::formatWithUnit(nDisplayUnit, nPayFee));        // Fee
-    l4->setText(SyscoinUnits::formatWithUnit(nDisplayUnit, nAfterFee));      // After Fee
-    l5->setText(((nBytes > 0) ? ASYMP_UTF8 : "") + QString::number(nBytes));        // Bytes
-    l8->setText(SyscoinUnits::formatWithUnit(nDisplayUnit, nChange));        // Change
-    if (nPayFee > 0)
-    {
-        l3->setText(ASYMP_UTF8 + l3->text());
-        l4->setText(ASYMP_UTF8 + l4->text());
-        if (nChange > 0 && !CoinControlDialog::fSubtractFeeFromAmount)
-            l8->setText(ASYMP_UTF8 + l8->text());
+    l1->setText(QString::number(inputs.size()));
+    l2->setText(SyscoinUnits::formatWithUnit(nDisplayUnit, nAmount));
+    const auto format_estimate = [&](CAmount amount) -> QString {
+        return (estimate ? ASYMP_UTF8 : "") + SyscoinUnits::formatWithUnit(nDisplayUnit, amount);
+    };
+    const QString unknown{tr("Unavailable")};
+    l3->setText(unavailable ? unknown : format_estimate(estimate ? estimate->fee : 0));
+    l4->setText(unavailable ? unknown : format_estimate(estimate ? std::max<CAmount>(nAmount - estimate->fee, 0) : 0));
+    l5->setText(unavailable ? unknown : estimate ? ASYMP_UTF8 + QString::number(estimate->vsize) : QStringLiteral("0"));
+    l8->setText(unavailable ? unknown : format_estimate(estimate ? estimate->change : 0));
+
+    const QString tooltip{tr("The final fee and change are calculated when you review Send.")};
+    l3->setToolTip(tooltip);
+    l4->setToolTip(tooltip);
+    l5->setToolTip(tooltip);
+    l8->setToolTip(tooltip);
+    dialog->findChild<QLabel*>("labelCoinControlFeeText")->setToolTip(tooltip);
+    dialog->findChild<QLabel*>("labelCoinControlAfterFeeText")->setToolTip(tooltip);
+    dialog->findChild<QLabel*>("labelCoinControlBytesText")->setToolTip(tooltip);
+    dialog->findChild<QLabel*>("labelCoinControlChangeText")->setToolTip(tooltip);
+
+    if (auto* label{dialog->findChild<QLabel*>("labelCoinControlInsuffFunds")}) {
+        label->setVisible(estimate && estimate->change < 0);
     }
-
-    // how many satoshis the estimated fee can vary per byte we guess wrong
-    double dFeeVary = (nBytes != 0) ? (double)nPayFee / nBytes : 0;
-
-    QString toolTip4 = tr("Can vary +/- %1 satoshi(s) per input.").arg(dFeeVary);
-
-    l3->setToolTip(toolTip4);
-    l4->setToolTip(toolTip4);
-    l8->setToolTip(toolTip4);
-    dialog->findChild<QLabel *>("labelCoinControlFeeText")      ->setToolTip(l3->toolTip());
-    dialog->findChild<QLabel *>("labelCoinControlAfterFeeText") ->setToolTip(l4->toolTip());
-    dialog->findChild<QLabel *>("labelCoinControlBytesText")    ->setToolTip(l5->toolTip());
-    dialog->findChild<QLabel *>("labelCoinControlChangeText")   ->setToolTip(l8->toolTip());
-
-    // Insufficient funds
-    QLabel *label = dialog->findChild<QLabel *>("labelCoinControlInsuffFunds");
-    if (label)
-        label->setVisible(nChange < 0);
 }
 
 void CoinControlDialog::changeEvent(QEvent* e)

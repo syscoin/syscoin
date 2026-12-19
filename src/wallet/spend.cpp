@@ -24,6 +24,8 @@
 #include <wallet/fees.h>
 #include <wallet/receive.h>
 #include <wallet/spend.h>
+#include <chainparams.h>
+#include <script/p2mr.h> // SYSCOIN: exact cold collateral input weight
 #include <wallet/transaction.h>
 #include <wallet/wallet.h>
 
@@ -93,6 +95,12 @@ int CalculateMaximumSignedInputSize(const CTxOut& txout, const COutPoint outpoin
 
 int CalculateMaximumSignedInputSize(const CTxOut& txout, const CWallet* wallet, const CCoinControl* coin_control)
 {
+    // SYSCOIN: each typed P2MR opening has a fixed witness size.
+    if (p2mr::IsOutput(txout.scriptPubKey)) {
+        if (const auto weight{wallet->PQInputWeight(txout.scriptPubKey)}) {
+            return static_cast<int>(GetVirtualTransactionSize(*weight, 0, 0));
+        }
+    }
     const std::unique_ptr<SigningProvider> provider = wallet->GetSolvingProvider(txout.scriptPubKey);
     return CalculateMaximumSignedInputSize(txout, COutPoint(), provider.get(), wallet->CanGrindR(), coin_control);
 }
@@ -121,6 +129,10 @@ static std::optional<int64_t> GetSignedTxinWeight(const CWallet* wallet, const C
         return coin_control->GetInputWeight(txin.prevout);
     }
 
+    // SYSCOIN: the dedicated SHRINCS key store signs role-specific P2MR policies.
+    if (p2mr::IsOutput(txo.scriptPubKey)) {
+        if (const auto weight{wallet->PQInputWeight(txo.scriptPubKey)}) return *weight;
+    }
     // Otherwise, use the maximum satisfaction size provided by the descriptor.
     std::unique_ptr<Descriptor> desc{GetDescriptor(wallet, coin_control, txo.scriptPubKey)};
     if (desc) return MaxInputWeight(*desc, {txin}, coin_control, tx_is_segwit, can_grind_r);
@@ -136,6 +148,7 @@ TxSize CalculateMaximumSignedTxSize(const CTransaction &tx, const CWallet *walle
     // Whether any input spends a witness program. Necessary to run before the next loop over the
     // inputs in order to accurately compute the compactSize length for the witness data per input.
     bool is_segwit = std::any_of(txouts.begin(), txouts.end(), [&](const CTxOut& txo) {
+        if (p2mr::IsOutput(txo.scriptPubKey)) return true; // SYSCOIN
         std::unique_ptr<Descriptor> desc{GetDescriptor(wallet, coin_control, txo.scriptPubKey)};
         if (desc) return IsSegwit(*desc);
         return false;
@@ -252,6 +265,13 @@ static OutputType GetOutputType(TxoutType type, bool is_from_p2sh)
     }
 }
 
+// SYSCOIN: use the synced wallet height for both sides of a funded transaction.
+bool IsPrematureP2MROutput(const CWallet& wallet, const CScript& script)
+{
+    return p2mr::IsOutput(script) &&
+           !p2mr::IsActive(Params().GetConsensus().nPQPreparationHeight, wallet.GetLastBlockHeight() + 1);
+}
+
 // Fetch and validate the coin control selected inputs.
 // Coins could be internal (from the wallet) or external.
 util::Result<PreSelectedInputs> FetchSelectedInputs(const CWallet& wallet, const CCoinControl& coin_control,
@@ -278,6 +298,15 @@ util::Result<PreSelectedInputs> FetchSelectedInputs(const CWallet& wallet, const
             }
 
             txout = *out;
+        }
+
+        // SYSCOIN: explicitly selected wallet and external inputs bypass automatic coin selection.
+        if (IsPrematureP2MROutput(wallet, txout.scriptPubKey)) {
+            return util::Error{_("P2MR is not active at the next block height")};
+        }
+        // SYSCOIN: Plain SYS transactions must not consume asset allocations.
+        if (!txout.assetInfo.IsNull() && !IsSyscoinTx(coin_control.m_version)) {
+            return util::Error{_("Asset inputs require an asset transaction")};
         }
 
         if (input_bytes == -1) {
@@ -386,6 +415,13 @@ CoinsResult AvailableCoins(const CWallet& wallet,
             const CTxOut& output = wtx.tx->vout[i];
             const COutPoint outpoint(wtxid, i);
 
+            // SYSCOIN: automatic spending can select PAYMENT outputs starting at preparation.
+            if (feerate.has_value() && p2mr::IsOutput(output.scriptPubKey) &&
+                (IsPrematureP2MROutput(wallet, output.scriptPubKey) || !wallet.IsPaymentP2MRScript(output.scriptPubKey))) continue;
+            // SYSCOIN: Asset inputs need explicit selection and matching outputs.
+            if (!params.include_assets && !output.assetInfo.IsNull())
+                continue;
+
             if (output.nValue < params.min_amount || output.nValue > params.max_amount)
                 continue;
 
@@ -411,7 +447,9 @@ CoinsResult AvailableCoins(const CWallet& wallet,
 
             std::unique_ptr<SigningProvider> provider = wallet.GetSolvingProvider(output.scriptPubKey);
 
-            int input_bytes = CalculateMaximumSignedInputSize(output, COutPoint(), provider.get(), can_grind_r, coinControl);
+            const auto pq_weight{p2mr::IsOutput(output.scriptPubKey) ? wallet.PQInputWeight(output.scriptPubKey) : std::nullopt}; // SYSCOIN
+            int input_bytes = pq_weight ? GetVirtualTransactionSize(*pq_weight, 0, 0) :
+                CalculateMaximumSignedInputSize(output, COutPoint(), provider.get(), can_grind_r, coinControl);
             // Because CalculateMaximumSignedInputSize infers a solvable descriptor to get the satisfaction size,
             // it is safe to assume that this input is solvable if input_bytes is greater than -1.
             bool solvable = input_bytes > -1;
@@ -436,7 +474,7 @@ CoinsResult AvailableCoins(const CWallet& wallet,
                 is_from_p2sh = true;
             }
 
-            result.Add(GetOutputType(type, is_from_p2sh),
+            result.Add(wallet.IsPaymentP2MRScript(output.scriptPubKey) ? OutputType::P2MR : GetOutputType(type, is_from_p2sh),
                        COutput(outpoint, output, nDepth, input_bytes, spendable, solvable, safeTx, wtx.GetTxTime(), tx_from_me, feerate));
 
             outpoints.push_back(outpoint);
@@ -474,6 +512,7 @@ CoinsResult AvailableCoins(const CWallet& wallet,
 CoinsResult AvailableCoinsListUnspent(const CWallet& wallet, const CCoinControl* coinControl, CoinFilterParams params)
 {
     params.only_spendable = false;
+    params.include_assets = true; // SYSCOIN: Keep allocations visible to asset selectors.
     return AvailableCoins(wallet, coinControl, /*feerate=*/ std::nullopt, params);
 }
 
@@ -482,19 +521,18 @@ const CTxOut& FindNonChangeParentOutput(const CWallet& wallet, const COutPoint& 
     AssertLockHeld(wallet.cs_wallet);
     const CWalletTx* wtx{Assert(wallet.GetWalletTx(outpoint.hash))};
 
-    const CTransaction* ptx = wtx->tx.get();
-    int n = outpoint.n;
-    while (OutputIsChange(wallet, ptx->vout[n]) && ptx->vin.size() > 0) {
-        const COutPoint& prevout = ptx->vin[0].prevout;
+    uint32_t n = outpoint.n;
+    while (OutputIsChange(wallet, *wtx, n) && !wtx->tx->vin.empty()) {
+        const COutPoint& prevout = wtx->tx->vin[0].prevout;
         const CWalletTx* it = wallet.GetWalletTx(prevout.hash);
         if (!it || it->tx->vout.size() <= prevout.n ||
             !wallet.IsMine(it->tx->vout[prevout.n])) {
             break;
         }
-        ptx = it->tx.get();
+        wtx = it;
         n = prevout.n;
     }
-    return ptx->vout[n];
+    return wtx->tx->vout[n];
 }
 
 std::map<CTxDestination, std::vector<COutput>> ListCoins(const CWallet& wallet)
@@ -509,6 +547,7 @@ std::map<CTxDestination, std::vector<COutput>> ListCoins(const CWallet& wallet)
     CoinFilterParams coins_params;
     coins_params.only_spendable = false;
     coins_params.skip_locked = false;
+    coins_params.include_assets = true; // SYSCOIN: Coin inventory includes asset outputs.
     for (const COutput& coin : AvailableCoins(wallet, &coin_control, /*feerate=*/std::nullopt, coins_params).All()) {
         CTxDestination address;
         if ((coin.spendable || (wallet.IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS) && coin.solvable))) {
@@ -1087,6 +1126,10 @@ static util::Result<CreatedTransactionResult> CreateTransactionInternal(
     {
         // SYSCOIN
         const auto &destination = GetScriptForDestination(recipient.dest);
+        // SYSCOIN: pre-activation witness v2 outputs have no enforceable P2MR rule.
+        if (IsPrematureP2MROutput(wallet, destination)) {
+            return util::Error{_("P2MR is not active at the next block height")};
+        }
         CTxOut txout(recipient.nAmount, destination);
         // add poda data to opreturn output
         if(!coin_control.m_nevmdata.empty() && destination.IsUnspendable()) {
@@ -1138,8 +1181,46 @@ static util::Result<CreatedTransactionResult> CreateTransactionInternal(
     const SelectionResult& result = *select_coins_res;
     TRACE5(coin_selection, selected_coins, wallet.GetName().c_str(), GetAlgorithmName(result.GetAlgo()).c_str(), result.GetTarget(), result.GetWaste(), result.GetSelectedValue());
 
-    const CAmount change_amount = result.GetChange(coin_selection_params.min_viable_change, coin_selection_params.m_change_fee);
+    CAmount change_amount = result.GetChange(coin_selection_params.min_viable_change, coin_selection_params.m_change_fee);
+    std::optional<ReserveDestination> protected_change;
+    // SYSCOIN: Ordinary spends and PoDA publications can select the same P2MR
+    // funds. Keep their change on P2MR regardless of the wallet's receive default.
+    const bool custom_change{!std::get_if<CNoDestination>(&coin_control.destChange)};
+    const bool ordinary_spend{txNew.nVersion >= 1 && txNew.nVersion <= TX_MAX_STANDARD_VERSION};
+    if (change_amount > 0 && (ordinary_spend || IsSyscoinNEVMDataTx(txNew.nVersion)) &&
+        (custom_change || change_type != OutputType::P2MR) &&
+        !wallet.IsPaymentP2MRScript(scriptChange) &&
+        std::any_of(result.GetInputSet().begin(), result.GetInputSet().end(), [](const auto& coin) {
+            return p2mr::IsOutput(coin->txout.scriptPubKey);
+        })) {
+        if (custom_change || coin_control.m_change_type || wallet.m_default_change_type) {
+            return util::Error{_("This transaction spends P2MR funds. Use automatic change or a P2MR payment address owned by this wallet for change.")};
+        }
+        protected_change.emplace(&wallet, OutputType::P2MR);
+        const auto dest{protected_change->GetReservedDestination(/*internal=*/true)};
+        if (!dest) {
+            return util::Error{_("Could not create P2MR change.") + Untranslated(" ") + util::ErrorString(dest)};
+        }
+        scriptChange = GetScriptForDestination(*dest);
+        const CTxOut pq_change_prototype(0, scriptChange);
+        const int spend_size{CalculateMaximumSignedInputSize(pq_change_prototype, &wallet, /*coin_control=*/nullptr)};
+        if (spend_size < 0) return util::Error{_("Could not estimate the cost of P2MR change")};
+        const CAmount pq_change_fee{coin_selection_params.m_effective_feerate.GetFee(GetSerializeSize(pq_change_prototype))};
+        const CAmount pq_min_change{std::max(coin_selection_params.m_discard_feerate.GetFee(spend_size) + 1,
+                                                GetDustThreshold(pq_change_prototype, coin_selection_params.m_discard_feerate))};
+        // Keep exactly the selected inputs and recalculate change before the
+        // unsigned or signed transaction is returned for review. Do not turn
+        // change that was economical with the original script into extra fees.
+        change_amount = result.GetChange(pq_min_change, pq_change_fee);
+        if (change_amount <= 0) {
+            return util::Error{_("The remaining amount cannot cover P2MR change. Adjust the amount or send the full balance.")};
+        }
+    }
     if (change_amount > 0) {
+        // SYSCOIN: Coin control can supply a P2MR change address independently of the payees.
+        if (IsPrematureP2MROutput(wallet, scriptChange)) {
+            return util::Error{_("P2MR is not active at the next block height")};
+        }
         CTxOut newTxOut(change_amount, scriptChange);
         if (nChangePosInOut == -1) {
             // Insert change txn at random position:
@@ -1272,7 +1353,8 @@ static util::Result<CreatedTransactionResult> CreateTransactionInternal(
 
     // Before we return success, we assume any change key will be used to prevent
     // accidental re-use.
-    reservedest.KeepDestination();
+    if (protected_change) protected_change->KeepDestination();
+    else reservedest.KeepDestination();
 
     wallet.WalletLogPrintf("Fee Calculation: Fee:%d Bytes:%u Tgt:%d (requested %d) Reason:\"%s\" Decay %.5f: Estimation: (%g - %g) %.2f%% %.1f/(%.1f %d mem %.1f out) Fail: (%g - %g) %.2f%% %.1f/(%.1f %d mem %.1f out)\n",
               current_fee, nBytes, feeCalc.returnedTarget, feeCalc.desiredTarget, StringForFeeReason(feeCalc.reason), feeCalc.est.decay,
@@ -1335,6 +1417,8 @@ util::Result<CreatedTransactionResult> CreateTransaction(
 
 bool FundTransaction(CWallet& wallet, CMutableTransaction& tx, CAmount& nFeeRet, int& nChangePosInOut, bilingual_str& error, bool lockUnspents, const std::set<int>& setSubtractFeeFromOutputs, CCoinControl coinControl)
 {
+    // SYSCOIN: Validate selected inputs against the actual transaction being funded.
+    coinControl.m_version = tx.nVersion;
     std::vector<CRecipient> vecSend;
 
     // Turn the txout set into a CRecipient vector.
@@ -1371,8 +1455,8 @@ bool FundTransaction(CWallet& wallet, CMutableTransaction& tx, CAmount& nFeeRet,
             error = _("Unable to find UTXO for external input");
             return false;
         } else {
-            // SYSCOIN The input was not in the wallet, but is in the UTXO set, so select as external
-            coinControl.SelectExternal(outPoint, CTxOut(coins[outPoint].out.nValue,coins[outPoint].out.scriptPubKey));
+            // SYSCOIN: Preserve asset metadata when validating external inputs.
+            coinControl.SelectExternal(outPoint, coins[outPoint].out);
         }
     }
 

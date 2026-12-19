@@ -2,13 +2,14 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#include <common/args.h>
+#include <common/init.h>
 #include <common/settings.h>
 
 #include <test/util/setup_common.h>
 #include <test/util/str.h>
 
 #include <boost/test/unit_test.hpp>
-#include <common/args.h>
 #include <univalue.h>
 #include <util/chaintype.h>
 #include <util/fs.h>
@@ -16,6 +17,7 @@
 #include <util/string.h>
 
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <string>
 #include <system_error>
@@ -101,6 +103,106 @@ BOOST_AUTO_TEST_CASE(ReadWrite)
     BOOST_CHECK(!common::ReadSettings(path, values, errors));
     std::vector<std::string> fail_parse = {strprintf("Unable to parse settings file %s", fs::PathToString(path))};
     BOOST_CHECK_EQUAL_COLLECTIONS(errors.begin(), errors.end(), fail_parse.begin(), fail_parse.end());
+}
+
+// Deterministically simulate a previous owner changing settings between the
+// daemon's initial read and its retained-lock publication. The helper test
+// covers snapshot semantics, not OS lock acquisition or daemonization.
+BOOST_AUTO_TEST_CASE(DeferredStartupSettings)
+{
+    ArgsManager args;
+    args.ForceSetArg("-datadir", fs::PathToString(m_path_root));
+    const fs::path path = m_path_root / "deferred-settings.json";
+    const fs::path other = m_path_root / "other-settings.json";
+    const fs::path temp = path + ".tmp";
+    args.ForceSetArg("-settings", fs::PathToString(path));
+    common::SettingsSnapshot snapshot;
+    const auto read = [&] {
+        BOOST_REQUIRE(!common::ReadDeferredSettings(args, snapshot));
+    };
+    const auto bytes = [](const fs::path& p) {
+        std::ifstream file{p, std::ios::binary};
+        return std::string{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+    };
+    const auto reject = [&] {
+        const bool existed = fs::exists(path);
+        const std::string before = existed ? bytes(path) : std::string{};
+        BOOST_REQUIRE(common::WriteDeferredSettings(args, snapshot).has_value());
+        BOOST_CHECK_EQUAL(fs::exists(path), existed);
+        if (existed) BOOST_CHECK_EQUAL(bytes(path), before);
+        BOOST_CHECK(!fs::exists(temp));
+    };
+
+    // First startup: reading does not create a settings file.
+    read();
+    BOOST_CHECK(!fs::exists(path));
+    BOOST_REQUIRE(!common::WriteDeferredSettings(args, snapshot));
+    BOOST_CHECK(fs::exists(path));
+
+    // Previous owner changes a value, removes the file, or makes it invalid.
+    for (const std::string replacement : {R"({"key":2})", "{", R"({"key":2,"key":3})"}) {
+        WriteText(path, R"({"key":1})");
+        read();
+        WriteText(path, replacement);
+        reject();
+    }
+    WriteText(path, "{}");
+    read();
+    fs::remove(path);
+    reject();
+    // Missing and existing-empty are distinct startup states.
+    read();
+    WriteText(path, "{}");
+    reject();
+
+    // Semantically unchanged top-level values permit normal publication.
+    WriteText(path, R"({"key":1,"other":true})");
+    read();
+    WriteText(path, R"({ "other": true, "key": 1 })");
+    BOOST_REQUIRE(!common::WriteDeferredSettings(args, snapshot));
+    std::map<std::string, common::SettingsValue> values;
+    std::vector<std::string> errors;
+    BOOST_REQUIRE(common::ReadSettings(path, values, errors));
+    BOOST_CHECK_EQUAL(values.at("key").write(), "1");
+    BOOST_CHECK_EQUAL(values.at("other").write(), "true");
+
+    // A changed path must not cause publication to either destination.
+    read();
+    args.ForceSetArg("-settings", fs::PathToString(other));
+    reject();
+    BOOST_CHECK(!fs::exists(other));
+    args.ForceSetArg("-settings", fs::PathToString(path));
+
+    // Changing in-memory settings after the snapshot also requires retry.
+    read();
+    args.LockSettings([](common::Settings& settings) { settings.rw_settings["key"] = 3; });
+    reject();
+
+    // Disabled settings remain disabled; a change in enablement is rejected.
+    read();
+    args.LockSettings([](common::Settings& settings) { settings.forced_settings["settings"] = false; });
+    reject();
+    read();
+    BOOST_CHECK(!snapshot.path);
+    BOOST_REQUIRE(!common::WriteDeferredSettings(args, snapshot));
+    args.ForceSetArg("-settings", fs::PathToString(path));
+    reject();
+
+    // Invalid initial input does not publish or normalize the file.
+    WriteText(path, "{");
+    const auto bad = bytes(path);
+    BOOST_REQUIRE(common::ReadDeferredSettings(args, snapshot).has_value());
+    BOOST_CHECK_EQUAL(bytes(path), bad);
+
+    // Existing write failure is still reported (blocked temporary path).
+    WriteText(path, R"({"key":1})");
+    read();
+    const auto before = bytes(path);
+    fs::create_directory(temp);
+    BOOST_REQUIRE(common::WriteDeferredSettings(args, snapshot).has_value());
+    BOOST_CHECK_EQUAL(bytes(path), before);
+    BOOST_CHECK(fs::is_directory(temp));
+    fs::remove(temp);
 }
 
 //! Check settings struct contents against expected json strings.

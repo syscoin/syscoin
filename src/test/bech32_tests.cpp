@@ -6,6 +6,11 @@
 #include <bech32.h>
 #include <test/util/str.h>
 
+#include <key_io.h>
+#include <script/script.h>
+#include <test/util/setup_common.h>
+#include <util/strencodings.h>
+
 #include <boost/test/unit_test.hpp>
 
 #include <string>
@@ -154,6 +159,28 @@ BOOST_AUTO_TEST_CASE(bech32m_testvectors_invalid)
         BOOST_CHECK(err.second == error_locations);
         i++;
     }
+}
+
+// SYSCOIN: Verify the address decoded by wallets produces the exact consensus program.
+BOOST_FIXTURE_TEST_CASE(p2mr_address_program, BasicTestingSetup)
+{
+    SelectParams(ChainType::MAIN);
+    const auto root{ParseHex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")};
+    const auto address{EncodeP2MRAddress(root)};
+    // Independent BIP350 vector for the Syscoin HRP and witness v2.
+    BOOST_REQUIRE_EQUAL(address, "sys1zqqqsyqcyq5rqwzqfpg9scrgwpugpzysnzs23v9ccrydpk8qarc0s6phxxx");
+    BOOST_CHECK(address == EncodeDestination(WitnessUnknown{2, root}));
+    BOOST_CHECK(DecodeP2MRAddress(address) == uint256{root});
+    BOOST_CHECK(DecodeP2MRAddress(ToUpper(address)) == uint256{root});
+    BOOST_CHECK(GetScriptForDestination(DecodeDestination(address)) == (CScript{} << OP_2 << root));
+    BOOST_CHECK(!DecodeP2MRAddress("S" + address.substr(1)));
+    // Same network, version and program with the original Bech32 checksum.
+    BOOST_CHECK(!DecodeP2MRAddress("sys1zqqqsyqcyq5rqwzqfpg9scrgwpugpzysnzs23v9ccrydpk8qarc0s0a82ry"));
+    BOOST_CHECK(!DecodeP2MRAddress(EncodeDestination(WitnessUnknown{3, root})));
+    BOOST_CHECK(!DecodeP2MRAddress(EncodeDestination(WitnessUnknown{2, std::vector<unsigned char>(33, 1)})));
+    BOOST_CHECK(!DecodeP2MRAddress(HexStr(root)));
+    SelectParams(ChainType::REGTEST);
+    BOOST_CHECK(!DecodeP2MRAddress(address));
 }
 
 BOOST_AUTO_TEST_SUITE_END()
