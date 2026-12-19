@@ -74,6 +74,8 @@ public:
         const node::PQActivationHandoffRecord& record);
     bool ReadPQActivationHandoff(node::PQActivationHandoffRecord& record);
     // SYSCOIN END: Persist the local BLS-to-PQ activation handoff atomically.
+    // SYSCOIN: Only an unmarked legacy tree can opt into automatic replacement.
+    bool HasShrincsPreparationMarkers() const;
     bool BindShrincsPreparation(int32_t height, const std::function<bool()>& interrupted = {}, bool regtest = true)
         EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
     bool LoadBlockIndexGuts(const Consensus::Params& consensusParams, std::function<CBlockIndex*(const uint256&)> insertBlockIndex, const util::SignalInterrupt& interrupt)

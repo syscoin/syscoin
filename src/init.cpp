@@ -2182,6 +2182,9 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
             }
         };
         auto [status, error] = catch_exceptions([&]{ return LoadChainstate(chainman, cache_sizes, options); });
+        // SYSCOIN: A persisted or automatically selected full reindex also
+        // changes which recovery options are meaningful on load failure.
+        options.reindex = node::fReindex;
         if (status == node::ChainstateLoadStatus::SUCCESS) {
             // SYSCOIN: Legacy migration selects paired chainstate replay
             // during loading, after the command-line options were copied.
