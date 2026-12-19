@@ -116,8 +116,10 @@ jobs:
         with:
           platforms: amd64
       - name: Stage matched Sysgeth
-        if: matrix.build_target == 'x86_64-linux-gnu'
-        run: syscoin/contrib/sysgeth.sh
+        if: matrix.build_target == 'x86_64-linux-gnu' || matrix.build_target == 'aarch64-linux-gnu'
+        env:
+          BUILD_TARGET: ${{ matrix.build_target }}
+        run: SYSGETH_ARCH="${BUILD_TARGET%%-*}" syscoin/contrib/sysgeth.sh "$RUNNER_TEMP/sysgeth"
 
       - name: Cache Guix and depends
         if: ${{ inputs.clean_build != true }}
@@ -183,6 +185,17 @@ jobs:
             echo "Guix build failed!"
             exit 1
           fi
+
+      # SYSCOIN: A successful Core build alone can still omit the managed engine.
+      - name: Check packaged Sysgeth against the staged binary
+        if: matrix.build_target == 'x86_64-linux-gnu' || matrix.build_target == 'aarch64-linux-gnu'
+        shell: bash
+        env:
+          BUILD_TARGET: ${{ matrix.build_target }}
+        run: |
+          archive=(syscoin/guix-build*/output/"$BUILD_TARGET"/syscoin-*-"$BUILD_TARGET".tar.gz)
+          test "${#archive[@]}" -eq 1
+          tar -xOzf "${archive[0]}" --wildcards '*/bin/sysgeth' | cmp - "$RUNNER_TEMP/sysgeth"
 
       - name: Logout from GitHub Container Registry
         run: docker logout ghcr.io

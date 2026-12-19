@@ -18,10 +18,14 @@ make # use "-j N" for N parallel jobs
 make install # optional
 ```
 
-On Linux x86-64, `make install` includes the paired Sysgeth engine. Run
-`contrib/sysgeth.sh` as a regular user before installation to cache the static
-build with Docker. The installer checks the pinned SHA-256 and reuses it.
-For a Core-only test installation, configure with `--without-sysgeth`.
+On Linux x86-64 and ARM64, `make install` includes the paired Sysgeth engine.
+For a native build, run `contrib/sysgeth.sh` as a regular user before
+installation to cache the static build with Docker. For cross builds, stage
+the target explicitly with `SYSGETH_ARCH=aarch64 contrib/sysgeth.sh` or
+`SYSGETH_ARCH=x86_64 contrib/sysgeth.sh`. Docker must be able to run that
+Linux platform. The installer selects the configured target and verifies the
+cached binary against its pinned SHA-256. For a Core-only installation,
+configure with `--without-sysgeth`.
 
 See below for instructions on how to [install the dependencies on popular Linux
 distributions](#linux-distribution-specific-instructions), or the
