@@ -1175,12 +1175,11 @@ libsyscoinconsensus_la_CXXFLAGS = $(AM_CXXFLAGS) $(PIE_FLAGS)
 
 endif
 
-# SYSCOIN: Only Linux x86-64 installs the managed engine. Keep ordinary
-# compilation independent of the separate, checksum-pinned static build.
+# SYSCOIN: Select the configured target even when the builder has a different CPU.
 if INSTALL_SYSGETH
 install-exec-local:
 	$(AM_V_at)$(MKDIR_P) "$(DESTDIR)$(bindir)"
-	$(AM_V_at)"$(top_srcdir)/contrib/sysgeth.sh" "$(DESTDIR)$(bindir)/sysgeth"
+	$(AM_V_at)SYSGETH_ARCH="$(host_cpu)" "$(top_srcdir)/contrib/sysgeth.sh" "$(DESTDIR)$(bindir)/sysgeth"
 
 uninstall-local:
 	$(AM_V_at)rm -f "$(DESTDIR)$(bindir)/sysgeth"

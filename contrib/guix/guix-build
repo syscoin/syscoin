@@ -302,9 +302,13 @@ done
 source contrib/guix/libexec/native.bash
 # shellcheck disable=SC2086
 native_fetch $HOSTS
-if contains "$HOSTS" x86_64-linux-gnu; then
-    contrib/sysgeth.sh
-fi
+for host in $HOSTS; do
+    case "$host" in
+        x86_64-linux-gnu|aarch64-linux-gnu)
+            SYSGETH_ARCH="${host%%-*}" contrib/sysgeth.sh
+            ;;
+    esac
+done
 
 # SYSCOIN: Prepare and authenticate the pinned Bitcoin source before entering
 # the network-isolated build. Every official Linux and macOS package carries
