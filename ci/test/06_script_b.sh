@@ -245,14 +245,40 @@ if [ "$RUN_UNIT_TESTS_SEQUENTIAL" = "true" ]; then
       ' "${list}.roots" > "$msan_roots"
       test -s "$msan_roots"
     fi
+    # SYSCOIN: On slower runners these two historical base replays alone
+    # took 108 minutes. Move just those cases to the lighter remaining job.
+    # A positive Boost selector can enable disabled tests, so require both
+    # cases to be present and enabled in the compiled suite before splitting.
+    if [ "${CI_UNIT_TESTS_SHARD}" = handler-integration ] || [ "${CI_UNIT_TESTS_SHARD}" = remaining ]; then
+      base_cases="payment_preseal_signed_historical_base_replays_without_audit_archives,payment_preseal_historical_base_does_not_cover_later_audit"
+      base_filter="pq_chainlock_handler_tests/${base_cases}"
+      awk -v cases="${base_cases}" '
+        BEGIN { n = split(cases, names, ",") }
+        /^[^[:space:]]/ { handler = ($1 == "pq_chainlock_handler_tests*") }
+        handler { for (i = 1; i <= n; ++i) if ($1 == (names[i] "*")) seen[i]++ }
+        END {
+          for (i = 1; i <= n; ++i) if (seen[i] != 1) {
+            print "Expected an enabled MSan handler case: " names[i] > "/dev/stderr"
+            exit 1
+          }
+        }
+      ' "${list}"
+    fi
     # Log the selected root without tracing the full exclusion list each time.
     set +x
     while IFS= read -r unit <&3; do
       echo "Running MSan Boost test: ${unit}"
       # Excluding the other roots preserves default-disabled children of this suite.
       other_roots=$(awk -v keep="${unit}" '$0 != keep {printf "%s%s", sep, $0; sep=","}' "${list}.roots")
+      if [ "${CI_UNIT_TESTS_SHARD}" = handler-integration ] && [ "$unit" = pq_chainlock_handler_tests ]; then
+        other_roots="${other_roots}:!${base_filter}"
+      fi
       bash -c "${unit_command} ${unit_flags} \"\$@\"" _ ${other_roots:+"--run_test=!${other_roots}"}
     done 3< "$msan_roots"
+    if [ "${CI_UNIT_TESTS_SHARD}" = remaining ]; then
+      echo "Running MSan Boost test: ${base_filter}"
+      bash -c "${unit_command} ${unit_flags} \"\$@\"" _ "--run_test=${base_filter}"
+    fi
     set -x
   else
     bash -c "${unit_command} ${UNIT_TESTS_CONFIG} ${unit_flags}"
