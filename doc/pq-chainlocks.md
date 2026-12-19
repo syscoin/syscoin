@@ -2792,11 +2792,18 @@ second execution of Core scripts or Geth. They cannot guarantee subsequent
 execution succeeds or protect against disk damage occurring after inspection.
 
 - Stop the old node cleanly at `A-1`, then start the activation release with
-  its complete deployment profile. The first launch automatically rebuilds
-  chainstate and the new auxiliary indexes from locally stored Core blocks,
-  paired with a Geth reset. The journal survives an interrupted launch and
-  later explicit reindexing. Pruned or incomplete legacy history must be
-  restored before this automatic local upgrade can start.
+  its complete deployment profile and pruning disabled. Keep consecutive,
+  readable block files starting at `blk00000.dat`. Restore complete history
+  before starting if the legacy node pruned any of it.
+- A 5.1.3 index has no SHRINCS schedule. When legacy validation has already
+  reached the start of preparation, the first launch automatically rebuilds
+  the block index from the checked local files, along with chainstate and
+  auxiliary indexes, and resets paired Geth. Cached validity decisions from
+  the preparation period cannot carry over. Allow time for a full replay.
+  Keep `pq-upgrade` and the block files in place. Restart the same release
+  after interruption. The reindex marker remains set through block import
+  and best-chain activation. A clean restart after completion reuses the
+  rebuilt index.
 - Replay is bound to the saved `A-1` branch. If the old node advanced beyond
   that boundary, its suffix is checked under PQ rules; its old validity flags
   do not authorize it. Participation is unlocked only after the rebuilt chain

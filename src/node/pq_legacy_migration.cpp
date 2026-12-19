@@ -22,6 +22,7 @@
 #include <node/pq_legacy_database.h>
 #include <node/pq_legacy_upgrade.h>
 #include <node/utxo_snapshot.h>
+#include <script/p2mr.h>
 #include <streams.h>
 #include <txdb.h>
 #include <util/fs.h>
@@ -248,6 +249,7 @@ ChainstateLoadStatus InspectLegacyHistory(ChainstateManager& chainman,
               .predecessor_hash = {}};
     const int32_t predecessor_height{record.activation_height - 1};
     std::unordered_map<int, uintmax_t> block_file_sizes;
+    int last_file{0};
     uint256 hash{best};
     CDiskBlockIndex cursor{tip};
     LogPrintf("Checking retained legacy blocks before paired PQ replay from "
@@ -281,6 +283,7 @@ ChainstateLoadStatus InspectLegacyHistory(ChainstateManager& chainman,
                     "A legacy block file is missing. Restore the complete "
                     "local block history before upgrading; no chainstate was erased.");
             }
+            last_file = std::max(last_file, cursor.nFile);
             found = block_file_sizes.emplace(cursor.nFile, fs::file_size(file)).first;
         }
         if (!InspectLegacyBlock(chainman, cursor, hash, found->second, error)) return ChainstateLoadStatus::FAILURE_INCOMPATIBLE_DB;
@@ -295,10 +298,59 @@ ChainstateLoadStatus InspectLegacyHistory(ChainstateManager& chainman,
         hash = cursor.hashPrev;
         if (!ReadSourceIndex(db, hash, cursor, error)) return ChainstateLoadStatus::FAILURE_INCOMPATIBLE_DB;
     }
+    // SYSCOIN: ImportBlocks scans consecutive files from zero, including
+    // intervening files with no active-chain blocks.
+    for (int file{0}; file < last_file; ++file) {
+        if (options.check_interrupt && options.check_interrupt()) {
+            error = Untranslated("PQ upgrade preflight interrupted; no chainstate was erased.");
+            return ChainstateLoadStatus::INTERRUPTED;
+        }
+        if (block_file_sizes.count(file)) continue;
+        const FlatFilePos pos{file, 0};
+        if (!fs::is_regular_file(chainman.m_blockman.GetBlockPosFilename(pos)) ||
+            chainman.m_blockman.OpenBlockFile(pos, /*fReadOnly=*/true).IsNull()) {
+            return PreparationFailure(error, "Legacy block files are not contiguous and readable; "
+                                      "restore complete local history before upgrading.");
+        }
+    }
     if (!record.IsValid()) {
         return PreparationFailure(error, "Cannot authenticate the legacy activation predecessor.");
     }
     return ChainstateLoadStatus::SUCCESS;
+}
+
+// SYSCOIN: The 5.1.3 index predates both schedule keys. Its cached
+// decisions already cover preparation through A-1, including side branches.
+// Rebuild from the checked files instead of stamping those decisions as PQ.
+bool PlanLegacyIndex(BlockTreeDB& db, const Consensus::Params& consensus,
+                     const PQLegacyUpgradeRecord& record, bool prune,
+                     bool& reindex, bilingual_str& error)
+{
+    if (db.HasPQActivationHandoff()) {
+        PQActivationHandoffRecord handoff;
+        if (!db.ReadPQActivationHandoff(handoff) ||
+            !handoff.IsValid(record.activation_height) ||
+            handoff.state != PQActivationHandoffState::PINNED ||
+            handoff.predecessor_hash != record.predecessor_hash) {
+            return Fail(error, "The saved PQ handoff conflicts with the legacy upgrade; "
+                        "no chainstate was erased.");
+        }
+    }
+    if (record.phase == PQLegacyUpgradePhase::REBUILD_REQUIRED &&
+        p2mr::ShrincsPreparationStart(consensus) <= record.legacy_tip_height &&
+        !db.HasShrincsPreparationMarkers()) {
+        reindex = true;
+    }
+    // The index may already be rebound while an interrupted import still
+    // needs the original files. A completed migration allows normal pruning.
+    if (prune && reindex) {
+        bool importing{false};
+        db.ReadReindexing(importing);
+        if (record.phase == PQLegacyUpgradePhase::REBUILD_REQUIRED || importing) {
+            return Fail(error, "Disable pruning until the PQ upgrade finishes importing local blocks.");
+        }
+    }
+    return true;
 }
 
 void RequestPairedReplay(ChainstateManager& chainman,
@@ -361,22 +413,29 @@ ChainstateLoadStatus PreparePQLegacyUpgrade(ChainstateManager& chainman,
                     "The saved PQ upgrade disagrees with the network, activation "
                     "height, or legacy bootstrap checkpoint; the datadir was not changed.");
             }
-            if (record->phase == PQLegacyUpgradePhase::REBUILD_REQUIRED &&
-                !options.reindex && !options.reindex_chainstate) {
+            if (record->phase == PQLegacyUpgradePhase::REBUILD_REQUIRED ||
+                options.reindex || options.reindex_chainstate) {
+                bool reindex{options.reindex};
                 uint256 best;
-                if (!ReadLegacyCoinsTip(chainman, best, error)) return ChainstateLoadStatus::FAILURE_INCOMPATIBLE_DB;
+                if (record->phase == PQLegacyUpgradePhase::REBUILD_REQUIRED &&
+                    !ReadLegacyCoinsTip(chainman, best, error)) {
+                    return ChainstateLoadStatus::FAILURE_INCOMPATIBLE_DB;
+                }
+                const fs::path index_path{datadir / "blocks" / "index"};
+                if (best == record->legacy_tip_hash && !fs::exists(index_path)) {
+                    return PreparationFailure(error, "The saved PQ upgrade has no retained block index; "
+                                               "no chainstate was erased.");
+                }
+                BlockTreeDB block_db{InspectionParams(chainman, index_path)};
+                if (!PlanLegacyIndex(block_db, consensus, *record, options.prune, reindex, error)) {
+                    return ChainstateLoadStatus::FAILURE_INCOMPATIBLE_DB;
+                }
                 if (best == record->legacy_tip_hash) {
                     // An interrupted preparation may still be about to erase
                     // the original coins. Recheck its replay inputs, including
                     // journals captured by an older header-only preflight.
                     // Saved provenance remains authoritative: suffix validity
                     // may already have been lowered before the coins reset.
-                    const fs::path index_path{datadir / "blocks" / "index"};
-                    if (!fs::exists(index_path)) {
-                        return PreparationFailure(error, "The saved PQ upgrade has no retained block index; "
-                                           "no chainstate was erased.");
-                    }
-                    BlockTreeDB block_db{InspectionParams(chainman, index_path)};
                     CDiskBlockIndex tip;
                     if (!ReadSourceIndex(block_db, best, tip, error)) return ChainstateLoadStatus::FAILURE_INCOMPATIBLE_DB;
                     PQLegacyUpgradeRecord inspected;
@@ -388,13 +447,11 @@ ChainstateLoadStatus PreparePQLegacyUpgrade(ChainstateManager& chainman,
                                            "upgrade; no chainstate was erased.");
                     }
                 }
-            }
-            if (record->phase == PQLegacyUpgradePhase::REBUILD_REQUIRED ||
-                options.reindex || options.reindex_chainstate) {
                 if (!journal.RequireReplayRebuild()) {
                     return PreparationFailure(error, "Cannot persist the paired PQ rebuild request.");
                 }
                 record->phase = PQLegacyUpgradePhase::REBUILD_REQUIRED;
+                options.reindex = reindex;
                 RequestPairedReplay(chainman, options, *record);
             } else {
                 chainman.SetPQLegacyUpgrade(*record, /*rebuilding=*/false);
@@ -498,9 +555,14 @@ ChainstateLoadStatus PreparePQLegacyUpgrade(ChainstateManager& chainman,
             return PreparationFailure(error, "The legacy predecessor conflicts with the release bootstrap "
                                "checkpoint; no chainstate was erased.");
         }
+        bool reindex{options.reindex};
+        if (!PlanLegacyIndex(block_db, consensus, record, options.prune, reindex, error)) {
+            return ChainstateLoadStatus::FAILURE_INCOMPATIBLE_DB;
+        }
         if (!journal.CaptureLegacyUpgrade(record)) {
             return PreparationFailure(error, "Cannot persist authenticated legacy upgrade provenance.");
         }
+        options.reindex = reindex;
         RequestPairedReplay(chainman, options, record);
         LogPrintf("Captured legacy PQ predecessor %s at height %d; rebuilding "
                   "Core chainstate and paired Geth from retained local blocks\n",

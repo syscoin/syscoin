@@ -91,6 +91,20 @@ static ChainstateLoadResult CompleteChainstateInitialization(
     const CacheSizes& cache_sizes,
     const ChainstateLoadOptions& options) EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
 {
+    assert(chainman.m_total_coinstip_cache > 0);
+    assert(chainman.m_total_coinsdb_cache > 0);
+    // Allow two chainstates to coexist until MaybeRebalanceCaches runs.
+    constexpr double init_cache_fraction{0.2};
+
+    // SYSCOIN: A pending migration must be able to recheck the old coins tip
+    // against the old index after interruption. Retire the coins first, only
+    // after the checked journal has authorized both resets.
+    const bool reset_legacy_coins{options.reindex && chainman.IsPQLegacyRebuild()};
+    if (reset_legacy_coins) {
+        chainman.ActiveChainstate().InitCoinsDB(
+            chainman.m_total_coinsdb_cache * init_cache_fraction,
+            /*in_memory=*/false, /*should_wipe=*/true);
+    }
     auto& pblocktree{chainman.m_blockman.m_block_tree_db};
     // new BlockTreeDB tries to delete the existing file, which
     // fails if it's still open from the previous loop. Close it first:
@@ -102,7 +116,9 @@ static ChainstateLoadResult CompleteChainstateInitialization(
         .wipe_data = options.reindex,
         .options = chainman.m_options.block_tree_db});
 
-    if (options.reindex) pblocktree->WriteReindexing(true);
+    if (options.reindex && !pblocktree->WriteReindexing(true)) {
+        return {ChainstateLoadStatus::FAILURE_FATAL, Untranslated("Cannot persist the block-file reindex marker.")};
+    }
     const bool regtest{chainman.GetParams().GetChainType() == ChainType::REGTEST};
     const auto& params{chainman.GetConsensus()};
     if (!pblocktree->BindShrincsPreparation(p2mr::ShrincsPreparationStart(params), options.check_interrupt, regtest)) {
@@ -240,15 +256,6 @@ static ChainstateLoadResult CompleteChainstateInitialization(
         return options.reindex || options.reindex_chainstate || chainstate->CoinsTip().GetBestBlock().IsNull();
     };
 
-    assert(chainman.m_total_coinstip_cache > 0);
-    assert(chainman.m_total_coinsdb_cache > 0);
-
-    // Conservative value which is arbitrarily chosen, as it will ultimately be changed
-    // by a call to `chainman.MaybeRebalanceCaches()`. We just need to make sure
-    // that the sum of the two caches (40%) does not exceed the allowable amount
-    // during this temporary initialization state.
-    double init_cache_fraction = 0.2;
-
     // At this point we're either in reindex or we've loaded a useful
     // block tree into BlockIndex()!
     // SYSCOIN
@@ -282,10 +289,12 @@ static ChainstateLoadResult CompleteChainstateInitialization(
     for (Chainstate* chainstate : chainstates) {
         LogPrintf("Initializing chainstate %s\n", chainstate->ToString());
 
-        chainstate->InitCoinsDB(
-            /*cache_size_bytes=*/chainman.m_total_coinsdb_cache * init_cache_fraction,
-            /*in_memory=*/options.coins_db_in_memory,
-            /*should_wipe=*/options.reindex || options.reindex_chainstate);
+        if (!reset_legacy_coins || chainstate != active_chainstate) {
+            chainstate->InitCoinsDB(
+                /*cache_size_bytes=*/chainman.m_total_coinsdb_cache * init_cache_fraction,
+                /*in_memory=*/options.coins_db_in_memory,
+                /*should_wipe=*/options.reindex || options.reindex_chainstate);
+        }
 
         // SYSCOIN BEGIN: Persist replay quarantine before opaque legacy state
         // can be reconstructed by this BLS-free binary.
@@ -549,6 +558,14 @@ ChainstateLoadResult LoadChainstate(ChainstateManager& chainman, const CacheSize
                                                      upgrade_error)};
     if (upgrade_status != ChainstateLoadStatus::SUCCESS) {
         return {upgrade_status, upgrade_error};
+    }
+
+    // SYSCOIN: ImportBlocks observes the global flag, including automatic migration.
+    if (effective_options.reindex && chainman.IsPQLegacyRebuild()) {
+        if (effective_options.check_interrupt && effective_options.check_interrupt()) {
+            return {ChainstateLoadStatus::INTERRUPTED, Untranslated("PQ upgrade interrupted before reset.")};
+        }
+        fReindex = true;
     }
 
     chainman.m_total_coinstip_cache = cache_sizes.coins;

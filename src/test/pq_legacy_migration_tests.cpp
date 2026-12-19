@@ -372,6 +372,153 @@ BOOST_AUTO_TEST_CASE(shrincs_schedule_migrates_unmarked_index)
     BOOST_CHECK_EQUAL(payment, 9);
 }
 
+// SYSCOIN: The deployed 5.1.3 index reaches A-1 without SHRINCS markers.
+// Preserve its evidence during planning and never reuse its validity cache.
+BOOST_AUTO_TEST_CASE(scheduled_legacy_upgrade_reindexes_until_paired_reset)
+{
+    consensus.SegwitHeight = consensus.nPQPreparationHeight = 1;
+    consensus.nNEVMStartBlock = 10;
+    MakeLegacy(2);
+    node::ChainstateLoadOptions options;
+    bilingual_str error;
+    for (int attempt{0}; attempt < 2; ++attempt) {
+        options = {};
+        BOOST_REQUIRE_MESSAGE(Plan(options, error), error.original);
+        BOOST_CHECK(options.reindex);
+        BOOST_CHECK(options.reindex_chainstate);
+        BOOST_CHECK(options.fReindexGeth);
+        CheckCoinsUnchanged();
+        LOCK(cs_main);
+        node::BlockTreeDB db{DB("blocks/index")};
+        BOOST_CHECK(!db.HasShrincsPreparationMarkers());
+        BOOST_CHECK(!db.BindShrincsPreparation(1));
+    }
+    {
+        CDBWrapper coins{DB("chainstate")};
+        BOOST_REQUIRE(coins.Erase(uint8_t{'B'}, true));
+    }
+    // The coins reset finished but the new index marker was not written yet.
+    BOOST_REQUIRE(fs::remove_all(Path("blocks/index")) > 0);
+    options = {};
+    BOOST_REQUIRE_MESSAGE(Plan(options, error), error.original);
+    BOOST_CHECK(options.reindex);
+    {
+        LOCK(cs_main);
+        node::BlockTreeDB db{DB("blocks/index")};
+        BOOST_REQUIRE(db.BindShrincsPreparation(1));
+        node::PQLegacyUpgradeJournal journal{DB("pq-upgrade")};
+        BOOST_REQUIRE(journal.MarkReplayReady());
+    }
+    options = {};
+    BOOST_REQUIRE_MESSAGE(Plan(options, error), error.original);
+    BOOST_CHECK(!options.reindex && !options.reindex_chainstate && !options.fReindexGeth);
+    options.reindex_chainstate = true;
+    BOOST_REQUIRE_MESSAGE(Plan(options, error), error.original);
+    BOOST_CHECK(!options.reindex && options.reindex_chainstate && options.fReindexGeth);
+}
+
+BOOST_AUTO_TEST_CASE(scheduled_legacy_upgrade_can_stop_after_capture_before_reset)
+{
+    consensus.SegwitHeight = consensus.nPQPreparationHeight = 1;
+    MakeLegacy();
+    node::ChainstateLoadOptions options;
+    options.check_interrupt = [&] {
+        LOCK(cs_main);
+        return m_node.chainman->IsPQLegacyRebuild();
+    };
+    const auto [status, message]{node::LoadChainstate(*m_node.chainman, m_cache_sizes, options)};
+    BOOST_CHECK(status == node::ChainstateLoadStatus::INTERRUPTED);
+    BOOST_CHECK(message.original.find("before reset") != std::string::npos);
+    CheckCoinsUnchanged();
+    options.check_interrupt = {};
+    bilingual_str error;
+    BOOST_REQUIRE_MESSAGE(Plan(options, error), error.original);
+    BOOST_CHECK(options.reindex && options.fReindexGeth);
+}
+
+BOOST_AUTO_TEST_CASE(scheduled_legacy_upgrade_preserves_existing_index_constraints)
+{
+    consensus.SegwitHeight = consensus.nPQPreparationHeight = 1;
+    MakeLegacy();
+    node::ChainstateLoadOptions options;
+    options.prune = true;
+    BOOST_CHECK(CheckRejectedWithoutReset(options).original.find("pruning") != std::string::npos);
+    {
+        node::BlockTreeDB db{DB("blocks/index")};
+        BOOST_REQUIRE(db.WritePQActivationHandoff({
+            1, node::PQActivationHandoffState::PINNED, 3, hashes[1]}));
+    }
+    BOOST_CHECK(CheckRejectedWithoutReset().original.find("saved PQ handoff") != std::string::npos);
+    {
+        node::BlockTreeDB db{DB("blocks/index")};
+        BOOST_REQUIRE(db.WritePQActivationHandoff({
+            1, node::PQActivationHandoffState::PINNED, 3, hashes[2]}));
+        BOOST_REQUIRE(db.Write(std::string{"shrincs-scheduled-payment-height"}, int32_t{2}));
+    }
+    options = {};
+    bilingual_str error;
+    BOOST_REQUIRE_MESSAGE(Plan(options, error), error.original);
+    BOOST_CHECK(!options.reindex);
+    CheckCoinsUnchanged();
+    LOCK(cs_main);
+    node::BlockTreeDB db{DB("blocks/index")};
+    BOOST_CHECK(db.HasShrincsPreparationMarkers());
+    BOOST_CHECK(!db.BindShrincsPreparation(1));
+}
+
+BOOST_AUTO_TEST_CASE(scheduled_legacy_upgrade_requires_contiguous_import_files)
+{
+    consensus.SegwitHeight = consensus.nPQPreparationHeight = 1;
+    MakeLegacy();
+    const auto last = m_node.chainman->m_blockman.GetBlockPosFilename({2, 0});
+    BOOST_REQUIRE(fs::copy_file(BlockFile(), last, fs::copy_options::none));
+    {
+        LOCK(cs_main);
+        node::BlockTreeDB db{DB("blocks/index")};
+        const auto key{std::pair{uint8_t{'b'}, hashes.back()}};
+        CDiskBlockIndex index;
+        BOOST_REQUIRE(db.Read(key, index));
+        index.nFile = 2;
+        BOOST_REQUIRE(db.Write(key, index, true));
+    }
+    BOOST_CHECK(CheckRejectedWithoutReset().original.find("contiguous") != std::string::npos);
+}
+
+BOOST_AUTO_TEST_CASE(scheduled_legacy_upgrade_rechecks_interrupted_import_and_saved_handoff)
+{
+    consensus.SegwitHeight = consensus.nPQPreparationHeight = 1;
+    MakeLegacy();
+    node::ChainstateLoadOptions options;
+    bilingual_str error;
+    BOOST_REQUIRE_MESSAGE(Plan(options, error), error.original);
+    {
+        node::PQLegacyUpgradeJournal journal{DB("pq-upgrade")};
+        BOOST_REQUIRE(journal.MarkReplayReady());
+        node::BlockTreeDB db{DB("blocks/index")};
+        BOOST_REQUIRE(db.WriteReindexing(true));
+    }
+    options = {};
+    options.reindex = true;
+    options.prune = true;
+    BOOST_CHECK(!Plan(options, error));
+    BOOST_CHECK(error.original.find("pruning") != std::string::npos);
+    CheckCoinsUnchanged();
+    {
+        node::BlockTreeDB db{DB("blocks/index")};
+        BOOST_REQUIRE(db.WriteReindexing(false));
+        BOOST_REQUIRE(db.WritePQActivationHandoff({
+            1, node::PQActivationHandoffState::PINNED, 3, hashes[1]}));
+    }
+    options = {};
+    options.reindex_chainstate = true;
+    BOOST_CHECK(!Plan(options, error));
+    BOOST_CHECK(error.original.find("saved PQ handoff") != std::string::npos);
+    CheckCoinsUnchanged();
+    node::PQLegacyUpgradeJournal journal{DB("pq-upgrade")};
+    BOOST_REQUIRE(journal.ReadUpgrade());
+    BOOST_CHECK(journal.ReadUpgrade()->phase == node::PQLegacyUpgradePhase::REPLAY_READY);
+}
+
 BOOST_AUTO_TEST_CASE(header_only_retained_tip_fails_before_capture)
 {
     MakeLegacy();

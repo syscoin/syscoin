@@ -55,12 +55,14 @@ reaches or exceeds that height. Verify where the node actually stopped.
    `masternodeblsprivkey` from configuration, included files and service
    arguments. A stale configuration can leave an ordinary node running.
    An obsolete startup argument can stop startup and appear in error logs.
-3. Start the upgrade against the **same** legacy directory. Let Core run its
-   automatic preflight and rebuild. Do not wipe the directory or force a
-   reindex first. Core records the legacy boundary in `pq-upgrade` before
-   resetting state. If interrupted, restart the same release on that
-   directory and preserve the journal. A fresh directory needs a release
-   with the verified historical checkpoint before it can participate.
+3. Start the upgrade against the **same** legacy directory with pruning
+   disabled. Do not wipe the directory or force a reindex first. Core
+   checks the retained block files and saves the boundary in `pq-upgrade`.
+   Allow time for the automatic full block index and chainstate rebuild
+   and the paired Sysgeth reset. If interrupted, preserve the journal and
+   block files and restart the same release with pruning still disabled.
+   A fresh directory needs a release with the verified historical
+   checkpoint before it can participate.
 4. Wait for sync and confirm the A−1 hash again with `getblockhash <height>`.
    On the Sentry, verify that the managed Sysgeth is running and paired.
    Check `protx_capabilities` on each node. Compare `network`, `genesisHash`,

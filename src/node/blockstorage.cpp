@@ -61,7 +61,8 @@ bool BlockTreeDB::ReadBlockFileInfo(int nFile, CBlockFileInfo& info)
 bool BlockTreeDB::WriteReindexing(bool fReindexing)
 {
     if (fReindexing) {
-        return Write(DB_REINDEX_FLAG, uint8_t{'1'});
+        // SYSCOIN: The migration journal can reach replay-ready before block import starts.
+        return Write(DB_REINDEX_FLAG, uint8_t{'1'}, /*fSync=*/true);
     } else {
         return Erase(DB_REINDEX_FLAG);
     }
@@ -138,24 +139,36 @@ bool BlockTreeDB::ReadPQActivationHandoff(
 }
 // SYSCOIN END: Persist the local BLS-to-PQ activation handoff atomically.
 
+// SYSCOIN: A previous schedule, even a partial one, requires normal binding checks.
+namespace {
+const std::array<std::string, 2> PRIOR_SHRINCS_KEYS{"regtest-shrincs-payment-height", "regtest-shrincs-owner-height"};
+const std::string SHRINCS_PAYMENT_KEY{"shrincs-scheduled-payment-height"};
+const std::string SHRINCS_OWNER_KEY{"shrincs-scheduled-owner-height"};
+}
+
+bool BlockTreeDB::HasShrincsPreparationMarkers() const
+{
+    return Exists(SHRINCS_PAYMENT_KEY) || Exists(SHRINCS_OWNER_KEY) ||
+           std::any_of(PRIOR_SHRINCS_KEYS.begin(), PRIOR_SHRINCS_KEYS.end(),
+                       [this](const auto& key) { return Exists(key); });
+}
+
 bool BlockTreeDB::BindShrincsPreparation(int32_t height, const std::function<bool()>& interrupted, bool regtest)
 {
     constexpr int32_t disabled{std::numeric_limits<int32_t>::max()};
     // These keys are compatibility markers, not independent settings. An
     // experimental index with different rules must be rebuilt, not relabeled.
-    for (const std::string prior_key : {"regtest-shrincs-payment-height", "regtest-shrincs-owner-height"}) {
+    for (const auto& prior_key : PRIOR_SHRINCS_KEYS) {
         if (Exists(prior_key)) {
             int32_t old_height;
             if (!Read(prior_key, old_height) || old_height != disabled) return false;
         }
     }
-    const std::string payment_key{"shrincs-scheduled-payment-height"};
-    const std::string owner_key{"shrincs-scheduled-owner-height"};
-    const bool payment_saved{Exists(payment_key)};
-    const bool owner_saved{Exists(owner_key)};
+    const bool payment_saved{Exists(SHRINCS_PAYMENT_KEY)};
+    const bool owner_saved{Exists(SHRINCS_OWNER_KEY)};
     int32_t saved_height;
-    if (payment_saved && (!Read(payment_key, saved_height) || saved_height != height)) return false;
-    if (owner_saved && (!Read(owner_key, saved_height) || saved_height != height)) return false;
+    if (payment_saved && (!Read(SHRINCS_PAYMENT_KEY, saved_height) || saved_height != height)) return false;
+    if (owner_saved && (!Read(SHRINCS_OWNER_KEY, saved_height) || saved_height != height)) return false;
     if (payment_saved && owner_saved) return true;
 
     // Do not add disabled markers to unscheduled public chains: a future
@@ -180,8 +193,8 @@ bool BlockTreeDB::BindShrincsPreparation(int32_t height, const std::function<boo
         cursor->CheckStatus();
     }
     CDBBatch batch{*this};
-    if (!payment_saved) batch.Write(payment_key, height);
-    if (!owner_saved) batch.Write(owner_key, height);
+    if (!payment_saved) batch.Write(SHRINCS_PAYMENT_KEY, height);
+    if (!owner_saved) batch.Write(SHRINCS_OWNER_KEY, height);
     return WriteBatch(batch, /*fSync=*/true);
 }
 
