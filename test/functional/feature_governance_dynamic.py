@@ -91,7 +91,8 @@ class SyscoinGovernanceTest(DashTestFramework):
                 return False
         return common_winner is not None
 
-    def all_nodes_have_same_trigger_object_for_height(self, sb_block_height):
+    def common_trigger_objects(self, sb_block_height):
+        """Return the agreed trigger set, or None while nodes disagree."""
         expected_triggers = None
         for node in self.nodes:
             triggers = {
@@ -101,13 +102,11 @@ class SyscoinGovernanceTest(DashTestFramework):
                 if json.loads(trigger["DataString"])["event_block_height"] ==
                 sb_block_height
             }
-            if len(triggers) != 1:
-                return False
             if expected_triggers is None:
                 expected_triggers = triggers
             elif triggers != expected_triggers:
-                return False
-        return expected_triggers is not None
+                return None
+        return expected_triggers
 
     def run_test(self):
         
@@ -262,8 +261,19 @@ class SyscoinGovernanceTest(DashTestFramework):
                 {"amount": self.expected_budget * Decimal('0.3'), "address": self.p2_payout_address}
             ]
             proposals_data = self.prepare_and_submit_proposals(proposals_data)
+            if count == 1:
+                # Exercise a funding quorum reached just after the first
+                # eligible payee has processed its tip without a candidate.
+                target = self.nodes[0].getgovernanceinfo()["nextsuperblock"]
+                maturity = target - self.sb_maturity_window
+                self.generate_synced_blocks(maturity - self.nodes[0].getblockcount())
+                assert_equal(self.nodes[0].getblockcount(), maturity)
+                assert_equal(self.common_trigger_objects(target), set())
             self.vote_on_proposals([p["hash"] for p in proposals_data], map_vote_signals, map_vote_outcomes)
             self.mine_superblock_and_check_budget(proposals_data)
+            if count == 1:
+                assert_equal(self.verify_proposals_in_superblock(proposals_data),
+                             sum(proposal["amount"] for proposal in proposals_data))
 
         # Step 9: Verify budget cannot exceed max 5M
         self.log.info("Ensuring budget does not exceed 5M")
@@ -536,8 +546,10 @@ class SyscoinGovernanceTest(DashTestFramework):
             self, sb_block_height,
             timeout=GOVERNANCE_PROPAGATION_TIMEOUT):
         sync_clock = {}
+        voting_tip_mined = False
 
         def check_for_trigger():
+            nonlocal voting_tip_mined
             block_count = self.nodes[0].getblockcount()
             maturity_height = sb_block_height - self.sb_maturity_window
             if block_count >= maturity_height:
@@ -547,22 +559,28 @@ class SyscoinGovernanceTest(DashTestFramework):
                     sync_clock, sb_block_height)
                 if self.have_trigger_for_height(sb_block_height):
                     return True
-                # A remote trigger can arrive after this tip's governance
-                # callback. Advance once only after its exact object converges,
-                # then keep the new tip stable while every MN signs its vote.
-                if (block_count == maturity_height and
-                        self.all_nodes_have_same_trigger_object_for_height(
-                            sb_block_height)):
-                    self.generate_synced_blocks(1)
-                    # Block validation may be slow under sanitizers; its
-                    # elapsed time is not part of governance relay pacing.
-                    sync_clock.clear()
+                if voting_tip_mined or block_count >= sb_block_height - 1:
+                    return False
+                # Candidates are created on tip changes. If all callbacks
+                # finished without one, the next payee needs another block.
+                # Once the same trigger reaches everyone, allow one voting
+                # tip and hold it stable while signatures propagate.
+                triggers = self.common_trigger_objects(sb_block_height)
+                if triggers is None or len(triggers) > 1:
+                    return False
+                voting_tip_mined = bool(triggers)
+                if not triggers:
+                    self.log.info("No trigger for %d at height %d, advancing to the next payee",
+                                  sb_block_height, block_count)
+                self.generate_synced_blocks(1)
+                # Time spent validating the new block is not relay time.
+                sync_clock.clear()
                 return False
             self.bump_mocktime(MASTERNODE_SYNC_TICK_SECONDS)
             self.sync_blocks()
             time.sleep(2)
-            self.generate(self.nodes[0], 1, sync_fun=self.no_op)
-            self.sync_blocks()
+            # The normal sync also drains each validation callback queue.
+            self.generate(self.nodes[0], 1)
             return self.have_trigger_for_height(sb_block_height)
         self.wait_until(check_for_trigger, timeout=timeout)
 
@@ -584,21 +602,18 @@ class SyscoinGovernanceTest(DashTestFramework):
         # Check expected budget before mining
         actual_budget = self.nodes[0].getsuperblockbudget()
         block_count = self.nodes[0].getblockcount()
-        gov_info = self.nodes[0].getgovernanceinfo()
-        sb_cycle = gov_info['superblockcycle']
-        sb_height = gov_info['nextsuperblock']
+        sb_height = self.nodes[0].getgovernanceinfo()['nextsuperblock']
 
-        # Move until 1 block before the Superblock maturity window starts
-        n = self.sb_immaturity_window - block_count % sb_cycle
-        self.generate_synced_blocks(n - 1)
+        # Late funding can put us inside the maturity window already.
+        before_maturity = sb_height - self.sb_maturity_window - 1
+        if block_count < before_maturity:
+            self.generate_synced_blocks(before_maturity - block_count)
         self.log.info(f"Waiting for trigger")
         if len(proposals_data) > 0:
             self.wait_for_trigger(sb_height)
-
-        block_count = self.nodes[0].getblockcount()
-        n = sb_height - block_count
-        if n > 0:
-            self.generate_synced_blocks(n)
+            self.mine_superblock_with_trigger_recheck(sb_height)
+        else:
+            self.generate_synced_blocks(sb_height - self.nodes[0].getblockcount())
 
         self.log.info(f"Mined superblock at height {sb_height}")
 
