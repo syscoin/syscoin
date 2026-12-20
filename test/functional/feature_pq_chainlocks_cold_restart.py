@@ -23,7 +23,7 @@ from feature_pq_chainlocks_pruned_sync import (
     PQPrunedSyncTest,
     ROSTER_TRANSITION_OFFSET,
 )
-from test_framework.util import assert_equal, assert_raises_rpc_error
+from test_framework.util import assert_equal, assert_raises_rpc_error, force_finish_mnsync
 
 
 BETWEEN_WINNERS = b"between receipted and bare winner".hex()
@@ -50,6 +50,16 @@ class ColdRestartTest(PQPrunedSyncTest):
         if age_hours:
             self.extra_args[0].append(f"-mocktime={now}")
 
+    def age_fixture(self, age_hours):
+        # The isolated donor resets governance sync on its first tick after a
+        # multi-hour clock jump. Mining a superblock during that reset leaves
+        # only bounds checks on record, so its next certificate cannot validate.
+        source = self.nodes[0]
+        with source.assert_debug_log(["CMasternodeSync::ProcessTick -- WARNING: no actions for too long"], timeout=30):
+            self.advance_source(age_hours)
+        self.wait_until(lambda: not source.mnsync("status")["IsSynced"])
+        force_finish_mnsync(source)
+
     def mine_blob(self, data):
         node = self.nodes[0]
         blob = node.syscoincreatenevmblob(data)
@@ -62,7 +72,7 @@ class ColdRestartTest(PQPrunedSyncTest):
         _, predecessor = self.configure_private_migration()
         source = self.nodes[0]
         old = self.mine_blob(b"before historical target".hex())
-        self.advance_source(10)
+        self.age_fixture(10)
         self.generate_initial(predecessor)
         # Let the ordinary peer save an independently servable receipt before
         # the next durable winner makes the original carrier eligible for expiry.
@@ -71,7 +81,7 @@ class ColdRestartTest(PQPrunedSyncTest):
         # A later durable winner cannot by itself authorize expiry. This
         # payload will be older than the mandatory window at height 2355.
         self.middle = self.mine_blob(BETWEEN_WINNERS)
-        self.advance_source(2)
+        self.age_fixture(2)
         self.mine_pq_to_height(2355)
         marker = "Retained historical ChainLock target=2335 carrier=2345"
         self.wait_until(lambda: marker in source.debug_log_path.read_text(encoding="utf8"), timeout=90)
