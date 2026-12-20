@@ -27,6 +27,8 @@ constexpr std::uint8_t DB_SLOT_PREFIX{0x72};
 constexpr std::uint8_t DB_BRANCH_LOCK_PREFIX{0x73};
 constexpr std::uint8_t DB_ACCEPTED_CERTIFICATE_PREFIX{0x74};
 constexpr std::uint8_t DB_INSTALLATION_ID{0x75};
+constexpr std::uint8_t DB_SIGNING_CEILING{0x76};
+constexpr std::uint32_t MANAGED_SCHEMA_GUARD{0x50514d31}; // "PQM1"
 constexpr std::uint32_t SCHEMA_GUARD{0x50514a31}; // "PQJ1"
 constexpr std::uint32_t SLOT_GUARD{0x534c5431};   // "SLT1"
 constexpr std::uint32_t BRANCH_LOCK_GUARD{0x42524c31}; // "BRL1"
@@ -83,6 +85,24 @@ struct SchemaValue
     }
 
     friend bool operator==(const SchemaValue&, const SchemaValue&) = default;
+};
+
+struct SigningCeiling
+{
+    uint256 genesis_hash;
+    uint256 pro_tx_hash;
+    int32_t height{0};
+
+    SERIALIZE_METHODS(SigningCeiling, obj)
+    {
+        READWRITE(obj.genesis_hash, obj.pro_tx_hash, obj.height);
+    }
+
+    bool IsValid() const
+    {
+        return height == 0 ? genesis_hash.IsNull() && pro_tx_hash.IsNull()
+                           : height > 0 && !genesis_hash.IsNull() && !pro_tx_hash.IsNull();
+    }
 };
 
 struct SlotDatabaseKey
@@ -354,7 +374,7 @@ CPQSignerJournal::CPQSignerJournal(const fs::path& path, std::size_t cache_bytes
 }
 
 CPQSignerJournal::CPQSignerJournal(const fs::path& path, std::size_t cache_bytes,
-                                 FailureCallback on_failure, const fs::path& marker) :
+                                 FailureCallback on_failure, const fs::path& marker, bool managed) :
     m_db{DBParams{
         .path = CheckedJournalPath(path, marker),
         .cache_bytes = cache_bytes,
@@ -363,22 +383,28 @@ CPQSignerJournal::CPQSignerJournal(const fs::path& path, std::size_t cache_bytes
         .obfuscate = false}},
     m_on_failure{std::move(on_failure)}
 {
-    Initialize(marker);
+    Initialize(marker, managed);
 }
 
-void CPQSignerJournal::Initialize(const fs::path& marker)
+void CPQSignerJournal::Initialize(const fs::path& marker, bool managed)
 {
     FailureNotifier notify{*this};
     LOCK(m_mutex);
     try {
         const bool established{!marker.empty() && fs::symlink_status(marker).type() != fs::file_type::not_found};
-        const SchemaValue expected{};
+        // A managed journal must never silently reopen in ordinary mode,
+        // including under a binary that predates height reservations.
+        SchemaValue expected{};
+        if (managed) expected.guard = MANAGED_SCHEMA_GUARD;
         if (!m_db.Exists(DB_SCHEMA_KEY)) {
             if (established || !m_db.IsEmpty()) {
                 Fail(PQSignerJournalOutcome::CORRUPT, __func__, "missing signer journal schema");
                 return;
             }
-            if (!m_db.Write(DB_SCHEMA_KEY, expected, /*fSync=*/true)) {
+            CDBBatch batch{m_db};
+            batch.Write(DB_SCHEMA_KEY, expected);
+            if (managed) batch.Write(DB_SIGNING_CEILING, SigningCeiling{});
+            if (!m_db.WriteBatch(batch, /*fSync=*/true)) {
                 Fail(PQSignerJournalOutcome::DATABASE_ERROR, __func__);
                 return;
             }
@@ -388,6 +414,15 @@ void CPQSignerJournal::Initialize(const fs::path& marker)
                 Fail(PQSignerJournalOutcome::CORRUPT, __func__);
                 return;
             }
+        }
+        if (managed) {
+            SigningCeiling saved;
+            if (!m_db.Read(DB_SIGNING_CEILING, saved) || !saved.IsValid()) {
+                Fail(PQSignerJournalOutcome::CORRUPT, __func__, "invalid managed signing ceiling");
+                return;
+            }
+            m_reservation = PQSigningReservation{GetRandHash(), saved.genesis_hash, saved.pro_tx_hash,
+                                                 saved.height, saved.height};
         }
         if (marker.empty()) return;
 
@@ -428,6 +463,49 @@ void CPQSignerJournal::Initialize(const fs::path& marker)
     }
 }
 
+std::optional<PQSigningReservation> CPQSignerJournal::GetReservation() const
+{
+    LOCK(m_mutex);
+    return m_failure ? std::nullopt : m_reservation;
+}
+
+bool CPQSignerJournal::AdvanceReservation(const PQSigningReservation& grant)
+{
+    FailureNotifier notify{*this};
+    LOCK(m_mutex);
+    if (m_failure || !m_reservation || grant.session.IsNull() ||
+        grant.session != m_reservation->session || grant.genesis_hash.IsNull() ||
+        grant.pro_tx_hash.IsNull() || grant.skip_through < m_reservation->reserved_through ||
+        grant.reserved_through <= grant.skip_through) return false;
+
+    const auto& current{*m_reservation};
+    if (current.reserved_through > 0 &&
+        (grant.genesis_hash != current.genesis_hash || grant.pro_tx_hash != current.pro_tx_hash)) return false;
+    // A running signer may extend its existing interval. A new process
+    // must skip the entire prior reservation, even if it never signed.
+    const bool extending{current.skip_through < current.reserved_through};
+    if (extending && grant.skip_through != current.reserved_through) return false;
+    try {
+        const SigningCeiling saved{grant.genesis_hash, grant.pro_tx_hash, grant.reserved_through};
+        if (!m_db.Write(DB_SIGNING_CEILING, saved, /*fSync=*/true)) {
+            Fail(PQSignerJournalOutcome::DATABASE_ERROR, __func__);
+            return false;
+        }
+    } catch (const std::exception& exception) {
+        Fail(PQSignerJournalOutcome::DATABASE_ERROR, __func__, exception.what());
+        return false;
+    }
+    m_reservation = PQSigningReservation{grant.session, grant.genesis_hash, grant.pro_tx_hash,
+        extending ? current.skip_through : grant.skip_through, grant.reserved_through};
+    return true;
+}
+
+bool CPQSignerJournal::AllowsSigning(const uint256& genesis, const uint256& pro_tx, int32_t height) const
+{
+    LOCK(m_mutex);
+    return !m_failure && (!m_reservation || m_reservation->Allows(genesis, pro_tx, height));
+}
+
 PQSignerJournalResult CPQSignerJournal::Reserve(
     const PQSignerJournalKey& key,
     const uint256& message_hash,
@@ -466,6 +544,11 @@ PQSignerJournalResult CPQSignerJournal::ReserveImpl(
          (!expected_vote->IsStructurallyValid() ||
           expected_vote->height != key.absolute_height))) {
         return Result(PQSignerJournalOutcome::INVALID_ARGUMENT);
+    }
+    // SYSCOIN: Enforce both bounds under the reservation lock for ordinary,
+    // INITIALIZE and RECOVER votes and for the actual payment seal height.
+    if (m_reservation && !m_reservation->Allows(key.genesis_hash, key.pro_tx_hash, key.absolute_height)) {
+        return Result(PQSignerJournalOutcome::OUTSIDE_RESERVATION);
     }
 
     try {

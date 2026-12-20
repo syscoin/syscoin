@@ -4012,6 +4012,12 @@ int ExtendCatchupSnapshots(int argc, char* argv[])
         throw std::runtime_error("catch-up extension changes the frozen recovery window");
     }
     const int32_t anchor_height{*target - static_cast<int32_t>(schedule.sign_lag)};
+    // Both an empty replacement and a continuing operator must be able
+    // to derive the same roster for the certificate in this carrier.
+    if (int64_t{fixture.snapshots.back().branch_point.height} +
+            PQ_BTCC_NEVM_LAG + schedule.sign_lag == anchor_height) {
+        fixture.snapshots.push_back(fixture.snapshots.back());
+    }
     auto& auxiliary{fixture.snapshots.back()};
     const auto view{DeriveOperatorKeyScheduleView(
         schedule, anchor_height, fixture.build_config.registration_cutoff_blocks,

@@ -612,11 +612,25 @@ BOOST_FIXTURE_TEST_CASE(requested_sidecar_rechecks_only_the_pending_active_carri
     const auto complete = WITH_LOCK(cs_main, return ReadCandidate());
     const auto key = CNEVMData(*complete->vtx.back()).vchVersionHash;
     const auto pos = WITH_LOCK(cs_main, return index->GetBlockPos());
-    BOOST_REQUIRE(pnevmdatadb->FlushErase({key}));
     const PoDAParams restore{chainman, index->nHeight};
+    // Prepare a peer's child with complete data. A node replaying the gap
+    // must still be able to sync that child while local mining is blocked.
+    auto& chainstate{chainman.ActiveChainstate()};
+    BlockValidationState state;
+    BOOST_REQUIRE_MESSAGE(chainstate.ActivateBestChain(state), state.ToString());
+    BOOST_REQUIRE(WITH_LOCK(cs_main, return chainman.ActiveTip() == index));
+    const auto child{std::make_shared<const CBlock>(CreateBlock({}, CScript{} << OP_TRUE, chainstate))};
+    {
+        LOCK(cs_main);
+        LOCK(chainstate.MempoolMutex());
+        BOOST_REQUIRE_MESSAGE(chainstate.DisconnectTip(state, nullptr), state.ToString());
+        // Restore the fresh receiver's lack of a local validation verdict.
+        index->nStatus &= ~(BLOCK_PODA_INDEXED | BLOCK_PODA_CARRIER | BLOCK_PODA_UNCHECKED);
+        index->UpdatePoDAHistory(index->nHeight);
+    }
+    BOOST_REQUIRE(pnevmdatadb->FlushErase({key}));
     node::fReindex = true;
     chainman.ResetIbd(PQHistoryAuthState::READY);
-    BlockValidationState state;
     BOOST_REQUIRE_MESSAGE(chainman.ActiveChainstate().ActivateBestChain(state), state.ToString());
     node::fReindex = false;
     {
@@ -624,8 +638,9 @@ BOOST_FIXTURE_TEST_CASE(requested_sidecar_rechecks_only_the_pending_active_carri
         BOOST_REQUIRE(chainman.ActiveTip() == index);
         BOOST_REQUIRE(index->nStatus & BLOCK_PODA_UNCHECKED);
         BOOST_CHECK(index->HasUncoveredPoDA(index));
+        BOOST_CHECK(!chainman.PrepareNEVMBlockProduction());
     }
-    CreateAndProcessBlock({}, CScript{} << OP_TRUE);
+    BOOST_REQUIRE(chainman.ProcessNewBlock(child, /*force_processing=*/true, /*min_pow_checked=*/true, nullptr));
     BOOST_REQUIRE(WITH_LOCK(cs_main, return chainman.ActiveTip()->pprev == index));
     BOOST_REQUIRE(chainman.IsInitialBlockDownload());
     const auto missing = WITH_LOCK(cs_main, return ReadCandidate(false));
@@ -650,6 +665,7 @@ BOOST_FIXTURE_TEST_CASE(requested_sidecar_rechecks_only_the_pending_active_carri
     LOCK(cs_main);
     BOOST_CHECK(!chainman.HasUnresolvedPoDAHistory());
     BOOST_CHECK(!chainman.IsInitialBlockDownload());
+    BOOST_CHECK(chainman.PrepareNEVMBlockProduction());
     BOOST_CHECK(index->GetBlockPos() == pos);
     BOOST_CHECK_EQUAL(index->nStatus & (BLOCK_FAILED_MASK | BLOCK_PODA_UNCHECKED), 0U);
     BOOST_REQUIRE(pnevmdatadb->BlobExists(key));

@@ -231,6 +231,69 @@ static RPCHelpMan masternode_current()
     };
 } 
 
+// SYSCOIN: The operator reserves the range off host before the setter runs.
+// The getter only describes this process and cannot reconstruct a lost ceiling.
+static RPCHelpMan getpqsignerreservation()
+{
+    return RPCHelpMan{"getpqsignerreservation",
+        "Show this managed Sentry's local signing interval. Equal bounds mean no heights are authorized.\n"
+        "Use the provider's durable off-host ceiling for the next grant, even on a fresh installation.",
+        {},
+        RPCResult{RPCResult::Type::OBJ, "", "", {
+            {RPCResult::Type::STR_HEX, "session", "Current journal session. Changes on restart."},
+            {RPCResult::Type::STR_HEX, "genesis", "Network genesis hash"},
+            {RPCResult::Type::STR_HEX, "protxhash", "Active Sentry registration"},
+            {RPCResult::Type::NUM, "skipThroughHeight", "Do not sign at or below this height"},
+            {RPCResult::Type::NUM, "reservedThroughHeight", "Last height authorized locally"},
+        }},
+        RPCExamples{HelpExampleCli("getpqsignerreservation", "")},
+        [](const RPCHelpMan&, const node::JSONRPCRequest&) -> UniValue {
+            const auto grant{llmq::chainLocksHandler
+                ? llmq::chainLocksHandler->GetSignerReservation() : std::nullopt};
+            if (!grant) {
+                throw JSONRPCError(RPC_MISC_ERROR, "An active Sentry with -pqsignerreservations=1 and a healthy matching journal is required");
+            }
+            UniValue result{UniValue::VOBJ};
+            result.pushKV("session", grant->session.ToString());
+            result.pushKV("genesis", grant->genesis_hash.ToString());
+            result.pushKV("protxhash", grant->pro_tx_hash.ToString());
+            result.pushKV("skipThroughHeight", grant->skip_through);
+            result.pushKV("reservedThroughHeight", grant->reserved_through);
+            return result;
+        },
+    };
+}
+
+static RPCHelpMan setpqsignerreservation()
+{
+    return RPCHelpMan{"setpqsignerreservation",
+        "Authorize scheduled signing only after durably reserving the entire interval off host.\n"
+        "Fence all previous instances. Never lower or roll back the provider ceiling.\n"
+        "A new session skips all prior grants. Extending a session requires its exact current ceiling.",
+        {
+            {"session", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Session from getpqsignerreservation"},
+            {"genesis", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Expected genesis hash"},
+            {"protxhash", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Expected Sentry registration"},
+            {"previous", RPCArg::Type::NUM, RPCArg::Optional::NO, "Previous durable off-host ceiling (zero only for a never-used signing key)"},
+            {"through", RPCArg::Type::NUM, RPCArg::Optional::NO, "New durable off-host ceiling (inclusive)"},
+        },
+        RPCResult{RPCResult::Type::BOOL, "", "The grant is active in this session"},
+        RPCExamples{HelpExampleCli("setpqsignerreservation", "\"session\" \"genesis\" \"protxhash\" 3000000 3000030")},
+        [](const RPCHelpMan&, const node::JSONRPCRequest& request) -> UniValue {
+            const llmq::PQSigningReservation grant{
+                ParseHashV(request.params[0], "session"),
+                ParseHashV(request.params[1], "genesis"),
+                ParseHashV(request.params[2], "protxhash"),
+                request.params[3].getInt<int>(),
+                request.params[4].getInt<int>()};
+            if (!llmq::chainLocksHandler || !llmq::chainLocksHandler->AdvanceSignerReservation(grant)) {
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Signing reservation refused. Check session, identity, journal and previous ceiling. Never roll back the off-host reservation.");
+            }
+            return true;
+        },
+    };
+}
+
 static RPCHelpMan masternode_status()
 {
     return RPCHelpMan{"masternode_status",
@@ -269,6 +332,11 @@ static RPCHelpMan masternode_status()
     }
     mnObj.pushKV("state", activeMasternodeManager->GetStateString());
     mnObj.pushKV("status", activeMasternodeManager->GetStatus());
+    if (llmq::chainLocksHandler && llmq::chainLocksHandler->ManagedSigner()) {
+        const auto grant{llmq::chainLocksHandler->GetSignerReservation()};
+        mnObj.pushKV("signingReservation", llmq::chainLocksHandler->SignerJournalFailed() ? "JOURNAL_FAILED" :
+                     !grant ? "UNAVAILABLE" : grant->skip_through == grant->reserved_through ? "AWAITING_GRANT" : "GRANTED");
+    }
 
     return mnObj;
 },
@@ -776,6 +844,8 @@ void RegisterMasternodeRPCCommands(CRPCTable &t)
         {"masternode", &masternode_count},
         {"masternode", &masternode_winner},
         {"masternode", &masternode_status},
+        {"masternode", &getpqsignerreservation},
+        {"masternode", &setpqsignerreservation},
         {"masternode", &masternode_current},
     };
     for (const auto& c : commands) {

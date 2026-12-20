@@ -103,13 +103,14 @@ class PQPrunedSyncTest(PQChainLocksTest):
         return [arg for arg in self.extra_args[0]
                 if not arg.startswith("-pqchainlocktestfixture=")]
 
-    def install_snapshot(self, path):
+    def install_snapshot(self, path, *, finish_mnsync=True):
         self.extra_args[0] = self.fixture_args() + [
             "-pqchainlocktestfixture=%s" % path]
         self.nodes[0].extra_args = list(self.extra_args[0])
         self.restart_node(0, extra_args=self.extra_args[0])
         self.nodes[0].spork("SPORK_19_CHAINLOCKS_ENABLED", 0)
-        force_finish_mnsync(self.nodes[0])
+        if finish_mnsync:
+            force_finish_mnsync(self.nodes[0])
         self.loaded_epoch = (self.nodes[0].getblockcount() - EPOCH_ORIGIN) // EPOCH_BLOCKS
 
     def remember(self, artifact, height):
@@ -448,7 +449,7 @@ class PQPrunedSyncTest(PQChainLocksTest):
         self.assert_exact_winner(fresh, latest, self.certificate_height(latest))
         self.disconnect_isolated_p2ps(fresh)
 
-    def generate_outage_snapshots(self):
+    def generate_outage_snapshots(self, *, finish_mnsync=True):
         node = self.nodes[0]
         tip = OUTAGE_RECOVERY_TARGET + SIGN_LAG
         # The first recovery slot must open after synchronized signer startup;
@@ -470,7 +471,7 @@ class PQPrunedSyncTest(PQChainLocksTest):
             *[node.getblockhash(height - ROSTER_SNAPSHOT_LAG) for height in bases],
         ])
         self.operator = json.loads(self.operator_path.read_text(encoding="utf8"))
-        self.install_snapshot(snapshot)
+        self.install_snapshot(snapshot, finish_mnsync=finish_mnsync)
         return list(self.extra_args[0])
 
     def assert_isolated_historical_restart(self, receiver_args, expected_id):
@@ -604,6 +605,34 @@ class PQPrunedSyncTest(PQChainLocksTest):
         assert_equal(report["pro_tx_hash"], self.operator["pro_tx_hash"])
         self.log.info("B=D returning signer produced four journal-verified recovery shares before any newer CLSIG")
 
+    def collect_outage_shares(self, signer, target, offset, receivers):
+        shares = {}
+        marker = "PQ fixture collected local share="
+
+        def shares_ready():
+            nonlocal offset
+            self.tick_receivers(receivers)
+            with signer.debug_log_path.open(encoding="utf8") as log:
+                log.seek(offset)
+                for line in log.read().splitlines():
+                    if marker not in line:
+                        continue
+                    payload = bytes.fromhex(line.split(marker, 1)[1].strip())
+                    if struct.unpack_from("<i", payload, 4)[0] != target:
+                        continue
+                    if target == OUTAGE_RECOVERY_TARGET:
+                        assert_equal(payload[ROSTER_TRANSITION_OFFSET], 5)
+                    else:
+                        assert payload[ROSTER_TRANSITION_OFFSET] not in (0, 5)
+                    epoch = struct.unpack_from("<I", payload, CHAINLOCK_STATEMENT_WIRE_SIZE)[0]
+                    assert_equal(shares.setdefault(epoch, payload.hex()), payload.hex())
+                offset = log.tell()
+            return len(shares) == ACTIVE_QUORUMS
+
+        self.wait_until(shares_ready, timeout=180)
+        assert_equal(sorted(shares), [8, 9, 10, 11])
+        return shares
+
     def assert_outage_signing(self, initial_id, latest_id):
         self.log.info("No new certificates: roll to recovery epochs 8..11 and target %d",
                       OUTAGE_RECOVERY_TARGET)
@@ -680,28 +709,7 @@ class PQPrunedSyncTest(PQChainLocksTest):
                 self.log.info("Outage receiver %d: tip=%d finality=%s context_ready=%s",
                               node.index, node.getblockcount(), self.best_id(node),
                               node.index in published)
-        shares = {}
-        share_marker = "PQ fixture collected local share="
-
-        def signatures_ready():
-            nonlocal signature_offset
-            self.tick_receivers(receivers)
-            with stale.debug_log_path.open(encoding="utf8") as log:
-                log.seek(signature_offset)
-                for line in log.read().splitlines():
-                    if share_marker not in line:
-                        continue
-                    payload = bytes.fromhex(line.split(share_marker, 1)[1].strip())
-                    if struct.unpack_from("<i", payload, 4)[0] != OUTAGE_RECOVERY_TARGET:
-                        continue
-                    epoch = struct.unpack_from("<I", payload, CHAINLOCK_STATEMENT_WIRE_SIZE)[0]
-                    previous = shares.setdefault(epoch, payload.hex())
-                    assert_equal(previous, payload.hex())
-                signature_offset = log.tell()
-            return len(shares) == ACTIVE_QUORUMS
-
-        self.wait_until(signatures_ready, timeout=180)
-        assert_equal(sorted(shares), [8, 9, 10, 11])
+        shares = self.collect_outage_shares(stale, OUTAGE_RECOVERY_TARGET, signature_offset, receivers)
         equal_shares = json.loads(self.equal_base_shares_path.read_text(encoding="utf8"))
         equal_statement = bytes.fromhex(equal_shares[0])[:CHAINLOCK_STATEMENT_WIRE_SIZE]
         assert all(bytes.fromhex(share)[:CHAINLOCK_STATEMENT_WIRE_SIZE] == equal_statement
@@ -990,28 +998,7 @@ class PQPrunedSyncTest(PQChainLocksTest):
         self.log.info("Recovery receipt selects ordinary signing for target %d", target)
         self.mine_pq_to_height(target + SIGN_LAG)
         self.sync_blocks([self.nodes[0], *receivers], timeout=180)
-        shares = {}
-        marker = "PQ fixture collected local share="
-
-        def normal_shares_ready():
-            nonlocal offset
-            self.tick_receivers(receivers)
-            with stale.debug_log_path.open(encoding="utf8") as log:
-                log.seek(offset)
-                for line in log.read().splitlines():
-                    if marker not in line:
-                        continue
-                    payload = bytes.fromhex(line.split(marker, 1)[1].strip())
-                    if struct.unpack_from("<i", payload, 4)[0] != target:
-                        continue
-                    assert payload[ROSTER_TRANSITION_OFFSET] not in (0, 5)
-                    epoch = struct.unpack_from("<I", payload, CHAINLOCK_STATEMENT_WIRE_SIZE)[0]
-                    assert_equal(shares.setdefault(epoch, payload.hex()), payload.hex())
-                offset = log.tell()
-            return len(shares) == ACTIVE_QUORUMS
-
-        self.wait_until(normal_shares_ready, timeout=180)
-        assert_equal(sorted(shares), [8, 9, 10, 11])
+        shares = self.collect_outage_shares(stale, target, offset, receivers)
         shares_path = self.root / "post-recovery-local-shares.json"
         shares_path.write_text(json.dumps(list(shares.values())), encoding="utf8")
         bundle = self.root / "post-recovery-complete-bundle.dat"

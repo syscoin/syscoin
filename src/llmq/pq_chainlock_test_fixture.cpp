@@ -8,6 +8,7 @@
 #include <chainparams.h>
 #include <common/args.h>
 #include <hash.h>
+#include <llmq/pq_btcc.h>
 #include <logging.h>
 #include <span.h>
 #include <streams.h>
@@ -413,9 +414,16 @@ bool ValidateFixture(const QuorumSnapshotFixture& fixture,
     for (const auto& entry : snapshots) {
         const int32_t height{entry.first};
         if (required_snapshot_heights.contains(height)) continue;
+        // A newly synchronized operator verifies the recovery receipt at
+        // the next signing anchor. Keep its exact earlier roster as well.
+        const bool receipt_anchor{
+            fixture.local_operator && signing_anchor_height &&
+            snapshots.contains(*signing_anchor_height) &&
+            int64_t{height} + PQ_BTCC_NEVM_LAG + expected_build_config.schedule.sign_lag ==
+                *signing_anchor_height};
         if (((!auxiliary_snapshot_height ||
               height != *auxiliary_snapshot_height) &&
-             (!signing_anchor_height || height != *signing_anchor_height)) ||
+             (!signing_anchor_height || height != *signing_anchor_height) && !receipt_anchor) ||
             height > fixture.max_active_tip_height) {
             SetError(error,
                      "PQ ChainLock fixture auxiliary snapshot is invalid");

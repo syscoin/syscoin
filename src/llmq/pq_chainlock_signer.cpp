@@ -28,6 +28,8 @@ ChainLockSigningError MapJournalError(PQSignerJournalOutcome outcome)
         return ChainLockSigningError::JOURNAL_CONSUMED;
     case PQSignerJournalOutcome::BRANCH_CONFLICT:
         return ChainLockSigningError::JOURNAL_CONFLICT;
+    case PQSignerJournalOutcome::OUTSIDE_RESERVATION:
+        return ChainLockSigningError::INELIGIBLE_HEIGHT;
     case PQSignerJournalOutcome::INVALID_ARGUMENT:
         return ChainLockSigningError::INVALID_ARGUMENT;
     default:

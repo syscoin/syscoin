@@ -3477,7 +3477,12 @@ bool ChainstateManager::HasUnresolvedPoDAHistory() const
     if (!tip || !tip->m_last_unchecked_poda) return false;
     const auto* finalized = llmq::chainLocksHandler
         ? llmq::chainLocksHandler->GetBestChainLockIndex() : nullptr;
-    return tip->HasUncoveredPoDA(finalized);
+    if (!tip->HasUncoveredPoDA(finalized)) return false;
+    // SYSCOIN: a cold node can verify the last receipted certificate
+    // even when every live signer is offline. Keep the local unchecked
+    // bits intact so a change of branch or provenance revokes coverage.
+    return !llmq::chainLocksHandler ||
+           tip->HasUncoveredPoDA(llmq::chainLocksHandler->GetHistoricalPoDACoverage());
 }
 
 // Note that though this is marked const, we may end up modifying `m_cached_finished_ibd`, which
@@ -3535,13 +3540,51 @@ bool ChainstateManager::IsInitialBlockDownload() const
     return false;
 }
 
+// SYSCOIN BEGIN: A mineable chain can be older than the normal IBD limit
+// after a network-wide shutdown. Require an operator to identify that
+// exact branch and keep the ordinary work, history and engine gates.
+bool ChainstateManager::IsMiningRecoveryParent(const CBlockIndex& tip) const
+{
+    AssertLockHeld(cs_main);
+    return !fMasternodeMode && m_best_header == &tip && tip.nHeight > 0 &&
+           !tip.IsAssumedValid() && tip.IsValid(BLOCK_VALID_SCRIPTS) &&
+           !(tip.nStatus & BLOCK_CONFLICT_CHAINLOCK) &&
+           (!IsSnapshotActive() || IsSnapshotValidated()) &&
+           IsPQBlockProductionAllowed();
+}
+
+bool ChainstateManager::StartMiningRecovery(const uint256& parent)
+{
+    AssertLockHeld(cs_main);
+    const auto* tip{ActiveTip()};
+    if (!tip || parent.IsNull() || parent != tip->GetBlockHash() ||
+        !IsBaseBlockSyncComplete(/*require_recent_tip=*/false) ||
+        tip->Time() >= Now<NodeSeconds>() - m_options.max_tip_age ||
+        !IsMiningRecoveryParent(*tip)) return false;
+    m_mining_recovery_parent = parent;
+    LogPrintf("Mining recovery: allowing tip-age exception for parent %s at height %d\n",
+              parent.ToString(), tip->nHeight);
+    return true;
+}
+
+void ChainstateManager::ExpireMiningRecovery(const CBlockIndex* tip)
+{
+    AssertLockHeld(cs_main);
+    if (m_mining_recovery_parent && (!tip || tip->GetBlockHash() != *m_mining_recovery_parent)) {
+        m_mining_recovery_parent->SetNull();
+    }
+}
+// SYSCOIN END: Stale-tip mining recovery.
+
 bool ChainstateManager::IsBaseBlockSyncComplete(bool require_recent_tip) const
 {
     AssertLockHeld(cs_main);
     if (m_blockman.LoadingBlocks()) return false;
     const CBlockIndex* tip{ActiveTip()};
     return tip != nullptr && tip->nChainWork >= MinimumChainWork() &&
-           (!require_recent_tip || tip->Time() >= Now<NodeSeconds>() - m_options.max_tip_age);
+           (!require_recent_tip || tip->Time() >= Now<NodeSeconds>() - m_options.max_tip_age ||
+            (m_mining_recovery_parent && *m_mining_recovery_parent == tip->GetBlockHash() &&
+             IsMiningRecoveryParent(*tip)));
 }
 
 bool ChainstateManager::CanBeginPQHistoryAuthentication() const
@@ -3722,7 +3765,11 @@ bool ChainstateManager::NEVMBlockProductionPrerequisitesMet()
 bool ChainstateManager::PrepareNEVMBlockProduction()
 {
     AssertLockHeld(cs_main);
-    if (!NEVMBlockProductionPrerequisitesMet() ||
+    // SYSCOIN: After the one-way IBD latch, a different stale branch or
+    // an outstanding higher-work header must not inherit this exception.
+    if (m_mining_recovery_parent && (!IsBaseBlockSyncComplete() || !HasCompletedInitialBlockDownload())) return false;
+    // SYSCOIN: IBD is latched, but historical PoDA coverage is revocable.
+    if (!NEVMBlockProductionPrerequisitesMet() || HasUnresolvedPoDAHistory() ||
         (llmq::chainLocksHandler && llmq::chainLocksHandler->IsMiningBlockedByChainLock())) return false;
     const CBlockIndex* tip{ActiveTip()};
     return !fNEVMConnection || tip == nullptr ||
@@ -7548,10 +7595,10 @@ bool Chainstate::FlushStateToDisk(
             // Block relay reads the carrier before it can fetch the sidecar
             // from the separate DB. Keep this fence independent of Geth's.
             if (const auto* tip = m_chain.Tip(); tip && tip->m_last_poda_carrier) {
-                const auto* finalized = llmq::chainLocksHandler
-                    ? llmq::chainLocksHandler->GetBestChainLockIndex() : nullptr;
+                const auto* boundary = llmq::chainLocksHandler
+                    ? llmq::chainLocksHandler->GetPoDARetentionBoundary() : nullptr;
                 const int poda_limit{tip->LimitPoDACarrierPruning(
-                    finalized, PoDAHistoryStart(m_chainman.GetConsensus()), last_prune)};
+                    boundary, PoDAHistoryStart(m_chainman.GetConsensus()), last_prune)};
                 if (poda_limit < last_prune) {
                     last_prune = poda_limit;
                     limiting_lock = "poda-carrier-retention";
@@ -7990,6 +8037,7 @@ void Chainstate::UpdateTip(const CBlockIndex* pindexNew)
         return;
     }
 
+    m_chainman.ExpireMiningRecovery(pindexNew);
     // SYSCOIN: PQ finality depends on governance provenance at this exact tip.
     if (governance) {
         governance->ObserveChainTip(pindexNew);

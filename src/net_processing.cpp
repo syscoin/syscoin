@@ -5741,7 +5741,7 @@ static bool OmitHistoricalPoDA(const ChainstateManager& chainman, const CBlockIn
     // Only a cold receiver can take on a new, unchecked history obligation.
     if (provisional && !chainman.HasCompletedInitialBlockDownload()) return true;
     return llmq::chainLocksHandler &&
-        OmitHistoricalPoDA(carrier, *chainman.m_best_header, llmq::chainLocksHandler->GetBestChainLockIndex());
+        OmitHistoricalPoDA(carrier, *chainman.m_best_header, llmq::chainLocksHandler->GetPoDARetentionBoundary());
 }
 
 static bool StripPoDA(CBlock& block)
@@ -5769,7 +5769,7 @@ static bool IsRetainedPoDARequest(const CInv& inv, const CChain& active, const C
 {
     if (!inv.IsMsgWitnessBlk() || !active.Contains(&index) ||
         index.m_last_poda_carrier != &index || !(index.nStatus & BLOCK_PODA_CARRIER)) return false;
-    const auto* lock = llmq::chainLocksHandler ? llmq::chainLocksHandler->GetBestChainLockIndex() : nullptr;
+    const auto* lock = llmq::chainLocksHandler ? llmq::chainLocksHandler->GetPoDARetentionBoundary() : nullptr;
     return !lock || !active.Contains(lock) || !IsNEVMDataExpired(lock->GetMedianTimePast(), index.GetMedianTimePast());
 }
 
@@ -11316,8 +11316,8 @@ bool PeerManagerImpl::SendMessages(CNode* pto)
         const auto* tip = m_chainman.ActiveTip();
         const auto* pending = winner_repair ? winner_repair : (tip ? tip->m_last_unchecked_poda : nullptr);
         if (pending && (winner_repair || ((pending->nStatus & BLOCK_HAVE_DATA) &&
-            (pending->nStatus & BLOCK_PODA_UNCHECKED) && !m_chainman.HasCompletedInitialBlockDownload() &&
-            !m_chainman.IsHistoricalPoDA(*tip))) &&
+            // SYSCOIN: a branch change can revoke coverage after IBD latched.
+            (pending->nStatus & BLOCK_PODA_UNCHECKED) && !m_chainman.IsHistoricalPoDA(*tip))) &&
             !m_chainman.m_blockman.LoadingBlocks() &&
             (!m_nevm_payload_request || m_nevm_payload_request->rejection.syscoin_hash != pending->GetBlockHash()) &&
             state.m_stale_nevm_payload_request != pending->GetBlockHash() &&

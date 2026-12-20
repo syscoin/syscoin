@@ -348,6 +348,8 @@ static const CRPCConvertParam vRPCConvertParams[] =
     { "gobject_list_prepared", 0, "count" },
     { "masternode_winners", 0, "count" },
     { "masternode_payments", 1, "count" },
+    { "setpqsignerreservation", 3, "previous" },
+    { "setpqsignerreservation", 4, "through" },
 };
 // clang-format on
 
