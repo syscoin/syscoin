@@ -1586,10 +1586,20 @@ A separate PoW-backed historical import supports both missing authorization
 edges above the receiver's actual durable winner `D` and deferred historical
 validation checks in the replayed prefix above D. After full base replay and any
 snapshot background validation, the local active chain selects the latest
-non-null receipt at the current signing lookback `E = H - sign_lag`. The receipt
-fixes one exact certificate `B` by logical ID, target, and accepted cursor;
-peer-supplied certificate fields cannot choose this boundary. The existing
-exact-ID `GETCLSIG` path fetches B. The node reconstructs B's canonical rosters,
+non-null receipt at the current signing lookback `H - sign_lag`. The receipt
+fixes one exact certificate `B` by logical ID, target, and accepted cursor.
+Peer-supplied certificate fields cannot choose this boundary.
+
+Normally the replay endpoint E equals that lookback. On a cold node without
+a durable winner, if the lookback reaches the first eligible recovery
+target R but is still below its fixed receipt carrier, E stops at
+`R - sign_lag` with the same B and carrier. This keeps R strictly above
+E whether its receipt is present or a short reorganization brings it in
+later. A receipted first recovery still requires its exact predecessor,
+objective recovery authorization and independent threshold verification.
+The active receipt marker must match through the durable write.
+
+The existing exact-ID `GETCLSIG` path fetches B. The node reconstructs B's canonical rosters,
 checks its complete statement against the indexed chain state, and verifies
 all 801 signatures before publishing historical authorization.
 
@@ -1646,6 +1656,46 @@ below E preserves and revalidates the established E; advancing finality alone
 cannot enlarge the historically trusted interval. A supporting reorg or
 provenance revocation invalidates the capability and any prepared context
 using it. Missing B or unavailable live signers may still delay recovery.
+
+**Cold restart with PoDA.** A full node can supply the last receipted
+certificate while every Sentry is offline. After independent verification,
+an active, stored historical authorization covers missing old payloads only
+through the certificate's signed block B. Its receipt carrier and the
+historical replay endpoint E may be later. Every unchecked payload after B
+and all mandatory recent bytes still require actual data and validation.
+Core preserves the unchecked markers and rechecks the branch, stored identity
+and receipt provenance when deciding whether to sign or mine. A revoked
+authorization can therefore stop production again and trigger data repair
+after initial sync. Only normal finality acceptance advances D.
+
+Retain the unfinalized suffix even if the outage outlasts the normal expiry
+interval. Block pruning, standalone expiry and serving use the latest saved
+receipt-selected target whose branch and receipt are covered by the durable
+winner. An unreceipted winner alone cannot release those bytes. Plan for disk
+growth during an outage. At least one reachable source of each required
+certificate and payload must survive. A cold validator can follow proof of
+work while it waits for that evidence. It remains ineligible to sign until
+all local prerequisites, including execution and signing history, are met.
+
+**When mining has also stopped.** If the tip is older than the configured
+maximum age (24 hours by default), use a connected, non-Sentry template
+provider. Independently compare block hash and chainwork with trusted
+operators. Check that blocks have caught up to the best header. On that
+provider alone, call `syscoin-cli startminingrecovery "<confirmed-tip-hash>"`.
+The RPC waives only the tip age for that parent. Wait for normal sync and
+NEVM readiness, then check the parent returned by `getblocktemplate` or
+`createauxblock` before mining. A tip change or restart consumes the
+exception. A higher-work header blocks use of the stale parent. Once miners
+produce a fresh block, other nodes follow normally without a recovery RPC.
+
+`feature_pq_chainlocks_cold_restart.py --descriptors` tests a cold Sentry
+using an ordinary peer with expired historical payloads. Add `--managed`
+for the 26-hour mining outage, provider grant and second machine replacement.
+The fixture supplies a deterministic roster and the remaining signatures
+around the live Sentry's four shares. `feature_pq_mining_recovery.py` tests
+mining with a simulated NEVM backend. These tests exercise local regtest
+recovery. Fleet capacity and production NEVM restart still require a
+separate rehearsal.
 
 Providers separately retain the exact accepted receipt-selected certificate
 in two dedicated current/fallback slots. These supplement, rather than replace,
@@ -1756,8 +1806,12 @@ is only an exact source/TOCTOU capability and never roster authority. Later
 ordinary winners roll the covering identity forward atomically. The edge is
 removed atomically either when the exact archive is fsynced or when a normal
 `LIVE` winner, fully validated from the owner through the fixed carrier range,
-proves the same indexed receipt state. A second unresolved catch-up gap cannot
-overwrite it. This preserves late-receipt liveness without retaining a
+proves the same indexed receipt state. A catch-up can also replace this
+edge when the current durable best is the owner, its reverified historical
+prefix covers the last possible carrier, and full validation succeeds from
+that endpoint through the candidate. The active branch, owner, indexed
+receipt and prepared context must still agree. A second unresolved catch-up
+gap cannot overwrite the record. This preserves late-receipt liveness without retaining a
 megabyte certificate per epoch or consulting Bitcoin RPC during consensus
 verification.
 
@@ -1887,7 +1941,7 @@ There is no generic post-activation `quorum sign` RPC for child keys. The only
 signing entry points accept fully constructed, internally validated ChainLock
 or payment-audit candidates and their derived leaf.
 
-For a configured signer, detected journal corruption or a database failure
+For a default signer, detected journal corruption or a database failure
 reports the journal path and failure reason through the fatal-error UI/log and
 requests node shutdown. An unhealthy journal cannot silently start the signer.
 Failures remain latched for the process; startup checks the schema, and record
@@ -1907,7 +1961,8 @@ temporarily, restore access to the current pair before restarting. The ID
 identifies the installation and stays the same across votes. It cannot detect
 an older copy of that journal, loss of both records, or two active copies of
 a data directory. Before the first pairing there is no independent record of
-past use. If the current journal is lost or its history is uncertain,
+past use. Without a durable off-host reservation covering every vote from
+first use, if the current journal is lost or its history is uncertain,
 [retire the affected voting keys](shrincs-operator-profile.md) and commit a
 new child root from a fresh seed. Wait for that root to take effect before
 enabling the replacement signer.
@@ -1918,6 +1973,21 @@ restart can cost an operator the current ChainLock or audit share, so
 simultaneous restarts can cost the network a round. Detecting concurrent
 clones or rollback requires independent state, such as a monotonic hardware
 counter or an external signer lease.
+
+Hosted Sentries can opt into [externally reserved heights](shrincs-operator-profile.md#hosted-signing-with-an-off-host-height-reservation)
+from first use with `-pqsignerreservations=1`. A managed journal has a
+distinct schema guard. Under the journal mutex, Core checks the network,
+registration and interval `skipThroughHeight < height <= reservedThroughHeight`
+before reserving or replaying a scheduled signature. ChainLocks use the
+statement height, including INITIALIZE and RECOVER. Payment audits use the
+actual seal height. The ordinary journal and startup checks still apply.
+
+The provider durably advances one ceiling per identity before issuing a
+session-bound grant. Core syncs a local mirror before accepting it. A new
+process skips the entire previous reservation and requires a new grant.
+A managed journal failure disables local scheduled signing and reports
+`JOURNAL_FAILED` while validation continues. An undetectable loss or
+rollback of the external floor still requires fresh-root recovery.
 
 That operational constraint is not part of quorum counting. Shares are keyed by the
 frozen quorum slot, member index, and proTxHash, and a collector retains at most
@@ -3052,7 +3122,7 @@ Expected failures are fail-closed:
 | Fewer than 300 valid roots after resolving a selected recovery roster | Recovery quorum unusable; no replacement, backfill, or lifetime extension |
 | Fewer than 267 shares | That quorum cannot contribute; with exactly 300 valid recovery roots only 33 may be offline |
 | Fewer than three usable active quorums | ChainLock finality and bridge pause; base chain continues |
-| Detected signer-journal corruption/database failure | Configured signer reports a fatal error and shuts down; preserve the journal |
+| Detected signer-journal corruption or database failure | Default signer shuts down. A managed signer reports `JOURNAL_FAILED` and continues validating without voting. Preserve the journal and its ID file in both cases. |
 | Same physical leaf with changed logical metadata or message | Return the exact cached original only; otherwise refuse |
 | Unauthorized or mismapped child leaf | Refuse without reserving; never borrow a global or future child key |
 | Child-root generation 16 reached | Preserve the root for key-only rotation; reject another root rotation or recovery |

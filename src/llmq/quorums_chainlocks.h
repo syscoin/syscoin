@@ -1109,6 +1109,18 @@ public:
     [[nodiscard]] std::size_t GetPaymentAuditRuntimePinnedBytes() const
         EXCLUSIVE_LOCKS_REQUIRED(!m_payment_audit_mutex);
     [[nodiscard]] const CBlockIndex* GetBestChainLockIndex() const;
+    [[nodiscard]] bool ManagedSigner() const { return m_managed_signer; }
+    [[nodiscard]] bool SignerJournalFailed() const { return m_signer_journal_failed.load(); }
+    [[nodiscard]] std::optional<PQSigningReservation> GetSignerReservation()
+        EXCLUSIVE_LOCKS_REQUIRED(!m_signer_reconcile_mutex);
+    [[nodiscard]] bool AdvanceSignerReservation(const PQSigningReservation& grant)
+        EXCLUSIVE_LOCKS_REQUIRED(!m_signer_reconcile_mutex);
+    /** Temporary replay coverage through the signed target, never through its receipt. */
+    [[nodiscard]] const CBlockIndex* GetHistoricalPoDACoverage() const
+        EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    /** Restrict expiry to a durable prefix that a new peer can still authenticate. */
+    [[nodiscard]] const CBlockIndex* GetPoDARetentionBoundary() const
+        EXCLUSIVE_LOCKS_REQUIRED(cs_main);
     /** Read the healthy fsynced winner before live-store import. */
     [[nodiscard]] std::optional<evo::AuxiliaryHistoryGCBlockIdentity>
     GetDurableFinalityTargetForStartup() const;
@@ -1395,6 +1407,13 @@ private:
     struct HistoricalAdmissionContext {
         HistoricalAdmission admission{HistoricalAdmission::NONE};
         uint256 marker_token;
+
+        [[nodiscard]] bool RequiresMarker() const
+        {
+            return admission == HistoricalAdmission::PRESEAL_CATCHUP ||
+                   admission == HistoricalAdmission::PRESEAL_RECEIPT ||
+                   (admission == HistoricalAdmission::RECOVERY && !marker_token.IsNull());
+        }
 
         friend bool operator==(const HistoricalAdmissionContext&,
                                const HistoricalAdmissionContext&) = default;
@@ -2739,7 +2758,12 @@ private:
         const HistoricalSyncAuthorization& imported) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
     std::shared_ptr<const HistoricalSyncAuthorization> m_historical_sync
         GUARDED_BY(cs_main);
-    std::array<std::optional<pq::ServableChainLock>, 2>
+    struct HistoricalServingRecord {
+        pq::ServableChainLock certificate;
+        pq::HistoricalSyncBoundary boundary;
+        uint256 record_identity;
+    };
+    std::array<std::optional<HistoricalServingRecord>, 2>
         m_historical_sync_servable GUARDED_BY(cs_main);
     std::optional<pq::ServableChainLock> m_historical_sync_bootstrap_servable
         GUARDED_BY(cs_main);
@@ -2756,6 +2780,9 @@ private:
     std::chrono::microseconds m_historical_sync_last_request GUARDED_BY(cs_main){0};
     [[nodiscard]] std::shared_ptr<const HistoricalSyncAuthorization>
     GetPoWHistoricalSyncAuthorization() const
+        EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    [[nodiscard]] std::shared_ptr<const HistoricalSyncAuthorization>
+    GetHistoricalPrefixForCandidate(const CBlockIndex& candidate) const
         EXCLUSIVE_LOCKS_REQUIRED(cs_main);
     /** Exact verified first receipt, scoped to an unreceipted initializer. */
     [[nodiscard]] std::shared_ptr<const HistoricalSyncAuthorization>
@@ -3030,6 +3057,7 @@ private:
     ChainstateManager& m_chainman;
 
     const uint256 m_genesis_hash;
+    const bool m_managed_signer;
     const std::optional<pq::ChainLockFinalityStoreConfig> m_config;
     const std::optional<pq::QuorumBuildConfig> m_quorum_build_config;
     std::unique_ptr<pq::PQChainLockPersistence> m_persistence;

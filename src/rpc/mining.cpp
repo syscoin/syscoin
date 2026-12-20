@@ -1224,6 +1224,37 @@ static RPCHelpMan submitheader()
     };
 }
 
+// SYSCOIN: Require an explicit decision on a connected template provider.
+// Peer presence alone does not establish the correct chain after an outage.
+static RPCHelpMan startminingrecovery()
+{
+    return RPCHelpMan{"startminingrecovery",
+        "Allow the exact stale tip to pass the IBD age check after a network-wide mining outage.\n"
+        "Use only on a non-Sentry node after independently confirming this best block hash.\n"
+        "The exception expires on tip change or restart. All other sync and mining checks still apply.\n",
+        {{"blockhash", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The independently confirmed stale parent hash"}},
+        RPCResult{RPCResult::Type::BOOL, "", "True if the exception was armed. Template readiness is checked separately."},
+        RPCExamples{HelpExampleCli("startminingrecovery", "\"blockhash\"") +
+                    HelpExampleRpc("startminingrecovery", "\"blockhash\"")},
+        [&](const RPCHelpMan& self, const node::JSONRPCRequest& request) -> UniValue
+        {
+            const auto parent{ParseHashV(request.params[0], "blockhash")};
+            auto& node{EnsureAnyNodeContext(request.context)};
+            auto& chainman{EnsureChainman(node)};
+            bool connected{false};
+            EnsureConnman(node).ForEachNode([&](CNode* peer) {
+                if (peer->CanRelay() && !peer->IsAddrFetchConn()) connected = true;
+            });
+            if (!connected) throw JSONRPCError(RPC_CLIENT_NOT_CONNECTED, "Mining recovery requires a connected peer");
+            LOCK(cs_main);
+            if (!chainman.StartMiningRecovery(parent)) {
+                throw JSONRPCError(RPC_INVALID_PARAMETER,
+                    "Mining recovery requires the exact stale, fully validated best tip on a non-Sentry node");
+            }
+            return true;
+        }};
+}
+
 // SYSCOIN: begin AuxPoW merge-mining RPCs.
 /* ************************************************************************** */
 /* Merge mining.  */
@@ -1310,6 +1341,7 @@ void RegisterMiningRPCCommands(CRPCTable& t)
         {"mining", &submitblock},
         {"mining", &submitheader},
         // SYSCOIN
+        {"mining", &startminingrecovery},
         {"mining", &createauxblock},
         {"mining", &submitauxblock},
 

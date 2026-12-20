@@ -10,8 +10,9 @@ their best known block header time is more than -maxtipage in the past.
 
 import time
 
+from test_framework.p2p import P2PInterface
 from test_framework.test_framework import SyscoinTestFramework
-from test_framework.util import assert_equal
+from test_framework.util import assert_equal, assert_raises_rpc_error
 
 
 DEFAULT_MAX_TIP_AGE = 24 * 60 * 60
@@ -43,7 +44,36 @@ class MaxTipAgeTest(SyscoinTestFramework):
         self.generate(node_miner, 1)
         assert_equal(node_ibd.getblockchaininfo()['initialblockdownload'], False)
 
+    def test_mining_recovery_parent(self):
+        # SYSCOIN: pin one stale tip, then exercise the template guard even
+        # after the one-way IBD latch and with a template already cached.
+        source, miner = self.nodes
+        now = int(time.time())
+        source.setmocktime(now - DEFAULT_MAX_TIP_AGE - 600)
+        parent = self.generate(source, 1)[0]
+        self.restart_node(1, [f"-mocktime={now}"])
+        miner.add_p2p_connection(P2PInterface())
+        assert miner.getblockchaininfo()["initialblockdownload"]
+        assert miner.startminingrecovery(parent)
+        assert not miner.getblockchaininfo()["initialblockdownload"]
+        template = {"rules": ["segwit"]}
+        assert_equal(miner.getblocktemplate(template)["previousblockhash"], parent)
+        child = self.generate(source, 1, sync_fun=self.no_op)[0]
+        miner.submitheader(source.getblockheader(child, False))
+        assert_equal(miner.getbestblockhash(), parent)
+        assert_raises_rpc_error(-8, "exact stale", miner.startminingrecovery, parent)
+        assert_raises_rpc_error(-10, "waiting", miner.getblocktemplate, template)
+        assert_equal(miner.submitblock(source.getblock(child, 0)), None)
+        assert_equal(miner.getbestblockhash(), child)
+        assert_raises_rpc_error(-10, "waiting", miner.getblocktemplate, template)
+        assert miner.startminingrecovery(child)
+        assert_equal(miner.getblocktemplate(template)["previousblockhash"], child)
+        self.restart_node(1, [f"-mocktime={now}"])
+        assert miner.getblockchaininfo()["initialblockdownload"]
+
     def run_test(self):
+        self.log.info("Test Syscoin recovery on one independently selected stale tip")
+        self.test_mining_recovery_parent()
         self.log.info("Test IBD with maximum tip age of 24 hours (default).")
         self.test_maxtipage(DEFAULT_MAX_TIP_AGE, set_parameter=False)
 

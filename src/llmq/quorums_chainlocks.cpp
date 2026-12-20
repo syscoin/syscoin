@@ -2824,6 +2824,7 @@ CChainLocksHandler::CChainLocksHandler(CConnman& connman,
       m_peerman{peerman},
       m_chainman{chainman},
       m_genesis_hash{chainman.GetConsensus().hashGenesisBlock},
+      m_managed_signer{gArgs.GetBoolArg("-pqsignerreservations", false)},
       m_config{MakePQChainLockFinalityStoreConfig(chainman.GetConsensus())},
       m_quorum_build_config{
           MakePQQuorumBuildConfig(chainman.GetConsensus())},
@@ -3330,7 +3331,7 @@ void CChainLocksHandler::Start()
 {
     {
         LOCK(m_lifecycle_mutex);
-        if (m_started || m_signer_journal_failed.load()) return;
+        if (m_started || (!m_managed_signer && m_signer_journal_failed.load())) return;
         m_share_admission_gate.SetReady(false);
         (void)m_auxiliary_history_gc_auth_gate.Start([this] {
             return RevokeAuxiliaryHistoryGCAuthorization();
@@ -3340,19 +3341,22 @@ void CChainLocksHandler::Start()
             m_signer_startup_pro_tx_hash.SetNull();
             m_signer_startup_tip_height.reset();
         }
-        if (fMasternodeMode && m_config && m_quorum_build_config) {
+        if (fMasternodeMode && m_config && m_quorum_build_config && !m_signer_journal_failed.load()) {
             LOCK(m_signer_reconcile_mutex);
             const fs::path path{gArgs.GetDataDirNet() / "llmq/pq-signer-journal"};
             try {
                 auto journal{std::make_unique<CPQSignerJournal>(
                     path, 1 << 20, [this, path](const std::string& reason) {
                         FailSignerJournal(path, reason);
-                    }, gArgs.GetDataDirNet() / "pq-signer-journal.id")};
-                if (!journal->IsHealthy()) return;
-                m_signer_journal = std::move(journal);
+                    }, gArgs.GetDataDirNet() / "pq-signer-journal.id", m_managed_signer)};
+                if (journal->IsHealthy()) {
+                    m_signer_journal = std::move(journal);
+                } else if (!m_managed_signer) {
+                    return;
+                }
             } catch (const std::exception& exception) {
                 FailSignerJournal(path, std::string{"open failed: "} + exception.what());
-                return;
+                if (!m_managed_signer) return;
             }
         }
         m_started = true;
@@ -3710,16 +3714,45 @@ bool CChainLocksHandler::IsChainLockVerificationAvailable() const
 
 void CChainLocksHandler::FailSignerJournal(const fs::path& path, const std::string& reason)
 {
-    // The journal invokes this outside its own mutex, but callers can still
-    // hold lifecycle/signing locks. Request shutdown without joining workers
-    // or acquiring another handler lock. Never erase or recreate this state.
+    // Callers may still hold lifecycle/signing locks. Never join workers,
+    // acquire another handler lock, or erase/recreate the journal here.
     if (m_signer_journal_failed.exchange(true)) return;
+    if (m_managed_signer) {
+        LogPrintf("PQ signer journal failure at %s: %s. Local scheduled signing disabled. "
+                  "Validation continues. Preserve the journal and check the off-host signing ceiling.\n",
+                  fs::PathToString(path), reason);
+        return;
+    }
     m_share_admission_gate.Fail();
     const std::string message{strprintf(
         "PQ signer journal failure at %s: %s. Signing has stopped and the node "
         "must shut down. Preserve this journal; do not delete or restore it "
         "behind its signing history.", fs::PathToString(path), reason)};
     m_chainman.GetNotifications().fatalError(message, Untranslated(message));
+}
+
+std::optional<PQSigningReservation> CChainLocksHandler::GetSignerReservation()
+{
+    const uint256 identity{GetActiveMasternodeRelayIdentity()};
+    if (identity.IsNull()) return std::nullopt;
+    LOCK(m_signer_reconcile_mutex);
+    if (!m_signer_journal) return std::nullopt;
+    auto grant{m_signer_journal->GetReservation()};
+    if (!grant) return std::nullopt;
+    if (grant->reserved_through == 0) {
+        grant->genesis_hash = m_genesis_hash;
+        grant->pro_tx_hash = identity;
+    }
+    if (grant->genesis_hash != m_genesis_hash || grant->pro_tx_hash != identity) return std::nullopt;
+    return grant;
+}
+
+bool CChainLocksHandler::AdvanceSignerReservation(const PQSigningReservation& grant)
+{
+    if (grant.genesis_hash != m_genesis_hash || grant.pro_tx_hash.IsNull() ||
+        grant.pro_tx_hash != GetActiveMasternodeRelayIdentity()) return false;
+    LOCK(m_signer_reconcile_mutex);
+    return m_signer_journal && m_signer_journal->AdvanceReservation(grant);
 }
 
 bool CChainLocksHandler::ReconcileSignerJournal(const uint256& pro_tx_hash)
@@ -4150,8 +4183,11 @@ void CChainLocksHandler::RefreshHistoricalSyncServableRecords()
     if (!m_persistence) return;
     const auto serving{m_persistence->LoadHistoricalSyncBoundaries()};
     for (std::size_t i{0}; i < serving.size(); ++i) {
-        m_historical_sync_servable[i] = pq::ServableChainLock::FromCertificate(
-            m_genesis_hash, std::make_shared<const pq::FinalChainLock>(serving[i].record.ChainLock()));
+        const auto& saved{serving[i]};
+        m_historical_sync_servable[i] = HistoricalServingRecord{
+            pq::ServableChainLock::FromCertificate(m_genesis_hash,
+                std::make_shared<const pq::FinalChainLock>(saved.record.ChainLock())),
+            saved.boundary, saved.record.RecordIdentity()};
     }
     if (const auto bootstrap{m_persistence->LoadHistoricalSyncBootstrap()}) {
         m_historical_sync_bootstrap_servable = pq::ServableChainLock::FromCertificate(
@@ -4164,14 +4200,16 @@ std::optional<pq::ServableChainLock> CChainLocksHandler::FindServableChainLock(
 {
     if (!m_store || logical_id.IsNull()) return std::nullopt;
     if (auto record{m_store->GetServableRecord(logical_id, witness_id)}) return record;
-    const auto matches = [&](const std::optional<pq::ServableChainLock>& record) {
-        return record && record->logical_id == logical_id &&
-               (witness_id.IsNull() || record->witness_id == witness_id);
+    const auto matches = [&](const pq::ServableChainLock& record) {
+        return record.logical_id == logical_id &&
+               (witness_id.IsNull() || record.witness_id == witness_id);
     };
     LOCK(cs_main);
-    if (matches(m_historical_sync_bootstrap_servable)) return m_historical_sync_bootstrap_servable;
+    if (m_historical_sync_bootstrap_servable && matches(*m_historical_sync_bootstrap_servable)) {
+        return m_historical_sync_bootstrap_servable;
+    }
     for (const auto& record : m_historical_sync_servable) {
-        if (matches(record)) return record;
+        if (record && matches(record->certificate)) return record->certificate;
     }
     return std::nullopt;
 }
@@ -5924,11 +5962,27 @@ CChainLocksHandler::GetReceiptArchiveCoverageAuthorization(
         candidate->nHeight != prepared.statement.height ||
         owner == nullptr ||
         owner->GetBlockHash() != authorization.owner.statement.block_hash ||
-        !HasChainLockTargetValidationCached(
-            *candidate, authorization.owner.statement.height,
-            HistoricalIndexValidationMode::FULL_FINALITY) ||
         !indexed_receipt ||
         *indexed_receipt != prepared.statement.btcc_receipt_state) {
+        return std::nullopt;
+    }
+
+    // A second catch-up may follow an outage with deferred superblocks.
+    // Use the same authenticated prefix as candidate verification, only
+    // when it starts at this edge's owner and covers the last possible
+    // carrier. The store rechecks the prefix token before the atomic swap.
+    int32_t floor{owner->nHeight};
+    if (prepared.admission == pq::ChainLockCandidateAdmission::CATCHUP &&
+        authorization.owner == *durable.best) {
+        const auto imported{GetHistoricalPrefixForCandidate(*candidate)};
+        if (imported && !imported->record_identity.IsNull() &&
+            imported->boundary.durable_prior == durable.best->AuthorizationBase() &&
+            imported->boundary.coverage_height >= coverage_height) {
+            floor = imported->boundary.coverage_height;
+        }
+    }
+    if (!HasChainLockTargetValidationCached(
+            *candidate, floor, HistoricalIndexValidationMode::FULL_FINALITY)) {
         return std::nullopt;
     }
     return authorization;
@@ -8593,10 +8647,14 @@ CChainLocksHandler::GetHistoricalAdmissionLocked(
     inspect_payment_audit_marker(payment_audit_preseal.prospective,
                                  /*active_slot=*/false);
 
-    // SYSCOIN: The terminal T=C-10 certificate is an exact dependency of the
-    // durable carrier marker. ProcessNewChainLock archives it below the local
-    // winner, or installs it as marker-authorized catch-up when it is newer.
-    if (target_is_active && exact_preseal_receipt) {
+    // SYSCOIN: A cold node has no local winner from which to derive
+    // archive authority. Its first receipted recovery must pass the same
+    // predecessor and objective reset checks as an unreceipted recovery,
+    // and retain the exact receipt marker through the durable write.
+    const bool first_recovery_receipt{
+        target_is_active && exact_preseal_receipt && !best && !marker_token.IsNull() &&
+        statement.roster_transition == pq::RosterAuthorizationTransitionKind::RECOVER};
+    if (target_is_active && exact_preseal_receipt && !first_recovery_receipt) {
         return {HistoricalAdmission::PRESEAL_RECEIPT, marker_token};
     }
 
@@ -8626,23 +8684,19 @@ CChainLocksHandler::GetHistoricalAdmissionLocked(
             statement.previous_chainlock_hash) {
         return {};
     }
-    if (target_is_active && has_uncovered_active_marker &&
-        candidate_covers_active_markers) {
-        return {HistoricalAdmission::PRESEAL_CATCHUP, marker_token};
+    if (has_uncovered_active_marker && !first_recovery_receipt) {
+        if (target_is_active && candidate_covers_active_markers) {
+            return {HistoricalAdmission::PRESEAL_CATCHUP, marker_token};
+        }
+        return {};
     }
-    if (has_uncovered_active_marker) return {};
 
     bool has_verified_historical_recovery{false};
     if (!best && target_is_active &&
         statement.roster_transition ==
             pq::RosterAuthorizationTransitionKind::RECOVER) {
-        const auto recovery_authority{GetPoWHistoricalSyncAuthorization()};
-        const CBlockIndex* covered{recovery_authority &&
-                target->nHeight > recovery_authority->boundary.coverage_height
-            ? target->GetAncestor(recovery_authority->boundary.coverage_height)
-            : nullptr};
-        if (covered != nullptr &&
-            covered->GetBlockHash() == recovery_authority->boundary.coverage_hash &&
+        const auto recovery_authority{GetHistoricalPrefixForCandidate(*target)};
+        if (recovery_authority &&
             statement.roster_authorization_base ==
                 recovery_authority->base.metadata.AuthorizationBase()) {
             // B authorizes the first recovery edge; it does not become D or
@@ -8657,6 +8711,7 @@ CChainLocksHandler::GetHistoricalAdmissionLocked(
                     recovery_authority->base.verification_context;
         }
     }
+
     // An unreceipted initializer is live only in its objective round. Exact
     // receipts above remain verifiable after that round, including at startup.
     const auto current_initial{initializes
@@ -8672,7 +8727,10 @@ CChainLocksHandler::GetHistoricalAdmissionLocked(
             activation_predecessor != nullptr ? activation_predecessor->GetBlockHash() : uint256{},
             best.has_value(), target_is_active,
             target->btcpPrevCommitment, has_verified_historical_recovery)) {
-        return {HistoricalAdmission::RECOVERY, {}};
+        return {HistoricalAdmission::RECOVERY, first_recovery_receipt ? marker_token : uint256{}};
+    }
+    if (first_recovery_receipt) {
+        return {HistoricalAdmission::PRESEAL_RECEIPT, marker_token};
     }
     // Retaining an authorization verified in an earlier bootstrap round does
     // not extend that round's live admission lifetime. Its exact mined receipt
@@ -8926,6 +8984,58 @@ bool CChainLocksHandler::IsHistoricalSyncBootstrapCovered(
         winner->pqPaymentProbationStateHash == statement.payment_probation_state_hash;
 }
 
+// A receipt carrier and its historical replay endpoint can both be
+// later than the signed block. Neither extends PoDA coverage past B.
+static const CBlockIndex* HistoricalPoDATarget(
+    const CChain& active, const pq::HistoricalSyncBoundary& boundary,
+    const pq::ChainLockStatement& statement, const uint256& logical_id)
+    EXCLUSIVE_LOCKS_REQUIRED(cs_main)
+{
+    const auto& receipt{boundary.receipt};
+    const auto* target{active[statement.height]};
+    if (!target || statement.height >= boundary.carrier_height ||
+        logical_id != receipt.chainlock_logical_id ||
+        statement.height != receipt.chainlock_target_height ||
+        statement.block_hash != receipt.chainlock_target_hash ||
+        statement.accepted_btcc_cursor != receipt.accepted_cursor ||
+        target->GetBlockHash() != statement.block_hash || target->IsAssumedValid() ||
+        !target->IsValid(BLOCK_VALID_SCRIPTS) || (target->nStatus & BLOCK_CONFLICT_CHAINLOCK) ||
+        !HasFullReceiptIndexProvenance(*target) ||
+        IndexedBTCCReceiptState(*target) != statement.btcc_receipt_state ||
+        IndexedPaymentAuditReceiptState(*target) != statement.payment_audit_receipt_state ||
+        target->pqPaymentProbationStateHash != statement.payment_probation_state_hash) return nullptr;
+    return target;
+}
+
+const CBlockIndex* CChainLocksHandler::GetPoDARetentionBoundary() const
+{
+    AssertLockHeld(cs_main);
+    if (!m_store || !m_persistence || m_persistence_failed.load() ||
+        !m_chainman.IsPQParticipationAllowed()) return nullptr;
+
+    // A new winner alone need not have a receipt. Its branch must already
+    // cover a saved serving record, including the carrier and its provenance.
+    // Never spend the temporary bootstrap capability as pruning authority.
+    std::optional<pq::FinalChainLockRecordMetadata> durable;
+    const auto accepted{m_store->GetBestRecordWithDurableSnapshot([&] {
+        durable = m_persistence->GetFinalityState().best;
+    })};
+    if (!accepted || !durable) return nullptr;
+    const auto& chain{m_chainman.ActiveChain()};
+    const CBlockIndex* latest{nullptr};
+    for (const auto& saved : m_historical_sync_servable) {
+        if (!saved || !saved->certificate.chainlock) continue;
+        const auto* target{HistoricalPoDATarget(chain, saved->boundary,
+            saved->certificate.chainlock->statement, saved->certificate.logical_id)};
+        if (target && (!latest || latest->nHeight < target->nHeight) &&
+            IsHistoricalSyncBootstrapCovered(saved->boundary, &accepted->metadata, &*durable, chain) &&
+            m_persistence->IsHistoricalSyncRecordCurrent(saved->boundary, saved->record_identity)) {
+            latest = target;
+        }
+    }
+    return latest;
+}
+
 void CChainLocksHandler::MaintainHistoricalSyncRetention()
 {
     if (!m_config || !m_store || !m_persistence ||
@@ -9122,6 +9232,8 @@ void CChainLocksHandler::MaintainHistoricalSyncRetention()
         if (saved) {
             retained = m_persistence->LoadHistoricalSyncBoundaries();
             cache_records();
+            LogPrint(BCLog::CHAINLOCKS, "Retained historical ChainLock target=%d carrier=%d\n",
+                     boundary.receipt.chainlock_target_height, boundary.carrier_height);
         }
         return true;
     });
@@ -9229,6 +9341,28 @@ CChainLocksHandler::SelectPoWHistoricalSyncBoundary(
     result.probation_state_hash = coverage->pqPaymentProbationStateHash;
     if (!result.IsStructurallyValid()) return std::nullopt;
     if (!coverage_height) {
+        // SYSCOIN: A cold node must keep the first recovery target above
+        // its frozen import endpoint. Until the fixed receipt carrier is
+        // itself covered, a short reorg can still add that receipt without
+        // touching the endpoint. Make the choice independent of the suffix.
+        if (!durable) {
+            const auto& schedule{m_config->chainlock_schedule};
+            const auto& btcc{m_config->btcc_schedule};
+            const auto epoch{pq::EpochForHeight(schedule, coverage->nHeight)};
+            const auto reset{epoch ? pq::CanonicalRosterRecoveryTargetHeight(schedule, btcc, *epoch)
+                                   : std::nullopt};
+            const auto lag{static_cast<int32_t>(schedule.sign_lag)};
+            if (reset && *reset <= coverage->nHeight &&
+                coverage->nHeight < int64_t{*reset} + btcc.nevm_injection_lag &&
+                *reset >= lag && *reset - lag >= carrier->nHeight &&
+                pq::GetObjectiveRosterAuthorizationMode(schedule, btcc, *epoch, *reset,
+                    receipt->chainlock_target_height) == pq::ObjectiveRosterAuthorizationMode::RECOVER) {
+                auto earlier{SelectPoWHistoricalSyncBoundary(*reset - lag)};
+                if (!earlier || earlier->receipt != result.receipt ||
+                    earlier->carrier_hash != result.carrier_hash) return std::nullopt;
+                return earlier;
+            }
+        }
         const auto bootstrap{m_persistence->LoadHistoricalSyncBootstrap()};
         const pq::HistoricalSyncBoundary* established{m_historical_sync
             ? &m_historical_sync->boundary : (bootstrap ? &bootstrap->boundary : nullptr)};
@@ -9476,6 +9610,17 @@ CChainLocksHandler::GetPoWHistoricalSyncAuthorization() const
 }
 
 std::shared_ptr<const CChainLocksHandler::HistoricalSyncAuthorization>
+CChainLocksHandler::GetHistoricalPrefixForCandidate(const CBlockIndex& candidate) const
+{
+    AssertLockHeld(cs_main);
+    const auto imported{GetPoWHistoricalSyncAuthorization()};
+    if (!imported || candidate.nHeight <= imported->boundary.coverage_height) return {};
+    const auto* end{candidate.GetAncestor(imported->boundary.coverage_height)};
+    if (!end || end->GetBlockHash() != imported->boundary.coverage_hash) return {};
+    return imported;
+}
+
+std::shared_ptr<const CChainLocksHandler::HistoricalSyncAuthorization>
 CChainLocksHandler::GetVerifiedInitializationReceiptAuthority(
     const CBlockIndex& candidate,
     const pq::FinalChainLockRecordMetadata& durable) const
@@ -9670,6 +9815,18 @@ void CChainLocksHandler::CompleteHistoricalSyncSuccessor(
     m_historical_sync.reset();
     m_historical_sync_requested.SetNull();
     m_historical_sync_last_request = std::chrono::microseconds{0};
+}
+
+const CBlockIndex* CChainLocksHandler::GetHistoricalPoDACoverage() const
+{
+    AssertLockHeld(cs_main);
+    // Recheck the exact branch, provenance and stored identity on every use.
+    const auto imported{GetPoWHistoricalSyncAuthorization()};
+    if (!imported || imported->record_identity.IsNull() ||
+        !imported->base.certificate || !imported->base.verification_context) return nullptr;
+    const auto& base{imported->base.metadata};
+    return HistoricalPoDATarget(m_chainman.ActiveChain(), imported->boundary,
+                                base.statement, base.logical_id);
 }
 
 bool CChainLocksHandler::IsPoWHistoricalPrefixCovered(
@@ -9882,8 +10039,8 @@ bool CChainLocksHandler::RefreshPoWHistoricalSyncBoundary()
         if (!local) local = m_store->GetServableByLogicalId(m_historical_sync_requested);
         if (!local) {
             for (const auto& saved : m_historical_sync_servable) {
-                if (saved && saved->logical_id == m_historical_sync_requested) {
-                    local = saved->chainlock;
+                if (saved && saved->certificate.logical_id == m_historical_sync_requested) {
+                    local = saved->certificate.chainlock;
                     break;
                 }
             }
@@ -12081,9 +12238,7 @@ CChainLocksHandler::BuildCandidateContext(
     }
     const uint256 marker_token{
         PresealAdmissionToken(preseal, payment_audit_preseal)};
-    const bool marker_authorized_historical{
-        historical.admission == HistoricalAdmission::PRESEAL_CATCHUP ||
-        historical.admission == HistoricalAdmission::PRESEAL_RECEIPT};
+    const bool marker_authorized_historical{historical.RequiresMarker()};
     const bool marker_snapshot_matches_historical{
         !marker_authorized_historical ||
         marker_token == historical.marker_token};
@@ -12106,12 +12261,8 @@ CChainLocksHandler::BuildCandidateContext(
     // It cannot narrow full validation of the branch segment from A-1.
     int32_t validation_floor{CandidateFullValidationFloor(
         request, m_config->activation_predecessor_height)};
-    const auto imported{catchup ? GetPoWHistoricalSyncAuthorization() : nullptr};
-    const bool historical_prefix{imported &&
-        candidate->nHeight > imported->boundary.coverage_height &&
-        candidate->GetAncestor(imported->boundary.coverage_height)->GetBlockHash() ==
-            imported->boundary.coverage_hash};
-    if (historical_prefix) {
+    const auto imported{catchup ? GetHistoricalPrefixForCandidate(*candidate) : nullptr};
+    if (imported) {
         validation_floor = std::max(validation_floor, imported->boundary.coverage_height);
     }
     const bool exact_local_target{HasChainLockTargetValidationCached(
@@ -12138,7 +12289,7 @@ CChainLocksHandler::BuildCandidateContext(
         request.admission == pq::ChainLockCandidateAdmission::
                                  TRUSTED_UNSEALED_PERSISTENCE};
     const bool catchup_historical_receipt_range{
-        catchup && !historical_prefix && !exact_local_target && validation_floor >= 0 &&
+        catchup && !imported && !exact_local_target && validation_floor >= 0 &&
         ClassifyHistoricalReceiptIndexRangeCached(
             *candidate, validation_floor) ==
             PaymentAuditContextStatus::READY};
@@ -12281,7 +12432,7 @@ CChainLocksHandler::BuildCandidateContext(
     uint256 admission_token{(marker_authorized_historical ||
                             (current_round_candidate && !active_candidate))
                                ? marker_token : uint256{}};
-    if (historical_prefix) {
+    if (imported) {
         CHashWriter writer{SER_GETHASH, 0};
         writer << admission_token << pq::GetHistoricalSyncBoundaryHash(
             m_genesis_hash, *m_config, imported->boundary)
@@ -20447,12 +20598,7 @@ bool CChainLocksHandler::ProcessNewChainLockInternal(
                     const auto authorize_durable =
                         [&](const std::function<bool()>& persist_record,
                             pq::ChainLockFinalityError* error) {
-                            const bool preseal_authorized{
-                                historical.admission ==
-                                    HistoricalAdmission::PRESEAL_CATCHUP ||
-                                historical.admission ==
-                                    HistoricalAdmission::PRESEAL_RECEIPT};
-                            if (!preseal_authorized) {
+                            if (!historical.RequiresMarker()) {
                                 return persist_record();
                             }
                             // SYSCOIN: The store holds its winner mutex while
@@ -20807,12 +20953,8 @@ bool CChainLocksHandler::ProcessNewChainLockInternal(
     MaintainPaymentAuditCheckpointGC();
     RefreshPQHistoryAuthState();
     if (pnevmdatadb) {
-        const CBlockIndex* accepted_index{GetBestChainLockIndex()};
-        // A durably accepted lock can still be waiting for Core to select
-        // its branch. Do not expire bytes needed by a different active tip.
-        if (accepted_index != nullptr &&
-            WITH_LOCK(cs_main, return m_chainman.ActiveChain().Contains(accepted_index)) &&
-            !pnevmdatadb->PruneStandalone(accepted_index->GetMedianTimePast())) {
+        const auto* boundary{WITH_LOCK(cs_main, return GetPoDARetentionBoundary())};
+        if (boundary && !pnevmdatadb->PruneStandalone(boundary->GetMedianTimePast())) {
             LogPrintf("CChainLocksHandler::%s -- CNEVMDataDB::Prune failed\n",
                       __func__);
         }
@@ -21865,6 +22007,12 @@ void CChainLocksHandler::MaybeCreateAndSignChainLock()
     auto contexts{GetPublishedCurrentSigningContexts(
         admission_generation)};
     if (!contexts) return;
+    if (!m_signer_journal->AllowsSigning(m_genesis_hash, local_pro_tx_hash, contexts->statements[0].height)) {
+        if (gArgs.IsArgSet("-pqchainlocktestfixture")) {
+            LogPrint(BCLog::CHAINLOCKS, "PQ fixture skipped unreserved target height=%d\n", contexts->statements[0].height);
+        }
+        return;
+    }
 
     std::optional<CurrentSigningContext> current;
     const auto existing_branch_lock{m_signer_journal->GetBranchLock(
@@ -22284,7 +22432,8 @@ void CChainLocksHandler::MaybeCreateAndSignPaymentAudit()
                m_payment_audit_runtime->statement == statement &&
                !m_payment_audit_runtime->finalized;
     };
-    if (!IsNEVMReadyForLocalSigning(seal_statement.height, seal_statement.block_hash) ||
+    if (!m_signer_journal->AllowsSigning(m_genesis_hash, local_pro_tx_hash, seal_statement.height) ||
+        !IsNEVMReadyForLocalSigning(seal_statement.height, seal_statement.block_hash) ||
         !IsCurrentPaymentAuditStatement(*statement) ||
         !IsShareAdmissionGenerationCurrent(admission_generation) ||
         !has_exact_open_runtime() ||

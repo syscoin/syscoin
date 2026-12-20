@@ -119,7 +119,9 @@ Check `protx_operator_key_info <proTxHash> true`. If the intended operator
 is active on the original signer with both seeds and uninterrupted
 journal state, skip key creation and registration. Verify the configuration
 and continue to step 6. Stop on an unexpected key, revocation or uncertain
-journal history. Never start a second signer with those seeds.
+journal history. For a previously managed signer, check the off-host
+reservation before following the replacement procedure in step 6.
+Never run a second signer with the same seeds.
 
 Run `protx_generate_operator_keypair` privately on a wallet-enabled Core
 installation. **The RPC does not save the two secrets.** Secure both
@@ -130,6 +132,15 @@ restricted `syscoin.conf`, use the values below.
 masternodeoperatorseed=<operatorKey from generation, 48 bytes as hex>
 masternodechainlockseed=<chainlockSeed from generation, 32 bytes as hex>
 ```
+
+**Choose the recovery policy before the first start with those seeds.**
+Hosts that replace machines from snapshots can set `pqsignerreservations=1`
+in the same file. Follow the [managed signing procedure](shrincs-operator-profile.md#hosted-signing-with-an-off-host-height-reservation).
+Keep one durable signing height per Sentry outside the server, alongside
+the protected seeds. Every start needs a new grant. A provider must commit
+the height before the RPC, even if a whole group is reserved in one
+database transaction. Without that integration, use the default mode
+and preserve the current signing journal.
 
 Keep the independently generated seeds private. Never send them to the
 owner or paste them into support tickets, shell arguments or logs. The
@@ -215,7 +226,9 @@ as preparation. Use one flow only.
 - **Host** checks `masternode_status` on the signer. For
   `WAITING_FOR_PROTX`, check registration, operator identity and sync.
   For `WAITING_FOR_PQ_OWNER`, check owner enrollment. `READY` confirms
-  local readiness. Verify child-key preparation and actual participation
+  local readiness. For a managed signer, check `signingReservation` and
+  use `getpqsignerreservation` to confirm that the next eligible target is
+  inside the grant. Verify child-key preparation and actual participation
   when selected.
 - **Both** confirm actual payment at the agreed address. Payment eligibility
   can start later. A valid Sentry needs active PQ owner and voting keys
@@ -230,7 +243,17 @@ does not require a new Sentry registration.
 
 **From first signer startup**, keep `llmq/pq-signer-journal` and
 `pq-signer-journal.id` together in the network data directory. Never start
-a cloned signer or restore old signing state. If continuity is uncertain,
-stop signing and arrange a fresh child seed and a new effective commitment
-before resuming. Ordinary operator rotation preserves the existing child
-root unless a replacement seed is supplied. See [signer recovery](shrincs-operator-profile.md).
+a cloned signer or restore old signing state.
+
+**Replacing a lost server.** If managed signing covered every vote from
+first use and the off-host record survived, permanently fence the old
+server and its grant issuer. Start a clean node with the same two seeds
+and `pqsignerreservations=1`. Verify the active identity, update the
+service address if needed and grant only heights above the previous
+off-host ceiling. The customer does not need to sign again for this
+replacement. Follow the [managed signing procedure](shrincs-operator-profile.md#hosted-signing-with-an-off-host-height-reservation).
+
+Without that record, lost or uncertain journal history requires a fresh
+child seed and a new effective commitment before voting. Ordinary operator
+rotation preserves the existing child root unless a replacement seed is
+supplied. See [signer recovery](shrincs-operator-profile.md).

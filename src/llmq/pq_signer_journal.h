@@ -159,6 +159,24 @@ enum class PQSignerJournalOutcome : std::uint8_t {
     CORRUPT,
     /** A database operation failed and the journal stopped accepting work. */
     DATABASE_ERROR,
+    /** The external operator has not reserved this height for this session. */
+    OUTSIDE_RESERVATION,
+};
+
+// SYSCOIN: Only the upper bound survives a restart. A new instance
+// starts with an empty interval and must obtain a new off-host grant.
+struct PQSigningReservation {
+    uint256 session;
+    uint256 genesis_hash;
+    uint256 pro_tx_hash;
+    int32_t skip_through{0};
+    int32_t reserved_through{0};
+
+    bool Allows(const uint256& genesis, const uint256& pro_tx, int32_t height) const
+    {
+        return genesis_hash == genesis && pro_tx_hash == pro_tx &&
+               skip_through < height && height <= reserved_through;
+    }
 };
 
 struct PQSignerJournalResult
@@ -203,7 +221,15 @@ public:
 
     /** Pair the live signer with an installation record outside the journal directory. */
     CPQSignerJournal(const fs::path& path, std::size_t cache_bytes,
-                     FailureCallback on_failure, const fs::path& marker);
+                     FailureCallback on_failure, const fs::path& marker,
+                     bool managed = false);
+
+    [[nodiscard]] std::optional<PQSigningReservation> GetReservation() const
+        EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
+    [[nodiscard]] bool AdvanceReservation(const PQSigningReservation& grant)
+        EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
+    [[nodiscard]] bool AllowsSigning(const uint256& genesis, const uint256& pro_tx, int32_t height) const
+        EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
 
     CPQSignerJournal(const CPQSignerJournal&) = delete;
     CPQSignerJournal& operator=(const CPQSignerJournal&) = delete;
@@ -283,6 +309,7 @@ private:
     CDBWrapper m_db;
     const FailureCallback m_on_failure;
     mutable Mutex m_mutex;
+    std::optional<PQSigningReservation> m_reservation GUARDED_BY(m_mutex);
     std::map<PQSignerJournalLeafKey, PendingReservation> m_pending GUARDED_BY(m_mutex);
     std::optional<PQSignerJournalOutcome> m_failure GUARDED_BY(m_mutex);
     std::string m_failure_reason GUARDED_BY(m_mutex);
@@ -291,7 +318,7 @@ private:
         GUARDED_BY(m_mutex);
     std::size_t m_reconciliation_memo_hits GUARDED_BY(m_mutex){0};
 
-    void Initialize(const fs::path& marker) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
+    void Initialize(const fs::path& marker, bool managed) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
     void Fail(PQSignerJournalOutcome outcome, const char* operation,
               const std::string& detail = {}) EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
     void NotifyFailure() EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);

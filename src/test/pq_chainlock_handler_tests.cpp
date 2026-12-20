@@ -553,13 +553,19 @@ public:
                      : std::nullopt;
     }
 
+    static void RefreshServableHistoricalCertificates(CChainLocksHandler& handler)
+    {
+        LOCK(::cs_main);
+        handler.RefreshHistoricalSyncServableRecords();
+    }
+
     static void SetServableHistoricalCertificate(
         CChainLocksHandler& handler,
         std::shared_ptr<const pq::FinalChainLock> certificate)
     {
         LOCK(::cs_main);
-        handler.m_historical_sync_servable[0] = pq::ServableChainLock::FromCertificate(
-            handler.m_genesis_hash, std::move(certificate));
+        handler.m_historical_sync_servable[0] = CChainLocksHandler::HistoricalServingRecord{
+            pq::ServableChainLock::FromCertificate(handler.m_genesis_hash, std::move(certificate)), {}, {}};
     }
 
     static pq::BTCCReceipt BTCCReceiptForCarrier(
@@ -695,6 +701,16 @@ public:
         return static_cast<uint8_t>(handler.GetHistoricalAdmissionLocked(
             chainlock.statement,
             chainlock.GetLogicalId(handler.m_genesis_hash)).admission);
+    }
+
+    static bool HasFencedRecoveryAdmission(
+        const CChainLocksHandler& handler, const pq::FinalChainLock& chainlock)
+    {
+        LOCK(::cs_main);
+        const auto context{handler.GetHistoricalAdmissionLocked(
+            chainlock.statement, chainlock.GetLogicalId(handler.m_genesis_hash))};
+        return context.admission == CChainLocksHandler::HistoricalAdmission::RECOVERY &&
+               !context.marker_token.IsNull();
     }
 
     static std::unique_ptr<pq::ChainLockFinalityStore> ExchangeFinalityStore(
@@ -5418,6 +5434,61 @@ BOOST_FIXTURE_TEST_CASE(payment_preseal_signed_historical_base_replays_without_a
         BOOST_REQUIRE(m_node.chainman->IsBaseBlockSyncComplete());
     }
     CheckHistoricalBaseReplaysWithoutAuditArchives();
+}
+
+BOOST_FIXTURE_TEST_CASE(historical_poda_stops_at_signed_target_and_is_revocable,
+                        SignedHistoricalBasePaymentAuditPresealSetup)
+{
+    ReplayUntilMissing(0);
+    std::optional<llmq::pq::HistoricalSyncBoundary> boundary;
+    for (std::size_t attempt{0}; attempt < 32 && !boundary; ++attempt) {
+        boundary = Access::SelectHistoricalSyncBoundary(*handler);
+    }
+    BOOST_REQUIRE(boundary);
+    const int target{boundary->receipt.chainlock_target_height};
+    BOOST_REQUIRE_LT(target + 1, boundary->carrier_height);
+    BOOST_REQUIRE_LT(boundary->carrier_height, boundary->coverage_height);
+    {
+        LOCK(::cs_main);
+        BOOST_CHECK(!handler->GetHistoricalPoDACoverage());
+        BOOST_CHECK(!handler->GetPoDARetentionBoundary());
+    }
+    BlockValidationState state;
+    BOOST_REQUIRE_MESSAGE(handler->ProcessNewChainLock(-1, historical_base, state), state.ToString());
+    BOOST_REQUIRE(Access::HasNoFinalityWinner(*handler));
+    LOCK(::cs_main);
+    BOOST_REQUIRE_EQUAL(handler->GetHistoricalPoDACoverage(), chain[target]);
+    BOOST_CHECK(!handler->GetPoDARetentionBoundary());
+    auto& tip{*chain.back()};
+    BOOST_REQUIRE_EQUAL(m_node.chainman->ActiveTip(), &tip);
+    // Model an unchecked carrier after disk replay. Even B itself cannot
+    // waive the recent-data rule. Move only the tip MTP window to age it.
+    const auto old_status{chain[target]->nStatus};
+    const auto* old_pending{std::exchange(tip.m_last_unchecked_poda, chain[target])};
+    chain[target]->nStatus |= BLOCK_PODA_INDEXED | BLOCK_PODA_CARRIER | BLOCK_PODA_UNCHECKED;
+    BOOST_CHECK(m_node.chainman->HasUnresolvedPoDAHistory());
+    for (int h{tip_height - 10}; h <= tip_height; ++h) chain[h]->nTime += NEVM_DATA_ENFORCE_TIME_HAVE_DATA;
+    BOOST_CHECK(!m_node.chainman->HasUnresolvedPoDAHistory());
+    for (int h : {target + 1, boundary->carrier_height, boundary->coverage_height}) {
+        tip.m_last_unchecked_poda = chain[h];
+        BOOST_CHECK(m_node.chainman->HasUnresolvedPoDAHistory());
+    }
+    tip.m_last_unchecked_poda = chain[target];
+    // Revocation must take effect without waiting for a scheduler tick.
+    for (auto* commitment : {&chain[target]->pqPaymentProbationStateHash,
+                             &chain[boundary->carrier_height]->pqBTCCReceiptLogicalId,
+                             &chain[boundary->coverage_height]->pqPaymentProbationStateHash}) {
+        const auto saved{std::exchange(*commitment, uint256{})};
+        BOOST_CHECK(!handler->GetHistoricalPoDACoverage());
+        BOOST_CHECK(m_node.chainman->HasUnresolvedPoDAHistory());
+        *commitment = saved;
+        BOOST_CHECK(!m_node.chainman->HasUnresolvedPoDAHistory());
+    }
+    BOOST_CHECK(!handler->GetBestChainLockIndex());
+    BOOST_CHECK(!handler->GetPoDARetentionBoundary());
+    for (int h{tip_height - 10}; h <= tip_height; ++h) chain[h]->nTime -= NEVM_DATA_ENFORCE_TIME_HAVE_DATA;
+    tip.m_last_unchecked_poda = old_pending;
+    chain[target]->nStatus = old_status;
 }
 
 BOOST_FIXTURE_TEST_CASE(payment_preseal_historical_base_does_not_cover_later_audit,
@@ -15266,6 +15337,20 @@ void PQAuthorizationBasePathSetup::CheckInitializationReceiptConvergence(
     BOOST_CHECK(serving.front().boundary == *boundary);
     BOOST_CHECK_GT(durable->GetFinalityState().best->statement.height, durable_height);
     Access::SetHistoricalSyncAuthorization(*handler, std::nullopt, first_view);
+    // The persisted, receipt-selected predecessor, not the newer bare
+    // winner, is now the last prefix a fresh peer can recover.
+    Access::RefreshServableHistoricalCertificates(*handler);
+    {
+        LOCK(::cs_main);
+        BOOST_REQUIRE_EQUAL(handler->GetPoDARetentionBoundary(), chain[receipt_target_height]);
+        for (const int h : {receipt_target_height, CARRIER_HEIGHT, boundary->coverage_height, RECOVERY_HEIGHT}) {
+            const auto status{chain[h]->nStatus};
+            chain[h]->nStatus &= ~BLOCK_PQ_RECEIPT_INDEX_VALIDATED;
+            BOOST_CHECK(!handler->GetPoDARetentionBoundary());
+            chain[h]->nStatus = status;
+        }
+        BOOST_CHECK_EQUAL(handler->GetPoDARetentionBoundary(), chain[receipt_target_height]);
+    }
     constexpr int32_t RECOVERY_CARRIER{RECOVERY_HEIGHT + static_cast<int32_t>(PQ_BTCC_NEVM_LAG)};
     BTCCReceipt recovered_receipt;
     recovered_receipt.chainlock_target_height = RECOVERY_HEIGHT;
@@ -15322,6 +15407,18 @@ void PQAuthorizationBasePathSetup::CheckInitializationReceiptConvergence(
     const auto runtime_normal{Access::PrepareRuntimeCandidateWithoutStoreAdmission(
         *handler, normal, ChainLockCandidateAdmission::CATCHUP)};
     BOOST_REQUIRE(runtime_normal);
+    // The previous promotion cannot excuse an unverified block in the
+    // new suffix. Exercise the archive check independently of admission.
+    {
+        LOCK(::cs_main);
+        auto& status{chain[NEXT_TARGET - 1]->nStatus};
+        const auto valid{status};
+        status &= ~BLOCK_PQ_RECEIPT_INDEX_VALIDATED;
+        Access::ClearHistoricalIndexTestCache(*handler);
+        BOOST_CHECK(!Access::ReceiptArchiveCoverage(*handler, *runtime_normal));
+        status = valid;
+        Access::ClearHistoricalIndexTestCache(*handler);
+    }
     const auto covering{Access::ReceiptArchiveCoverage(*handler, *runtime_normal)};
     BOOST_REQUIRE(covering);
     BOOST_CHECK(durable->GetFinalityState().receipt_archive_authorization == covering);
@@ -16299,6 +16396,62 @@ BOOST_FIXTURE_TEST_CASE(
             chainman.ActiveChainstate().m_chain.SetTip(*chain[TIP_HEIGHT]);
         }
         check_recovery();
+
+        // A cold node can finish downloading immediately after the first
+        // recovery receipt. It has no durable winner and no local archive.
+        constexpr int32_t RESET_CARRIER{RECOVERY_HEIGHT + static_cast<int32_t>(PQ_BTCC_NEVM_LAG)};
+        const auto carrier_hash{chain[RESET_CARRIER]->GetBlockHash()};
+        BTCCReceipt reset_receipt;
+        reset_receipt.chainlock_target_height = RECOVERY_HEIGHT;
+        reset_receipt.chainlock_target_hash = fresh_recovery.statement.block_hash;
+        reset_receipt.chainlock_logical_id = fresh_recovery.GetLogicalId(genesis);
+        reset_receipt.accepted_cursor = base_cursor;
+        const auto reset_state{ApplyBTCCReceiptState(
+            genesis, config->chainlock_schedule, config->btcc_schedule,
+            config->activation_predecessor_height, RESET_CARRIER,
+            carrier_hash, *receipted_state, reset_receipt)};
+        BOOST_REQUIRE(reset_state);
+        // A short reorg above the historical endpoint can insert the
+        // recovery receipt. Its absence must not freeze E over the target.
+        const auto before_carrier{Access::SelectHistoricalSyncBoundary(*handler)};
+        BOOST_REQUIRE(before_carrier);
+        const auto prior_id{chain[RESET_CARRIER]->pqBTCCReceiptLogicalId};
+        chain[RESET_CARRIER]->pqBTCCReceiptLogicalId = reset_receipt.chainlock_logical_id;
+        for (int32_t height{RESET_CARRIER}; height <= TIP_HEIGHT; ++height) {
+            set_indexed_receipt(*chain[height], *reset_state);
+        }
+        BTCCPresealState markers;
+        markers.active = BTCCPresealMarker{
+            RESET_CARRIER, carrier_hash, *receipted_state,
+            RESET_CARRIER, carrier_hash, *receipted_state, reset_receipt, 1};
+        Access::SetReplayMarkers(*handler, markers, {});
+        const auto narrowed{Access::SelectHistoricalSyncBoundary(*handler)};
+        BOOST_REQUIRE(narrowed);
+        BOOST_CHECK(*before_carrier == *narrowed);
+        BOOST_CHECK(narrowed->receipt == base_receipt);
+        BOOST_CHECK_EQUAL(narrowed->coverage_height,
+                          RECOVERY_HEIGHT - static_cast<int32_t>(config->chainlock_schedule.sign_lag));
+        Access::SetHistoricalSyncAuthorization(*handler, std::nullopt, *historical_base);
+        check_rejected(fresh_recovery);
+        Access::SetHistoricalSyncAuthorization(*handler, *narrowed, *historical_base, wrong_revision);
+        check_rejected(fresh_recovery);
+        Access::SetHistoricalSyncAuthorization(*handler, *narrowed, *historical_base);
+        check_rejected(wrong_base);
+        check_recovery();
+        BOOST_CHECK(Access::HasFencedRecoveryAdmission(*handler, fresh_recovery));
+        auto overlap{*narrowed};
+        overlap.coverage_height = RECOVERY_HEIGHT;
+        overlap.coverage_hash = chain[RECOVERY_HEIGHT]->GetBlockHash();
+        Access::SetHistoricalSyncAuthorization(*handler, overlap, *historical_base);
+        check_rejected(fresh_recovery);
+        Access::SetReplayMarkers(*handler, {}, {});
+        Access::SetHistoricalSyncAuthorization(*handler, boundary, *historical_base);
+        chain[RESET_CARRIER]->pqBTCCReceiptLogicalId = prior_id;
+        for (int32_t height{RESET_CARRIER}; height <= TIP_HEIGHT; ++height) {
+            set_indexed_receipt(*chain[height], *receipted_state);
+        }
+        check_recovery();
+        BOOST_CHECK(!Access::HasFencedRecoveryAdmission(*handler, fresh_recovery));
 
         const auto other_context{context_for(base)};
         BOOST_REQUIRE(other_context != historical_base->verification_context);

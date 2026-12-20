@@ -246,6 +246,147 @@ static_assert(llmq::CPQSignerJournal::DB_FORMAT_VERSION == 1);
 
 BOOST_FIXTURE_TEST_SUITE(pq_signer_journal_tests, BasicTestingSetup)
 
+BOOST_AUTO_TEST_CASE(managed_grant_bounds_every_scheduled_duty)
+{
+    using Outcome = llmq::PQSignerJournalOutcome;
+    const auto path{m_path_root / "managed"};
+    const auto marker{m_path_root / "managed.id"};
+    const auto key{MakeKey()};
+    auto seal{key};
+    seal.purpose = llmq::PQSignerPurpose::PAYMENT_AUDIT;
+    seal.leaf_index = llmq::pq::SCHEDULED_PAYMENT_AUDIT_LEAF_BASE;
+    const auto accepted{MakeCertificate(key.absolute_height, MakeHash(120'000), 51)};
+    const auto vote{CertificateLock(key.genesis_hash, accepted)};
+    llmq::CPQSignerJournal journal{path, 1 << 20, {}, marker, /*managed=*/true};
+    const auto initial{journal.GetReservation()};
+    BOOST_REQUIRE(initial);
+    BOOST_CHECK(!initial->session.IsNull());
+    BOOST_CHECK_EQUAL(initial->reserved_through, 0);
+    BOOST_CHECK(!journal.AllowsSigning(key.genesis_hash, key.pro_tx_hash, 1));
+    CheckOutcome(llmq::test::PQSignerJournalTestAccess::Reconcile(
+                     journal, key.genesis_hash, key.pro_tx_hash, accepted),
+                 Outcome::CERTIFICATE_RECORDED);
+    const auto both_denied = [&] {
+        CheckOutcome(journal.Reserve(key, MakeHash(11), vote, std::nullopt), Outcome::OUTSIDE_RESERVATION);
+        CheckOutcome(ReserveSlot(journal, seal, MakeHash(12)), Outcome::OUTSIDE_RESERVATION);
+        BOOST_CHECK(!journal.GetBranchLock(key.genesis_hash, key.pro_tx_hash, key.absolute_height));
+    };
+    both_denied();
+    llmq::PQSigningReservation grant{initial->session, key.genesis_hash, key.pro_tx_hash, 95, 99};
+    BOOST_REQUIRE(journal.AdvanceReservation(grant));
+    both_denied();
+    BOOST_CHECK(!journal.AdvanceReservation(grant));
+    BOOST_CHECK(!journal.AllowsSigning(key.genesis_hash, key.pro_tx_hash, 95));
+    BOOST_CHECK(journal.AllowsSigning(key.genesis_hash, key.pro_tx_hash, 96));
+    BOOST_CHECK(journal.AllowsSigning(key.genesis_hash, key.pro_tx_hash, 99));
+    grant.reserved_through = 100;
+    grant.skip_through = 98;
+    BOOST_CHECK(!journal.AdvanceReservation(grant));
+    grant.skip_through = 99;
+    auto wrong{grant};
+    wrong.pro_tx_hash = MakeHash(44);
+    BOOST_CHECK(!journal.AdvanceReservation(wrong));
+    wrong = grant;
+    wrong.genesis_hash = MakeHash(45);
+    BOOST_CHECK(!journal.AdvanceReservation(wrong));
+    wrong = grant;
+    wrong.session = MakeHash(46);
+    BOOST_CHECK(!journal.AdvanceReservation(wrong));
+    BOOST_REQUIRE(journal.AdvanceReservation(grant));
+    BOOST_CHECK_EQUAL(journal.GetReservation()->skip_through, 95);
+    BOOST_CHECK(!journal.AllowsSigning(key.genesis_hash, MakeHash(44), 100));
+    auto other{key};
+    other.genesis_hash = MakeHash(45);
+    CheckOutcome(ReserveSlot(journal, other, MakeHash(13)), Outcome::OUTSIDE_RESERVATION);
+    CheckOutcome(journal.Reserve(key, MakeHash(11), vote, std::nullopt), Outcome::RESERVED);
+    CheckOutcome(journal.StoreSignature(key, MakeHash(11), MakeSignature(17)), Outcome::STORED);
+    CheckOutcome(ReserveSlot(journal, key, MakeHash(11)), Outcome::REPLAY);
+    CheckOutcome(ReserveSlot(journal, key, MakeHash(14)), Outcome::CONFLICT);
+    CheckOutcome(ReserveSlot(journal, seal, MakeHash(12)), Outcome::RESERVED);
+    BOOST_CHECK(journal.IsHealthy());
+}
+
+BOOST_AUTO_TEST_CASE(managed_restart_consumes_unused_range_and_rejects_mode_change)
+{
+    using Outcome = llmq::PQSignerJournalOutcome;
+    const auto path{m_path_root / "managed"};
+    const auto marker{m_path_root / "managed.id"};
+    const auto key{MakeKey()};
+    llmq::PQSigningReservation grant;
+    {
+        llmq::CPQSignerJournal journal{path, 1 << 20, {}, marker, true};
+        BOOST_REQUIRE(journal.GetReservation());
+        grant = {journal.GetReservation()->session, key.genesis_hash, key.pro_tx_hash, 0, 130};
+        BOOST_REQUIRE(journal.AdvanceReservation(grant));
+        CheckOutcome(ReserveSlot(journal, key, MakeHash(11)), Outcome::RESERVED);
+        CheckOutcome(journal.StoreSignature(key, MakeHash(11), MakeSignature(17)), Outcome::STORED);
+    }
+    {
+        llmq::CPQSignerJournal downgraded{path, 1 << 20, {}, marker};
+        BOOST_CHECK(!downgraded.IsHealthy());
+    }
+    auto future{key};
+    future.leaf_index = 7;
+    future.absolute_height = 135;
+    {
+        llmq::CPQSignerJournal journal{path, 1 << 20, {}, marker, true};
+        const auto startup{journal.GetReservation()};
+        BOOST_REQUIRE(startup);
+        BOOST_CHECK(startup->session != grant.session);
+        BOOST_CHECK_EQUAL(startup->skip_through, 130);
+        BOOST_CHECK_EQUAL(startup->reserved_through, 130);
+        CheckOutcome(ReserveSlot(journal, key, MakeHash(11)), Outcome::OUTSIDE_RESERVATION);
+        grant.skip_through = 130;
+        grant.reserved_through = 160;
+        BOOST_CHECK(!journal.AdvanceReservation(grant));
+        grant.session = startup->session;
+        grant.skip_through = 129;
+        BOOST_CHECK(!journal.AdvanceReservation(grant));
+        // A provider may have committed a grant when delivery to Core failed.
+        grant.skip_through = 135;
+        BOOST_REQUIRE(journal.AdvanceReservation(grant));
+        CheckOutcome(ReserveSlot(journal, future, MakeHash(12)), Outcome::OUTSIDE_RESERVATION);
+        ++future.leaf_index;
+        future.absolute_height = 140;
+        CheckOutcome(ReserveSlot(journal, future, MakeHash(13)), Outcome::RESERVED);
+        llmq::test::PQSignerJournalTestAccess::CorruptRow(journal, uint8_t{0x76});
+    }
+    {
+        llmq::CPQSignerJournal corrupt{path, 1 << 20, {}, marker, true};
+        BOOST_CHECK(!corrupt.IsHealthy());
+        BOOST_CHECK(!corrupt.GetReservation());
+        BOOST_CHECK(!corrupt.AdvanceReservation(grant));
+    }
+    {
+        llmq::CPQSignerJournal replaced{m_path_root / "fresh", 1 << 20, {}, m_path_root / "fresh.id", true};
+        const auto fresh{replaced.GetReservation()};
+        BOOST_REQUIRE(fresh);
+        grant.skip_through = 160;
+        grant.reserved_through = 190;
+        BOOST_CHECK(!replaced.AdvanceReservation(grant));
+        grant.session = fresh->session;
+        BOOST_REQUIRE(replaced.AdvanceReservation(grant));
+        CheckOutcome(ReserveSlot(replaced, future, MakeHash(14)), Outcome::OUTSIDE_RESERVATION);
+        BOOST_CHECK(replaced.AllowsSigning(key.genesis_hash, key.pro_tx_hash, 161));
+    }
+}
+
+BOOST_AUTO_TEST_CASE(ordinary_journal_cannot_be_relabelled_managed)
+{
+    const auto path{m_path_root / "ordinary"};
+    const auto marker{m_path_root / "ordinary.id"};
+    {
+        llmq::CPQSignerJournal ordinary{path, 1 << 20, {}, marker};
+        BOOST_REQUIRE(ordinary.IsHealthy());
+        BOOST_CHECK(!ordinary.GetReservation());
+        BOOST_CHECK(!ordinary.AdvanceReservation({MakeHash(23), MakeHash(1), MakeHash(2), 0, 100}));
+        CheckOutcome(ReserveSlot(ordinary, MakeKey(), MakeHash(11)), llmq::PQSignerJournalOutcome::RESERVED);
+    }
+    llmq::CPQSignerJournal managed{path, 1 << 20, {}, marker, true};
+    BOOST_CHECK(!managed.IsHealthy());
+    BOOST_CHECK(!managed.GetReservation());
+}
+
 BOOST_AUTO_TEST_CASE(pairing_preserves_legacy_reservations_and_signed_replay)
 {
     using Outcome = llmq::PQSignerJournalOutcome;

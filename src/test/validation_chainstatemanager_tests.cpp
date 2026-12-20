@@ -11062,6 +11062,51 @@ BOOST_FIXTURE_TEST_CASE(pq_public_bootstrap_rejects_another_branch_and_migration
     BOOST_CHECK(!chainman.IsPQParticipationAllowed());
 }
 
+BOOST_FIXTURE_TEST_CASE(pq_public_bootstrap_mining_recovery_only_waives_age_at_exact_parent,
+                       PQPublicBootstrapRuntimeSetup)
+{
+    auto& chainman{Open()};
+    SetMockTime(blocks.back()->GetBlockTime() + 25 * 3600);
+    {
+        LOCK(::cs_main);
+        BOOST_REQUIRE(chainman.PublishPQHistoryAuthState(PQHistoryAuthState::PENDING));
+    }
+    ReplayThrough(99);
+    {
+        LOCK(::cs_main);
+        BOOST_CHECK(!chainman.StartMiningRecovery(chainman.ActiveTip()->GetBlockHash()));
+    }
+    ReplayThrough(100);
+    {
+        LOCK(::cs_main);
+        const auto parent{chainman.ActiveTip()->GetBlockHash()};
+        BOOST_REQUIRE(chainman.IsBaseBlockSyncComplete(/*require_recent_tip=*/false));
+        BOOST_CHECK(!chainman.IsBaseBlockSyncComplete());
+        BOOST_CHECK(!chainman.StartMiningRecovery(blocks.front()->GetHash()));
+        BOOST_REQUIRE(chainman.StartMiningRecovery(parent));
+        BOOST_CHECK(chainman.IsBaseBlockSyncComplete());
+        BOOST_CHECK(chainman.IsInitialBlockDownload());
+        BOOST_CHECK(!chainman.PrepareNEVMBlockProduction());
+        BOOST_REQUIRE(chainman.PublishPQHistoryAuthState(PQHistoryAuthState::READY));
+        BOOST_CHECK(!chainman.IsInitialBlockDownload());
+        BOOST_CHECK(chainman.PrepareNEVMBlockProduction());
+
+        // IBD has latched. A better header must still stop a cached template.
+        CBlockIndex next;
+        next.pprev = chainman.ActiveTip();
+        next.nHeight = next.pprev->nHeight + 1;
+        next.nChainWork = next.pprev->nChainWork + 1;
+        const auto old_best{std::exchange(chainman.m_best_header, &next)};
+        BOOST_CHECK(!chainman.StartMiningRecovery(parent));
+        BOOST_CHECK(!chainman.IsBaseBlockSyncComplete());
+        BOOST_CHECK(!chainman.PrepareNEVMBlockProduction());
+        chainman.m_best_header = old_best;
+        chainman.ExpireMiningRecovery(chainman.ActiveTip()->pprev);
+        BOOST_CHECK(!chainman.IsBaseBlockSyncComplete());
+        BOOST_CHECK(!chainman.PrepareNEVMBlockProduction());
+    }
+}
+
 BOOST_FIXTURE_TEST_CASE(pq_public_bootstrap_keeps_history_and_engine_readiness_gates,
                        PQPublicBootstrapRuntimeSetup)
 {

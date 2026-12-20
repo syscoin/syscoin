@@ -683,6 +683,7 @@ void SetupServerArgs(ArgsManager& argsman)
     argsman.AddArg("-mnconf=<file>", strprintf("Specify masternode configuration file (default: %s)", "masternode.conf"), ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
     argsman.AddArg("-mnconflock=<n>", strprintf("Lock masternodes from masternode configuration file (default: %u)", 1), ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
     argsman.AddArg("-masternodeoperatorseed=<hex>", "Set the 48-byte SHRINCS masternode operator seed", ArgsManager::ALLOW_ANY | ArgsManager::SENSITIVE, OptionsCategory::OPTIONS);
+    argsman.AddArg("-pqsignerreservations=<0|1>", "Require externally reserved signing heights from first use of a Sentry key. Each restart needs a new grant from durable off-host storage (default: 0)", ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
     argsman.AddArg("-masternodechainlockseed=<hex>", "Set the independent 32-byte master seed for scheduled SHRINCS ChainLock child keys", ArgsManager::ALLOW_ANY | ArgsManager::SENSITIVE, OptionsCategory::OPTIONS);
     argsman.AddArg("-minsporkkeys=<n>", "Overrides minimum spork signers to change spork value. Only useful for regtest. Using this on mainnet or testnet will ban you.", ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
     argsman.AddArg("-assetindex=<n>", strprintf("Wallet is Asset aware, won't spend assets when sending only Syscoin (0-1, default: 0)"), ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
@@ -1349,6 +1350,15 @@ bool AppInitParameterInteraction(const ArgsManager& args)
 
     if (args.GetIntArg("-rpcserialversion", DEFAULT_RPC_SERIALIZE_VERSION) == 0 && !IsDeprecatedRPCEnabled("serialversion")) {
         return InitError(Untranslated("-rpcserialversion=0 is deprecated and will be removed in the future. Specify -deprecatedrpc=serialversion to allow anyway."));
+    }
+
+    // SYSCOIN: A malformed option must never select unrestricted operation.
+    const auto reservations{args.GetArg("-pqsignerreservations", "0")};
+    if (reservations != "0" && reservations != "1") {
+        return InitError(Untranslated("-pqsignerreservations requires 0 or 1"));
+    }
+    if (reservations == "1" && !args.IsArgSet("-masternodeoperatorseed")) {
+        return InitError(Untranslated("-pqsignerreservations=1 requires a configured masternode"));
     }
 
     // SYSCOIN: Global identity and ChainLock child keys are independent.

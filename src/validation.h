@@ -1287,6 +1287,11 @@ private:
     //! prevent code from using the pointer while deleting it.
     std::unique_ptr<Chainstate> m_ibd_chainstate GUARDED_BY(::cs_main);
 
+    // SYSCOIN: only an operator-confirmed parent may waive the age test.
+    // An engaged null hash keeps the template guard after a tip change.
+    std::optional<uint256> m_mining_recovery_parent GUARDED_BY(::cs_main);
+    bool IsMiningRecoveryParent(const CBlockIndex& tip) const EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+
     //! A chainstate initialized on the basis of a UTXO snapshot. If this is
     //! non-null, it is always our active chainstate.
     //!
@@ -1730,6 +1735,9 @@ public:
 
     // SYSCOIN: Separate base sync from the one-way public-readiness latch used
     // by PQ-history authentication and NEVM startup.
+    /** Arm age-only recovery on a non-signing template provider until its tip changes. */
+    [[nodiscard]] bool StartMiningRecovery(const uint256& parent) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+    void ExpireMiningRecovery(const CBlockIndex* tip) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
     /** Base-chain synchronization only. A verified winner retry may waive tip age. */
     bool IsBaseBlockSyncComplete(bool require_recent_tip = true) const
         EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
