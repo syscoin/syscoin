@@ -1336,6 +1336,16 @@ A few guidelines for introducing and reviewing new RPC interfaces:
 
   - *Rationale*: Consistency with the existing interface.
 
+- JSON-RPC clients must match batch responses to requests by ID. Servers may
+  return responses in any order. When producing ordered output, check that
+  each requested ID has exactly one valid response before writing the batch.
+  See [linearize-hashes.py](/contrib/linearize/linearize-hashes.py) for an
+  example that maps batch-local IDs to block heights.
+
+  Run the offline regression tests from the repository root with
+  `python3 -m unittest discover -s tests -p 'test_regression_linearize_hashes.py'`.
+  These tests use a simulated HTTP connection and require no running node.
+
 - Use the JSON parser for parsing, don't manually parse integers or strings from
   arguments unless absolutely necessary.
 
