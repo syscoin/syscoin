@@ -165,6 +165,16 @@ class ColdRestartTest(PQPrunedSyncTest):
             assert receiver.getblockchaininfo()["initialblockdownload"]
             parent = receiver.getbestblockhash()
             assert_equal(source.getbestblockhash(), parent)
+            # Let the listener finish governance sync and retry past the source
+            # cooldown while the tip is still stale. A targeted replay download
+            # here would spend the donor's last copy before it can be verified.
+            retry = "CMasternodeSync::ProcessTick -- re-requested CLSIG"
+            self.wait_until(lambda: retry in receiver.debug_log_path.read_text(encoding="utf8"), timeout=90)
+            with receiver.assert_debug_log([retry], timeout=90):
+                receiver.setmocktime(int(time.time()) + 150)
+            assert receiver.getblockchaininfo()["initialblockdownload"]
+            request = "requesting receipt CLSIG %064x" % base["logical_hash"]
+            assert request not in receiver.debug_log_path.read_text(encoding="utf8")
             assert source.startminingrecovery(parent)
 
             def miner_ready():
@@ -244,13 +254,20 @@ class ColdRestartTest(PQPrunedSyncTest):
 
     def sign_and_finalize(self, target):
         source, receiver = self.nodes
-        marker = "captured PQ signer startup tip height=%d proTxHash=%s" % (
-            receiver.getblockcount(), self.operator["pro_tx_hash"])
+        startup_heights = {receiver.getblockcount()}
+        if self.outage_hours and target == OUTAGE_RECOVERY_TARGET:
+            # The startup tip is captured once. Governance can finish before
+            # the first post-outage block, while signing is still gated.
+            startup_heights.add(OUTAGE_STARTUP_HEIGHT)
+        markers = ["captured PQ signer startup tip height=%d proTxHash=%s" % (
+            height, self.operator["pro_tx_hash"]) for height in startup_heights]
 
         def ready():
             self.tick_receivers(self.nodes)
-            return (all(node.mnsync("status")["IsSynced"] for node in self.nodes)
-                    and marker in receiver.debug_log_path.read_text(encoding="utf8"))
+            if not all(node.mnsync("status")["IsSynced"] for node in self.nodes):
+                return False
+            log = receiver.debug_log_path.read_text(encoding="utf8")
+            return any(marker in log for marker in markers)
 
         self.wait_until(ready, timeout=180)
         assert_equal(receiver.masternode_status()["state"], "READY")

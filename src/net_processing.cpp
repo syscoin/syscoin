@@ -623,12 +623,21 @@ ChainLockRequestTracker::IdentifySource(
 bool ChainLockRequestTracker::Announce(
     NodeId peer, const uint256& logical_id, SourcePriority priority,
     bool required, const uint256& authenticated_pro_tx,
-    uint64_t keyed_net_group, const llmq::pq::ChainLockAnnouncement* offer)
+    uint64_t keyed_net_group, const llmq::pq::ChainLockAnnouncement* offer, bool finish_catchup)
 {
     if (peer < 0 || logical_id.IsNull()) return false;
     const SourceIdentity source_identity{
         IdentifySource(peer, authenticated_pro_tx, keyed_net_group)};
 
+    // SYSCOIN: A later receipt can arrive while the sole supplier's last
+    // upload of its historical base is in flight. Queue the offer normally
+    // until that response completes. Superseded requests still retire below.
+    if (required && finish_catchup && m_required_logical_id != logical_id &&
+        std::any_of(m_in_flight.begin(), m_in_flight.end(), [](const InFlight& request) {
+            return request.required && request.attempt_id != 0;
+        })) {
+        required = false;
+    }
     if (required && m_required_logical_id != logical_id) {
         if (m_required_logical_id) ClearRequired(*m_required_logical_id);
 
@@ -10287,11 +10296,14 @@ void PeerManagerImpl::ProcessPQCertificateAnnouncement(CNode& node, Peer& peer, 
                 ? ChainLockRequestTracker::SourcePriority::AUTHENTICATED
                 : ChainLockRequestTracker::SourcePriority::INBOUND};
         if (inv.type == MSG_CLSIG) {
+            const auto active{m_clsig_requests.RequiredLogicalId()};
+            const bool finish_catchup{required_chainlock && active && *active != inv.hash &&
+                llmq::chainLocksHandler->IsRequiredChainLockCatchupCertificate(*active)};
             (void)m_clsig_requests.Announce(
                 node.GetId(), inv.hash, source_priority,
                 required_chainlock,
                 node.GetVerifiedProRegTxHash(),
-                node.nKeyedNetGroup, offer);
+                node.nKeyedNetGroup, offer, finish_catchup);
         } else {
             (void)m_payment_audit_requests.Announce(
                 node.GetId(), inv.hash, source_priority,

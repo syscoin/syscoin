@@ -54,6 +54,11 @@ public:
         uint64_t& examined, std::size_t budget = 4096)
         EXCLUSIVE_LOCKS_REQUIRED(cs_main)
     {
+        if (!check) {
+            return CChainLocksHandler::AdvanceLiveSigningValidationFrontier(
+                frontier, chain, target, prior, config, genesis, revision,
+                /*certificate_status=*/{}, examined, budget, coverage);
+        }
         const auto status = [&](const pq::BTCCReceipt& receipt, const CBlockIndex&) {
             return check(receipt)
                 ? CChainLocksHandler::BTCCReceiptCertificateStatus::VERIFIED
@@ -855,6 +860,44 @@ BOOST_AUTO_TEST_CASE(budgeted_history_scan_preserves_its_frozen_boundary)
     BOOST_CHECK_EQUAL(examined, 5000U - history.prior.height);
     BOOST_CHECK(frontier.historical_coverage_token ==
         GetHistoricalSyncBoundaryHash(history.genesis, history.config, history.coverage));
+}
+
+// SYSCOIN: An ordinary observer has no signing context to advance the scan.
+BOOST_AUTO_TEST_CASE(ordinary_peer_discovers_deferred_governance_without_a_signer)
+{
+    int32_t superblock{900};
+    while (!CSuperblock::IsValidBlockHeight(superblock)) ++superblock;
+    History history{static_cast<std::size_t>(superblock + 6)};
+    LOCK(cs_main);
+    history.blocks[superblock].nStatus &= ~BLOCK_GOVERNANCE_VALIDATED;
+    const auto status{history.blocks[superblock].nStatus};
+    auto selected{history.coverage};
+    selected.coverage_height = superblock + 1;
+    selected.coverage_hash = history.hashes[selected.coverage_height];
+    Access::Frontier frontier;
+    uint64_t examined{0};
+    const auto advance = [&](std::size_t budget) EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
+        return history.Advance(frontier, examined, &history.coverage, {},
+                               selected.coverage_height, 1, budget);
+    };
+    const auto can_extend = [&]() EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
+        return Access::ExtendForGovernance(history.coverage, selected, frontier,
+            history.chain, 1, history.genesis, history.config);
+    };
+    BOOST_CHECK(!advance(1));
+    BOOST_CHECK(!can_extend());
+    BOOST_CHECK(!advance(history.blocks.size()));
+    BOOST_REQUIRE_EQUAL(frontier.validated_through_height, superblock - 1);
+    BOOST_CHECK(can_extend());
+    BOOST_CHECK_EQUAL(history.blocks[superblock].nStatus, status);
+    BOOST_CHECK(frontier.durable_predecessor == history.prior);
+
+    // The observer cannot infer verification of an intervening live receipt.
+    history.AddReceipt(885, 895);
+    frontier = {};
+    BOOST_CHECK(!advance(history.blocks.size()));
+    BOOST_CHECK_EQUAL(frontier.validated_through_height, 894);
+    BOOST_CHECK(!can_extend());
 }
 
 BOOST_AUTO_TEST_CASE(newly_historical_governance_obligation_permits_exact_boundary_extension)

@@ -1762,6 +1762,45 @@ BOOST_AUTO_TEST_CASE(pq_chainlock_required_reuses_cancelled_provider_immediately
     BOOST_CHECK(!tracker.TakeCancelled(only_provider, generic, now));
 }
 
+BOOST_AUTO_TEST_CASE(pq_chainlock_cold_restart_finishes_historical_download_before_later_receipt)
+{
+    ChainLockRequestTracker tracker;
+    ChainLockUploadTracker uploads;
+    const NodeId peer{432};
+    const auto priority{ChainLockRequestTracker::SourcePriority::OUTBOUND};
+    llmq::pq::ChainLockAnnouncement base;
+    base.logical_id = uint256{31};
+    base.witness_id = uint256{32};
+    llmq::pq::ChainLockAnnouncement recovery;
+    recovery.logical_id = uint256{33};
+    recovery.witness_id = uint256{34};
+
+    // A lone ordinary peer already served the base once during block download,
+    // before the receiver could authenticate it against its completed history.
+    BOOST_REQUIRE(uploads.Announce(base.logical_id, base.witness_id));
+    BOOST_REQUIRE(uploads.Consume(base.logical_id));
+    BOOST_REQUIRE(uploads.Reauthorize(base.logical_id));
+    BOOST_REQUIRE(tracker.Announce(peer, base.logical_id, priority, true, {}, 1, &base));
+    BOOST_REQUIRE(tracker.Request(peer, 100us, 200us));
+    BOOST_REQUIRE(tracker.PrepareDataRequest(peer, base.logical_id, {}));
+    BOOST_REQUIRE(uploads.Consume(base.logical_id));
+    BOOST_CHECK(!uploads.Reauthorize(base.logical_id));
+
+    // The tip receipt is announced while the last copy of its predecessor
+    // is on the wire. Its own validation needs that predecessor first.
+    BOOST_REQUIRE(tracker.Announce(peer, recovery.logical_id, priority, true, {}, 1, &recovery,
+                                   /*finish_catchup=*/true));
+    BOOST_REQUIRE(tracker.IsRequested(peer, base.logical_id));
+    BOOST_CHECK(!tracker.TakeCancelled(peer, base.logical_id, 110us));
+    BOOST_CHECK(!tracker.Request(peer, 110us, 220us));
+    tracker.ReceivedResponse(peer, base.logical_id);
+    tracker.ClearRequired(base.logical_id);
+    const auto next{tracker.Request(peer, 120us, 230us)};
+    BOOST_REQUIRE(next);
+    BOOST_CHECK(*next == recovery.logical_id);
+    BOOST_CHECK(tracker.PrepareDataRequest(peer, recovery.logical_id, {}));
+}
+
 BOOST_AUTO_TEST_CASE(pq_chainlock_two_cancelled_requests_for_same_witness_allow_two_late_replies)
 {
     ChainLockRequestTracker tracker;
