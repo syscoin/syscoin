@@ -56,16 +56,16 @@ class HistoricalCoverageTest(ColdRestartTest):
         self.connect_nodes(1, 0)
         self.sync_blocks(self.nodes, timeout=480)
         self.wait_until(lambda: not receiver.getblockchaininfo()["initialblockdownload"], timeout=180)
-        self.assert_unchanged_finality(receiver, None)
+        self.assert_pre_recovery_finality(receiver)
         assert_equal(receiver.getnevmblobdata(late, True)["data"], payload)
         assert_raises_rpc_error(-32602, "Could not find blob", receiver.getnevmblobdata, old, True)
-        self.log.info("Verified history without a durable winner. Leave the branch containing the receipt")
+        self.log.info("Historical import left the receipt unfinalized. Leave its branch")
         self.disconnect_nodes(1, 0)
         previous = receiver.getblockhash(2355)
         receiver.invalidateblock(previous)
         assert_equal(receiver.getblockcount(), 2354)
         assert not receiver.getblockchaininfo()["initialblockdownload"]
-        self.assert_unchanged_finality(receiver, None)
+        self.assert_pre_recovery_finality(receiver)
         peer = receiver.add_outbound_p2p_connection(ArchivePeer(), p2p_idx=4)
         requests = {"rules": ["segwit"]}
         address = receiver.get_deterministic_priv_key().address
@@ -90,7 +90,7 @@ class HistoricalCoverageTest(ColdRestartTest):
         assert_equal(receiver.getblocktemplate(requests)["previousblockhash"], replacement)
         assert replacement != previous
         assert_equal(receiver.getblockheader(replacement)["previousblockhash"], parent)
-        self.assert_unchanged_finality(receiver, None)
+        self.assert_pre_recovery_finality(receiver)
         self.log.info("Repaired the sidecars and mined a new branch without a fresh certificate")
 
     def run_test(self):
