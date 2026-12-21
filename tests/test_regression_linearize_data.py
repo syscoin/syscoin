@@ -106,6 +106,75 @@ class LinearizeDataTest(unittest.TestCase):
         self.assertEqual((dest / 'blk00000.dat').read_bytes(), self.first)
         self.assertEqual((dest / 'blk00001.dat').read_bytes(), self.second)
 
+    def test_late_conflict_preserves_single_and_split_outputs(self):
+        # The index can select a replacement payload with the same header
+        # after a full copy of the requested chain is already on disk.
+        hashes = [self.genesis, self.next_hash]
+        other = self.second[:-1] + b'Q'
+        self.output.write_bytes(b'previous')
+        dest = self.root / 'split'
+        dest.mkdir()
+        for part in (b'', other):
+            with self.subTest(same_file=bool(part)):
+                (self.root / 'blk00001.dat').write_bytes(b'' if part else other)
+                for options in ({}, {'output': 'split', 'max_out_sz': len(self.first)}):
+                    result = self.export(self.first + self.second + part, hashes, **options)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(self.next_hash, result.stderr)
+                    self.assertEqual(self.output.read_bytes(), b'previous')
+                    self.assertEqual(list(dest.iterdir()), [])
+
+    def test_repaired_body_needs_exact_indexed_bytes(self):
+        # Model NEVM's variable-size trailer including the CompactSize.
+        def with_data(data):
+            payload = self.second[8:] + bytes([len(data)]) + data
+            return self.second[:4] + struct.pack('<I', len(payload)) + payload
+
+        old, active, uncommitted = map(with_data, (b'123', b'QR', b'future'))
+        hashes = [self.genesis, self.next_hash]
+        indexed = self.root / 'indexed'
+        indexed.mkdir()
+        pin = indexed / (self.next_hash + '.hex')
+        for cache in (0, 1, 10000):
+            with self.subTest(cache=cache):
+                # A failed index flush can leave an even later copy.
+                data = old + active + uncommitted + self.first
+                result = self.export(data, hashes, out_of_order_cache_sz=cache)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(self.output.exists())
+                pin.write_text(active[8:].hex() + '\n', encoding='ascii')
+                result = self.export(data, hashes, indexed_blocks=indexed, out_of_order_cache_sz=cache)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.output.read_bytes(), self.first + active)
+                self.output.unlink()
+
+        for invalid in (b'', b'invalid hex', self.first[8:].hex().encode(), active[8:].hex().encode()):
+            with self.subTest(pin=invalid[:8]):
+                pin.write_bytes(invalid)
+                result = self.export(self.first + old, hashes, indexed_blocks=indexed)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(self.output.exists())
+
+    def test_identical_duplicates_and_unrequested_conflicts(self):
+        other = record(nonce=3)[1]
+        data = self.second * 2 + self.first + other + other[:-1] + b'Q' + self.second
+        for cache in (0, 1, 10000):
+            with self.subTest(cache=cache):
+                result = self.export(data, [self.genesis, self.next_hash], out_of_order_cache_sz=cache)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.output.read_bytes(), self.first + self.second)
+
+    def test_unreadable_tail_does_not_hide_a_conflict(self):
+        hashes = [self.genesis, self.next_hash]
+        for tail in (self.second[:-1], bytes(16) + self.second[:-1] + b'Q'):
+            result = self.export(self.first + self.second + tail, hashes)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(self.output.exists())
+        (self.root / 'blk00002.dat').write_bytes(self.second)
+        result = self.export(self.first + self.second, hashes)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.output.exists())
+
     def test_single_file_across_months(self):
         result = self.export(self.first + self.second, [self.genesis, self.next_hash], split_timestamp=1)
         self.assertEqual(result.returncode, 0, result.stderr)
