@@ -8,6 +8,7 @@
 #include <evo/deterministicmns.h>
 #include <evo/pq_registry.h>
 #include <hash.h>
+#include <llmq/pq_recovery_refresh.h>
 #include <streams.h>
 
 #include <algorithm>
@@ -530,6 +531,8 @@ bool AuxiliaryHistoryGCIntentTarget::IsValid() const noexcept
 AuxiliaryHistoryGCDeployment
 MakeAuxiliaryHistoryGCDeployment(const Consensus::Params& consensus)
 {
+    // SYSCOIN: Persist the same effective rules the registry and miners use.
+    const auto refresh{llmq::pq::GetRecoveryRefreshConfig(consensus)};
     CHashWriter writer{SER_GETHASH, 0};
     writer.write(AsBytes(Span{CONFIGURATION_DOMAIN.data(),
                               CONFIGURATION_DOMAIN.size()}));
@@ -542,15 +545,15 @@ MakeAuxiliaryHistoryGCDeployment(const Consensus::Params& consensus)
            << consensus.nPQRegistrationCutoffBlocks
            << static_cast<int32_t>(consensus.nPQRosterSnapshotLag)
            << consensus.nPQFutureHorizonEpochs
-           << consensus.nPQRecoveryRefreshActivationHeight
-           << consensus.nPQRecoveryRefreshGraceGroups
-           << consensus.nPQRecoveryRefreshSnapshotLagBlocks
-           << consensus.nPQRecoveryRefreshEntropyDelayBlocks
-           << consensus.nPQRecoveryRefreshCarrierDelayBlocks
-           << consensus.nPQRecoveryRefreshCarrierMinDepthBlocks
-           << consensus.nPQRecoveryRefreshSnapshotMinWorkBlocks
-           << consensus.nPQRecoveryRefreshCarrierMinWorkBlocks
-           << consensus.nPQRecoveryReadinessWindowBlocks
+           << refresh.activation_height
+           << refresh.grace_groups
+           << refresh.snapshot_lag_blocks
+           << refresh.entropy_delay_blocks
+           << refresh.carrier_delay_blocks
+           << refresh.carrier_min_depth_blocks
+           << refresh.snapshot_min_work_blocks
+           << refresh.carrier_min_work_blocks
+           << refresh.readiness_window_blocks
            << static_cast<int32_t>(consensus.nPQBTCCCandidateOrigin)
            << static_cast<int32_t>(consensus.nPQBTCCNEVMInjectionLag)
            << static_cast<int32_t>(consensus.nPQBTCCReceiptAnchorHeight)

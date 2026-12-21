@@ -13387,15 +13387,7 @@ BOOST_FIXTURE_TEST_CASE(
     consensus.hashPQBTCCReceiptAnchorCursorBTCBlock.SetNull();
     consensus.hashPQBTCCReceiptAnchorState.SetNull();
     consensus.nDefaultAssumeValidHeight = -1;
-    consensus.nPQRecoveryRefreshActivationHeight = BASE_HEIGHT;
-    consensus.nPQRecoveryRefreshGraceGroups = 1;
-    consensus.nPQRecoveryRefreshSnapshotLagBlocks = 144;
-    consensus.nPQRecoveryRefreshEntropyDelayBlocks = 60;
-    consensus.nPQRecoveryRefreshCarrierDelayBlocks = 60;
-    consensus.nPQRecoveryRefreshCarrierMinDepthBlocks = 5;
-    consensus.nPQRecoveryRefreshSnapshotMinWorkBlocks = 60;
-    consensus.nPQRecoveryRefreshCarrierMinWorkBlocks = 5;
-    consensus.nPQRecoveryReadinessWindowBlocks = 128;
+    consensus.fPQRecoveryRefreshAtActivation = true;
     std::unique_ptr<llmq::CChainLocksHandler> handler;
     {
         LOCK(::cs_main);

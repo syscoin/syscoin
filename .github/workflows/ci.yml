@@ -84,8 +84,12 @@ jobs:
           /usr/bin/python3 ./test/functional/feature_pq_chainlocks_cold_restart.py --descriptors --managed
           /usr/bin/python3 ./test/functional/feature_pq_chainlocks_cold_restart.py --descriptors --managed --missed-recovery --lost-grant
           /usr/bin/python3 ./test/functional/feature_pq_chainlocks_poda_reorg.py --descriptors
+          # SYSCOIN: Require both miner paths even if the runner would allow
+          # a missing wallet or Bitcoin header command to skip the rehearsal.
+          /usr/bin/python3 ./test/functional/feature_pq_recovery_refresh.py --descriptors
+          /usr/bin/python3 ./test/functional/feature_pq_recovery_refresh.py --descriptors --fork-timing
       - name: Run functional matrix
-        run: ./test/functional/test_runner.py -j $(nproc) --exclude=interface_zmq_nevm
+        run: ./test/functional/test_runner.py -j $(nproc) --exclude=interface_zmq_nevm,feature_pq_recovery_refresh
 
   # SYSCOIN: The managed Bitcoin view is security-critical for BTCC signers.
   # Build the exact pinned source, then exercise the patched header-chain RPC

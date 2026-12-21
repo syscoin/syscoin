@@ -75,6 +75,22 @@ bool RecoveryRefreshConfig::IsValid(const ChainLockScheduleConfig& chainlock,
 
 RecoveryRefreshConfig GetRecoveryRefreshConfig(const Consensus::Params& consensus) noexcept
 {
+    // SYSCOIN: Keep the unscheduled profile byte-identical for storage and
+    // replay. Once scheduled, no second switch can strand a depleted pool.
+    if (consensus.fPQRecoveryRefreshAtActivation) {
+        if (consensus.nPQActivationHeight == std::numeric_limits<int>::max()) return {};
+        return RecoveryRefreshConfig{
+            .activation_height = consensus.nPQActivationHeight,
+            .grace_groups = 1,
+            .snapshot_lag_blocks = 144,
+            .entropy_delay_blocks = 60,
+            .carrier_delay_blocks = 60,
+            .carrier_min_depth_blocks = 5,
+            .snapshot_min_work_blocks = 60,
+            .carrier_min_work_blocks = 5,
+            .readiness_window_blocks = 128,
+        };
+    }
     return RecoveryRefreshConfig{
         .activation_height = consensus.nPQRecoveryRefreshActivationHeight,
         .grace_groups = consensus.nPQRecoveryRefreshGraceGroups,

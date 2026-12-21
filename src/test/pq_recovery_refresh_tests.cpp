@@ -8,8 +8,11 @@
 #include <auxpow.h>
 #include <chain.h>
 #include <chainparams.h>
+#include <evo/auxiliary_history_gc.h>
+#include <evo/pq_registry.h>
 #include <llmq/pq_operator_key_state.h>
 #include <llmq/pq_roster_beacon.h>
+#include <llmq/quorums_chainlocks.h>
 #include <pow.h>
 #include <primitives/block.h>
 #include <streams.h>
@@ -179,6 +182,124 @@ CBlock CoinbaseBlock(const std::vector<uint8_t>& data)
 } // namespace
 
 BOOST_FIXTURE_TEST_SUITE(pq_recovery_refresh_tests, RecoveryRefreshTestingSetup)
+
+BOOST_AUTO_TEST_CASE(public_recovery_follows_pq_without_a_second_fork)
+{
+    // SYSCOIN: Exercise both real profiles using a private copy with a
+    // synthetic fork and receipt anchor. No public height is selected here.
+    for (const bool mainnet : {true, false}) {
+        const auto network{mainnet ? CChainParams::Main({}) : CChainParams::TestNet()};
+        auto params{network->GetConsensus()};
+        BOOST_REQUIRE(params.fPQRecoveryRefreshAtActivation);
+        params.nPQActivationHeight = std::numeric_limits<int>::max();
+        const auto before{evo::MakeAuxiliaryHistoryGCDeployment(params)};
+        BOOST_CHECK(GetRecoveryRefreshConfig(params).IsDisabled());
+        params.fPQRecoveryRefreshAtActivation = false;
+        BOOST_CHECK(evo::MakeAuxiliaryHistoryGCDeployment(params) == before);
+        params.fPQRecoveryRefreshAtActivation = true;
+
+        constexpr int32_t offset{2'880'000};
+        params.nPQPreparationHeight = offset + 1'000;
+        params.nPQChainLockEpochOrigin = offset + 1'440;
+        params.nPQRegistrationCutoffBlocks = 288;
+        params.nPQFutureHorizonEpochs = 8;
+        params.nPQActivationHeight = offset + 2'305;
+        params.nPQBTCCCandidateOrigin = params.nPQActivationHeight;
+        params.nPQBTCCReceiptAnchorHeight = params.nPQPreparationHeight;
+        params.hashPQBTCCReceiptAnchorBlock = TestHash(42);
+        const auto refresh{GetRecoveryRefreshConfig(params)};
+        const RecoveryRefreshConfig expected{params.nPQActivationHeight, 1, 144, 60, 60, 5, 60, 5, 128};
+        BOOST_REQUIRE(refresh == expected);
+        PQRegistryConfig registry;
+        BOOST_REQUIRE(GetPQRegistryConfig(params, registry) == PQRegistryDeploymentResult::VALID);
+        const auto roster{llmq::MakePQQuorumBuildConfig(params)};
+        const auto store{llmq::MakePQChainLockFinalityStoreConfig(params)};
+        BOOST_REQUIRE(roster && store);
+        BOOST_CHECK(registry.recovery_refresh == refresh);
+        BOOST_CHECK(roster->recovery_refresh == refresh);
+        BOOST_CHECK(store->recovery_refresh == refresh);
+        const auto& chainlock{registry.schedule};
+        const auto& btcc{registry.btcc_schedule};
+        const auto mode = [&](int32_t height, int32_t last) {
+            return GetRecoveryRefreshMode(chainlock, btcc, refresh, offset + height, offset + last);
+        };
+        BOOST_CHECK(!DeriveRecoveryRefreshCoordinates(chainlock, btcc, refresh, 0));
+        BOOST_CHECK(mode(3'465, 2'355) == RecoveryRefreshMode::FROZEN_SOURCE);
+        BOOST_CHECK(mode(4'615, 2'355) == RecoveryRefreshMode::POW_REFRESHED_SOURCE);
+        BOOST_CHECK(!mode(4'620, 2'355));
+        BOOST_CHECK(mode(5'765, 4'615) == RecoveryRefreshMode::FROZEN_SOURCE);
+        const auto group{DeriveRecoveryRefreshCoordinates(chainlock, btcc, refresh, 2)};
+        BOOST_REQUIRE(group);
+        BOOST_CHECK_EQUAL(group->readiness_reference_height, offset + 3'472);
+        BOOST_CHECK_EQUAL(group->snapshot_height, offset + 3'600);
+        BOOST_CHECK_EQUAL(group->entropy_height, offset + 3'660);
+        BOOST_CHECK_EQUAL(group->carrier_height, offset + 3'720);
+        BOOST_CHECK_EQUAL(group->authority_height, offset + 4'610);
+        BOOST_CHECK_EQUAL(group->target_height, offset + 4'615);
+
+        // A change in the effective profile must invalidate retained-history
+        // provenance even when the fork and genesis stay identical.
+        const auto scheduled{evo::MakeAuxiliaryHistoryGCDeployment(params)};
+        params.fPQRecoveryRefreshAtActivation = false;
+        BOOST_CHECK(evo::MakeAuxiliaryHistoryGCDeployment(params) != scheduled);
+        params.fPQRecoveryRefreshAtActivation = true;
+        params.nPQActivationHeight += 10;
+        BOOST_CHECK_EQUAL(GetRecoveryRefreshConfig(params).activation_height, params.nPQActivationHeight);
+        params.nPQBTCCCandidateOrigin = std::numeric_limits<int>::max();
+        BOOST_CHECK(GetPQRegistryConfig(params, registry) == PQRegistryDeploymentResult::INVALID_CONFIGURATION);
+    }
+    BOOST_CHECK(!Params().GetConsensus().fPQRecoveryRefreshAtActivation);
+    BOOST_CHECK(GetRecoveryRefreshConfig(Params().GetConsensus()).IsDisabled());
+}
+
+BOOST_AUTO_TEST_CASE(fork_recovery_checks_chain_work_across_retargets)
+{
+    for (const bool mainnet : {true, false}) {
+        const auto network{mainnet ? CChainParams::Main({}) : CChainParams::TestNet()};
+        auto params{network->GetConsensus()};
+        const ChainLockScheduleConfig chainlock{.epoch_origin = 2'880'000};
+        params.nPQActivationHeight = chainlock.epoch_origin + 865;
+        const BTCCScheduleConfig btcc{.candidate_origin = params.nPQActivationHeight};
+        const auto config{GetRecoveryRefreshConfig(params)};
+        const auto group{DeriveRecoveryRefreshCoordinates(chainlock, btcc, config, 2)};
+        const auto retry{DeriveRecoveryRefreshCoordinates(chainlock, btcc, config, 3)};
+        BOOST_REQUIRE(group && retry);
+        BOOST_CHECK(GetRecoveryRefreshMode(chainlock, btcc, config, retry->target_height,
+            params.nPQActivationHeight + 50) == RecoveryRefreshMode::POW_REFRESHED_SOURCE);
+        const auto interval{params.DifficultyAdjustmentInterval(group->snapshot_height)};
+        BOOST_REQUIRE_EQUAL(interval, 144);
+        BOOST_CHECK_EQUAL(group->snapshot_height % interval, 0);
+        BOOST_CHECK_LT(group->carrier_height - group->snapshot_height, interval);
+        // Start on a retarget. Compute every intervening target, including the
+        // special minimum-difficulty rule on Tanenbaum after a long block.
+        for (const bool delay : {false, true}) {
+            std::vector<CBlockIndex> chain(retry->authority_height - group->snapshot_height + 1);
+            auto& snapshot{chain.front()};
+            snapshot.nHeight = group->snapshot_height;
+            snapshot.nTime = 1'700'000'000;
+            snapshot.nBits = 0x1c123456;
+            snapshot.nChainWork = GetBlockProof(snapshot);
+            for (size_t i{1}; i < chain.size(); ++i) {
+                auto& block{chain[i]};
+                block.pprev = &chain[i - 1];
+                block.nHeight = block.pprev->nHeight + 1;
+                CBlockHeader header;
+                header.nTime = block.pprev->nTime + (delay && i == 1 ? 8 * params.nPowTargetSpacing + 1
+                                                                      : params.nPowTargetSpacing);
+                block.nTime = header.nTime;
+                block.nBits = GetNextWorkRequired(block.pprev, &header, params);
+                block.nChainWork = block.pprev->nChainWork + GetBlockProof(block);
+            }
+            const bool covered{ValidateRecoveryRefreshWorkDepth(
+                chainlock, btcc, config, *group, chain.at(group->authority_height - snapshot.nHeight))};
+            BOOST_CHECK_EQUAL(covered, mainnet || !delay);
+            // A missed window cannot lower the work floor or disable a later
+            // group whose own sample meets both cumulative-work checks.
+            BOOST_CHECK(!ValidateRecoveryRefreshWorkDepth(chainlock, btcc, config, *group, chain.back()));
+            BOOST_CHECK(ValidateRecoveryRefreshWorkDepth(chainlock, btcc, config, *retry, chain.back()));
+        }
+    }
+}
 
 BOOST_AUTO_TEST_CASE(config_coordinates_activation_and_one_grace_attempt)
 {
