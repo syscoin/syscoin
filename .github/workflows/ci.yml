@@ -76,7 +76,16 @@ jobs:
           make -j $(nproc) check VERBOSE=1
           # A direct invocation fails the job on exit 77, which the runner treats as a skip.
           /usr/bin/python3 ./test/functional/interface_zmq_nevm.py --descriptors
-          ./test/functional/test_runner.py -j $(nproc) --exclude=interface_zmq_nevm
+      - name: Verify cold Sentry recovery at the PR head
+        run: |
+          # SYSCOIN: the default matrix omits these extended cases. Run them
+          # separately so a skipped test cannot pass for a recovery rehearsal.
+          /usr/bin/python3 ./test/functional/feature_pq_chainlocks_cold_restart.py --descriptors
+          /usr/bin/python3 ./test/functional/feature_pq_chainlocks_cold_restart.py --descriptors --managed
+          /usr/bin/python3 ./test/functional/feature_pq_chainlocks_cold_restart.py --descriptors --managed --missed-recovery --lost-grant
+          /usr/bin/python3 ./test/functional/feature_pq_chainlocks_poda_reorg.py --descriptors
+      - name: Run functional matrix
+        run: ./test/functional/test_runner.py -j $(nproc) --exclude=interface_zmq_nevm
 
   # SYSCOIN: The managed Bitcoin view is security-critical for BTCC signers.
   # Build the exact pinned source, then exercise the patched header-chain RPC

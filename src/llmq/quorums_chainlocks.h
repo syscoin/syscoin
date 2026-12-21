@@ -2481,7 +2481,8 @@ private:
         uint64_t& examined_blocks,
         std::size_t block_budget =
             HistoricalIndexValidationCache::BLOCK_BUDGET,
-        const pq::HistoricalSyncBoundary* historical_coverage = nullptr)
+        const pq::HistoricalSyncBoundary* historical_coverage = nullptr,
+        bool* budget_exhausted = nullptr)
         EXCLUSIVE_LOCKS_REQUIRED(cs_main);
     [[nodiscard]] static bool ShouldExtendPoWHistoricalCoverageForGovernance(
         const pq::HistoricalSyncBoundary& established,

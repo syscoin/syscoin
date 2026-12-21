@@ -984,6 +984,12 @@ rotating a key/tree or modifying PoSe, payouts, or NEVM service state. Readiness
 is an additional eligibility filter, not evidence of honesty or a promise of
 future availability. Censorship of honest renewals affects the ready population.
 
+Fund the readiness fee from a wallet address with confirmed spendable
+outputs. Core selects a subset at that address and returns change there.
+It excludes registered collateral and will fail if the specified address
+cannot cover the fee. `feature_pq_recovery_refresh.py` exercises this
+policy and the first eligible AuxPoW carrier with regtest refresh enabled.
+
 `G_q` may carry one canonical bounded `pqrw` commitment containing an AuxPoW
 proof binding the exact child block `F_q`, validated at `F_q`'s child difficulty.
 The coinbase extra push carries the optional NEVM header,
@@ -1695,15 +1701,28 @@ produce a fresh block, other nodes follow normally without a recovery RPC.
 `feature_pq_chainlocks_cold_restart.py --descriptors` tests a cold Sentry
 using an ordinary peer with expired historical payloads. Add `--managed`
 for the 26-hour mining outage, provider grant and second machine replacement.
-The fixture supplies a deterministic roster and the remaining signatures
-around the live Sentry's four shares. The managed test holds the tip stale across
-governance retries before allowing mining to resume. A fresh node defers
-targeted preseal downloads while its base history is unusable and finishes
-a required certificate download even if a newer receipt arrives.
-`feature_pq_mining_recovery.py` tests
-mining with a simulated NEVM backend. These tests exercise local regtest
-recovery. Fleet capacity and production NEVM restart still require a
-separate rehearsal.
+The managed test keeps the tip stale across governance retries before
+allowing mining to resume. It captures four shares from one live Sentry.
+The certificate includes three of them and 798 fixture shares from a
+deterministic roster. The donor uses ordinary peer upload limits. The
+test advances the regtest clock to refill those limits between signing
+windows. During initial download, an announcement ahead of the local tip
+can wait in the request queue while required receipt and catch-up
+certificates take priority.
+
+Use `--managed --missed-recovery --lost-grant` to lose a host before its
+reserved target 4615, fail over to the provider's saved ceiling, abstain
+at 4620, recover at target 5765, and verify the receipt at 5775. A
+second replacement skips a committed but undelivered grant and resumes
+ordinary signing at target 5780. The optional slow `--rebuild-tree`
+mode rebuilds the complete public tree from seed on cold machines.
+
+`feature_pq_chainlocks_poda_reorg.py` removes the receipt branch after
+initial download. It checks both mining RPCs stay gated until an archive
+peer supplies the missing sidecars, then mines a replacement block.
+`feature_pq_mining_recovery.py` tests mining with a simulated NEVM backend.
+Providers should also rehearse their own database failover, peer topology
+and paired NEVM restart before migration.
 
 Providers separately retain the exact accepted receipt-selected certificate
 in two dedicated current/fallback slots. These supplement, rather than replace,

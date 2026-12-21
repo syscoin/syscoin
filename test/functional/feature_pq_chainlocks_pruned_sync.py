@@ -449,24 +449,24 @@ class PQPrunedSyncTest(PQChainLocksTest):
         self.assert_exact_winner(fresh, latest, self.certificate_height(latest))
         self.disconnect_isolated_p2ps(fresh)
 
-    def generate_outage_snapshots(self, *, finish_mnsync=True):
+    def generate_outage_snapshots(self, *, finish_mnsync=True, full_tree=False, target=OUTAGE_RECOVERY_TARGET):
         node = self.nodes[0]
-        tip = OUTAGE_RECOVERY_TARGET + SIGN_LAG
+        tip = target + SIGN_LAG
         # The first recovery slot must open after synchronized signer startup;
         # starting at tip would correctly tombstone that already-open slot.
-        self.mine_pq_to_height(OUTAGE_STARTUP_HEIGHT)
+        self.mine_pq_to_height(target - SIGN_LAG)
         epoch = (tip - EPOCH_ORIGIN) // EPOCH_BLOCKS
-        assert_equal(epoch, 11)
+        assert epoch in (11, 15)
         bases = [EPOCH_ORIGIN + value * EPOCH_BLOCKS for value in range(epoch + 1)]
-        snapshot = self.root / "snapshots-outage.dat"
+        snapshot = self.root / f"snapshots-outage-{target}.dat"
         self.operator_path = self.root / "outage-operator.json"
         self.fixture_command([
-            "catchup-operator", snapshot, self.operator_path,
+            "catchup-operator-full" if full_tree else "catchup-operator", snapshot, self.operator_path,
             "127.0.0.1:%d" % p2p_port(1), self.genesis,
             FIRST_ELIGIBLE_TARGET_HEIGHT, self.branch_anchor,
             EPOCH_ORIGIN, REGISTRATION_CUTOFF_BLOCKS,
             ROSTER_SNAPSHOT_LAG, FUTURE_HORIZON_EPOCHS, tip,
-            node.getblockhash(OUTAGE_RECOVERY_TARGET - SIGN_LAG),
+            node.getblockhash(target - SIGN_LAG),
             *[node.getblockhash(height) for height in bases],
             *[node.getblockhash(height - ROSTER_SNAPSHOT_LAG) for height in bases],
         ])
@@ -605,7 +605,7 @@ class PQPrunedSyncTest(PQChainLocksTest):
         assert_equal(report["pro_tx_hash"], self.operator["pro_tx_hash"])
         self.log.info("B=D returning signer produced four journal-verified recovery shares before any newer CLSIG")
 
-    def collect_outage_shares(self, signer, target, offset, receivers):
+    def collect_outage_shares(self, signer, target, offset, receivers, *, recovery_target=OUTAGE_RECOVERY_TARGET):
         shares = {}
         marker = "PQ fixture collected local share="
 
@@ -620,7 +620,7 @@ class PQPrunedSyncTest(PQChainLocksTest):
                     payload = bytes.fromhex(line.split(marker, 1)[1].strip())
                     if struct.unpack_from("<i", payload, 4)[0] != target:
                         continue
-                    if target == OUTAGE_RECOVERY_TARGET:
+                    if target == recovery_target:
                         assert_equal(payload[ROSTER_TRANSITION_OFFSET], 5)
                     else:
                         assert payload[ROSTER_TRANSITION_OFFSET] not in (0, 5)
@@ -630,7 +630,8 @@ class PQPrunedSyncTest(PQChainLocksTest):
             return len(shares) == ACTIVE_QUORUMS
 
         self.wait_until(shares_ready, timeout=180)
-        assert_equal(sorted(shares), [8, 9, 10, 11])
+        last_epoch = (target - EPOCH_ORIGIN) // EPOCH_BLOCKS
+        assert_equal(sorted(shares), list(range(last_epoch + 1 - ACTIVE_QUORUMS, last_epoch + 1)))
         return shares
 
     def assert_outage_signing(self, initial_id, latest_id):

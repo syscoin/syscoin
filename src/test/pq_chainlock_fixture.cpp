@@ -55,7 +55,7 @@ namespace {
 
 constexpr std::size_t MAX_TEST_WORKERS{8};
 constexpr std::size_t MAX_FIXTURE_EPOCHS{6};
-constexpr std::size_t MAX_CATCHUP_FIXTURE_EPOCHS{12};
+constexpr std::size_t MAX_CATCHUP_FIXTURE_EPOCHS{test::MAX_QUORUM_SNAPSHOT_FIXTURE_POINTS};
 constexpr std::size_t MAX_FIXTURE_KEY_EPOCHS{MAX_CATCHUP_FIXTURE_EPOCHS};
 constexpr std::size_t CHILD_KEY_COUNT{
     MAX_FIXTURE_KEY_EPOCHS * QUORUM_MIN_VALID};
@@ -3280,7 +3280,8 @@ void PrepareCatchupOperator(
     uint32_t first_epoch,
     uint32_t last_epoch,
     const fs::path& output,
-    const CService& service)
+    const CService& service,
+    bool full_tree)
 {
     if (!output.is_absolute() || !service.IsIPv4() ||
         !service.IsLocal() || service.GetPort() == 0) {
@@ -3312,66 +3313,37 @@ void PrepareCatchupOperator(
     const ChildKeyTreeConfig config{
         fixture.genesis_hash, *tree_id, commitment.generation,
         commitment.first_epoch, commitment.depth};
-    const std::size_t leaf_count{config.LeafCount()};
-    std::vector<uint256> nodes(2 * leaf_count - 1);
-    const std::size_t leaf_base{leaf_count - 1};
-    // Unused fixture leaves need no expensive private keys. The participating
-    // epochs use the daemon's exact independent-seed KDF, and its ordinary
-    // cache loader verifies this entire public tree before producing proofs.
-    for (std::size_t leaf{0}; leaf < leaf_count; ++leaf) {
+    // The same registration must survive a missed four-epoch window.
+    // Keep the fast public cache identical for epochs 8..11 and 12..15.
+    std::map<uint32_t, ChildPublicKey> live_keys;
+    for (uint32_t epoch{0}; epoch < MAX_CATCHUP_FIXTURE_EPOCHS; ++epoch) {
+        const auto child = test::EpochTestKey::Create(fixture.genesis_hash, pro_tx_hash, epoch, fixture_master);
+        if (!child) throw std::runtime_error("unable to derive catch-up operator child");
+        live_keys.emplace(epoch, child->public_key);
+    }
+    // The fast fixture needs real keys only for participating epochs. For a
+    // cold rebuild the daemon must also reproduce every unused leaf from seed.
+    const auto fixture_key = [&](uint32_t epoch) -> std::optional<ChildPublicKey> {
+        const auto live{live_keys.find(epoch)};
+        if (live != live_keys.end()) return live->second;
         ChildPublicKey public_key{};
         const uint256 material{test::SyntheticHash(
             "SYS_PQ_CATCHUP_UNUSED_CHILD_V1", fixture.genesis_hash,
-            pro_tx_hash, leaf, 0)};
+            pro_tx_hash, epoch, 0)};
         std::copy(material.begin(), material.end(), public_key.begin());
-        nodes[leaf_base + leaf] = GetChildKeyTreeLeafHash(
-            config, static_cast<uint32_t>(leaf), public_key);
-    }
-    std::map<uint32_t, ChildPublicKey> live_keys;
-    for (uint32_t epoch{first_epoch}; epoch <= last_epoch; ++epoch) {
-        // The registration tree is still being built, so derive its epoch
-        // directly from the independently generated master before its root exists.
-        const auto child = test::EpochTestKey::Create(fixture.genesis_hash, pro_tx_hash, epoch, fixture_master);
-        if (!child) throw std::runtime_error("unable to derive catch-up operator child");
-        const auto public_key = child->public_key;
-        live_keys.emplace(epoch, public_key);
-        nodes[leaf_base + epoch] = GetChildKeyTreeLeafHash(
-            config, epoch, public_key);
-    }
-    for (uint16_t level{1}; level <= config.depth; ++level) {
-        const std::size_t parent_count{leaf_count >> level};
-        const std::size_t parent_base{parent_count - 1};
-        const std::size_t child_base{2 * parent_count - 1};
-        for (std::size_t node{0}; node < parent_count; ++node) {
-            const std::size_t left{child_base + 2 * node};
-            nodes[parent_base + node] = GetChildKeyTreeNodeHash(
-                config, level, nodes[left], nodes[left + 1]);
-        }
-    }
-    commitment.root = nodes.front();
-    constexpr uint16_t cache_version{1};
-    CHashWriter checksum{SER_GETHASH, 0};
-    WriteDomain(checksum, "SYS_PQ_CHILD_TREE_CACHE_V1");
-    checksum << cache_version << config.genesis_hash << config.tree_id
-             << config.generation << config.first_epoch << config.depth << config.profile
-             << commitment.root << static_cast<uint32_t>(nodes.size());
-    DataStream cache;
-    cache << cache_version << config.genesis_hash << config.tree_id
-          << config.generation << config.first_epoch << config.depth << config.profile
-          << commitment.root << static_cast<uint32_t>(nodes.size());
-    for (const auto& node : nodes) {
-        checksum << node;
-        cache << node;
-    }
-    cache << checksum.GetHash();
+        return public_key;
+    };
+    const auto tree = full_tree
+        ? key_manager.BuildCommittedChildKeyTree(pro_tx_hash, config, DefaultChildKeyTreeWorkerCount(), nullptr)
+        : ChildKeyTree::BuildFromEpochKeys(config, fixture_key, 1, nullptr);
+    if (!tree) throw std::runtime_error("unable to build catch-up operator tree");
+    commitment.root = tree->GetRoot();
     const auto cache_path{ChildKeyTreeCachePath(output.parent_path(), commitment)};
-    if (!WriteBinaryFile(cache_path, cache.str())) {
-        throw std::runtime_error("unable to write catch-up operator public cache");
-    }
+    if (!tree->Save(cache_path)) throw std::runtime_error("unable to write catch-up operator public cache");
     const auto loaded{ChildKeyTree::Load(cache_path, config, commitment.root)};
     if (!loaded) throw std::runtime_error("catch-up operator cache failed reload");
-    for (const auto& [epoch, public_key] : live_keys) {
-        const auto proof{loaded->GetConsensusProof(public_key, epoch)};
+    for (uint32_t epoch{first_epoch}; epoch <= last_epoch; ++epoch) {
+        const auto proof{loaded->GetConsensusProof(live_keys.at(epoch), epoch)};
         if (!proof || !VerifyCommittedChildKeyProof(
                 fixture.genesis_hash, commitment, epoch, *proof)) {
             throw std::runtime_error("catch-up operator cache has invalid live proof");
@@ -3606,7 +3578,7 @@ int VerifyCatchupOperatorJournal(int argc, char* argv[])
 
 int GenerateCatchupSnapshots(
     int argc, char* argv[], const fs::path& operator_output = {},
-    std::optional<CService> operator_service = std::nullopt)
+    std::optional<CService> operator_service = std::nullopt, bool full_tree = false)
 {
     constexpr int FIXED_ARGUMENTS{12};
     if (argc < FIXED_ARGUMENTS + 2 * static_cast<int>(ACTIVE_QUORUMS) ||
@@ -3705,7 +3677,7 @@ int GenerateCatchupSnapshots(
             throw std::runtime_error("missing catch-up operator service");
         }
         PrepareCatchupOperator(fixture, recovery_first, last->back().epoch,
-                               operator_output, *operator_service);
+                               operator_output, *operator_service, full_tree);
     }
     const auto recovery_keys{
         fixture.snapshots.at(recovery_first).state.operator_key_states};
@@ -4068,14 +4040,15 @@ int RunCommand(int argc, char* argv[], bool stream = false)
         if (argc > 1 && std::string_view{argv[1]} == "catchup-snapshots") {
             return GenerateCatchupSnapshots(argc, argv);
         }
-        if (argc > 5 && std::string_view{argv[1]} == "catchup-operator") {
+        const bool full_tree{argc > 1 && std::string_view{argv[1]} == "catchup-operator-full"};
+        if (argc > 5 && (full_tree || std::string_view{argv[1]} == "catchup-operator")) {
             const fs::path output{fs::u8path(argv[3])};
             const auto service{Lookup(argv[4], 0, false)};
             std::vector<char*> arguments{argv[0], argv[1], argv[2]};
             for (int arg{5}; arg < argc; ++arg) arguments.push_back(argv[arg]);
             return GenerateCatchupSnapshots(
                 static_cast<int>(arguments.size()), arguments.data(),
-                output, service);
+                output, service, full_tree);
         }
         if (argc > 1 &&
             (std::string_view{argv[1]} == "payment-audit-prefix" ||

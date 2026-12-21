@@ -93,7 +93,10 @@ policy only. It does not rotate keys, activate a fork or send a transaction.
    identity. Never share a key across registrations or reset its ceiling on
    a network reorganization, snapshot restore or failover. Use a single
    serializable writer or a strong database compare-and-swap. Acknowledged
-   writes must survive failover.
+   writes must survive failover. If you promote a standby, it must already
+   contain every ceiling released to a signer. A periodic backup alone
+   cannot establish this. Stop issuing grants if you cannot verify the
+   standby is current.
 3. Fence the old host and its reservation issuer. Expose the following RPCs
    only to trusted operator infrastructure. Core cannot authenticate the
    provider's database or prevent another server from using a copied seed.
@@ -132,6 +135,13 @@ node online for validation. Preserve the failed installation. Use a fresh
 data directory on the fenced replacement with the two seeds, the managed
 setting and the surviving provider record. A first read of zero on a new
 machine never overrides the durable provider record.
+
+For a fleet restart, provide several independent peers. Many cold hosts
+sharing one network address and a single source can reach the block tip
+while governance or certificate downloads are still queued. Check
+`getblockchaininfo` for initial download, `mnsync status` for sync,
+the paired NEVM tip, and the session and bounds on every host. A
+`READY` service state alone does not establish signing eligibility.
 
 If the ceiling is lost, could have rolled back, or does not cover the entire
 signing history, follow the fresh-root procedure above. Waiting for a later

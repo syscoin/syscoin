@@ -945,11 +945,25 @@ void ChainLockRequestTracker::Expire(
     }
 }
 
+// SYSCOIN: Leave two maintenance ticks for receipt and historical requests
+// while blocks are connecting. A final winner can itself be needed to leave
+// IBD, so neither a stationary tip nor a new INV may renew this delay.
+bool ChainLockRequestTracker::PrioritizeRequiredDuringSync(
+    const uint256& tip, std::chrono::steady_clock::time_point now)
+{
+    if (m_sync_tip != tip) {
+        m_sync_tip = tip;
+        m_optional_after = now + 10s;
+    }
+    return now < m_optional_after;
+}
+
 std::optional<uint256> ChainLockRequestTracker::Request(
     NodeId peer,
     std::chrono::microseconds now,
     std::chrono::microseconds expiry,
-    std::vector<InFlight>* expired)
+    std::vector<InFlight>* expired,
+    bool required_only)
 {
     Expire(now, expired);
     if (expiry <= now ||
@@ -959,6 +973,11 @@ std::optional<uint256> ChainLockRequestTracker::Request(
                     })) {
         return std::nullopt;
     }
+
+    // SYSCOIN: During initial sync a tip certificate can arrive before
+    // historical authority is ready even if its target block is connected.
+    // Save scarce uploads for exact receipt and catch-up dependencies.
+    if (required_only && !m_required_logical_id) return std::nullopt;
 
     std::map<uint256, std::size_t> advertiser_counts;
     for (const auto& announcement_entry : m_announcements) {
@@ -11380,9 +11399,12 @@ bool PeerManagerImpl::SendMessages(CNode* pto)
         if (m_chainman.IsPQParticipationAllowed() &&
             SupportsPQChainLocks(pto->GetCommonVersion())) {
             std::vector<ChainLockRequestTracker::InFlight> expired_clsigs;
+            const auto* sync_tip{m_chainman.HasCompletedInitialBlockDownload() ? nullptr : m_chainman.ActiveTip()};
+            const bool required_only{sync_tip && m_clsig_requests.PrioritizeRequiredDuringSync(
+                sync_tip->GetBlockHash(), std::chrono::steady_clock::now())};
             const auto clsig_request{m_clsig_requests.Request(
                 pto->GetId(), current_time, current_time + CLSIG_REQUEST_TIMEOUT,
-                &expired_clsigs)};
+                &expired_clsigs, required_only)};
             for (const auto& expired_clsig : expired_clsigs) {
                 LogPrint(BCLog::NET,
                          "timeout of inflight PQ ChainLock %s from peer=%d\n",

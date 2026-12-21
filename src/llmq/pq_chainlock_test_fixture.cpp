@@ -231,7 +231,7 @@ bool UnserializeFixtureBody(DataStream& stream,
     uint8_t snapshot_count{0};
     stream >> snapshot_count;
     if (snapshot_count < ACTIVE_QUORUMS ||
-        snapshot_count > MAX_QUORUM_SNAPSHOT_FIXTURE_POINTS) {
+        snapshot_count > base_count + 2) {
         SetError(error,
                  "PQ ChainLock fixture snapshot count is out of bounds");
         return false;
@@ -306,8 +306,9 @@ bool ValidateFixture(const QuorumSnapshotFixture& fixture,
         fixture.quorum_bases.size() >
             MAX_QUORUM_SNAPSHOT_FIXTURE_POINTS ||
         fixture.snapshots.size() < ACTIVE_QUORUMS ||
-        fixture.snapshots.size() >
-            MAX_QUORUM_SNAPSHOT_FIXTURE_POINTS) {
+        // SYSCOIN: two live anchor snapshots may follow all sixteen
+        // epoch cutoffs when the first recovery opportunity is missed.
+        fixture.snapshots.size() > fixture.quorum_bases.size() + 2) {
         SetError(error, "PQ ChainLock fixture point count is out of bounds");
         return false;
     }

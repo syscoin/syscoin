@@ -11,9 +11,12 @@ each certificate with real signatures around the live daemon's four shares.
 
 import json
 import shutil
+import signal
 import sqlite3
+import sys
 import time
 from contextlib import closing
+from pathlib import Path
 
 from feature_pq_chainlocks import BTCC_CANDIDATE_ORIGIN, SIGN_LAG
 from feature_pq_chainlocks_pruned_sync import (
@@ -34,13 +37,40 @@ class ColdRestartTest(PQPrunedSyncTest):
         super().add_options(parser)
         parser.add_argument("--managed", action="store_true",
                             help="Replace the Sentry after recovery using the provider's saved ceiling")
+        parser.add_argument("--missed-recovery", action="store_true",
+                            help="Lose a managed host just before recovery and miss a whole signing window")
+        parser.add_argument("--lost-grant", action="store_true",
+                            help="Stop the managed signer after a durable but undelivered extension")
+        parser.add_argument("--rebuild-tree", action="store_true",
+                            help="Regenerate all 65536 public leaves from seed on a cold start (slow)")
 
     def set_test_params(self):
         super().set_test_params()
+        # Cold hosts share the donor's ordinary network-group rate limit.
+        self.base_args.remove("-whitelist=download@127.0.0.1")
         self.num_nodes = 2
+        if self.options.lost_grant or self.options.missed_recovery:
+            self.options.managed = True
+        self.tick_offset = 180
+        self.recovery_target = OUTAGE_RECOVERY_TARGET
+        self.normal_target = POST_RECOVERY_NORMAL_TARGET
         self.outage_hours = 26 if self.options.managed else 0
         self.base_args.append(f"-mocktime={int(time.time()) - (21 + self.outage_hours) * 3600}")
         self.extra_args = [list(self.base_args) for _ in range(self.num_nodes)]
+
+    def tick_receivers(self, receivers):
+        now = int(time.time()) + self.tick_offset
+        for node in receivers:
+            node.setmocktime(now)
+
+    def refill_donor(self, nodes):
+        # Compressing a whole signing interval into seconds also compresses
+        # the donor's two five-minute upload refills. Keep the normal limit
+        # and move the test clock forward, including across donor restarts.
+        self.tick_offset += 2 * 5 * 60 + 1
+        self.tick_receivers(nodes)
+        args = [arg for arg in self.extra_args[0] if not arg.startswith("-mocktime=")]
+        self.extra_args[0] = args + [f"-mocktime={int(time.time()) + self.tick_offset}"]
 
     def advance_source(self, age_hours):
         age_hours += self.outage_hours
@@ -94,7 +124,7 @@ class ColdRestartTest(PQPrunedSyncTest):
         late = self.mine_blob(payload)
         self.advance_source(0)
         self.log.info("Mine through the outage with the old blob expired and the later blob retained")
-        args = self.generate_outage_snapshots(finish_mnsync=False)
+        args = self.generate_outage_snapshots(finish_mnsync=False, full_tree=self.options.rebuild_tree)
         self.wait_until(lambda: self.best_id(source) is not None, timeout=90)
         assert_equal(source.getbestchainlock()["height"], 2355)
         assert_equal(source.getnevmblobdata(late, True)["data"], payload)
@@ -107,9 +137,7 @@ class ColdRestartTest(PQPrunedSyncTest):
             assert source.getblockchaininfo()["initialblockdownload"]
         return args, old, late, payload
 
-    def reserve(self, through):
-        receiver = self.nodes[1]
-        state = receiver.getpqsignerreservation()
+    def commit_ceiling(self, state, through):
         assert_equal(state["genesis"], self.nodes[0].getblockhash(0))
         assert_equal(state["protxhash"], self.operator["pro_tx_hash"])
         # The test provider stores one ceiling outside both node directories.
@@ -121,9 +149,25 @@ class ColdRestartTest(PQPrunedSyncTest):
                 assert previous >= state["reservedThroughHeight"]
                 assert through > previous
                 db.execute("UPDATE grants SET height = ?", (through,))
-        assert receiver.setpqsignerreservation(
-            state["session"], state["genesis"], state["protxhash"], previous, through)
+            # A provider may release this range only after its failover
+            # target also holds the committed ceiling.
+            with closing(sqlite3.connect(self.root / "standby.db")) as standby:
+                db.backup(standby)
+                assert_equal(standby.execute("SELECT height FROM grants").fetchone(), (through,))
+        return previous
+
+    def reserve(self, through):
+        receiver = self.nodes[1]
+        state = receiver.getpqsignerreservation()
+        previous = self.commit_ceiling(state, through)
+        args = (state["session"], state["genesis"], state["protxhash"], previous, through)
+        # A lost response must be resolved by reading this session. A
+        # duplicate submission must not open or advance another interval.
+        receiver.setpqsignerreservation(*args)
         updated = receiver.getpqsignerreservation()
+        assert_equal(updated["session"], state["session"])
+        assert_raises_rpc_error(-8, "Signing reservation refused", receiver.setpqsignerreservation, *args)
+        assert_equal(receiver.getpqsignerreservation(), updated)
         assert_equal(updated["reservedThroughHeight"], through)
         assert_equal(updated["skipThroughHeight"], previous if state["reservedThroughHeight"] == 0
                      else state["skipThroughHeight"])
@@ -131,10 +175,39 @@ class ColdRestartTest(PQPrunedSyncTest):
         self.log.info("Provider granted session heights %d through %d", updated["skipThroughHeight"] + 1, through)
         return updated
 
-    def install_tree_cache(self):
-        cache_dir = self.nodes[1].chain_path / "llmq" / "pq-child-key-trees"
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(self.operator["cache_path"], cache_dir / self.operator["cache_filename"])
+    def prepare_tree(self):
+        root = self.nodes[1].chain_path / "llmq"
+        self.cache = root / "pq-child-key-trees" / self.operator["cache_filename"]
+        assert not self.cache.exists()
+        assert not (root / "pq-signer-journal").exists()
+        if self.options.rebuild_tree:
+            self.log.info("Start with neither a public tree cache nor a journal")
+            return
+        self.cache.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(self.operator["cache_path"], self.cache)
+
+    def check_rebuilt_tree(self):
+        self.wait_until(self.cache.is_file, timeout=1200)
+        log = self.nodes[1].debug_log_path.read_text(encoding="utf8")
+        assert "PQ child-key tree cache miss" in log
+        data = self.cache.read_bytes()
+        assert data == Path(self.operator["cache_path"]).read_bytes()
+        self.log.info("Rebuilt public tree matches the full registration (%d bytes)", len(data))
+
+    def stop_after_lost_grant(self, receiver):
+        # Fence this process after the database commits but before the RPC.
+        # Its replacement must skip the unused height without the old journal.
+        ceiling = self.normal_target - 1
+        assert_equal(self.commit_ceiling(self.old_grant, ceiling), ceiling - 1)
+        assert_equal(receiver.getpqsignerreservation()["reservedThroughHeight"], ceiling - 1)
+        self.fence(receiver)
+        self.log.info("Sentry stopped before delivery of committed ceiling %d", ceiling)
+
+    def fence(self, receiver):
+        assert receiver.running and receiver.process.poll() is None
+        receiver.process.kill()
+        code = 1 if sys.platform == "win32" else -signal.SIGKILL
+        self.wait_until(lambda: receiver.is_node_stopped(expected_ret_code=code), timeout=30)
 
     def run_scenario(self):
         args, old, late, payload = self.build_history()
@@ -143,9 +216,7 @@ class ColdRestartTest(PQPrunedSyncTest):
         assert_equal(self.certificate_height(base), 2355)
         self.add_nodes(1, offset=1, extra_args=[args])
         receiver = self.nodes[1]
-        # Only the deterministic regtest tree cache is precomputed. No blocks,
-        # signed shares, journal, accepted winner or history DB are copied.
-        self.install_tree_cache()
+        self.prepare_tree()
         signer_args = self.btc_backend_args + [
             "-masternodeoperatorseed=%s" % self.operator["global_seed"],
             "-masternodechainlockseed=%s" % self.operator["chainlock_seed"],
@@ -160,6 +231,7 @@ class ColdRestartTest(PQPrunedSyncTest):
         self.start_node(1, extra_args=args + signer_args)
         receiver.spork("SPORK_19_CHAINLOCKS_ENABLED", 0)
         self.connect_nodes(1, 0)
+        assert all("download" not in peer["permissions"] for peer in source.getpeerinfo())
         self.sync_blocks([source, receiver], timeout=480)
         if self.outage_hours:
             assert receiver.getblockchaininfo()["initialblockdownload"]
@@ -200,35 +272,44 @@ class ColdRestartTest(PQPrunedSyncTest):
         # that receipt, so it only needs the bytes after its signed target.
         assert_equal(source.getnevmblobdata(self.middle, True)["data"], BETWEEN_WINNERS)
         assert_equal(receiver.getnevmblobdata(late, True)["data"], payload)
-        recovery = self.sign_and_finalize(OUTAGE_RECOVERY_TARGET)
+        if self.options.missed_recovery:
+            self.miss_first_window(signer_args)
+        recovery = self.sign_and_finalize(self.recovery_target)
 
         # The fixture's next roster snapshot depends on the new receipt.
         if self.options.managed:
             self.old_grant = receiver.getpqsignerreservation()
-        self.stop_node(1)
+        if self.options.lost_grant:
+            self.stop_after_lost_grant(receiver)
+        else:
+            self.stop_node(1)
         if self.options.managed:
             self.log.info("Retire the server and replace its entire data directory")
             receiver.chain_path.rename(self.root / "retired")
-            self.install_tree_cache()
-        height = POST_RECOVERY_NORMAL_TARGET - SIGN_LAG
+            self.prepare_tree()
+        height = self.normal_target - SIGN_LAG
         self.mine_pq_to_height(height)
         carrier = source.getblockhash(height)
         _, receipt = self.read_btcc_receipt(carrier)
         assert_equal(receipt["logical_hash"], recovery["logical_hash"])
+        self.log.info("Confirmed recovery receipt in the block at height %d", height)
         snapshot = self.root / "snapshots-post-recovery.dat"
-        self.fixture_command(["catchup-extend", snapshot, POST_RECOVERY_NORMAL_TARGET + SIGN_LAG, carrier])
+        self.fixture_command(["catchup-extend", snapshot, self.normal_target + SIGN_LAG, carrier])
         self.install_snapshot(snapshot, finish_mnsync=False)
         self.start_node(1, extra_args=self.extra_args[0] + signer_args)
         receiver.spork("SPORK_19_CHAINLOCKS_ENABLED", 0)
         self.connect_nodes(1, 0)
-        self.sync_blocks([source, receiver], timeout=180)
 
+        # During replay the Sentry can start paging governance before it
+        # has the durable winner. Both peers need advancing clocks for the
+        # donor's normal per-source allowance to refill between pages.
         def recovery_installed():
-            self.tick_receivers([receiver])
-            return self.best_id(receiver) == "%064x" % recovery["logical_hash"]
+            self.tick_receivers(self.nodes)
+            return (receiver.getbestblockhash() == carrier and
+                    self.best_id(receiver) == "%064x" % recovery["logical_hash"])
 
-        self.wait_until(recovery_installed, timeout=180)
-        self.sign_and_finalize(POST_RECOVERY_NORMAL_TARGET)
+        self.wait_until(recovery_installed, timeout=360)
+        self.sign_and_finalize(self.normal_target)
         if self.options.managed:
             self.check_journal_loss(signer_args)
 
@@ -252,8 +333,60 @@ class ColdRestartTest(PQPrunedSyncTest):
         assert_equal(self.best_id(receiver), self.best_id(source))
         self.log.info("Managed signer with a missing journal remains online for validation only")
 
-    def sign_and_finalize(self, target):
+    def miss_first_window(self, signer_args):
         source, receiver = self.nodes
+        self.wait_for_signer(OUTAGE_RECOVERY_TARGET)
+        old = self.reserve(OUTAGE_RECOVERY_TARGET)
+        assert receiver.getblockcount() < OUTAGE_RECOVERY_TARGET
+        self.fence(receiver)
+        receiver.chain_path.rename(self.root / "lost-before-recovery")
+
+        # Lose the primary with the old host. No post-failure copy is possible.
+        primary = self.root / "provider.db"
+        primary.rename(self.root / "retired-provider.db")
+        (self.root / "standby.db").rename(primary)
+        self.log.info("Promoted the standby saved before granting height %d", old["reservedThroughHeight"])
+
+        self.refill_donor([source])
+        self.prepare_tree()
+        self.start_node(1, extra_args=self.extra_args[0] + signer_args)
+        receiver.spork("SPORK_19_CHAINLOCKS_ENABLED", 0)
+        self.connect_nodes(1, 0)
+        self.sync_blocks(self.nodes, timeout=180)
+        self.wait_for_signer(OUTAGE_RECOVERY_TARGET)
+        grant = self.reserve(OUTAGE_RECOVERY_TARGET + SIGN_LAG)
+        assert grant["session"] != old["session"]
+        assert_equal(grant["skipThroughHeight"], OUTAGE_RECOVERY_TARGET)
+        if self.options.rebuild_tree:
+            self.check_rebuilt_tree()
+        offset = receiver.debug_log_size(encoding="utf8")
+        self.mine_pq_to_height(OUTAGE_RECOVERY_TARGET + SIGN_LAG)
+        self.sync_blocks(self.nodes, timeout=180)
+        self.assert_abstained(OUTAGE_RECOVERY_TARGET, offset)
+        self.assert_unchanged_finality(receiver, None)
+        assert_equal(source.getbestchainlock()["height"], 2355)
+        self.log.info("The replacement skipped the lost host's 4615 grant at height 4620")
+
+        # Preserve the registration and journal. Only the branch-bound
+        # fixture needs to advance to the next four active epochs.
+        self.stop_node(1)
+        self.recovery_target = 5765
+        self.normal_target = 5780
+        identity = self.operator
+        self.generate_outage_snapshots(finish_mnsync=False, full_tree=self.options.rebuild_tree,
+                                       target=self.recovery_target)
+        for field in ("genesis_hash", "pro_tx_hash", "global_public_key", "tree_root"):
+            assert_equal(self.operator[field], identity[field])
+        self.start_node(1, extra_args=self.extra_args[0] + signer_args)
+        receiver.spork("SPORK_19_CHAINLOCKS_ENABLED", 0)
+        self.connect_nodes(1, 0)
+        self.sync_blocks(self.nodes, timeout=180)
+        assert_equal(receiver.getblockcount(), 5760)
+        assert_equal(source.getbestchainlock()["height"], 2355)
+        assert_equal(receiver.getpqsignerreservation()["skipThroughHeight"], grant["reservedThroughHeight"])
+
+    def wait_for_signer(self, target):
+        receiver = self.nodes[1]
         startup_heights = {receiver.getblockcount()}
         if self.outage_hours and target == OUTAGE_RECOVERY_TARGET:
             # The startup tip is captured once. Governance can finish before
@@ -271,52 +404,69 @@ class ColdRestartTest(PQPrunedSyncTest):
 
         self.wait_until(ready, timeout=180)
         assert_equal(receiver.masternode_status()["state"], "READY")
+
+    def assert_abstained(self, target, offset):
+        receiver = self.nodes[1]
+        marker = f"PQ fixture skipped unreserved target height={target}"
+
+        def skipped():
+            self.tick_receivers([receiver])
+            with receiver.debug_log_path.open(encoding="utf8") as log:
+                log.seek(offset)
+                observed = log.read()
+            assert "PQ fixture collected local share=" not in observed
+            return marker in observed
+
+        self.wait_until(skipped, timeout=180)
+        self.log.info("No shares for excluded target %d despite a live recovery context", target)
+
+    def sign_and_finalize(self, target):
+        source, receiver = self.nodes
+        self.wait_for_signer(target)
         if self.options.managed:
             assert_equal(receiver.masternode_status()["signingReservation"], "AWAITING_GRANT")
             state = receiver.getpqsignerreservation()
-            assert_equal(state["skipThroughHeight"], state["reservedThroughHeight"], 0)
-            if target == OUTAGE_RECOVERY_TARGET:
+            previous = OUTAGE_RECOVERY_TARGET + SIGN_LAG if (
+                target == self.recovery_target and self.options.missed_recovery) else 0
+            assert_equal(state["skipThroughHeight"], state["reservedThroughHeight"], previous)
+            if target == self.recovery_target:
                 self.reserve(target - 1)
             else:
                 assert state["session"] != self.old_grant["session"]
-                assert_equal(self.old_grant["reservedThroughHeight"], target - 1)
+                assert_equal(self.old_grant["reservedThroughHeight"], target - 1 - int(self.options.lost_grant))
                 for field in ("session", "genesis", "protxhash"):
                     wrong = {**state, field: self.old_grant["session"] if field == "session" else "01" * 32}
                     assert_raises_rpc_error(-8, "Signing reservation refused", receiver.setpqsignerreservation,
                                             wrong["session"], wrong["genesis"], wrong["protxhash"], target - 1, target)
-                self.reserve(target)
+                current = self.reserve(target)
+                assert_equal(current["skipThroughHeight"], target - 1)
+                self.log.info("Replacement skipped through %d and can sign at %d", target - 1, target)
+        if self.options.rebuild_tree:
+            self.check_rebuilt_tree()
         authorizer, _ = self.receipt_at(target - SIGN_LAG)
         offset = receiver.debug_log_size(encoding="utf8")
+        self.refill_donor(self.nodes)
         self.log.info("Open the next signing window at target %d", target)
         self.mine_pq_to_height(target + SIGN_LAG)
         self.sync_blocks([source, receiver], timeout=180)
-        if self.options.managed and target == OUTAGE_RECOVERY_TARGET:
-            marker = f"PQ fixture skipped unreserved target height={target}"
-
-            def skipped():
-                self.tick_receivers([receiver])
-                with receiver.debug_log_path.open(encoding="utf8") as log:
-                    log.seek(offset)
-                    observed = log.read()
-                assert "PQ fixture collected local share=" not in observed
-                return marker in observed
-
-            self.wait_until(skipped, timeout=180)
-            self.log.info("No shares at the first unreserved height despite a live recovery context")
-            self.reserve(POST_RECOVERY_NORMAL_TARGET - 1)
-        shares = self.collect_outage_shares(receiver, target, offset, [receiver])
+        if self.options.managed and target == self.recovery_target:
+            self.assert_abstained(target, offset)
+            self.reserve(self.normal_target - 1 - int(self.options.lost_grant))
+        shares = self.collect_outage_shares(receiver, target, offset, [receiver],
+                                            recovery_target=self.recovery_target)
         shares_path = self.root / f"shares-{target}.json"
         shares_path.write_text(json.dumps(list(shares.values())), encoding="utf8")
         bundle = self.root / f"complete-{target}.dat"
         self.fixture_command(["catchup-complete", shares_path, authorizer, BTCC_CANDIDATE_ORIGIN, bundle])
         result = self.read_full_dimension_bundle(bundle)
         transition = result["certificate"][ROSTER_TRANSITION_OFFSET]
-        if target == OUTAGE_RECOVERY_TARGET:
+        if target == self.recovery_target:
             assert_equal(transition, 5)
             self.assert_unchanged_finality(receiver, None)
         else:
             assert transition not in (0, 5)
         self.assert_captured_shares_preserved(result, shares_path)
+        self.log.info("Captured four daemon shares. The certificate contains three plus 798 fixture shares")
         self.remember(result, target)
         self.wait_until(lambda: self.best_id(receiver) == "%064x" % result["logical_hash"], timeout=180)
         for node in self.nodes:

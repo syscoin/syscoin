@@ -51,13 +51,13 @@ public:
         const pq::ChainLockFinalityStoreConfig& config, const uint256& genesis,
         uint64_t revision, const pq::HistoricalSyncBoundary* coverage,
         const std::function<bool(const pq::BTCCReceipt&)>& check,
-        uint64_t& examined, std::size_t budget = 4096)
+        uint64_t& examined, std::size_t budget = 4096, bool* exhausted = nullptr)
         EXCLUSIVE_LOCKS_REQUIRED(cs_main)
     {
         if (!check) {
             return CChainLocksHandler::AdvanceLiveSigningValidationFrontier(
                 frontier, chain, target, prior, config, genesis, revision,
-                /*certificate_status=*/{}, examined, budget, coverage);
+                /*certificate_status=*/{}, examined, budget, coverage, exhausted);
         }
         const auto status = [&](const pq::BTCCReceipt& receipt, const CBlockIndex&) {
             return check(receipt)
@@ -66,7 +66,7 @@ public:
         };
         return CChainLocksHandler::AdvanceLiveSigningValidationFrontier(
             frontier, chain, target, prior, config, genesis, revision,
-            status, examined, budget, coverage);
+            status, examined, budget, coverage, exhausted);
     }
 
     static bool ExtendForGovernance(
@@ -189,11 +189,11 @@ struct History {
                  const HistoricalSyncBoundary* boundary,
                  const std::function<bool(const BTCCReceipt&)>& check,
                  int32_t target = 900, uint64_t revision = 1,
-                 std::size_t budget = 4096)
+                 std::size_t budget = 4096, bool* exhausted = nullptr)
         EXCLUSIVE_LOCKS_REQUIRED(cs_main)
     {
         return Access::Advance(frontier, chain, blocks[target], prior, config,
-                               genesis, revision, boundary, check, examined, budget);
+                               genesis, revision, boundary, check, examined, budget, exhausted);
     }
 };
 
@@ -862,8 +862,9 @@ BOOST_AUTO_TEST_CASE(budgeted_history_scan_preserves_its_frozen_boundary)
         GetHistoricalSyncBoundaryHash(history.genesis, history.config, history.coverage));
 }
 
-// SYSCOIN: An ordinary observer has no signing context to advance the scan.
-BOOST_AUTO_TEST_CASE(ordinary_peer_discovers_deferred_governance_without_a_signer)
+// SYSCOIN: Both observers and signers must check for a deferred superblock
+// before spending the donor's remaining upload on the recovery certificate.
+BOOST_AUTO_TEST_CASE(restart_discovers_deferred_governance_before_requesting_the_receipt)
 {
     int32_t superblock{900};
     while (!CSuperblock::IsValidBlockHeight(superblock)) ++superblock;
@@ -876,17 +877,20 @@ BOOST_AUTO_TEST_CASE(ordinary_peer_discovers_deferred_governance_without_a_signe
     selected.coverage_hash = history.hashes[selected.coverage_height];
     Access::Frontier frontier;
     uint64_t examined{0};
+    bool exhausted{false};
     const auto advance = [&](std::size_t budget) EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
         return history.Advance(frontier, examined, &history.coverage, {},
-                               selected.coverage_height, 1, budget);
+                               selected.coverage_height, 1, budget, &exhausted);
     };
     const auto can_extend = [&]() EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
         return Access::ExtendForGovernance(history.coverage, selected, frontier,
             history.chain, 1, history.genesis, history.config);
     };
     BOOST_CHECK(!advance(1));
+    BOOST_CHECK(exhausted);
     BOOST_CHECK(!can_extend());
     BOOST_CHECK(!advance(history.blocks.size()));
+    BOOST_CHECK(!exhausted);
     BOOST_REQUIRE_EQUAL(frontier.validated_through_height, superblock - 1);
     BOOST_CHECK(can_extend());
     BOOST_CHECK_EQUAL(history.blocks[superblock].nStatus, status);
@@ -897,6 +901,7 @@ BOOST_AUTO_TEST_CASE(ordinary_peer_discovers_deferred_governance_without_a_signe
     frontier = {};
     BOOST_CHECK(!advance(history.blocks.size()));
     BOOST_CHECK_EQUAL(frontier.validated_through_height, 894);
+    BOOST_CHECK(!exhausted);
     BOOST_CHECK(!can_extend());
 }
 
