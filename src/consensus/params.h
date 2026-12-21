@@ -123,8 +123,9 @@ struct Params {
     uint32_t nPQRegistrationCutoffBlocks{0};
     int nPQRosterSnapshotLag{288}; // SYSCOIN: Freeze PQ rosters on an earlier branch-bound snapshot.
     uint32_t nPQFutureHorizonEpochs{0};
-    // Rolling recovery is a separate, explicitly activated consensus profile.
-    // No public network inherits experimental readiness or work-depth choices.
+    // SYSCOIN: Public chains bind recovery to the PQ fork. The independent
+    // height and timing overrides below are for private test schedules.
+    bool fPQRecoveryRefreshAtActivation{false};
     int nPQRecoveryRefreshActivationHeight{-1};
     uint32_t nPQRecoveryRefreshGraceGroups{0};
     uint32_t nPQRecoveryRefreshSnapshotLagBlocks{0};

@@ -9,16 +9,33 @@ from io import BytesIO
 from struct import unpack_from
 
 from feature_pq_chainlocks import PQChainLocksTest
+from test_framework.auxpow_testing import mineAuxpowBlockWithMethods
 from test_framework.messages import CBlock
 from test_framework.util import assert_equal, assert_raises_rpc_error, force_finish_mnsync
 
 
 class RecoveryRefreshTest(PQChainLocksTest):
+    def add_options(self, parser):
+        super().add_options(parser)
+        parser.add_argument("--fork-timing", action="store_true",
+                            help="Exercise the PQ fork timing with AuxPoW outside the BTCC cadence")
+
     def set_test_params(self):
         super().set_test_params()
-        # Group two begins at 1440 + 2 * 1152. This lag puts both the
-        # entropy block and its carrier on the normal AuxPoW cadence.
-        self.refresh_arg = "-pqrecoveryrefresh=2315:142:3:10:8:1:1:24"
+        # Regtest only auto-mines AuxPoW on BTCC candidates. The public
+        # schedule needs the pool to merge-mine F and preserve the G template
+        # even when neither height is a Bitcoin checkpoint.
+        if self.options.fork_timing:
+            self.refresh_arg = "-pqrecoveryrefresh=2315:144:60:60:5:60:5:128"
+        else:
+            self.refresh_arg = "-pqrecoveryrefresh=2315:142:3:10:8:1:1:24"
+
+    def mine_merged(self, node, height):
+        self.mine_pq_to_height(height - 1)
+        if self.is_btcc_candidate(height):
+            return self.mine_one_pq_block()
+        address = node.get_deterministic_priv_key().address
+        return mineAuxpowBlockWithMethods(lambda: node.createauxblock(address), node.submitauxblock)
 
     def check_carrier(self, node, height, group, entropy):
         block = CBlock()
@@ -38,8 +55,7 @@ class RecoveryRefreshTest(PQChainLocksTest):
         node = self.nodes[0]
         force_finish_mnsync(node)
         group = 2
-        snapshot = 3602
-        reference = snapshot - 24
+        snapshot, reference = (3600, 3472) if self.options.fork_timing else (3602, 3578)
         fee_source = node.getnewaddress(address_type="p2mr")
         tiny = node.getnewaddress()
         node.sendmany("", {fee_source: 1, tiny: Decimal("0.00002000")})
@@ -84,11 +100,13 @@ class RecoveryRefreshTest(PQChainLocksTest):
         assert_raises_rpc_error(-8, "outside this group's readiness window", ready, self.mining_address)
 
         self.log.info("Mine the entropy and work carrier using createauxblock and submitauxblock")
-        entropy_height = snapshot + 3
-        carrier_height = entropy_height + 10
-        assert self.is_btcc_candidate(entropy_height) and self.is_btcc_candidate(carrier_height)
-        self.mine_pq_to_height(carrier_height)
-        entropy = node.getblockhash(entropy_height)
+        entropy_height, carrier_height = (3660, 3720) if self.options.fork_timing else (3605, 3615)
+        for height in (entropy_height, carrier_height):
+            assert self.is_btcc_candidate(height) != self.options.fork_timing
+        entropy = self.mine_merged(node, entropy_height)
+        carrier_block = self.mine_merged(node, carrier_height)
+        assert_equal(node.getblockhash(entropy_height), entropy)
+        assert_equal(node.getblockhash(carrier_height), carrier_block)
         carrier = self.check_carrier(node, carrier_height, group, entropy)
         self.mine_pq_to_height(carrier_height + 10)
         self.restart_node(0, extra_args=self.extra_args[0])

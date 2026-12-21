@@ -112,6 +112,7 @@ BASE_SCRIPTS = [
     'feature_poda_recovery.py --descriptors',
     'feature_pq_mining_recovery.py --descriptors',
     'feature_pq_recovery_refresh.py --descriptors',
+    'feature_pq_recovery_refresh.py --descriptors --fork-timing',
     'feature_nevm_publication_restart.py --descriptors',
     'feature_governance_dynamic.py --descriptors',
     'feature_governance.py --descriptors',

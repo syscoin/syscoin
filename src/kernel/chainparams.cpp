@@ -114,6 +114,7 @@ public:
     // SYSCOIN
     CMainParams(const MainNetOptions& opts) {
         m_chain_type = ChainType::MAIN;
+        consensus.fPQRecoveryRefreshAtActivation = true;
         consensus.signet_blocks = false;
         consensus.signet_challenge.clear();
         consensus.nSubsidyHalvingInterval = 210240;
@@ -282,6 +283,7 @@ class CTestNetParams : public CChainParams {
 public:
     CTestNetParams() {
         m_chain_type = ChainType::TESTNET;
+        consensus.fPQRecoveryRefreshAtActivation = true;
         consensus.signet_blocks = false;
         consensus.signet_challenge.clear();
         consensus.nSubsidyHalvingInterval = 210240;

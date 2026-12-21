@@ -933,6 +933,10 @@ usable child roots. Recovery first fixes the selected 400 identities from the
 authenticated source universe and then resolves their child roots; unavailable
 entries are never replaced or backfilled. A selected recovery roster with fewer
 than 300 valid child roots is unusable and cannot contribute to a ChainLock.
+For INITIALIZE and RECOVER, slots 1, 2 and 3 must each meet that floor even if
+one of them is omitted from this certificate. These are the three retained
+quorums that must authorize the next rotation. Slot 0 can fall below 300 only
+if the certificate leaves it out. Each voting roster still needs 267 signatures.
 No old quorum lifetime is extended. Missing commitments do not recreate DKG
 PoSe punishment unless a separate future consensus rule explicitly defines
 such punishment.
@@ -945,11 +949,14 @@ The first stale four-epoch group gets one grace attempt using the exact source
 in the receipted authorization base. Its frozen identity universe is re-scored
 for the current epochs, with child keys resolved at the oldest epoch's
 registration cutoff. This source may be a normal delayed-Bitcoin source or a
-previously accepted PoW-refresh source. Normal receipt progress starts a new
-grace interval; local observations and timers do not.
+previously accepted PoW-refresh source. A new receipted target resets the
+grace calculation. A locally observed certificate or a timer cannot reset it.
 
-With the separately gated refresh profile enabled, later stale groups use only
-their own `POW_REFRESH` source. For absolute group `q`, the chain fixes:
+Mainnet and Tanenbaum enable rolling recovery with PQ activation at `A`.
+Both public fork heights remain unscheduled in this candidate. Setting the
+complete PQ deployment profile binds refresh to the same height automatically.
+There is no second public switch. Each later stale group uses only its own
+`POW_REFRESH` source. For absolute group `q`, the chain fixes
 
 ```text
 R_q = S_q - readiness_window
@@ -965,7 +972,32 @@ The whole preparation window starts at or after refresh activation. Explicit
 minimum cumulative-work conditions cover `S_q` to `F_q` and `G_q` to `A_q`,
 and `G_q` also has a minimum burial depth. Work is measured against the fixed
 starting block's target, not merely a count of blocks after a difficulty drop.
-Public profiles remain disabled. Regtest can set all eight profile values with
+The public schedule uses these block counts on both chains.
+
+| Parameter | Blocks |
+| --- | ---: |
+| Readiness window ending at S | 128 |
+| Snapshot lag before the first epoch of the group | 144 |
+| S to F | 60 |
+| F to G | 60 |
+| Minimum depth of G at the authority cutoff | 5 |
+| Minimum S to F work, in units of the work at S | 60 |
+| Minimum G to the cutoff work, in units of the work at G | 5 |
+
+After NEVM activation the ordinary difficulty interval is 144 blocks. The
+epoch origin is a multiple of 1,440 and the group length is 1,152. S therefore
+falls on a retarget boundary and F and G are within that same interval.
+Tanenbaum's special minimum-difficulty blocks count at their actual work.
+If S sets a harder target, even one such block in the next 60 can leave
+the group short of the required work. Missing either work floor skips
+that group. The next attempt needs fresh readiness and its own work sample.
+
+Operators preparing for a retry should watch the next group's window as soon
+as the grace attempt stalls. The reference block follows the previous
+group's scheduled target by just 7 to 16 blocks. Pools should merge-mine F and
+preserve the G coinbase commitment even outside BTCC candidate heights.
+Qualify the miner templates, readiness submissions and operator key horizon
+before publishing a fork height. Regtest can override the timing with
 `-pqrecoveryrefresh=start:snapshot-lag:entropy-delay:carrier-delay:carrier-depth:snapshot-work:carrier-work:readiness-window`.
 
 Registry and roster configuration validation also require all four recovery
@@ -988,7 +1020,8 @@ Fund the readiness fee from a wallet address with confirmed spendable
 outputs. Core selects a subset at that address and returns change there.
 It excludes registered collateral and will fail if the specified address
 cannot cover the fee. `feature_pq_recovery_refresh.py` exercises this
-policy and the first eligible AuxPoW carrier with regtest refresh enabled.
+policy with regtest refresh enabled. Its `--fork-timing` variant checks the
+public timing and an AuxPoW carrier outside the BTCC cadence.
 
 `G_q` may carry one canonical bounded `pqrw` commitment containing an AuxPoW
 proof binding the exact child block `F_q`, validated at `F_q`'s child difficulty.
@@ -1503,8 +1536,8 @@ but target-local receipts and deterministic-MN changes affect roster authority
 only in the next signing round.
 
 At a `RECOVER` target, the latest receipted certificate fixes the exact
-authorization base. The grace attempt reuses its authenticated source; later
-attempts under the enabled refresh profile use their own `S_q` ready universe
+authorization base. The grace attempt reuses its authenticated source. Later
+public attempts use their own `S_q` ready universe
 and `G_q` work commitment. Absolute group and epoch numbers domain-separate
 the roster selections. Once the source universe is frozen, subsequent root
 availability never changes ordering. Child keys are fixed at the oldest
@@ -1520,7 +1553,7 @@ cannot privately switch the roster state or trigger a competing normal
 rotation. Normal signing then resumes and ordinary rotations drain the
 recovery rosters. If an attempt never reaches threshold, the next phase-3 group
 selects four fresh absolute-epoch rosters from that group's objective source.
-The disabled refresh profile retains its fixed source across attempts.
+Private test profiles with refresh disabled retain their fixed source across attempts.
 Recovery therefore needs neither Bitcoin RPC on full nodes nor approval from
 the failed active rosters.
 Before the network's first winner, initialization advances through canonical

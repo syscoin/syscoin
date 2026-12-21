@@ -3612,6 +3612,7 @@ BOOST_AUTO_TEST_CASE(
         uint32_t cutoff{consensus.nPQRegistrationCutoffBlocks};
         uint32_t future{consensus.nPQFutureHorizonEpochs};
         int activation{consensus.nPQActivationHeight};
+        int btcc_origin{consensus.nPQBTCCCandidateOrigin};
         ~RestoreProfile()
         {
             consensus.DIP0003Height = dip3;
@@ -3620,6 +3621,7 @@ BOOST_AUTO_TEST_CASE(
             consensus.nPQRegistrationCutoffBlocks = cutoff;
             consensus.nPQFutureHorizonEpochs = future;
             consensus.nPQActivationHeight = activation;
+            consensus.nPQBTCCCandidateOrigin = btcc_origin;
         }
     } restore{consensus};
 
@@ -3641,12 +3643,16 @@ BOOST_AUTO_TEST_CASE(
     consensus.nPQRegistrationCutoffBlocks = 144;
     consensus.nPQFutureHorizonEpochs = 8;
     consensus.nPQActivationHeight = activation_height;
+    // SYSCOIN: This deployment exercises the public recovery schedule.
+    // The first joint ChainLock and BTCC slot follows activation by one block.
+    consensus.nPQBTCCCandidateOrigin = authorizer_height;
     llmq::pq::PQRegistryConfig registry_config;
     BOOST_REQUIRE(llmq::pq::GetPQRegistryConfig(
                       consensus, registry_config) ==
                   llmq::pq::PQRegistryDeploymentResult::VALID);
     BOOST_REQUIRE(Consensus::CheckPQActivationConfiguration(consensus) ==
                   Consensus::PQActivationResult::VALID);
+    BOOST_CHECK_EQUAL(registry_config.recovery_refresh.activation_height, activation_height);
 
     const ScopedDiskDBPath disk_db;
     auto db_params = DBParams{
@@ -4458,6 +4464,7 @@ BOOST_FIXTURE_TEST_CASE(
         uint32_t cutoff{consensus.nPQRegistrationCutoffBlocks};
         uint32_t future{consensus.nPQFutureHorizonEpochs};
         int activation_height{consensus.nPQActivationHeight};
+        bool refresh_at_activation{consensus.fPQRecoveryRefreshAtActivation};
         ~RestoreProfile()
         {
             fRegTest = regtest;
@@ -4466,6 +4473,7 @@ BOOST_FIXTURE_TEST_CASE(
             consensus.nPQRegistrationCutoffBlocks = cutoff;
             consensus.nPQFutureHorizonEpochs = future;
             consensus.nPQActivationHeight = activation_height;
+            consensus.fPQRecoveryRefreshAtActivation = refresh_at_activation;
         }
     } restore{consensus};
     fRegTest = false;
@@ -4593,6 +4601,14 @@ BOOST_FIXTURE_TEST_CASE(
     // The empty GC journal can adopt the configured height-only activation
     // before any destructive authorization has been published.
     consensus.nPQActivationHeight = start_height + gc_boundary_offset;
+    // SYSCOIN: This isolated inverse-journal test has no registry or BTCC
+    // state. A public PQ activation must reject that incomplete deployment.
+    llmq::pq::PQRegistryConfig registry_config;
+    BOOST_REQUIRE(llmq::pq::GetPQRegistryConfig(consensus, registry_config) ==
+                  llmq::pq::PQRegistryDeploymentResult::INVALID_CONFIGURATION);
+    consensus.fPQRecoveryRefreshAtActivation = false;
+    BOOST_REQUIRE(llmq::pq::GetPQRegistryConfig(consensus, registry_config) ==
+                  llmq::pq::PQRegistryDeploymentResult::DISABLED);
     db_params.wipe_data = false;
 
 
