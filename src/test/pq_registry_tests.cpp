@@ -7,6 +7,7 @@
 
 #include <arith_uint256.h>
 #include <chain.h>
+#include <consensus/merkle.h>
 #include <consensus/params.h>
 #include <masternode/pq_operatorkeys.h>
 #include <test/util/pq_role_key.h>
@@ -17,9 +18,13 @@
 #include <llmq/pq_global_auth.h>
 #include <llmq/pq_quorum_builder.h>
 #include <messagesigner.h>
+#include <node/blockstorage.h>
+#include <pow.h>
 #include <test/util/pq_crypto_batch.h>
+#include <test/util/pq_refresh_handoff.h>
 #include <test/util/setup_common.h>
 #include <util/fs.h>
+#include <validation.h>
 
 #include <boost/test/unit_test.hpp>
 
@@ -842,7 +847,7 @@ BOOST_AUTO_TEST_CASE(recovery_readiness_branch_window_atomic_snapshot_and_undo)
     BOOST_CHECK(error.result == PQRegistryResult::INVALID_RECOVERY_READINESS);
 }
 
-BOOST_AUTO_TEST_CASE(authenticated_new_population_replaces_only_refreshed_recovery_source)
+BOOST_FIXTURE_TEST_CASE(authenticated_new_population_replaces_only_refreshed_recovery_source, RegTestingSetup)
 {
     const std::size_t subprocess_workers{pq_test_crypto::RequestedWorkerCount()};
     const std::size_t available_workers{
@@ -899,19 +904,14 @@ BOOST_AUTO_TEST_CASE(authenticated_new_population_replaces_only_refreshed_recove
                            << worker_count << " workers joined)");
     };
 
-    auto config{FastConfig()};
-    config.btcc_schedule.candidate_origin = 1440;
-    config.recovery_refresh = RecoveryRefreshConfig{
-        .activation_height = 1100,
-        .grace_groups = 1,
-        .snapshot_lag_blocks = 4,
-        .entropy_delay_blocks = 2,
-        .carrier_delay_blocks = 2,
-        .carrier_min_depth_blocks = 2,
-        .snapshot_min_work_blocks = 1,
-        .carrier_min_work_blocks = 1,
-        .readiness_window_blocks = 20,
-    };
+    auto& chainman{*Assert(m_node.chainman)};
+    auto params{chainman.GetConsensus()};
+    params.nPQActivationHeight = 2'305;
+    params.fPQRecoveryRefreshAtActivation = true;
+    auto config{Config()};
+    config.registration_cutoff_blocks = 288;
+    config.btcc_schedule.candidate_origin = params.nPQActivationHeight;
+    config.recovery_refresh = GetRecoveryRefreshConfig(params);
     BOOST_REQUIRE(config.IsValid());
     const auto grace{DeriveRecoveryRefreshCoordinates(
         config.schedule, config.btcc_schedule, config.recovery_refresh, 1)};
@@ -920,13 +920,17 @@ BOOST_AUTO_TEST_CASE(authenticated_new_population_replaces_only_refreshed_recove
     const auto later{DeriveRecoveryRefreshCoordinates(
         config.schedule, config.btcc_schedule, config.recovery_refresh, 3)};
     BOOST_REQUIRE(grace && refresh && later);
-    const auto last_normal{NextEligibleChainLockTargetHeight(
-        config.schedule, config.schedule.epoch_origin - 1)};
-    BOOST_REQUIRE(last_normal);
+    BOOST_REQUIRE_EQUAL(refresh->readiness_reference_height, 3'472);
+    BOOST_REQUIRE_EQUAL(refresh->snapshot_height, 3'600);
+    BOOST_REQUIRE_EQUAL(refresh->entropy_height, 3'660);
+    BOOST_REQUIRE_EQUAL(refresh->carrier_height, 3'720);
+    BOOST_REQUIRE_EQUAL(refresh->target_height, 4'615);
+    BOOST_REQUIRE_EQUAL(later->target_height, 5'765);
+    constexpr int32_t last_normal{2'355};
     BOOST_CHECK(GetRecoveryRefreshMode(config.schedule, config.btcc_schedule,
-        config.recovery_refresh, grace->target_height, *last_normal) == RecoveryRefreshMode::FROZEN_SOURCE);
+        config.recovery_refresh, grace->target_height, last_normal) == RecoveryRefreshMode::FROZEN_SOURCE);
     BOOST_CHECK(GetRecoveryRefreshMode(config.schedule, config.btcc_schedule,
-        config.recovery_refresh, refresh->target_height, *last_normal) == RecoveryRefreshMode::POW_REFRESHED_SOURCE);
+        config.recovery_refresh, refresh->target_height, last_normal) == RecoveryRefreshMode::POW_REFRESHED_SOURCE);
 
     constexpr std::size_t OLD_COUNT{QUORUM_SIZE};
     constexpr std::size_t FRESH_COUNT{QUORUM_SIZE};
@@ -935,10 +939,18 @@ BOOST_AUTO_TEST_CASE(authenticated_new_population_replaces_only_refreshed_recove
     static_assert(POPULATION <= pq_test_crypto::MAX_JOBS);
     constexpr int32_t NEW_REGISTRATION_HEIGHT{2300};
     const int32_t late_registration_height{refresh->snapshot_height + 2};
-    const int32_t tip_height{later->readiness_reference_height + 1};
-    const uint256 genesis{NonNullHash(980'000)};
+    // Continue through the next ordinary epoch to test the readiness floor
+    // after the recovered beacon rotates out of the first quorum slot.
+    constexpr int32_t tip_height{6'100};
+    const uint256 genesis{params.hashGenesisBlock};
     std::vector<uint256> hashes(static_cast<std::size_t>(tip_height) + 1);
-    std::vector<CBlockIndex> indexes(static_cast<std::size_t>(tip_height) + 1);
+    std::vector<CBlockIndex*> indexes(hashes.size());
+    {
+        LOCK(cs_main);
+        indexes[0] = chainman.ActiveTip();
+        BOOST_REQUIRE(indexes[0] && indexes[0]->GetBlockHash() == genesis);
+    }
+    hashes[0] = genesis;
     std::vector<uint256> pro_tx_hashes;
     std::vector<OperatorCredential> keys;
     std::vector<CKey> owner_keys;
@@ -994,8 +1006,8 @@ BOOST_AUTO_TEST_CASE(authenticated_new_population_replaces_only_refreshed_recove
             return generated_keys[member].has_value();
         });
     }
-    // Only three individual readiness transactions need parent-side secret keys
-    // in subprocess mode. Importing every key would recompute every root here.
+    // Import only the two individually used keys in subprocess mode to
+    // avoid recomputing every operator root in the main process.
     std::map<std::size_t, OperatorCredential> individual_keys;
     const auto individual_key = [&](std::size_t member) -> const OperatorCredential& {
         if (subprocess_workers == 0) return keys.at(member);
@@ -1110,7 +1122,8 @@ BOOST_AUTO_TEST_CASE(authenticated_new_population_replaces_only_refreshed_recove
 
     PQRegistryManager manager(MemoryDB(980), genesis, config);
     PQRegistryError registry_error;
-    const auto callbacks_at = [&](int32_t height) {
+    const auto callbacks_at = [&](const CBlockIndex& parent) {
+        const int32_t height{parent.nHeight + 1};
         PQRegistryCallbacks callbacks;
         callbacks.dmn_exists_before = [&, height](const uint256& pro_tx_hash) {
             const auto found{population_index.find(pro_tx_hash)};
@@ -1128,15 +1141,116 @@ BOOST_AUTO_TEST_CASE(authenticated_new_population_replaces_only_refreshed_recove
                     VerifyGlobalOwnerRegistrationAuthorization(genesis, payload,
                         owner_keys[found->second].GetPubKey().GetID());
             };
-        callbacks.lookup_block_hash = [&, height](int32_t requested) -> std::optional<uint256> {
-            if (requested < 0 || requested >= height) return std::nullopt;
-            return hashes.at(static_cast<std::size_t>(requested));
+        callbacks.lookup_block_hash = [&parent](int32_t requested) -> std::optional<uint256> {
+            const auto* ancestor{parent.GetAncestor(requested)};
+            if (!ancestor) return std::nullopt;
+            return ancestor->GetBlockHash();
         };
         return callbacks;
     };
-    BOOST_TEST_MESSAGE("PQ population registry replay: heights 0.." << tip_height
-                       << " on the main thread (crypto batch capacity " << available_workers << ")");
-    for (int32_t height{0}; height <= tip_height; ++height) {
+    std::map<int32_t, std::vector<CTransactionRef>> declarations;
+    const auto declare_ready = [&](const RecoveryRefreshCoordinates& round, const char* phase) {
+        BOOST_TEST_MESSAGE("PQ population readiness preparation: " << FRESH_COUNT
+                           << " payloads at height " << round.readiness_reference_height + 1 << " on the main thread");
+        std::vector<CMutableTransaction> readiness_transactions;
+        readiness_transactions.reserve(FRESH_COUNT);
+        std::vector<RecoveryReadinessTxPayload> payloads(FRESH_COUNT);
+        std::vector<uint256> digests(FRESH_COUNT);
+        std::vector<GlobalSignature> signatures(FRESH_COUNT);
+        for (std::size_t index{0}; index < FRESH_COUNT; ++index) {
+            const std::size_t member{OLD_COUNT + index};
+            readiness_transactions.push_back(BaseTransaction(
+                985'000 + round.group * 1'000 + static_cast<uint32_t>(member), PQ_RECOVERY_READINESS_TX_VERSION));
+            auto& payload{payloads[index]};
+            payload.readiness.pro_tx_hash = pro_tx_hashes[member];
+            payload.readiness.global_key_version = registered_keys[member].key_version;
+            payload.readiness.group = round.group;
+            payload.readiness.reference_height = round.readiness_reference_height;
+            payload.readiness.reference_hash = hashes[round.readiness_reference_height];
+            payload.readiness.transaction_inputs_hash = CalcTxInputsHash(CTransaction(readiness_transactions.back()));
+            const auto digest{GetRecoveryReadinessAuthorizationHash(genesis,
+                registered_keys[member], payload.readiness)};
+            BOOST_REQUIRE(digest);
+            digests[index] = *digest;
+        }
+        constexpr auto readiness_purpose{GlobalAuthPurpose::RECOVERY_READINESS};
+        if (subprocess_workers != 0) {
+            signatures = sign_subprocesses(OLD_COUNT, digests, readiness_purpose, phase);
+        } else {
+            parallel_crypto(FRESH_COUNT, "readiness signing", [&](std::size_t index) {
+                const auto& digest{digests[index]};
+                return keys[OLD_COUNT + index].Sign(readiness_purpose, digest, signatures[index]);
+            });
+        }
+        for (std::size_t index{0}; index < FRESH_COUNT; ++index) {
+            payloads[index].signature = signatures[index];
+            SetTxPayload(readiness_transactions[index], payloads[index]);
+            // Use every block in the window and reserve the last declaration
+            // for the snapshot itself, so the other branch differs by just one.
+            const auto offset{index * (config.recovery_refresh.readiness_window_blocks - 1) / (FRESH_COUNT - 1)};
+            const auto height{round.readiness_reference_height + 1 + static_cast<int32_t>(offset)};
+            declarations[height].push_back(MakeTransactionRef(std::move(readiness_transactions[index])));
+        }
+        BOOST_REQUIRE_EQUAL(declarations.at(round.snapshot_height).size(), 1U);
+    };
+
+    // SYSCOIN: Verify both actual entropy headers and their serialized
+    // coinbase commitments before publishing any validated carrier fields.
+    const auto connect = [&](const CBlockIndex& previous, std::vector<CTransactionRef> transactions,
+                             const RecoveryRefreshCoordinates& round, RecoveryRefreshWorkCommitment& work) {
+        const auto height{previous.nHeight + 1};
+        std::vector<uint8_t> extra;
+        if (height == round.carrier_height) BOOST_REQUIRE(AppendRecoveryRefreshWorkCommitment(extra, work));
+        CMutableTransaction coinbase;
+        coinbase.vin.resize(1);
+        coinbase.vin[0].scriptSig = CScript{} << height << OP_0;
+        coinbase.vout.emplace_back(0, CScript{} << OP_RETURN << extra);
+        transactions.insert(transactions.begin(), MakeTransactionRef(std::move(coinbase)));
+        auto block{Block(previous.GetBlockHash(), 988'000 + static_cast<uint32_t>(height), std::move(transactions))};
+        block.SetBaseVersion(1, params.nAuxpowChainId);
+        block.hashMerkleRoot = BlockMerkleRoot(block);
+        if (height == round.entropy_height) {
+            work = test::MineRefreshWork(block, params, round.group);
+        } else {
+            while (!CheckProofOfWork(block.GetHash(), block.nBits, params)) ++block.nNonce;
+        }
+        CBlockIndex* index;
+        {
+            LOCK(cs_main);
+            index = chainman.m_blockman.AddToBlockIndex(block, chainman.m_best_header);
+            BOOST_REQUIRE(index && index->pprev == &previous);
+            index->nStatus = BLOCK_VALID_SCRIPTS | BLOCK_HAVE_DATA |
+                BLOCK_PQ_BTCC_INDEX_VALIDATED | BLOCK_PQ_RECEIPT_INDEX_VALIDATED | BLOCK_GOVERNANCE_VALIDATED;
+            index->nTx = block.vtx.size();
+            index->nChainTx = previous.nChainTx + index->nTx;
+            index->pqPaymentProbationStateHash = NonNullHash(950'000);
+        }
+        if (height == round.carrier_height) {
+            std::optional<RecoveryRefreshWorkCommitment> decoded;
+            BOOST_REQUIRE(ExtractRecoveryRefreshWorkCommitment(block, decoded) && decoded);
+            const auto sample{VerifyRecoveryRefreshWorkCommitment(config.schedule, config.btcc_schedule,
+                config.recovery_refresh, round, *index, *decoded, params)};
+            BOOST_REQUIRE(sample);
+            index->pqRecoveryRefreshGroup = sample->Group();
+            index->pqRecoveryRefreshEntropyBlockHash = sample->EntropyBlockHash();
+            index->pqRecoveryRefreshParentWorkHash = sample->ParentWorkHash();
+            index->pqRecoveryRefreshCommitmentHash = sample->CommitmentHash();
+            index->pqRecoveryRefreshWorkValidated = true;
+        }
+        if (height == round.authority_height) {
+            BOOST_REQUIRE(ValidateIndexedRecoveryRefreshWork(config.schedule, config.btcc_schedule,
+                config.recovery_refresh, round, *index));
+        }
+        if (height >= config.preparation_height) {
+            BOOST_REQUIRE_MESSAGE(manager.ProcessBlock(block, height, callbacks_at(previous), {}, false, registry_error),
+                "Registry replay failed at " << height << ": " << PQRegistryResultString(registry_error.result));
+        }
+        return index;
+    };
+    RecoveryRefreshWorkCommitment work;
+    for (int32_t height{1}; height <= tip_height; ++height) {
+        if (height == refresh->readiness_reference_height + 1) declare_ready(*refresh, "readiness");
+        if (height == later->readiness_reference_height + 1) declare_ready(*later, "renewal");
         std::vector<CTransactionRef> transactions;
         if (height == config.preparation_height) transactions = old_registrations;
         else if (height == NEW_REGISTRATION_HEIGHT) transactions = fresh_registrations;
@@ -1144,83 +1258,29 @@ BOOST_AUTO_TEST_CASE(authenticated_new_population_replaces_only_refreshed_recove
         else if (height == grace->readiness_reference_height + 1) {
             transactions.push_back(RecoveryReadinessTransaction(genesis, pro_tx_hashes[0],
                 registered_keys[0], individual_key(0), *grace, hashes[grace->readiness_reference_height], 984'000));
-        } else if (height == refresh->readiness_reference_height + 1) {
-            BOOST_TEST_MESSAGE("PQ population readiness preparation: " << FRESH_COUNT
-                               << " payloads at height " << height << " on the main thread");
-            std::vector<CMutableTransaction> readiness_transactions;
-            readiness_transactions.reserve(FRESH_COUNT);
-            std::vector<RecoveryReadinessTxPayload> payloads(FRESH_COUNT);
-            std::vector<uint256> digests(FRESH_COUNT);
-            std::vector<GlobalSignature> signatures(FRESH_COUNT);
-            for (std::size_t index{0}; index < FRESH_COUNT; ++index) {
-                const std::size_t member{OLD_COUNT + index};
-                readiness_transactions.push_back(BaseTransaction(
-                    985'000 + static_cast<uint32_t>(member), PQ_RECOVERY_READINESS_TX_VERSION));
-                auto& payload{payloads[index]};
-                payload.readiness.pro_tx_hash = pro_tx_hashes[member];
-                payload.readiness.global_key_version = registered_keys[member].key_version;
-                payload.readiness.group = refresh->group;
-                payload.readiness.reference_height = refresh->readiness_reference_height;
-                payload.readiness.reference_hash = hashes[refresh->readiness_reference_height];
-                payload.readiness.transaction_inputs_hash = CalcTxInputsHash(CTransaction(readiness_transactions.back()));
-                const auto digest{GetRecoveryReadinessAuthorizationHash(genesis,
-                    registered_keys[member], payload.readiness)};
-                BOOST_REQUIRE(digest);
-                digests[index] = *digest;
-            }
-            constexpr auto readiness_purpose{GlobalAuthPurpose::RECOVERY_READINESS};
-            if (subprocess_workers != 0) {
-                signatures = sign_subprocesses(OLD_COUNT, digests, readiness_purpose, "readiness");
-            } else {
-                parallel_crypto(FRESH_COUNT, "readiness signing", [&](std::size_t index) {
-                    const auto& digest{digests[index]};
-                    return keys[OLD_COUNT + index].Sign(readiness_purpose, digest, signatures[index]);
-                });
-            }
-            for (std::size_t index{0}; index < FRESH_COUNT; ++index) {
-                payloads[index].signature = signatures[index];
-                SetTxPayload(readiness_transactions[index], payloads[index]);
-                transactions.push_back(MakeTransactionRef(std::move(readiness_transactions[index])));
-            }
-            BOOST_TEST_MESSAGE("PQ population registry replay: resuming at height " << height
-                               << " on the main thread (crypto workers joined)");
-        } else if (height == tip_height) {
-            transactions.push_back(RecoveryReadinessTransaction(genesis, pro_tx_hashes[OLD_COUNT],
-                registered_keys[OLD_COUNT], individual_key(OLD_COUNT), *later,
-                hashes[later->readiness_reference_height], 986'000));
+        } else if (auto it{declarations.find(height)}; it != declarations.end()) {
+            transactions = std::move(it->second);
         }
-        if (transactions.empty()) transactions.push_back(OrdinaryTransaction(987'000 + height));
-        const auto block{Block(height == 0 ? uint256{} : hashes[height - 1],
-            988'000 + static_cast<uint32_t>(height), std::move(transactions))};
-        hashes[height] = height == 0 ? genesis : block.GetHash();
-        auto& index{indexes[height]};
-        index.nHeight = height;
-        index.phashBlock = &hashes[height];
-        index.pprev = height == 0 ? nullptr : &indexes[height - 1];
-        index.nBits = block.nBits;
-        {
-            LOCK(cs_main);
-            index.nStatus = BLOCK_VALID_SCRIPTS;
-        }
-        index.nChainWork = (height == 0 ? arith_uint256{} : indexes[height - 1].nChainWork) + GetBlockProof(index);
-        index.BuildSkip();
-        if (height >= config.preparation_height) {
-            BOOST_REQUIRE_MESSAGE(manager.ProcessBlock(block, height, callbacks_at(height), {}, false, registry_error),
-                "Registry replay failed at " << height << ": " << PQRegistryResultString(registry_error.result));
-        }
+        const auto& round{height <= refresh->target_height ? *refresh : *later};
+        indexes[height] = connect(*indexes[height - 1], std::move(transactions), round, work);
+        hashes[height] = indexes[height]->GetBlockHash();
     }
-    BOOST_TEST_MESSAGE("PQ population registry replay: complete through height " << tip_height
-                       << "; checking frozen rosters on the main thread");
-    // This is the validated block-index seam: independent work-commitment
-    // tests exercise proof parsing and validation before these fields publish.
-    auto& carrier{indexes[refresh->carrier_height]};
-    carrier.pqRecoveryRefreshWorkValidated = true;
-    carrier.pqRecoveryRefreshGroup = refresh->group;
-    carrier.pqRecoveryRefreshEntropyBlockHash = hashes[refresh->entropy_height];
-    carrier.pqRecoveryRefreshParentWorkHash = NonNullHash(989'000);
-    carrier.pqRecoveryRefreshCommitmentHash = NonNullHash(989'001);
-    BOOST_REQUIRE(ValidateIndexedRecoveryRefreshWork(config.schedule, config.btcc_schedule,
-        config.recovery_refresh, *refresh, indexes[refresh->authority_height]));
+    {
+        LOCK(cs_main);
+        chainman.ActiveChainstate().m_chain.SetTip(*indexes.back());
+    }
+    // Both shortage controls use the matching branch ancestry and valid merged work.
+    const auto withhold_last = [&](const RecoveryRefreshCoordinates& round) {
+        RecoveryRefreshWorkCommitment fork_work;
+        CBlockIndex* tip{indexes[round.snapshot_height - 1]};
+        const auto end{round.target_height + static_cast<int32_t>(PQ_BTCC_NEVM_LAG + PQ_CL_SIGN_LAG)};
+        while (tip->nHeight < end) tip = connect(*tip, {}, round, fork_work);
+        BOOST_REQUIRE(tip->nChainWork > indexes[round.target_height]->nChainWork);
+        return tip;
+    };
+    const auto* short_first{withhold_last(*refresh)};
+    const auto* short_retry{withhold_last(*later)};
+    BOOST_REQUIRE_EQUAL(short_retry->nHeight, 5'780);
     BOOST_REQUIRE(manager.Flush());
     test::PQRegistryManagerTestAccess::DropAllCaches(manager);
 
@@ -1234,7 +1294,7 @@ BOOST_AUTO_TEST_CASE(authenticated_new_population_replaces_only_refreshed_recove
         for (std::size_t member{0}; member < count; ++member) list.AddMN(members[member], false);
         return QuorumSnapshotState{std::move(list), view.ShareOperatorStates()};
     };
-    QuorumBuildConfig build_config{config.schedule, 144, config.registration_cutoff_blocks,
+    QuorumBuildConfig build_config{config.schedule, 288, config.registration_cutoff_blocks,
         config.future_horizon_epochs, config.btcc_schedule, config.recovery_refresh};
     auto cache{FrozenQuorumRosterCache::Create(genesis, build_config, snapshot_lookup, false)};
     BOOST_REQUIRE(cache);
@@ -1247,7 +1307,7 @@ BOOST_AUTO_TEST_CASE(authenticated_new_population_replaces_only_refreshed_recove
     beacon.future_btc_hash = NonNullHash(989'003);
     BOOST_REQUIRE(old_source.IsStructurallyValid());
     QuorumBuildError build_error;
-    const auto old_universe{cache->GetOrCaptureRecoveryUniverse(old_source, indexes.back(), &build_error)};
+    const auto old_universe{cache->GetOrCaptureRecoveryUniverse(old_source, *indexes.back(), &build_error)};
     BOOST_REQUIRE(old_universe);
     BOOST_CHECK_EQUAL(old_universe->Members().size(), OLD_COUNT);
     for (const auto& member : old_universe->Members()) {
@@ -1255,13 +1315,13 @@ BOOST_AUTO_TEST_CASE(authenticated_new_population_replaces_only_refreshed_recove
     }
     const auto grace_window{MakeRecoveryRosterBeaconWindow(old_source, grace->first_epoch + ACTIVE_QUORUMS - 1)};
     BOOST_REQUIRE(grace_window);
-    const auto old_rosters{cache->GetActive(grace->target_height, indexes.back(), grace_window->active, &build_error)};
+    const auto old_rosters{cache->GetActive(grace->target_height, *indexes.back(), grace_window->active, &build_error)};
     BOOST_REQUIRE(old_rosters);
     for (const auto& roster : *old_rosters) {
         for (const auto& member : roster.members) BOOST_CHECK(population_index.at(member.pro_tx_hash) < OLD_COUNT);
     }
 
-    const auto fresh_universe{cache->BuildPoWRefreshUniverse(refresh->group, indexes.back(), &build_error)};
+    const auto fresh_universe{cache->BuildPoWRefreshUniverse(refresh->group, *indexes.back(), &build_error)};
     BOOST_REQUIRE(fresh_universe);
     BOOST_CHECK_EQUAL(fresh_universe->Members().size(), FRESH_COUNT);
     for (const auto& member : fresh_universe->Members()) {
@@ -1270,7 +1330,7 @@ BOOST_AUTO_TEST_CASE(authenticated_new_population_replaces_only_refreshed_recove
     }
     const auto refreshed_window{MakeRecoveryRosterBeaconWindow(fresh_universe->Source(), refresh->first_epoch + ACTIVE_QUORUMS - 1)};
     BOOST_REQUIRE(refreshed_window);
-    const auto fresh_rosters{cache->GetActive(refresh->target_height, indexes.back(), refreshed_window->active, &build_error)};
+    const auto fresh_rosters{cache->GetActive(refresh->target_height, *indexes.back(), refreshed_window->active, &build_error)};
     BOOST_REQUIRE(fresh_rosters);
     for (const auto& roster : *fresh_rosters) {
         BOOST_CHECK_EQUAL(roster.descriptor.valid_count, QUORUM_SIZE);
@@ -1299,11 +1359,43 @@ BOOST_AUTO_TEST_CASE(authenticated_new_population_replaces_only_refreshed_recove
         registered_keys[LATE_INDEX], individual_key(LATE_INDEX), *refresh,
         hashes[refresh->readiness_reference_height], 989'004)};
     BOOST_CHECK(!manager.ValidateTransaction(*late_ready, hashes[late_registration_height],
-        late_registration_height + 1, callbacks_at(late_registration_height + 1), true, registry_error));
+        late_registration_height + 1, callbacks_at(*indexes[late_registration_height]), true, registry_error));
     BOOST_CHECK(registry_error.result == PQRegistryResult::INVALID_RECOVERY_READINESS);
-    const auto reconstructed{cache->BuildPoWRefreshUniverse(refresh->group, indexes[refresh->target_height], &build_error)};
+    const auto reconstructed{cache->BuildPoWRefreshUniverse(refresh->group, *indexes[refresh->target_height], &build_error)};
     BOOST_REQUIRE(reconstructed);
     BOOST_CHECK(*reconstructed == *fresh_universe);
+
+    const auto check_window = [&](const RecoveryRefreshCoordinates& round, const CBlockIndex& fork) {
+        for (const auto* tip : std::array<const CBlockIndex*, 2>{indexes.back(), &fork}) {
+            const auto* snapshot{tip->GetAncestor(round.snapshot_height)};
+            BOOST_REQUIRE(snapshot);
+            const auto state{snapshot_lookup(*snapshot)};
+            BOOST_REQUIRE(state && state->operator_key_states);
+            const auto& keys_at_snapshot{*state->operator_key_states};
+            const auto count{std::count_if(keys_at_snapshot.begin(), keys_at_snapshot.end(),
+                [&](const OperatorKeyState& key) {
+                    return key.IsRecoveryReady(round.group, round.readiness_reference_height,
+                        hashes[round.readiness_reference_height], round.snapshot_height);
+                })};
+            BOOST_REQUIRE_EQUAL(count, tip == &fork ? 399 : 400);
+        }
+        BOOST_REQUIRE(!cache->BuildPoWRefreshUniverse(round.group, fork, &build_error));
+        BOOST_REQUIRE(build_error == QuorumBuildError::INSUFFICIENT_ELIGIBLE_MEMBERS);
+        BOOST_TEST_MESSAGE("Group " << round.group << " work validated at F=" << round.entropy_height
+                           << ", G=" << round.carrier_height << ". 399 declarations rejected through "
+                           << fork.nHeight << ". 400 admitted on the other branch.");
+    };
+    check_window(*refresh, *short_first);
+    check_window(*later, *short_retry);
+    const auto renewed{cache->BuildPoWRefreshUniverse(later->group, *indexes.back(), &build_error)};
+    BOOST_REQUIRE(renewed);
+    BOOST_REQUIRE_EQUAL(renewed->Members().size(), FRESH_COUNT);
+    BOOST_CHECK(renewed->Source() != fresh_universe->Source());
+    for (const auto& member : renewed->Members()) {
+        const auto index{population_index.at(member.pro_tx_hash)};
+        BOOST_REQUIRE(index >= OLD_COUNT && index < LATE_INDEX);
+    }
+    test::CheckRefreshHandoff(m_node, indexes, snapshot_lookup, renewed);
 }
 
 BOOST_AUTO_TEST_CASE(local_failures_are_not_candidate_failures)
