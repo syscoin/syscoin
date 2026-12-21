@@ -15,6 +15,7 @@ import sys
 import hashlib
 import datetime
 import time
+import tempfile
 import glob
 from collections import namedtuple
 
@@ -35,8 +36,10 @@ def get_blk_dt(blk_hdr):
 def get_block_hashes(settings):
     blkindex = []
     with open(settings['hashlist'], "r", encoding="utf8") as f:
-        for line in f:
-            line = line.rstrip()
+        for number, line in enumerate(f, 1):
+            line = line.strip().lower()
+            if not re.fullmatch(r'[0-9a-f]{64}', line):
+                raise ValueError(f"Invalid block hash on line {number}")
             if settings['rev_hash_bytes'] == 'true':
                 line = bytes.fromhex(line)[::-1].hex()
             blkindex.append(line)
@@ -106,44 +109,35 @@ class BlockDataCopier:
             self.fileOutput = False
         if settings['file_timestamp'] != 0:
             self.setFileTime = True
-        if settings['split_timestamp'] != 0:
+        if not self.fileOutput and settings['split_timestamp'] != 0:
             self.timestampSplit = True
         # Extents and cache for out-of-order blocks
         self.blockExtents = {}
         self.outOfOrderData = {}
         self.outOfOrderSize = 0 # running total size for items in outOfOrderData
 
-    def writeBlock(self, inhdr, blk_hdr, rawblock):
-        blockSizeOnDisk = len(inhdr) + len(blk_hdr) + len(rawblock)
-        if not self.fileOutput and ((self.outsz + blockSizeOnDisk) > self.maxOutSz):
+    def closeOutput(self):
+        if self.outF is not None:
             self.outF.close()
+            self.outF = None
             if self.setFileTime:
                 os.utime(self.outFname, (int(time.time()), self.highTS))
-            self.outF = None
-            self.outFname = None
-            self.outFn = self.outFn + 1
+            self.outFn += 1
             self.outsz = 0
 
-        (blkDate, blkTS) = get_blk_dt(blk_hdr)
-        if self.timestampSplit and (blkDate > self.lastDate):
-            print("New month " + blkDate.strftime("%Y-%m") + " @ " + self.hash_str)
-            self.lastDate = blkDate
-            if self.outF:
-                self.outF.close()
-                if self.setFileTime:
-                    os.utime(self.outFname, (int(time.time()), self.highTS))
-                self.outF = None
-                self.outFname = None
-                self.outFn = self.outFn + 1
-                self.outsz = 0
+    def writeBlock(self, inhdr, blk_hdr, rawblock):
+        blockSizeOnDisk = len(inhdr) + len(blk_hdr) + len(rawblock)
+        if not self.fileOutput and self.outsz + blockSizeOnDisk > self.maxOutSz:
+            self.closeOutput()
 
-        if not self.outF:
-            if self.fileOutput:
-                self.outFname = self.settings['output_file']
-            else:
-                self.outFname = os.path.join(self.settings['output'], "blk%05d.dat" % self.outFn)
-            print("Output file " + self.outFname)
-            self.outF = open(self.outFname, "wb")
+        (blkDate, blkTS) = get_blk_dt(blk_hdr)
+        if self.timestampSplit and blkDate > self.lastDate:
+            self.lastDate = blkDate
+            self.closeOutput()
+
+        if self.outF is None:
+            self.outFname = os.path.join(self.staging, "blk%05d.dat" % self.outFn)
+            self.outF = open(self.outFname, "xb")
 
         self.outF.write(inhdr)
         self.outF.write(blk_hdr)
@@ -161,11 +155,18 @@ class BlockDataCopier:
     def inFileName(self, fn):
         return os.path.join(self.settings['input'], "blk%05d.dat" % fn)
 
+    @staticmethod
+    def readBody(f, size):
+        data = f.read(size)
+        if len(data) != size:
+            raise ValueError(f"Truncated block in {f.name}")
+        return data
+
     def fetchBlock(self, extent):
         '''Fetch block contents from disk given extents'''
         with open(self.inFileName(extent.fn), "rb") as f:
             f.seek(extent.offset)
-            return f.read(extent.size)
+            return self.readBody(f, extent.size)
 
     def copyOneBlock(self):
         '''Find the next block to be written in the input, and copy it to the output.'''
@@ -180,23 +181,47 @@ class BlockDataCopier:
         self.writeBlock(extent.inhdr, extent.blkhdr, rawblock)
 
     def run(self):
+        # SYSCOIN: stage on the destination filesystem. A missing block must
+        # leave a previously exported bootstrap intact, even after rotation.
+        directory = (os.path.dirname(os.path.abspath(self.settings['output_file']))
+                     if self.fileOutput else self.settings['output'])
+        with tempfile.TemporaryDirectory(dir=directory, prefix='.linearize-') as self.staging:
+            try:
+                self.copyBlocks()
+            finally:
+                if self.inF is not None:
+                    self.inF.close()
+                self.closeOutput()
+
+            for n in range(self.outFn):
+                name = "blk%05d.dat" % n
+                destination = self.settings['output_file'] if self.fileOutput else os.path.join(directory, name)
+                os.replace(os.path.join(self.staging, name), destination)
+                print("Output file " + destination)
+
+        print("Done (%i blocks written)" % self.blkCountOut)
+
+    def copyBlocks(self):
         while self.blkCountOut < len(self.blkindex):
             if not self.inF:
                 fname = self.inFileName(self.inFn)
                 print("Input file " + fname)
                 try:
                     self.inF = open(fname, "rb")
-                except IOError:
-                    print("Premature end of block data")
-                    return
+                except FileNotFoundError as exc:
+                    raise ValueError(f"Missing block data at {fname} after copying "
+                                     f"{self.blkCountOut} of {len(self.blkindex)} blocks") from exc
 
             inhdr = self.inF.read(8)
-            if (not inhdr or (inhdr[0] == "\0")):
+            # Preallocated block files can end with zero padding.
+            if not any(inhdr):
                 self.inF.close()
                 self.inF = None
                 self.inFn = self.inFn + 1
                 continue
 
+            if len(inhdr) != 8:
+                raise ValueError(f"Truncated record header in {self.inF.name}")
             inMagic = inhdr[:4]
             if (inMagic != self.settings['netmagic']):
                 # Seek backwards 7 bytes (skipping the first byte in the previous search)
@@ -204,17 +229,19 @@ class BlockDataCopier:
                 # found.
                 self.inF.seek(-7, os.SEEK_CUR)
                 continue
-            inLenLE = inhdr[4:]
-            su = struct.unpack("<I", inLenLE)
-            inLen = su[0] - 80 # length without header
+            inLen = struct.unpack("<I", inhdr[4:])[0] - 80
+            if inLen <= 0:
+                raise ValueError(f"Invalid block length in {self.inF.name}")
             blk_hdr = self.inF.read(80)
+            if len(blk_hdr) != 80:
+                raise ValueError(f"Truncated block header in {self.inF.name}")
             inExtent = BlockExtent(self.inFn, self.inF.tell(), inhdr, blk_hdr, inLen)
 
             self.hash_str = calc_hash_str(blk_hdr)
-            if not self.hash_str in blkmap:
+            if self.hash_str not in self.blkmap:
                 # Because blocks can be written to files out-of-order as of 0.10, the script
                 # may encounter blocks it doesn't know about. Treat as debug output.
-                if settings['debug_output'] == 'true':
+                if self.settings['debug_output'] == 'true':
                     print("Skipping unknown block " + self.hash_str)
                 self.inF.seek(inLen, os.SEEK_CUR)
                 continue
@@ -224,7 +251,7 @@ class BlockDataCopier:
 
             if self.blkCountOut == blkHeight:
                 # If in-order block, just copy
-                rawblock = self.inF.read(inLen)
+                rawblock = self.readBody(self.inF, inLen)
                 self.writeBlock(inhdr, blk_hdr, rawblock)
 
                 # See if we can catch up to prior out-of-order blocks
@@ -237,12 +264,11 @@ class BlockDataCopier:
                     # If there is space in the cache, read the data
                     # Reading the data in file sequence instead of seeking and fetching it later is preferred,
                     # but we don't want to fill up memory
-                    self.outOfOrderData[blkHeight] = self.inF.read(inLen)
+                    self.outOfOrderData[blkHeight] = self.readBody(self.inF, inLen)
                     self.outOfOrderSize += inLen
                 else: # If no space in cache, seek forward
                     self.inF.seek(inLen, os.SEEK_CUR)
 
-        print("Done (%i blocks written)" % (self.blkCountOut))
 
 if __name__ == '__main__':
     if len(sys.argv) != 2:
@@ -268,10 +294,11 @@ if __name__ == '__main__':
         settings['rev_hash_bytes'] = 'false'
     settings['rev_hash_bytes'] = settings['rev_hash_bytes'].lower()
 
+    # SYSCOIN: use the mainnet identity from CMainParams.
     if 'netmagic' not in settings:
-        settings['netmagic'] = 'f9beb4d9'
+        settings['netmagic'] = 'cee2caff'
     if 'genesis' not in settings:
-        settings['genesis'] = '000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f'
+        settings['genesis'] = '0000022642db0346b6e01c2a397471f4f12e65d4f4251ec96c1f85367a61a7ab'
     if 'input' not in settings:
         settings['input'] = 'input'
     if 'hashlist' not in settings:
@@ -290,7 +317,6 @@ if __name__ == '__main__':
     settings['max_out_sz'] = int(settings['max_out_sz'])
     settings['split_timestamp'] = int(settings['split_timestamp'])
     settings['file_timestamp'] = int(settings['file_timestamp'])
-    settings['netmagic'] = bytes.fromhex(settings['netmagic'])
     settings['out_of_order_cache_sz'] = int(settings['out_of_order_cache_sz'])
     settings['debug_output'] = settings['debug_output'].lower()
 
@@ -298,11 +324,16 @@ if __name__ == '__main__':
         print("Missing output file / directory")
         sys.exit(1)
 
-    blkindex = get_block_hashes(settings)
-    blkmap = mkblockmap(blkindex)
-
-    # Block hash map won't be byte-reversed. Neither should the genesis hash.
-    if not settings['genesis'] in blkmap:
-        print("Genesis block not found in hashlist")
-    else:
+    try:
+        settings['netmagic'] = bytes.fromhex(settings['netmagic'])
+        if len(settings['netmagic']) != 4:
+            raise ValueError("Expected four bytes of network magic")
+        blkindex = get_block_hashes(settings)
+        if not blkindex or blkindex[0] != settings['genesis'].lower():
+            raise ValueError("Hash list must start with the configured genesis block")
+        blkmap = mkblockmap(blkindex)
+        if len(blkmap) != len(blkindex):
+            raise ValueError("Duplicate block hash in hash list")
         BlockDataCopier(settings, blkindex, blkmap).run()
+    except (OSError, ValueError, OverflowError) as exc:
+        sys.exit(f"Bootstrap export failed: {exc}")

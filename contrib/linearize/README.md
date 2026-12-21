@@ -39,6 +39,18 @@ have been written, so discard the hash list if the script fails.
 
     $ ./linearize-data.py linearize.cfg
 
+Use the same network for both steps. The default magic and genesis are for
+Syscoin mainnet. For Tanenbaum, select the testnet RPC port, magic, genesis
+and blocks directory together in `example-linearize.cfg`. Start the list at
+height zero. A pruned node must still have every requested block on disk.
+
+The copier stages all output on the destination filesystem. Missing or
+short records fail the command without publishing a partial export. A
+successful single-file export replaces `output_file` atomically. For split
+output use a separate empty directory. Each file is renamed separately
+once copying completes. Check the exit status before distributing any files.
+The copier checks framing and header hashes. Core validates the blocks on import.
+
 Required configuration file settings:
 * `output_file`: The file that will contain the final blockchain.
       or
@@ -54,7 +66,7 @@ written to the script's blockchain.
 * `input`: syscoind blocks/ directory containing blkNNNNN.dat
 * `hashlist`: text file containing list of block hashes created by
 linearize-hashes.py.
-* `max_out_sz`: Maximum size for files created by the `output_file` option.
+* `max_out_sz`: Target size for files created by the `output` directory option.
 (Default: `1000*1000*1000 bytes`)
 * `netmagic`: Network magic number.
 * `out_of_order_cache_sz`: If out-of-order blocks are being read, the block can
@@ -63,5 +75,5 @@ This option specifies the cache size. (Default: `100*1000*1000 bytes`)
 * `rev_hash_bytes`: If true, the block hash list written by linearize-hashes.py
 will be byte-reversed when read by linearize-data.py. See the linearize-hashes
 entry for more information.
-* `split_timestamp`: Split blockchain files when a new month is first seen, in
+* `split_timestamp`: In directory mode, split blockchain files when a new month is first seen, in
 addition to reaching a maximum file size (`max_out_sz`).
