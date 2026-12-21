@@ -18,7 +18,7 @@ import time
 from contextlib import closing
 from pathlib import Path
 
-from feature_pq_chainlocks import BTCC_CANDIDATE_ORIGIN, SIGN_LAG
+from feature_pq_chainlocks import BTCC_CANDIDATE_ORIGIN, FIRST_ELIGIBLE_TARGET_HEIGHT, SIGN_LAG
 from feature_pq_chainlocks_pruned_sync import (
     OUTAGE_RECOVERY_TARGET,
     OUTAGE_STARTUP_HEIGHT,
@@ -98,12 +98,32 @@ class ColdRestartTest(PQPrunedSyncTest):
         assert_equal(node.getnevmblobdata(blob["versionhash"], True)["data"], data)
         return blob["versionhash"]
 
+    def assert_pre_recovery_finality(self, receiver):
+        # A queued INITIALIZE can arrive independently when the node leaves
+        # IBD mid-download. Only this exact live winner can precede recovery.
+        # Once observed it must survive until the datadir is replaced.
+        if not self.initial_seen and self.best_id(receiver) is None:
+            return
+        initial = self.initial_certificate
+        self.assert_exact_winner(receiver, initial, FIRST_ELIGIBLE_TARGET_HEIGHT)
+        if not self.initial_seen:
+            request = "Requesting PQ ChainLock %064x peer=" % initial["logical_hash"]
+            accepted = "ProcessNewChainLockInternal accepted PQ ChainLock %064x at height %d" % (
+                initial["witness_hash"], FIRST_ELIGIBLE_TARGET_HEIGHT)
+            # The durable winner is visible to RPC before acceptance is logged.
+            self.wait_until(lambda: accepted in receiver.debug_log_path.read_text(encoding="utf8"), timeout=10)
+            log = receiver.debug_log_path.read_text(encoding="utf8")
+            assert request in log[:log.index(accepted)]
+            self.initial_seen = True
+            self.log.info("Verified independent relay of the initial ChainLock before recovery")
+
     def build_history(self):
         _, predecessor = self.configure_private_migration()
         source = self.nodes[0]
         old = self.mine_blob(b"before historical target".hex())
         self.age_fixture(10)
-        self.generate_initial(predecessor)
+        self.initial_certificate = self.generate_initial(predecessor)
+        self.initial_seen = False
         # Let the ordinary peer save an independently servable receipt before
         # the next durable winner makes the original carrier eligible for expiry.
         for height in (2330, 2335):
@@ -261,7 +281,7 @@ class ColdRestartTest(PQPrunedSyncTest):
             self.sync_blocks([source, receiver], timeout=120)
             assert_equal(receiver.getblockcount(), OUTAGE_STARTUP_HEIGHT + 1)
         self.wait_until(lambda: not receiver.getblockchaininfo()["initialblockdownload"], timeout=180)
-        self.assert_unchanged_finality(receiver, None)
+        self.assert_pre_recovery_finality(receiver)
         # Historical authentication can finish before initial sync. Check
         # the receipt-selected certificate independently of the replay tip.
         marker = "imported PoW historical authority %064x through " % base["logical_hash"]
@@ -340,6 +360,7 @@ class ColdRestartTest(PQPrunedSyncTest):
         assert receiver.getblockcount() < OUTAGE_RECOVERY_TARGET
         self.fence(receiver)
         receiver.chain_path.rename(self.root / "lost-before-recovery")
+        self.initial_seen = False
 
         # Lose the primary with the old host. No post-failure copy is possible.
         primary = self.root / "provider.db"
@@ -363,7 +384,7 @@ class ColdRestartTest(PQPrunedSyncTest):
         self.mine_pq_to_height(OUTAGE_RECOVERY_TARGET + SIGN_LAG)
         self.sync_blocks(self.nodes, timeout=180)
         self.assert_abstained(OUTAGE_RECOVERY_TARGET, offset)
-        self.assert_unchanged_finality(receiver, None)
+        self.assert_pre_recovery_finality(receiver)
         assert_equal(source.getbestchainlock()["height"], 2355)
         self.log.info("The replacement skipped the lost host's 4615 grant at height 4620")
 
@@ -462,7 +483,7 @@ class ColdRestartTest(PQPrunedSyncTest):
         transition = result["certificate"][ROSTER_TRANSITION_OFFSET]
         if target == self.recovery_target:
             assert_equal(transition, 5)
-            self.assert_unchanged_finality(receiver, None)
+            self.assert_pre_recovery_finality(receiver)
         else:
             assert transition not in (0, 5)
         self.assert_captured_shares_preserved(result, shares_path)
