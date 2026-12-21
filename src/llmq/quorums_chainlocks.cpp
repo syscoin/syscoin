@@ -10023,22 +10023,29 @@ bool CChainLocksHandler::RefreshPoWHistoricalSyncBoundary()
         const bool same_receipt{imported && imported->boundary.durable_prior == boundary->durable_prior &&
             imported->boundary.receipt == boundary->receipt &&
             imported->boundary.carrier_hash == boundary->carrier_hash};
-        if (!fMasternodeMode && same_receipt &&
-            imported->boundary.coverage_height < boundary->coverage_height) {
-            // SYSCOIN: Ordinary nodes never build signing contexts. Run the
-            // same bounded scan locally so they can discover a deferred
-            // superblock too. The receipt has not changed, so a new nonempty
-            // receipt in this interval must stop the scan.
+        if (same_receipt &&
+            imported->boundary.coverage_height < boundary->coverage_height &&
+            (!fMasternodeMode || m_live_signing_validation_frontier.validated_through_height <
+                                    boundary->coverage_height)) {
+            // SYSCOIN: A restarting Sentry builds its signing context only
+            // after receipt requests. Discover deferred governance here on
+            // both node types, before consuming a peer's limited uploads.
+            // Never rewind a live signing frontier ahead of the selected end.
             const CChain& chain{m_chainman.ActiveChain()};
             const auto* end{chain[boundary->coverage_height]};
             const auto prior{ValidationPredecessor(chain, m_config->activation_predecessor_height,
                                                    m_persistence->GetFinalityState().best)};
             if (!end || !prior) return false;
+            bool budget_exhausted{false};
             (void)AdvanceLiveSigningValidationFrontier(
                 m_live_signing_validation_frontier, chain, *end, *prior, *m_config,
                 m_genesis_hash, m_chainman.GetPQProvenanceRevocationRevision(),
                 /*certificate_status=*/{}, m_live_signing_validation_examined_blocks,
-                HistoricalIndexValidationCache::BLOCK_BUDGET, &imported->boundary);
+                HistoricalIndexValidationCache::BLOCK_BUDGET, &imported->boundary,
+                &budget_exhausted);
+            // A missing receipt must still be fetched. Only local work that
+            // reached the per-tick limit can defer its request here.
+            if (budget_exhausted) return true;
         }
         // Descendant blocks do not create a new historical trust decision.
         // Keep E frozen so budgeted validation can finish across scheduler ticks.
@@ -14439,9 +14446,11 @@ bool CChainLocksHandler::AdvanceLiveSigningValidationFrontier(
         certificate_status,
     uint64_t& examined_blocks,
     std::size_t block_budget,
-    const pq::HistoricalSyncBoundary* historical_coverage)
+    const pq::HistoricalSyncBoundary* historical_coverage,
+    bool* budget_exhausted)
 {
     AssertLockHeld(cs_main);
+    if (budget_exhausted) *budget_exhausted = false;
     if (!config.IsValid() || genesis_hash.IsNull() ||
         durable_predecessor.height < 0 ||
         durable_predecessor.height >= target.nHeight ||
@@ -14579,7 +14588,10 @@ bool CChainLocksHandler::AdvanceLiveSigningValidationFrontier(
     std::size_t examined_this_call{0};
     for (int32_t height{frontier.validated_through_height + 1};
          height <= target.nHeight; ++height) {
-        if (examined_this_call == block_budget) return false;
+        if (examined_this_call == block_budget) {
+            if (budget_exhausted) *budget_exhausted = true;
+            return false;
+        }
         ++examined_this_call;
         if (examined_blocks != std::numeric_limits<uint64_t>::max()) {
             ++examined_blocks;

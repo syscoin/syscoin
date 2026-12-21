@@ -850,6 +850,24 @@ BOOST_AUTO_TEST_CASE(pq_chainlock_requests_keep_each_peers_witness_and_coverage)
     second.witness_id = uint256{20};
     const NodeId peer{20}, replacement{21};
     const auto priority{ChainLockRequestTracker::SourcePriority::OUTBOUND};
+    // SYSCOIN: Merely reaching the offered height does not make a tip
+    // certificate usable while the chain is still authenticating its history.
+    ChainLockRequestTracker replay;
+    BOOST_REQUIRE(replay.Announce(peer, first.logical_id, priority, false, {}, 0, &first));
+    const std::chrono::steady_clock::time_point start{};
+    BOOST_CHECK(replay.PrioritizeRequiredDuringSync(uint256{1}, start));
+    BOOST_CHECK(replay.PrioritizeRequiredDuringSync(uint256{2}, start + 9s));
+    BOOST_CHECK(replay.PrioritizeRequiredDuringSync(uint256{2}, start + 10s));
+    BOOST_CHECK(!replay.Request(peer, 1us, 10us, nullptr, /*required_only=*/true));
+    BOOST_CHECK(!replay.PrioritizeRequiredDuringSync(uint256{2}, start + 19s));
+    BOOST_CHECK(replay.Request(peer, 2us, 10us) == first.logical_id);
+
+    ChainLockRequestTracker needed;
+    BOOST_REQUIRE(needed.Announce(peer, first.logical_id, priority, false, {}, 0, &first));
+    BOOST_CHECK(!needed.Request(peer, 1us, 10us, nullptr, /*required_only=*/true));
+    BOOST_REQUIRE(needed.Announce(peer, first.logical_id, priority, true, {}, 0, &first));
+    BOOST_CHECK(needed.Request(peer, 2us, 10us, nullptr, /*required_only=*/true) == first.logical_id);
+
     ChainLockRequestTracker tracker;
     BOOST_REQUIRE(tracker.Announce(peer, first.logical_id, priority, false, {}, 0, &first));
     BOOST_REQUIRE(tracker.Announce(replacement, second.logical_id, priority, false, {}, 0, &second));

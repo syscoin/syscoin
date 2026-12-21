@@ -694,8 +694,10 @@ class PQChainLocksTest(SyscoinTestFramework):
         assert_equal(
             node.protx_operator_key_info(protx_hash)["keyVersion"], 1)
         self.payment_masternode_protx_hash = protx_hash
+        self.payment_masternode_operator_key = operator_keys["operatorKey"]
+        self.mining_address = mining_address
 
-    def configure_private_migration(self):
+    def configure_private_migration(self, *, extra_pq_args=()):
         node = self.nodes[0]
         address = node.getnewaddress()
         self.generatetoaddress(node, 1, address, sync_fun=self.no_op)
@@ -741,6 +743,7 @@ class PQChainLocksTest(SyscoinTestFramework):
             "blockHash": node.getblockhash(ACTIVATION_PREDECESSOR_HEIGHT),
         }
         pq_args = profile_args + [
+            *extra_pq_args,
             "-pqactivationheight=%d" % (activation_predecessor["height"] + 1),
             "-pqbtcccandidateorigin=%d" % BTCC_CANDIDATE_ORIGIN,
             "-pqbtccreceiptanchorheight=%d" % activation_predecessor["height"],
@@ -1429,8 +1432,9 @@ class PQChainLocksTest(SyscoinTestFramework):
             % BTCC_CANDIDATE_PERIOD == 0
         )
 
-    def mine_one_pq_block(self):
-        node = self.nodes[0]
+    def mine_one_pq_block(self, node=None):
+        if node is None:
+            node = self.nodes[0]
         height = node.getblockcount() + 1
         address = node.get_deterministic_priv_key().address
         if not self.is_btcc_candidate(height):
@@ -1898,6 +1902,7 @@ class PQChainLocksTest(SyscoinTestFramework):
         node = self.nodes[0]
         last = bundle["shares"][-1]
         expected_mask = share_position_mask(last)
+
         def request_from(marker, identity):
             peer = self.authenticate_peer(self.connect_peer(marker, peer=ChainLockRelayPeer()),
                                           marker, identity)
@@ -1989,6 +1994,7 @@ class PQChainLocksTest(SyscoinTestFramework):
             snapshot_heights = [
                 height - ROSTER_SNAPSHOT_LAG for height in base_heights
             ]
+
             def build_and_admit_stage(
                     stage, target_height, stage_authorizer_path,
                     stage_authorizer_carrier_hash):
@@ -2365,8 +2371,7 @@ class PQChainLocksTest(SyscoinTestFramework):
         expected_logical = "%064x" % artifact["logical_hash"]
         expected_witness = "%064x" % artifact["witness_hash"]
         self.wait_until(
-            lambda: node.getbestchainlock()["logicalid"] ==
-                    expected_logical,
+            lambda: node.getbestchainlock()["logicalid"] == expected_logical,
             timeout=1200,
         )
         best = node.getbestchainlock()
@@ -2460,8 +2465,7 @@ class PQChainLocksTest(SyscoinTestFramework):
         provider.wait_until(
             lambda: (
                 "getpqpose" in provider.last_message
-                and provider.last_message["getpqpose"].witness_id ==
-                    bundle["audit_witness_hash"]
+                and provider.last_message["getpqpose"].witness_id == bundle["audit_witness_hash"]
             ),
             timeout=60,
         )
@@ -2513,8 +2517,7 @@ class PQChainLocksTest(SyscoinTestFramework):
         provider.wait_until(
             lambda: (
                 provider.message_count["getpqpose"] > audit_requests_before_seal
-                and provider.last_message["getpqpose"].witness_id ==
-                    bundle["audit_witness_hash"]
+                and provider.last_message["getpqpose"].witness_id == bundle["audit_witness_hash"]
             ),
             timeout=60,
         )
@@ -2939,8 +2942,7 @@ class PQChainLocksTest(SyscoinTestFramework):
 
         expected_logical = "%064x" % catchup["logical_hash"]
         self.wait_until(
-            lambda: node.getbestchainlock()["logicalid"] == expected_logical
-                    and node.getbestblockhash() == side_tip,
+            lambda: node.getbestchainlock()["logicalid"] == expected_logical and node.getbestblockhash() == side_tip,
             timeout=1200,
         )
         best = node.getbestchainlock()

@@ -415,6 +415,10 @@ CoinsResult AvailableCoins(const CWallet& wallet,
             const CTxOut& output = wtx.tx->vout[i];
             const COutPoint outpoint(wtxid, i);
 
+            // SYSCOIN: a restricted fee source must never be supplemented from the rest of the wallet.
+            if (coinControl && coinControl->m_allowed_automatic_inputs &&
+                !coinControl->m_allowed_automatic_inputs->contains(outpoint)) continue;
+
             // SYSCOIN: automatic spending can select PAYMENT outputs starting at preparation.
             if (feerate.has_value() && p2mr::IsOutput(output.scriptPubKey) &&
                 (IsPrematureP2MROutput(wallet, output.scriptPubKey) || !wallet.IsPaymentP2MRScript(output.scriptPubKey))) continue;

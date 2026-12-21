@@ -372,10 +372,12 @@ public:
         const uint256& authenticated_pro_tx = {},
         uint64_t keyed_net_group = 0, const llmq::pq::ChainLockAnnouncement* offer = nullptr,
         bool finish_catchup = false);
+    [[nodiscard]] bool PrioritizeRequiredDuringSync(const uint256& tip, std::chrono::steady_clock::time_point now);
     [[nodiscard]] std::optional<uint256> Request(NodeId peer,
                                                  std::chrono::microseconds now,
                                                  std::chrono::microseconds expiry,
-                                                 std::vector<InFlight>* expired = nullptr);
+                                                 std::vector<InFlight>* expired = nullptr,
+                                                 bool required_only = false);
     [[nodiscard]] bool IsRequested(NodeId peer, const uint256& logical_id) const;
     [[nodiscard]] std::optional<uint256> RequestedBy(NodeId peer) const;
     [[nodiscard]] std::optional<InFlight> GetRequest(NodeId peer) const;
@@ -439,6 +441,8 @@ private:
     std::map<SourceIdentity, std::chrono::microseconds> m_cooldowns;
     std::set<uint256> m_attempted;
     std::optional<uint256> m_required_logical_id;
+    std::optional<uint256> m_sync_tip;
+    std::chrono::steady_clock::time_point m_optional_after{};
     uint64_t m_sequence{0};
     uint64_t m_last_attempt_id{0};
 };

@@ -243,6 +243,53 @@ BOOST_AUTO_TEST_CASE(config_coordinates_activation_and_one_grace_attempt)
         refreshed->target_height, last_receipt) == RecoveryRefreshMode::FROZEN_SOURCE);
 }
 
+BOOST_AUTO_TEST_CASE(cold_restart_retries_with_new_snapshots_until_receipted)
+{
+    const ChainLockScheduleConfig chainlock{.epoch_origin = 1440};
+    const BTCCScheduleConfig btcc{.candidate_origin = 2315};
+    // Match the readiness RPC rehearsal and the heights of the cold Sentry test.
+    const RecoveryRefreshConfig config{
+        .activation_height = 2315,
+        .grace_groups = 1,
+        .snapshot_lag_blocks = 142,
+        .entropy_delay_blocks = 3,
+        .carrier_delay_blocks = 10,
+        .carrier_min_depth_blocks = 8,
+        .snapshot_min_work_blocks = 1,
+        .carrier_min_work_blocks = 1,
+        .readiness_window_blocks = 24,
+    };
+    constexpr int32_t last_receipt{2355};
+    const auto mode = [&](int32_t target, int32_t receipt) {
+        return GetRecoveryRefreshMode(chainlock, btcc, config, target, receipt);
+    };
+    BOOST_REQUIRE(config.IsValid(chainlock, btcc));
+    BOOST_CHECK(FirstStaleRecoveryGroup(chainlock, btcc, last_receipt) == 1);
+    BOOST_CHECK(mode(3465, last_receipt) == RecoveryRefreshMode::FROZEN_SOURCE);
+    const auto second{DeriveRecoveryRefreshCoordinates(chainlock, btcc, config, 2)};
+    const auto third{DeriveRecoveryRefreshCoordinates(chainlock, btcc, config, 3)};
+    BOOST_REQUIRE(second && third);
+    BOOST_CHECK_EQUAL(second->readiness_reference_height, 3578);
+    BOOST_CHECK_EQUAL(second->snapshot_height, 3602);
+    BOOST_CHECK_EQUAL(second->entropy_height, 3605);
+    BOOST_CHECK_EQUAL(second->carrier_height, 3615);
+    BOOST_CHECK_EQUAL(second->target_height, 4615);
+    BOOST_CHECK_EQUAL(third->readiness_reference_height, 4730);
+    BOOST_CHECK_EQUAL(third->snapshot_height, 4754);
+    BOOST_CHECK_EQUAL(third->authority_height, 5760);
+    BOOST_CHECK_EQUAL(third->target_height, 5765);
+    for (const auto target : {second->target_height, third->target_height}) {
+        BOOST_CHECK(mode(target, last_receipt) == RecoveryRefreshMode::POW_REFRESHED_SOURCE);
+        BOOST_CHECK(!mode(target - 5, last_receipt));
+        BOOST_CHECK(!mode(target + 5, last_receipt));
+    }
+    // A recovered receipt resets the grace period. A failed attempt does not.
+    BOOST_CHECK(mode(third->target_height, second->target_height) == RecoveryRefreshMode::FROZEN_SOURCE);
+    BOOST_CHECK(GetObjectiveRosterAuthorizationMode(chainlock, btcc, 15, 5780, third->target_height) ==
+                ObjectiveRosterAuthorizationMode::NORMAL);
+    BOOST_CHECK(!mode(5780, third->target_height));
+}
+
 BOOST_AUTO_TEST_CASE(operator_horizon_covers_complete_refresh_group)
 {
     const ChainLockScheduleConfig chainlock{.epoch_origin = 1440};

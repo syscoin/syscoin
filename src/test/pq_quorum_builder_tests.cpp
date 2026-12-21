@@ -829,7 +829,7 @@ BOOST_AUTO_TEST_CASE(pow_refresh_selects_only_fresh_ready_members_and_binds_immu
     carrier.pqRecoveryRefreshParentWorkHash = NonNullHash(18'901);
     carrier.pqRecoveryRefreshCommitmentHash = NonNullHash(18'902);
 
-    enum class ReadinessCase { VALID, MISSING, STALE, LATE, WRONG_BRANCH };
+    enum class ReadinessCase { VALID, ONE_SHORT, MISSING, STALE, LATE, WRONG_BRANCH };
     ReadinessCase readiness{ReadinessCase::VALID};
     const QuorumSnapshotLookup lookup = [&](const CBlockIndex& index) {
         QuorumSnapshotState state;
@@ -842,6 +842,9 @@ BOOST_AUTO_TEST_CASE(pow_refresh_selects_only_fresh_ready_members_and_binds_immu
                     coordinates->readiness_reference_height,
                     chain.At(coordinates->readiness_reference_height).GetBlockHash(),
                     coordinates->snapshot_height}};
+                // The last candidate is already late. Removing one more
+                // leaves 399 ready newcomers and all 400 unready originals.
+                if (readiness == ReadinessCase::ONE_SHORT && tag == ALL_MEMBERS - 2) continue;
                 if (readiness == ReadinessCase::STALE) --record.group;
                 if (readiness == ReadinessCase::WRONG_BRANCH) record.reference_hash = NonNullHash(18'903);
                 if (readiness == ReadinessCase::LATE || tag == ALL_MEMBERS - 1) ++record.included_height;
@@ -890,7 +893,7 @@ BOOST_AUTO_TEST_CASE(pow_refresh_selects_only_fresh_ready_members_and_binds_immu
     BOOST_REQUIRE(restarted_rosters);
     BOOST_CHECK(SameRosterSet(rosters->Rosters(), restarted_rosters->Rosters()));
 
-    for (const auto invalid : {ReadinessCase::MISSING, ReadinessCase::STALE,
+    for (const auto invalid : {ReadinessCase::ONE_SHORT, ReadinessCase::MISSING, ReadinessCase::STALE,
                               ReadinessCase::LATE, ReadinessCase::WRONG_BRANCH}) {
         readiness = invalid;
         BOOST_CHECK(!cache->BuildPoWRefreshUniverse(GROUP, chain.Tip(), &error));

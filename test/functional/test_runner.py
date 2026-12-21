@@ -91,8 +91,10 @@ EXTENDED_SCRIPTS = [
     'feature_pruning.py',
     # SYSCOIN: full-size certificate history must exceed authorization retention.
     'feature_pq_chainlocks_pruned_sync.py --descriptors',
+    'feature_pq_chainlocks_poda_reorg.py --descriptors',
     'feature_pq_chainlocks_cold_restart.py --descriptors',
     'feature_pq_chainlocks_cold_restart.py --descriptors --managed',
+    'feature_pq_chainlocks_cold_restart.py --descriptors --managed --missed-recovery --lost-grant',
     # SYSCOIN: exercise the partial P2P download against a live share collector.
     'feature_pq_chainlocks.py --descriptors --partial-download',
     'feature_dbcrash.py',
@@ -109,6 +111,7 @@ BASE_SCRIPTS = [
     'feature_nevm_data.py --descriptors',
     'feature_poda_recovery.py --descriptors',
     'feature_pq_mining_recovery.py --descriptors',
+    'feature_pq_recovery_refresh.py --descriptors',
     'feature_nevm_publication_restart.py --descriptors',
     'feature_governance_dynamic.py --descriptors',
     'feature_governance.py --descriptors',

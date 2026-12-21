@@ -651,7 +651,8 @@ static int FundSpecialTx(wallet::CWallet& pwallet, CMutableTransaction& tx, cons
     // Preserve its explicit funding policy. Fee-only inputs may use a PAYMENT address.
     const bool payment_fee_source{(tx.nVersion != CProRegTx::SPECIALTX_TYPE || tx.vout.empty()) &&
                                   p2mr::IsOutput(GetScriptForDestination(fundDest))};
-    const bool selected_funding{funding.IsExplicit() || payment_fee_source};
+    const bool readiness_fee{tx.nVersion == llmq::pq::PQ_RECOVERY_READINESS_TX_VERSION};
+    const bool selected_funding{funding.IsExplicit() || payment_fee_source || readiness_fee};
     const auto registered{selected_funding ? deterministicMNManager->GetListAtChainTip() : CDeterministicMNList{}};
     {
         LOCK(pwallet.cs_wallet);
@@ -674,7 +675,13 @@ static int FundSpecialTx(wallet::CWallet& pwallet, CMutableTransaction& tx, cons
         }
 
         CCoinControl coinControl;
-        if (selected_funding) coinControl.m_allow_other_inputs = false;
+        if (readiness_fee) {
+            // SYSCOIN: a payout address can hold thousands of rewards. Let the
+            // wallet choose a subset that covers the readiness fee.
+            coinControl.m_allowed_automatic_inputs.emplace();
+        } else if (selected_funding) {
+            coinControl.m_allow_other_inputs = false;
+        }
         coinControl.destChange = fundDest;
         if (!collateral_descriptor.empty()) {
             if (!collateral) throw JSONRPCError(RPC_INVALID_PARAMETER, "A collateral input descriptor requires a rollover");
@@ -708,12 +715,18 @@ static int FundSpecialTx(wallet::CWallet& pwallet, CMutableTransaction& tx, cons
                  (payment_fee_source && (!out.spendable || out.depth < 1)))) continue;
             CTxDestination txDest;
             if (ExtractDestination(out.txout.scriptPubKey, txDest) && txDest == fundDest) {
-                coinControl.Select(COutPoint(out.outpoint.hash, out.outpoint.n));
+                if (readiness_fee) {
+                    if (out.spendable && out.depth >= 1 && !registered.HasMNByCollateral(out.outpoint)) {
+                        coinControl.m_allowed_automatic_inputs->insert(out.outpoint);
+                    }
+                } else {
+                    coinControl.Select(out.outpoint);
+                }
             }
         }
 
         if (!remaining.empty()) throw JSONRPCError(RPC_INVALID_PARAMETER, "Selected funding outpoint is unavailable, locked or not in the wallet");
-        if (!coinControl.HasSelected()) {
+        if (readiness_fee ? coinControl.m_allowed_automatic_inputs->empty() : !coinControl.HasSelected()) {
             throw JSONRPCError(RPC_INTERNAL_ERROR, "No funds at specified address");
         }
         // A rollover must preserve the old principal. Fees come exclusively
