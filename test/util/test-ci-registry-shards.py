@@ -41,13 +41,17 @@ def source_cases(text):
     if suites != [(SUITE, 'BasicTestingSetup')]:
         raise ValueError('unexpected registry suite/fixture declaration')
     names = re.findall(r'^\s*BOOST_AUTO_TEST_CASE\s*\(\s*(\w+)\s*\)\s*$', text, re.MULTILINE)
+    # The recovery handoff needs regtest chain parameters. Only that case uses its own fixture.
+    fixtures = re.findall(
+        r'^\s*BOOST_FIXTURE_TEST_CASE\s*\(\s*(\w+)\s*,\s*(\w+)\s*\)\s*$', text, re.MULTILINE)
+    if fixtures != [(POPULATION, 'RegTestingSetup')]:
+        raise ValueError('unexpected registry population fixture')
+    names.append(POPULATION)
     declarations = re.findall(r'\bBOOST_[A-Z_]*TEST_CASE(?:_TEMPLATE)?\b', text)
     if len(names) != len(declarations) or len(names) != len(set(names)):
         raise ValueError('unsupported or duplicate registry test declaration')
     if re.search(r'\bBOOST_TEST_DECORATOR\b|\b(?:boost::unit_test|utf)::(?:depends_on|precondition|disabled|enable_if)\s*\(', text):
         raise ValueError('registry selection requires dependency/decorator review')
-    if names.count(POPULATION) != 1:
-        raise ValueError('population case must exist exactly once')
     return names
 
 
@@ -81,13 +85,19 @@ class TestInventory(unittest.TestCase):
 
     def test_missing_duplicate_or_dependent_population_is_rejected(self):
         original = SOURCE.read_text()
-        variants = [original.replace(POPULATION, 'renamed_population'),
-                    original.replace('BOOST_AUTO_TEST_SUITE_END()',
-                        f'BOOST_AUTO_TEST_CASE({POPULATION})\n{{}}\nBOOST_AUTO_TEST_SUITE_END()'),
-                    original.replace(f'BOOST_AUTO_TEST_CASE({POPULATION})',
-                        f'BOOST_AUTO_TEST_CASE({POPULATION}, * depends_on("other"))')]
-        for text in variants:
-            with self.assertRaises(ValueError):
+        case = f'BOOST_FIXTURE_TEST_CASE({POPULATION}, RegTestingSetup)'
+        self.assertIn(case, original)
+        variants = [
+            original.replace(case, 'BOOST_FIXTURE_TEST_CASE(renamed_population, RegTestingSetup)'),
+            original.replace(case, f'BOOST_AUTO_TEST_CASE({POPULATION})'),
+            original.replace(case, f'BOOST_FIXTURE_TEST_CASE({POPULATION}, BasicTestingSetup)'),
+            original.replace(case, f'BOOST_FIXTURE_TEST_CASE({POPULATION}, RegTestingSetup, * depends_on("other"))'),
+            original.replace(case, f'{case}\n{{}}\n{case}'),
+            original.replace(case, f'BOOST_AUTO_TEST_CASE({POPULATION})\n{{}}\n{case}'),
+            original.replace(case, f'BOOST_FIXTURE_TEST_CASE(future_case, RegTestingSetup)\n{{}}\n{case}'),
+        ]
+        for i, text in enumerate(variants):
+            with self.subTest(variant=i), self.assertRaises(ValueError):
                 source_cases(text)
 
 
