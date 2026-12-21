@@ -1649,7 +1649,11 @@ normal threshold. Normal tip extension preserves an established runtime
 capability's frozen endpoint. A newly buried governance obligation can extend
 that capability's E only after the bounded scan has reached the old endpoint
 and the next block is specifically blocked by that deferred governance check;
-a scan-budget limit cannot move E. A same-D restart rebuilds runtime coverage
+a scan-budget limit cannot move E. Ordinary full nodes run this same bounded
+check without creating a signing context. They stop at any new receipt that
+requires a separate certificate. Once a peer has verified and stored the
+requested certificate, it can recheck that local copy without waiting for
+the network response timer. A same-D restart rebuilds runtime coverage
 by reselecting and fully reverifying the current lookback, which may have a
 later E. Separately, a rebind of the same B and carrier to an advanced D still
 below E preserves and revalidates the established E; advancing finality alone
@@ -1692,7 +1696,11 @@ produce a fresh block, other nodes follow normally without a recovery RPC.
 using an ordinary peer with expired historical payloads. Add `--managed`
 for the 26-hour mining outage, provider grant and second machine replacement.
 The fixture supplies a deterministic roster and the remaining signatures
-around the live Sentry's four shares. `feature_pq_mining_recovery.py` tests
+around the live Sentry's four shares. The managed test holds the tip stale across
+governance retries before allowing mining to resume. A fresh node defers
+targeted preseal downloads while its base history is unusable and finishes
+a required certificate download even if a newer receipt arrives.
+`feature_pq_mining_recovery.py` tests
 mining with a simulated NEVM backend. These tests exercise local regtest
 recovery. Fleet capacity and production NEVM restart still require a
 separate rehearsal.

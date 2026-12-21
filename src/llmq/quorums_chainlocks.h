@@ -3132,10 +3132,9 @@ private:
     std::array<std::vector<pq::ChainLockShare>, CurrentSigningContexts::MAX_VARIANTS>
         m_local_journaled_shares GUARDED_BY(m_collector_mutex);
     Mutex m_context_build_mutex;
-    LiveSigningValidationFrontier m_live_signing_validation_frontier
-        GUARDED_BY(m_context_build_mutex);
-    uint64_t m_live_signing_validation_examined_blocks
-        GUARDED_BY(m_context_build_mutex){0};
+    // SYSCOIN: Ordinary peers must check the same active suffix without a signing context.
+    LiveSigningValidationFrontier m_live_signing_validation_frontier GUARDED_BY(cs_main);
+    uint64_t m_live_signing_validation_examined_blocks GUARDED_BY(cs_main){0};
     mutable HistoricalIndexValidationCache
         m_historical_index_validation_cache GUARDED_BY(cs_main);
     mutable BTCCReceiptRecomputeFrontier

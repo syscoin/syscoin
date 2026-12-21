@@ -3482,11 +3482,6 @@ void CChainLocksHandler::Stop()
         if (thread && thread->joinable()) thread->join();
         m_chainlock_relay_cache.SetRosters(nullptr);
         {
-            LOCK(m_context_build_mutex);
-            m_live_signing_validation_frontier = {};
-            m_live_signing_validation_examined_blocks = 0;
-        }
-        {
             LOCK(m_collector_mutex);
             ResetCollectors();
         }
@@ -3510,6 +3505,8 @@ void CChainLocksHandler::Stop()
         m_retry_pending_btcc_block.store(false);
         {
             LOCK(cs_main);
+            m_live_signing_validation_frontier = {};
+            m_live_signing_validation_examined_blocks = 0;
             m_historical_sync.reset();
             m_historical_sync_revalidation_input.store({});
             m_historical_sync_servable = {};
@@ -9853,11 +9850,6 @@ std::optional<bool> CChainLocksHandler::ProcessPoWHistoricalSyncCertificate(
     const uint256 witness_id{certificate.GetWitnessId(m_genesis_hash)};
     uint256 restored_record_identity;
     uint64_t revision{0};
-    LiveSigningValidationFrontier signing_frontier;
-    {
-        LOCK(m_context_build_mutex);
-        signing_frontier = m_live_signing_validation_frontier;
-    }
     {
         LOCK(cs_main);
         RevokeReorgedHistoricalSyncAuthorizationLocked();
@@ -9877,7 +9869,7 @@ std::optional<bool> CChainLocksHandler::ProcessPoWHistoricalSyncCertificate(
             previous->boundary.receipt == boundary->receipt &&
             previous->boundary.carrier_hash == boundary->carrier_hash &&
             !ShouldExtendPoWHistoricalCoverageForGovernance(
-                previous->boundary, *boundary, signing_frontier,
+                previous->boundary, *boundary, m_live_signing_validation_frontier,
                 m_chainman.ActiveChain(), m_chainman.GetPQProvenanceRevocationRevision(),
                 m_genesis_hash, *m_config)) {
             // An alternate witness for the same statement cannot replace the
@@ -9968,6 +9960,13 @@ std::optional<bool> CChainLocksHandler::ProcessPoWHistoricalSyncCertificate(
                     shared_certificate, context},
                 m_chainman.GetPQProvenanceRevocationRevision(),
                 restoring ? restored_record_identity : saved->record.RecordIdentity()});
+        // SYSCOIN: The response deadline belongs to an outstanding download.
+        // Once this exact certificate is verified and stored, a deferred
+        // superblock may require an immediate local recheck of the same bytes.
+        if (m_historical_sync_requested == logical_id) {
+            m_historical_sync_requested.SetNull();
+            m_historical_sync_last_request = std::chrono::microseconds{0};
+        }
         RefreshHistoricalSyncServableRecords();
         return true;
     })};
@@ -9982,16 +9981,27 @@ std::optional<bool> CChainLocksHandler::ProcessPoWHistoricalSyncCertificate(
     return true;
 }
 
+// SYSCOIN: Both observers and signers validate from the real durable winner,
+// or from the activation parent if there is no winner yet.
+static std::optional<pq::ChainLockPredecessor> ValidationPredecessor(
+    const CChain& chain, int32_t activation_parent_height,
+    const std::optional<pq::FinalChainLockRecordMetadata>& best)
+    EXCLUSIVE_LOCKS_REQUIRED(cs_main)
+{
+    if (best) {
+        return pq::ChainLockPredecessor{best->statement.height, best->statement.block_hash,
+                                       best->statement.accepted_btcc_cursor};
+    }
+    const auto* parent{chain[activation_parent_height]};
+    if (!parent) return std::nullopt;
+    return pq::ChainLockPredecessor{activation_parent_height, parent->GetBlockHash(), {}};
+}
+
 bool CChainLocksHandler::RefreshPoWHistoricalSyncBoundary()
 {
     if (!IsChainLockVerificationAvailable()) return false;
     std::optional<pq::HistoricalSyncBoundary> boundary;
     std::shared_ptr<const pq::FinalChainLock> local;
-    LiveSigningValidationFrontier signing_frontier;
-    {
-        LOCK(m_context_build_mutex);
-        signing_frontier = m_live_signing_validation_frontier;
-    }
     {
         LOCK(cs_main);
         boundary = SelectPoWHistoricalSyncBoundary();
@@ -10010,13 +10020,30 @@ bool CChainLocksHandler::RefreshPoWHistoricalSyncBoundary()
                 boundary->receipt.chainlock_logical_id};
         if (!local && has_revalidation_input) local = revalidation->certificate;
         const auto imported{GetPoWHistoricalSyncAuthorization()};
+        const bool same_receipt{imported && imported->boundary.durable_prior == boundary->durable_prior &&
+            imported->boundary.receipt == boundary->receipt &&
+            imported->boundary.carrier_hash == boundary->carrier_hash};
+        if (!fMasternodeMode && same_receipt &&
+            imported->boundary.coverage_height < boundary->coverage_height) {
+            // SYSCOIN: Ordinary nodes never build signing contexts. Run the
+            // same bounded scan locally so they can discover a deferred
+            // superblock too. The receipt has not changed, so a new nonempty
+            // receipt in this interval must stop the scan.
+            const CChain& chain{m_chainman.ActiveChain()};
+            const auto* end{chain[boundary->coverage_height]};
+            const auto prior{ValidationPredecessor(chain, m_config->activation_predecessor_height,
+                                                   m_persistence->GetFinalityState().best)};
+            if (!end || !prior) return false;
+            (void)AdvanceLiveSigningValidationFrontier(
+                m_live_signing_validation_frontier, chain, *end, *prior, *m_config,
+                m_genesis_hash, m_chainman.GetPQProvenanceRevocationRevision(),
+                /*certificate_status=*/{}, m_live_signing_validation_examined_blocks,
+                HistoricalIndexValidationCache::BLOCK_BUDGET, &imported->boundary);
+        }
         // Descendant blocks do not create a new historical trust decision.
         // Keep E frozen so budgeted validation can finish across scheduler ticks.
-        if (imported && imported->boundary.durable_prior == boundary->durable_prior &&
-            imported->boundary.receipt == boundary->receipt &&
-            imported->boundary.carrier_hash == boundary->carrier_hash &&
-            !ShouldExtendPoWHistoricalCoverageForGovernance(
-                imported->boundary, *boundary, signing_frontier,
+        if (same_receipt && !ShouldExtendPoWHistoricalCoverageForGovernance(
+                imported->boundary, *boundary, m_live_signing_validation_frontier,
                 m_chainman.ActiveChain(), m_chainman.GetPQProvenanceRevocationRevision(),
                 m_genesis_hash, *m_config)) {
             if (revalidation) {
@@ -11568,6 +11595,13 @@ void CChainLocksHandler::MaybeReplayBTCCPreseal(bool* more)
             if (replay_index != nullptr) {
                 replay_through_hash = replay_index->GetBlockHash();
             }
+        } else if (!best && (!m_chainman.IsBaseBlockSyncComplete() ||
+                             (m_chainman.IsSnapshotActive() && !m_chainman.IsSnapshotValidated()))) {
+            // SYSCOIN: Without a durable winner this receipt needs the PoW
+            // history checked by SelectPoWHistoricalSyncBoundary. Repeated
+            // preseal polls can exhaust the only peer's upload allowance while
+            // the tip is stale. Leave the marker in place for the next tick.
+            ClearNeededBTCCCertificate(NeededBTCCCertificateSource::PRESEAL_REPLAY);
         } else {
             NoteNeededBTCCCertificate(
                 NeededBTCCCertificateSource::PRESEAL_REPLAY,
@@ -14704,20 +14738,10 @@ CChainLocksHandler::BuildCurrentSigningContexts(
         }
         const CBlockIndex* tip{m_chainman.ActiveTip()};
         const CChain& active_chain{m_chainman.ActiveChain()};
-        if (finality.best) {
-            durable_predecessor = pq::ChainLockPredecessor{
-                finality.best->statement.height,
-                finality.best->statement.block_hash,
-                finality.best->statement.accepted_btcc_cursor};
-        } else {
-            const CBlockIndex* activation_predecessor{
-                active_chain[m_config->activation_predecessor_height]};
-            if (activation_predecessor == nullptr) return std::nullopt;
-            durable_predecessor = pq::ChainLockPredecessor{
-                m_config->activation_predecessor_height,
-                activation_predecessor->GetBlockHash(), {}};
-        }
-        if (tip == nullptr) return std::nullopt;
+        const auto prior{ValidationPredecessor(active_chain, m_config->activation_predecessor_height,
+                                               finality.best)};
+        if (!tip || !prior) return std::nullopt;
+        durable_predecessor = *prior;
         const auto imported{GetPoWHistoricalSyncAuthorization()};
         const auto historical{imported &&
                 imported->boundary.coverage_height > durable_predecessor.height

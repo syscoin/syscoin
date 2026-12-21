@@ -370,7 +370,8 @@ public:
         SourcePriority priority = SourcePriority::INBOUND,
         bool required = false,
         const uint256& authenticated_pro_tx = {},
-        uint64_t keyed_net_group = 0, const llmq::pq::ChainLockAnnouncement* offer = nullptr);
+        uint64_t keyed_net_group = 0, const llmq::pq::ChainLockAnnouncement* offer = nullptr,
+        bool finish_catchup = false);
     [[nodiscard]] std::optional<uint256> Request(NodeId peer,
                                                  std::chrono::microseconds now,
                                                  std::chrono::microseconds expiry,
