@@ -15,10 +15,11 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <future>
 #include <memory>
 #include <span>
 #include <thread>
@@ -28,6 +29,11 @@
 
 namespace llmq::pq::test {
 std::shared_ptr<void> HoldGovernanceSigningSlot();
+bool SignMNAUTHWithCandidateReady(const uint256& pro_tx_hash,
+                                 uint32_t global_key_version,
+                                 const uint256& authorization_hash,
+                                 GlobalSignature& signature,
+                                 const std::function<void()>& candidate_ready);
 } // namespace llmq::pq::test
 
 using namespace llmq::pq;
@@ -242,22 +248,25 @@ BOOST_AUTO_TEST_CASE(active_identity_reads_do_not_wait_for_global_signing)
 
     const uint256 digest{NonNullHash(32)};
     GlobalSignature signature{};
+    signature.fill(0xff);
     bool sign_result{true};
-    std::atomic_bool finished{false};
+    bool released_after_rotation{false};
+    std::promise<void> candidate_ready;
+    auto ready{candidate_ready.get_future()};
+    std::promise<void> rotation_done;
+    auto release{rotation_done.get_future()};
     std::thread signer{[&] {
-        sign_result = SignActiveMasternodeMNAUTH(
-            pro_tx_hash, KEY_VERSION, digest, signature);
-        finished.store(true, std::memory_order_release);
+        sign_result = llmq::pq::test::SignMNAUTHWithCandidateReady(
+            pro_tx_hash, KEY_VERSION, digest, signature, [&] {
+                candidate_ready.set_value();
+                // Bound the wait even if a regression holds the identity lock.
+                released_after_rotation = release.wait_for(std::chrono::seconds{30}) ==
+                                          std::future_status::ready;
+            });
     }};
 
-    const auto observation_deadline{
-        std::chrono::steady_clock::now() + std::chrono::seconds{30}};
-    while (GetActiveMasternodeGlobalSigningCount() == 0 &&
-           !finished.load(std::memory_order_acquire) &&
-           std::chrono::steady_clock::now() < observation_deadline) {
-        std::this_thread::yield();
-    }
     const bool observed_inflight{
+        ready.wait_for(std::chrono::seconds{30}) == std::future_status::ready &&
         GetActiveMasternodeGlobalSigningCount() == 1};
 
     uint256 observed_pro_tx_hash;
@@ -279,9 +288,12 @@ BOOST_AUTO_TEST_CASE(active_identity_reads_do_not_wait_for_global_signing)
             rotated_while_signing = true;
         }
     }
+    rotation_done.set_value();
     signer.join();
 
     BOOST_REQUIRE(observed_inflight);
+    BOOST_REQUIRE(released_after_rotation);
+    BOOST_CHECK_EQUAL(GetActiveMasternodeGlobalSigningCount(), 0U);
     BOOST_REQUIRE(identity_read);
     BOOST_CHECK(observed_pro_tx_hash == pro_tx_hash);
     BOOST_CHECK_EQUAL(observed_key_version, KEY_VERSION);

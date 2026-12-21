@@ -24,6 +24,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <functional>
 #include <iterator>
 #include <map>
 #include <mutex>
@@ -890,6 +891,24 @@ namespace llmq::pq::test {
 std::shared_ptr<void> HoldGovernanceSigningSlot()
 {
     return std::make_shared<ActiveGlobalSigningGuard>(/*mnauth_priority=*/false);
+}
+
+// SYSCOIN: Let the test rotate the identity between successful signing and
+// the final lease check without relying on signer speed or thread scheduling.
+bool SignMNAUTHWithCandidateReady(const uint256& pro_tx_hash,
+                                 uint32_t global_key_version,
+                                 const uint256& authorization_hash,
+                                 GlobalSignature& signature,
+                                 const std::function<void()>& candidate_ready)
+{
+    return SignWithActiveGlobalKey(
+        pro_tx_hash, global_key_version, authorization_hash, signature,
+        /*mnauth_priority=*/true,
+        [&](const LocalOperatorKeyManager& manager, const uint256& hash, GlobalSignature& output) {
+            if (!manager.SignMNAUTH(hash, output)) return false;
+            candidate_ready();
+            return true;
+        });
 }
 } // namespace llmq::pq::test
 
