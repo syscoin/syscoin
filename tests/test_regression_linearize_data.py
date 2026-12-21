@@ -26,8 +26,8 @@ def hash256(data):
     return hashlib.sha256(hashlib.sha256(data).digest()).digest()
 
 
-def record(magic='cee2caff', timestamp=1559520000, nonce=1372898):
-    header = struct.pack('<I32s32sIII', 1, bytes(32), hash256(COINBASE), timestamp, 0x1e0fffff, nonce)
+def record(magic='cee2caff', timestamp=1559520000, nonce=1372898, parent=bytes(32)):
+    header = struct.pack('<I32s32sIII', 1, parent, hash256(COINBASE), timestamp, 0x1e0fffff, nonce)
     payload = header + b'\x01' + COINBASE
     return hash256(header)[::-1].hex(), bytes.fromhex(magic) + struct.pack('<I', len(payload)) + payload
 
@@ -39,7 +39,7 @@ class LinearizeDataTest(unittest.TestCase):
         self.root = Path(temp.name)
         self.output = self.root / 'bootstrap.dat'
         self.genesis, self.first = record()
-        self.next_hash, self.second = record(timestamp=1565000000, nonce=2)
+        self.next_hash, self.second = record(timestamp=1565000000, nonce=2, parent=bytes.fromhex(self.genesis)[::-1])
 
     def export(self, data, hashes, *, first_file=0, **options):
         (self.root / f'blk{first_file:05d}.dat').write_bytes(data)
@@ -67,6 +67,34 @@ class LinearizeDataTest(unittest.TestCase):
                 result = self.export(self.second + self.first, hashes, rev_hash_bytes=True, out_of_order_cache_sz=cache)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(self.output.read_bytes(), self.first + self.second)
+
+    def test_reorg_between_hash_batches(self):
+        # Both branches are on disk. The first RPC batch ended on the old
+        # branch but the next batch starts with a child of its replacement.
+        replacement, other = record(nonce=3, parent=bytes.fromhex(self.genesis)[::-1])
+        tip, child = record(nonce=4, parent=bytes.fromhex(replacement)[::-1])
+        out_of_order = child + other + self.second + self.first
+        dest = self.root / 'split'
+        dest.mkdir()
+        self.output.write_bytes(b'prior export')
+        for cache in (0, 10000):
+            for split in (False, True):
+                with self.subTest(cache=cache, split=split):
+                    opts = {'output': 'split', 'max_out_sz': len(self.first)} if split else {}
+                    # Exercise both direct writes and the out-of-order drain.
+                    data = out_of_order if cache else self.first + self.second + other + child
+                    result = self.export(data, [self.genesis, self.next_hash, tip],
+                                         out_of_order_cache_sz=cache, **opts)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn('Parent mismatch at height 2', result.stderr)
+                    self.assertNotIn('Done', result.stdout)
+                    self.assertEqual(self.output.read_bytes(), b'prior export')
+                    self.assertEqual(list(dest.iterdir()), [])
+
+        hashes = [bytes.fromhex(h)[::-1].hex() for h in (self.genesis, replacement, tip)]
+        result = self.export(out_of_order, hashes, rev_hash_bytes=True, out_of_order_cache_sz=0)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.output.read_bytes(), self.first + other + child)
 
     def test_incomplete_export_preserves_previous_file(self):
         self.output.write_bytes(b'prior export')

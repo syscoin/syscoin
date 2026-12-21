@@ -44,6 +44,12 @@ Syscoin mainnet. For Tanenbaum, select the testnet RPC port, magic, genesis
 and blocks directory together in `example-linearize.cfg`. Start the list at
 height zero. A pruned node must still have every requested block on disk.
 
+The RPC calls that produce the list can span a reorganization. The copier
+checks that each selected block follows the preceding hash before publishing
+the export. If it reports a parent mismatch, regenerate the whole hash list
+and retry with a matching snapshot. A connected list can still describe an
+older branch. Confirm the final hash against the intended tip.
+
 The copier stages all output on the destination filesystem. Missing or
 short records fail the command without publishing a partial export. A
 successful single-file export replaces `output_file` atomically. For split

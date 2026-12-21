@@ -201,6 +201,11 @@ class BlockDataCopier:
             self.outsz = 0
 
     def writeBlock(self, inhdr, blk_hdr, rawblock):
+        # SYSCOIN: a reorg can put hashes from two branches in one list.
+        # Check in output order, including blocks drained from the cache.
+        if self.blkCountOut and blk_hdr[4:36][::-1].hex() != self.blkindex[self.blkCountOut - 1]:
+            raise ValueError(f'Parent mismatch at height {self.blkCountOut}. '
+                             'Regenerate the hash list from a consistent chain.')
         try:
             check_block_framing(blk_hdr, rawblock)
         except ValueError as exc:
