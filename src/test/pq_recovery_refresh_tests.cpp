@@ -16,6 +16,7 @@
 #include <pow.h>
 #include <primitives/block.h>
 #include <streams.h>
+#include <test/util/pq_refresh_handoff.h>
 #include <test/util/setup_common.h>
 
 #include <boost/test/unit_test.hpp>
@@ -180,6 +181,17 @@ CBlock CoinbaseBlock(const std::vector<uint8_t>& data)
 }
 
 } // namespace
+
+RecoveryRefreshWorkCommitment llmq::pq::test::MineRefreshWork(
+    CBlockHeader& header, const Consensus::Params& consensus, uint32_t group)
+{
+    RecoveryRefreshWorkCommitment work;
+    work.group = group;
+    work.parent_work_hash = SetValidAuxpow(header, consensus);
+    work.entropy_block_hash = header.GetHash();
+    work.proof = Encode(*header.auxpow);
+    return work;
+}
 
 BOOST_FIXTURE_TEST_SUITE(pq_recovery_refresh_tests, RecoveryRefreshTestingSetup)
 

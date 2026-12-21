@@ -42,6 +42,7 @@
 #include <test/pq_test_util.h>
 #include <test/util/net.h>
 #include <test/util/logging.h>
+#include <test/util/pq_refresh_handoff.h>
 #include <test/util/setup_common.h>
 #include <test/util/validation.h>
 #include <timedata.h>
@@ -62,6 +63,7 @@
 #include <memory>
 #include <map>
 #include <optional>
+#include <set>
 #include <thread>
 #include <tuple>
 #include <utility>
@@ -13336,14 +13338,10 @@ BOOST_FIXTURE_TEST_CASE(
     pow_refresh_handler_requires_objective_capability_and_receipt_before_normal,
     PQAuthorizationBasePathSetup)
 {
-    using Access = llmq::test::CChainLocksHandlerTestAccess;
     using namespace llmq::pq;
-    constexpr int32_t BASE_HEIGHT{2'305};
     constexpr int32_t TIP_HEIGHT{4'950};
-    constexpr uint32_t GROUP{2};
     const uint256 probation_root{NonNullHash(950'000)};
     auto& chainman{*Assert(m_node.chainman)};
-    const uint256 genesis{chainman.GetConsensus().hashGenesisBlock};
     std::vector<CBlockIndex*> chain(static_cast<std::size_t>(TIP_HEIGHT + 1));
     {
         LOCK(::cs_main);
@@ -13370,6 +13368,21 @@ BOOST_FIXTURE_TEST_CASE(
         }
         chainman.ActiveChainstate().m_chain.SetTip(*chain[TIP_HEIGHT]);
     }
+    llmq::pq::test::CheckRefreshHandoff(m_node, chain, {}, {});
+}
+
+void llmq::pq::test::CheckRefreshHandoff(
+    node::NodeContext& node, const std::vector<CBlockIndex*>& chain,
+    const QuorumSnapshotLookup& registry_lookup, const RecoveryUniverseCapsulePtr& expected)
+{
+    using Access = llmq::test::CChainLocksHandlerTestAccess;
+    constexpr int32_t BASE_HEIGHT{2'305};
+    const int32_t TIP_HEIGHT{chain.back()->nHeight};
+    BOOST_REQUIRE_EQUAL(bool(registry_lookup), bool(expected));
+    const uint32_t group{expected ? expected->Source().refresh.group : 2U};
+    const uint256 probation_root{chain.back()->pqPaymentProbationStateHash};
+    auto& chainman{*Assert(node.chainman)};
+    const uint256 genesis{chainman.GetConsensus().hashGenesisBlock};
     auto& consensus{const_cast<Consensus::Params&>(chainman.GetConsensus())};
     const auto original_consensus{consensus};
     consensus.nPQActivationHeight = BASE_HEIGHT;
@@ -13392,7 +13405,7 @@ BOOST_FIXTURE_TEST_CASE(
     {
         LOCK(::cs_main);
         handler = std::make_unique<llmq::CChainLocksHandler>(
-            *Assert(m_node.connman), *Assert(m_node.peerman), chainman);
+            *Assert(node.connman), *Assert(node.peerman), chainman);
     }
     consensus = original_consensus;
     const auto* config{Access::Config(*handler)};
@@ -13401,12 +13414,12 @@ BOOST_FIXTURE_TEST_CASE(
     BOOST_REQUIRE(quorum_config);
     const auto coordinates{DeriveRecoveryRefreshCoordinates(
         config->chainlock_schedule, config->btcc_schedule,
-        quorum_config->recovery_refresh, GROUP)};
+        quorum_config->recovery_refresh, group)};
     BOOST_REQUIRE(coordinates);
     const int32_t recovery_height{coordinates->target_height};
     BOOST_REQUIRE_LT(recovery_height + 30, TIP_HEIGHT);
 
-    const QuorumSnapshotLookup lookup = [&](const CBlockIndex& index) {
+    const QuorumSnapshotLookup synthetic_lookup = [&](const CBlockIndex& index) {
         QuorumSnapshotState snapshot;
         snapshot.deterministic_mns = CDeterministicMNList{
             index.GetBlockHash(), index.nHeight, QUORUM_SIZE};
@@ -13447,7 +13460,7 @@ BOOST_FIXTURE_TEST_CASE(
             }
             if (index.nHeight >= coordinates->snapshot_height) {
                 key.recovery_readiness = RecoveryReadinessRecord{
-                    GROUP, 1, coordinates->readiness_reference_height,
+                    group, 1, coordinates->readiness_reference_height,
                     chain[coordinates->readiness_reference_height]->GetBlockHash(),
                     coordinates->snapshot_height};
             }
@@ -13458,17 +13471,18 @@ BOOST_FIXTURE_TEST_CASE(
             std::make_shared<const std::vector<OperatorKeyState>>(std::move(keys));
         return std::optional<QuorumSnapshotState>{std::move(snapshot)};
     };
-    const auto cache{FrozenQuorumRosterCache::Create(genesis, *quorum_config, lookup)};
+    const auto cache{FrozenQuorumRosterCache::Create(genesis, *quorum_config,
+        registry_lookup ? registry_lookup : synthetic_lookup)};
     BOOST_REQUIRE(cache);
     handler->SetQuorumRosterCache(cache);
     auto& work_carrier{*chain[coordinates->carrier_height]};
-    // Raw merged-work validation has separate consensus tests. This fixture
-    // begins at its immutable, script-validated block-index boundary.
-    work_carrier.pqRecoveryRefreshGroup = GROUP;
-    work_carrier.pqRecoveryRefreshEntropyBlockHash =
-        chain[coordinates->entropy_height]->GetBlockHash();
-    work_carrier.pqRecoveryRefreshParentWorkHash = NonNullHash(966'000);
-    work_carrier.pqRecoveryRefreshCommitmentHash = NonNullHash(966'001);
+    if (!registry_lookup) {
+        // The small handler control starts at the validated index boundary.
+        work_carrier.pqRecoveryRefreshGroup = group;
+        work_carrier.pqRecoveryRefreshEntropyBlockHash = chain[coordinates->entropy_height]->GetBlockHash();
+        work_carrier.pqRecoveryRefreshParentWorkHash = NonNullHash(966'000);
+        work_carrier.pqRecoveryRefreshCommitmentHash = NonNullHash(966'001);
+    }
 
     FullReceiptCatchupContext store_context;
     store_context.full_receipt_history = true;
@@ -13525,17 +13539,6 @@ BOOST_FIXTURE_TEST_CASE(
         BOOST_REQUIRE(store->AcceptVerified(*prepared, value, true, nullptr, context));
     };
     install_base(base);
-    auto current{base};
-    current.statement.height += PQ_CL_PERIOD;
-    current.statement.block_hash = chain[current.statement.height]->GetBlockHash();
-    current.statement.previous_chainlock_height = BASE_HEIGHT;
-    current.statement.previous_chainlock_hash = base.statement.block_hash;
-    current.statement.previous_btcc_cursor = base.statement.accepted_btcc_cursor;
-    current.statement.btcc_advance = BTCCAdvance::KEEP;
-    current.statement.roster_transition = RosterAuthorizationTransitionKind::KEEP;
-    bind_transition(current, &base);
-    install_base(current);
-
     const auto receipt_for = [&](const FinalChainLock& value, const BTCCReceiptState& previous) {
         const int32_t carrier{value.statement.height + static_cast<int32_t>(PQ_BTCC_NEVM_LAG)};
         BTCCReceipt receipt;
@@ -13546,7 +13549,7 @@ BOOST_FIXTURE_TEST_CASE(
         const auto state{ApplyBTCCReceiptState(genesis, config->chainlock_schedule,
             config->btcc_schedule, config->activation_predecessor_height,
             carrier, chain[carrier]->GetBlockHash(), previous, receipt)};
-        BOOST_REQUIRE(state);
+        BOOST_REQUIRE_MESSAGE(state, "Missing receipt state for target " << value.statement.height);
         for (int32_t height{carrier}; height <= TIP_HEIGHT; ++height) {
             auto& index{*chain[height]};
             index.pqBTCCReceiptCursorHeight = state->cursor.sys_height;
@@ -13559,30 +13562,66 @@ BOOST_FIXTURE_TEST_CASE(
         chain[carrier]->pqBTCCReceiptLogicalId = receipt.chainlock_logical_id;
         return *state;
     };
-    const auto base_receipt_state{receipt_for(base, BTCCReceiptState{})};
+    const int32_t last_receipted{expected ? 2'355 : BASE_HEIGHT};
+    auto base_receipt_state{receipt_for(base, BTCCReceiptState{})};
+    // Install a newer unreceipted record as well. Only the receipt at
+    // last_receipted can authorize either of the recovery groups.
+    for (int32_t height{BASE_HEIGHT}; height <= last_receipted; height += PQ_CL_PERIOD) {
+        if (base.statement.height == last_receipted && last_receipted != BASE_HEIGHT) {
+            base_receipt_state = receipt_for(base, base_receipt_state);
+        }
+        auto current{base};
+        current.statement.height += PQ_CL_PERIOD;
+        current.statement.block_hash = chain[current.statement.height]->GetBlockHash();
+        current.statement.previous_chainlock_height = base.statement.height;
+        current.statement.previous_chainlock_hash = base.statement.block_hash;
+        if (current.statement.height >= base_receipt_state.latest_receipt_carrier_height) {
+            current.statement.btcc_receipt_state = base_receipt_state;
+        }
+        current.statement.previous_btcc_cursor = base.statement.accepted_btcc_cursor;
+        current.statement.btcc_advance = BTCCAdvance::KEEP;
+        current.statement.roster_transition = RosterAuthorizationTransitionKind::KEEP;
+        bind_transition(current, &base);
+        install_base(current);
+        if (height < last_receipted) base = std::move(current);
+    }
     const auto grace_height{CanonicalRosterRecoveryTargetHeight(
-        config->chainlock_schedule, config->btcc_schedule, GROUP * ACTIVE_QUORUMS - 1)};
+        config->chainlock_schedule, config->btcc_schedule, 2 * ACTIVE_QUORUMS - 1)};
     BOOST_REQUIRE(grace_height);
+    BOOST_REQUIRE_EQUAL(*grace_height, 3'465);
     const auto grace{Access::ObjectiveRosterAuthorization(*handler, *chain[*grace_height])};
     BOOST_REQUIRE(grace);
     BOOST_CHECK(grace->mode == ObjectiveRosterAuthorizationMode::RECOVER);
     BOOST_CHECK(grace->recovery_source == base.statement.roster_beacons.active.recovery_authority_source);
-    BOOST_CHECK(!Access::ObjectiveRosterAuthorization(*handler, *chain[recovery_height]));
-    work_carrier.pqRecoveryRefreshWorkValidated = true;
+    if (expected) {
+        // The replacement host misses group two entirely. Its eligible
+        // roster does not authorize a later group without fresh declarations.
+        const auto missed{Access::ObjectiveRosterAuthorization(*handler, *chain[4'615])};
+        BOOST_REQUIRE(missed && missed->base && missed->recovery_source);
+        BOOST_REQUIRE(missed->mode == ObjectiveRosterAuthorizationMode::RECOVER);
+        BOOST_REQUIRE_EQUAL(missed->base->height, last_receipted);
+        BOOST_REQUIRE_EQUAL(missed->recovery_source->refresh.group, 2U);
+        BOOST_REQUIRE_EQUAL(recovery_height, 5'765);
+        BOOST_REQUIRE(work_carrier.pqRecoveryRefreshWorkValidated);
+    } else {
+        BOOST_CHECK(!Access::ObjectiveRosterAuthorization(*handler, *chain[recovery_height]));
+        work_carrier.pqRecoveryRefreshWorkValidated = true;
+    }
     const auto objective{Access::ObjectiveRosterAuthorization(*handler, *chain[recovery_height])};
     BOOST_REQUIRE(objective);
     BOOST_REQUIRE(objective->base);
     BOOST_REQUIRE(objective->recovery_source);
     BOOST_CHECK(objective->mode == ObjectiveRosterAuthorizationMode::RECOVER);
-    BOOST_CHECK_EQUAL(objective->base->height, BASE_HEIGHT);
+    BOOST_CHECK_EQUAL(objective->base->height, last_receipted);
+    if (expected) BOOST_REQUIRE(*objective->recovery_source == expected->Source());
     BOOST_CHECK(objective->recovery_source->kind == RecoveryRosterSourceKind::POW_REFRESH);
-    BOOST_CHECK_EQUAL(objective->recovery_source->refresh.group, GROUP);
+    BOOST_CHECK_EQUAL(objective->recovery_source->refresh.group, group);
     const auto recovery_epoch{EpochForHeight(config->chainlock_schedule, recovery_height)};
     BOOST_REQUIRE(recovery_epoch);
     const auto window{MakeRecoveryRosterBeaconWindow(*objective->recovery_source, *recovery_epoch)};
     BOOST_REQUIRE(window);
-    BOOST_CHECK_EQUAL(window->active.seeds.front().readiness_group_floor_plus_one, GROUP + 1);
-    BOOST_CHECK_EQUAL(window->next.readiness_group_floor_plus_one, GROUP + 1);
+    BOOST_CHECK_EQUAL(window->active.seeds.front().readiness_group_floor_plus_one, group + 1);
+    BOOST_CHECK_EQUAL(window->next.readiness_group_floor_plus_one, group + 1);
     auto recovery{MakeCatchupChainLock(recovery_height, recovery_height - PQ_CL_PERIOD,
         chain[recovery_height - PQ_CL_PERIOD]->GetBlockHash(), 966'004)};
     recovery.statement.block_hash = chain[recovery_height]->GetBlockHash();
@@ -13635,6 +13674,11 @@ BOOST_FIXTURE_TEST_CASE(
     BOOST_CHECK(!Access::NetworkRosterAuthorization(*handler, recovery.statement));
     work_carrier.pqRecoveryRefreshWorkValidated = true;
 
+    std::set<uint256> ready_members;
+    if (expected) {
+        for (const auto& member : expected->Members()) ready_members.insert(member.pro_tx_hash);
+        BOOST_REQUIRE_EQUAL(ready_members.size(), QUORUM_SIZE);
+    }
     const auto install_verified = [&](FinalChainLock& value) {
         QuorumBuildError build_error{QuorumBuildError::NONE};
         const auto rosters{cache->GetVerifiedActive(value.statement.height, *chain[TIP_HEIGHT],
@@ -13655,8 +13699,17 @@ BOOST_FIXTURE_TEST_CASE(
         ChainLockFinalityError finality_error{ChainLockFinalityError::NONE};
         const auto prepared{store->PrepareCatchupCandidate(value, &finality_error)};
         BOOST_REQUIRE_MESSAGE(prepared, "preparation error=" << static_cast<int>(finality_error));
-        const auto universe{cache->BuildPoWRefreshUniverse(GROUP, *chain[recovery_height])};
+        const auto universe{cache->BuildPoWRefreshUniverse(group, *chain[recovery_height])};
         BOOST_REQUIRE(universe);
+        if (expected) {
+            BOOST_REQUIRE(*universe == *expected);
+            for (const auto& roster : rosters->Rosters()) {
+                BOOST_REQUIRE_EQUAL(roster.descriptor.valid_count, QUORUM_SIZE);
+                BOOST_REQUIRE(std::all_of(roster.members.begin(), roster.members.end(), [&](const auto& member) {
+                    return member.eligible && member.child_root && ready_members.contains(member.pro_tx_hash);
+                }));
+            }
+        }
         BOOST_REQUIRE_MESSAGE(store->AcceptCatchupVerified(*prepared, value, true, [] { return true; }, {},
             &finality_error, nullptr, context, universe),
             "acceptance error=" << static_cast<int>(finality_error));
@@ -13671,6 +13724,10 @@ BOOST_FIXTURE_TEST_CASE(
     BOOST_REQUIRE(same_round);
     BOOST_CHECK(same_round->mode == ObjectiveRosterAuthorizationMode::PAUSE);
     const int32_t normal_height{carrier_height + static_cast<int32_t>(PQ_CL_SIGN_LAG)};
+    if (expected) {
+        BOOST_REQUIRE_EQUAL(carrier_height, 5'775);
+        BOOST_REQUIRE_EQUAL(normal_height, 5'780);
+    }
     const auto resumed{Access::ObjectiveRosterAuthorization(*handler, *chain[normal_height])};
     BOOST_REQUIRE(resumed);
     BOOST_CHECK(resumed->mode == ObjectiveRosterAuthorizationMode::NORMAL);
@@ -13750,11 +13807,16 @@ BOOST_FIXTURE_TEST_CASE(
     BOOST_REQUIRE(rotation_mask);
     BOOST_CHECK_EQUAL(*rotation_mask, 0b0111);
     install_verified(rotate);
+    if (expected) {
+        BOOST_TEST_MESSAGE("Last receipt target " << last_receipted << ", missed 4615, recovered "
+                           << recovery_height << ", carrier " << carrier_height << ", normal " << normal_height
+                           << ", rotation " << *rotation_height);
+    }
     BOOST_CHECK_EQUAL(std::count_if(rotate.statement.roster_beacons.active.seeds.begin(),
         rotate.statement.roster_beacons.active.seeds.end(),
         [](const RosterBeaconSeed& seed) { return seed.IsRecovery(); }), 3);
     BOOST_CHECK(rotate.statement.roster_beacons.active.recovery_authority_source == *objective->recovery_source);
-    BOOST_CHECK_EQUAL(rotate.statement.roster_beacons.next.readiness_group_floor_plus_one, GROUP + 1);
+    BOOST_CHECK_EQUAL(rotate.statement.roster_beacons.next.readiness_group_floor_plus_one, group + 1);
 }
 
 void PQAuthorizationBasePathSetup::CheckHistoricalPrefix(bool reauthorize_after_ready, bool mixed_markers,
