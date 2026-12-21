@@ -44,6 +44,8 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: ${{ env.FETCH_DEPTH }}
+      - name: Check Syscoin bootstrap exporters at the PR head
+        run: python3 -IB -m unittest discover -s tests -p 'test_regression_linearize_*.py'
       - name: Determine commit range
         run: |
           bash ci/test/test_each_commit_range_test.sh
