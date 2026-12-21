@@ -59,11 +59,91 @@ def block_file_range(directory):
     # A pruned snapshot may start above zero. Never skip an interior gap
     # or stop at the first complete prefix: later files may contain repairs.
     with os.scandir(directory) as entries:
-        numbers = [int(entry.name[3:8]) for entry in entries
-                   if re.fullmatch(r'blk[0-9]{5}\.dat', entry.name)]
+        # FlatFileSeq uses %05u with a nonnegative int file number.
+        numbers = []
+        for entry in entries:
+            if re.fullmatch(r'blk[0-9]{5,10}\.dat', entry.name):
+                number = int(entry.name[3:-4])
+                if number <= 0x7fffffff and entry.name == f'blk{number:05d}.dat':
+                    numbers.append(number)
     if not numbers:
         raise ValueError(f'No block files in {directory}')
     return min(numbers), max(numbers)
+
+# CPureBlockHeader serialization flags (src/primitives/pureheader.h).
+VERSION_AUXPOW = 1 << 8
+VERSION_NEVM = 1 << 7
+
+# SYSCOIN: A short disk length can end inside a locktime or NEVM payload.
+# Even the next byte being zero is ambiguous with normal file padding.
+# Walk the SER_DISK layout without allocating scripts, witnesses or blobs.
+def check_block_framing(header, body):
+    offset = 0
+
+    def skip(size):
+        nonlocal offset
+        offset += size
+        if offset > len(body):
+            raise ValueError('short block record')
+
+    def byte():
+        skip(1)
+        return body[offset - 1]
+
+    def compact_size():
+        marker = byte()
+        if marker < 253:
+            return marker
+        width, minimum = ((2, 253), (4, 1 << 16), (8, 1 << 32))[marker - 253]
+        skip(width)
+        value = int.from_bytes(body[offset - width:offset], 'little')
+        if value < minimum:
+            raise ValueError('non-canonical CompactSize')
+        return value
+
+    def transaction():
+        skip(4)  # version
+        inputs = compact_size()
+        flags = byte() if inputs == 0 else 0
+        if flags not in (0, 1):
+            raise ValueError('unknown transaction flags')
+        if flags:
+            inputs = compact_size()
+        for _ in range(inputs):
+            skip(36)  # outpoint
+            skip(compact_size())
+            skip(4)  # sequence
+        # With an empty input vector and zero flags the empty output
+        # vector has already been consumed. PoDA blobs are network-only.
+        outputs = compact_size() if inputs or flags else 0
+        for _ in range(outputs):
+            skip(8)
+            skip(compact_size())
+        if flags:
+            has_witness = False
+            for _ in range(inputs):
+                items = compact_size()
+                if items:
+                    has_witness = True
+                for _ in range(items):
+                    skip(compact_size())
+            if not has_witness:
+                raise ValueError('superfluous witness record')
+        skip(4)  # locktime
+
+    version = struct.unpack_from('<I', header)[0]
+    if version & VERSION_AUXPOW:  # CAuxPow follows the pure header
+        transaction()
+        skip(32)
+        for _ in range(2):
+            skip(32 * compact_size() + 4)  # branch and index
+        skip(80)
+    for _ in range(compact_size()):
+        transaction()
+    if version & VERSION_NEVM:  # CBlock::vchNEVMBlockData
+        skip(compact_size())
+    if offset != len(body):
+        raise ValueError('trailing bytes in block record')
 
 # Block header and extent on disk
 BlockExtent = namedtuple('BlockExtent', ['fn', 'offset', 'inhdr', 'blkhdr', 'size'])
@@ -121,6 +201,11 @@ class BlockDataCopier:
             self.outsz = 0
 
     def writeBlock(self, inhdr, blk_hdr, rawblock):
+        try:
+            check_block_framing(blk_hdr, rawblock)
+        except ValueError as exc:
+            raise ValueError(f'Invalid record for {self.blkindex[self.blkCountOut]} '
+                             f'at height {self.blkCountOut}: {exc}') from exc
         blockSizeOnDisk = len(inhdr) + len(blk_hdr) + len(rawblock)
         if not self.fileOutput and self.outsz + blockSizeOnDisk > self.maxOutSz:
             self.closeOutput()

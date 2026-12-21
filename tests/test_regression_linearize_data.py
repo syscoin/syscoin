@@ -41,8 +41,8 @@ class LinearizeDataTest(unittest.TestCase):
         self.genesis, self.first = record()
         self.next_hash, self.second = record(timestamp=1565000000, nonce=2)
 
-    def export(self, data, hashes, **options):
-        (self.root / 'blk00000.dat').write_bytes(data)
+    def export(self, data, hashes, *, first_file=0, **options):
+        (self.root / f'blk{first_file:05d}.dat').write_bytes(data)
         (self.root / 'hashlist.txt').write_text(''.join(h + '\n' for h in hashes), encoding='ascii')
         config = {'input': '.', 'output_file': self.output.name, **options}
         (self.root / 'linearize.cfg').write_text(''.join(f'{k}={v}\n' for k, v in config.items()), encoding='utf8')
@@ -124,17 +124,88 @@ class LinearizeDataTest(unittest.TestCase):
                     self.assertEqual(self.output.read_bytes(), b'previous')
                     self.assertEqual(list(dest.iterdir()), [])
 
+    def test_declared_length_cannot_hide_a_short_locktime(self):
+        # The missing zero is indistinguishable from preallocation padding
+        # unless the copier walks the serialized transaction.
+        self.output.write_bytes(b'previous')
+        short = self.first[:4] + struct.pack('<I', len(self.first) - 9) + self.first[8:]
+        for suffix in (bytes(256), self.second):
+            with self.subTest(following_record=bool(suffix.strip(b'\0'))):
+                result = self.export(short + suffix, [self.genesis])
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(self.genesis, result.stderr)
+                self.assertEqual(self.output.read_bytes(), b'previous')
+
+    def test_auxpow_witness_and_nevm_framing_before_split_publication(self):
+        header = struct.pack('<I', 1 | (1 << 8) | (1 << 7)) + self.second[12:88]
+        child = hash256(header)[::-1].hex()
+        witness = COINBASE[:4] + b'\x00\x01' + COINBASE[4:-4] + b'\x02\x00\x01x' + COINBASE[-4:]
+        branch = b'\x01' + bytes(32 + 4)
+        auxpow = witness + bytes(32) + branch * 2 + self.first[8:88]
+        txs = b'\x02' + COINBASE + witness
+        data = b'\xfd\xfd\x00' + bytes(253)
+        dest = self.root / 'pieces'
+        dest.mkdir()
+
+        def export(body, adjustment=0, **options):
+            size = len(header) + len(body) + adjustment
+            frame = self.first[:4] + struct.pack('<I', size) + header + body
+            result = self.export(frame + self.first, [self.genesis, child], **options)
+            return frame, result
+
+        for cache in (0, 10000):
+            with self.subTest(cache=cache):
+                frame, ok = export(auxpow + txs + data, out_of_order_cache_sz=cache)
+                self.assertEqual(ok.returncode, 0, ok.stderr)
+                self.assertEqual(self.output.read_bytes(), self.first + frame)
+                for body, delta in ((auxpow + txs + data, -1), (auxpow + txs + data, 1),
+                                    (auxpow + txs + b'\xfd\x01\x00x', 0), (auxpow + txs + b'\xff', 0),
+                                    (auxpow + txs + data + b'\x00', 0),
+                                    (auxpow[:-1], 0), (auxpow + txs[:-5], 0),
+                                    (auxpow + b'\x01' + witness[:5] + b'\x02' + witness[6:] + data, 0),
+                                    (auxpow + b'\x01' + witness[:-8] + bytes(5) + data, 0)):
+                    _, failed = export(body, delta, out_of_order_cache_sz=cache, output='pieces',
+                                       max_out_sz=len(self.first))
+                    self.assertNotEqual(failed.returncode, 0)
+                    self.assertEqual(list(dest.iterdir()), [])
+
+    def test_block_filenames_use_a_minimum_width_of_five(self):
+        hashes = [self.genesis, self.next_hash]
+        repaired = self.second[:-1] + b'Q'
+        later = self.root / 'blk100000.dat'
+        # Noncanonical aliases should not fabricate an interior gap.
+        (self.root / 'blk000001.dat').write_bytes(self.first)
+        result = self.export(self.first + self.second, hashes, first_file=100000)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.output.read_bytes(), self.first + self.second)
+        later.write_bytes(repaired)
+        result = self.export(self.first + self.second, hashes, first_file=99999)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(self.next_hash, result.stderr)
+        self.assertEqual(self.output.read_bytes(), self.first + self.second)
+        (self.root / (self.next_hash + '.hex')).write_text(repaired[8:].hex(), encoding='ascii')
+        result = self.export(self.first + self.second, hashes, first_file=99999, indexed_blocks='.')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.output.read_bytes(), self.first + repaired)
+        later.rename(self.root / 'blk100001.dat')
+        result = self.export(self.first + self.second, hashes, first_file=99999)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.output.read_bytes(), self.first + repaired)
+
     def test_repaired_body_needs_exact_indexed_bytes(self):
         # Model NEVM's variable-size trailer including the CompactSize.
+        header = struct.pack('<I', 1 | (1 << 7)) + self.second[12:88]
+        child = hash256(header)[::-1].hex()
+
         def with_data(data):
-            payload = self.second[8:] + bytes([len(data)]) + data
+            payload = header + self.second[88:] + bytes([len(data)]) + data
             return self.second[:4] + struct.pack('<I', len(payload)) + payload
 
         old, active, uncommitted = map(with_data, (b'123', b'QR', b'future'))
-        hashes = [self.genesis, self.next_hash]
+        hashes = [self.genesis, child]
         indexed = self.root / 'indexed'
         indexed.mkdir()
-        pin = indexed / (self.next_hash + '.hex')
+        pin = indexed / (child + '.hex')
         for cache in (0, 1, 10000):
             with self.subTest(cache=cache):
                 # A failed index flush can leave an even later copy.

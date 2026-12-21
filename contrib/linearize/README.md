@@ -49,7 +49,10 @@ short records fail the command without publishing a partial export. A
 successful single-file export replaces `output_file` atomically. For split
 output use a separate empty directory. Each file is renamed separately
 once copying completes. Check the exit status before distributing any files.
-The copier checks framing and header hashes. Core validates the blocks on import.
+The copier checks the header hash and walks each selected block's disk
+serialization, including AuxPoW, transaction witnesses and the NEVM trailer.
+The serialized length must match the record prefix exactly, even when zero
+padding or another block follows it. Core validates the blocks on import.
 
 ### Repaired NEVM payloads
 
@@ -57,8 +60,10 @@ Copy from a stopped node or a consistent, read-only snapshot. Core can
 append a corrected NEVM payload without changing the block hash. An
 interrupted repair can also leave a later record that the block index
 never selected. The copier therefore scans all the block files even when
-exporting a prefix. It ignores identical duplicates and stops before
-publication if two requested records with the same hash differ.
+exporting a prefix. Core pads block file numbers to at least five digits,
+so the scan continues from `blk99999.dat` to `blk100000.dat`. It ignores
+identical duplicates and stops before publication if two requested
+records with the same hash differ.
 
 To resolve a conflict, use the fully validated, repaired node for this
 snapshot. Export the indexed raw block for the reported hash into a fresh
