@@ -10,7 +10,7 @@ crate-type = ["staticlib"]
 [dependencies]
 shrincs = { git = "https://github.com/AppliedPQC/shrincs-rs.git", rev = "e4b37e8c7536ae54f616f55d7e5f73970ad18918", default-features = false }
 sha2 = { version = "0.11.3", default-features = false }
-full_statement_verifier = { git = "https://github.com/syscoin/zksync-airbender.git", rev = "e39610a689442d72f86576f8684bf3753fe11019", default-features = false, features = ["unified_verifier_only"] }
+full_statement_verifier = { git = "https://github.com/syscoin/zksync-airbender.git", rev = "a6a4b190a56c3df03c91d565a482c2224a26aabe", default-features = false, features = ["unified_verifier_only"] }
 
 [profile.release]
 panic = "unwind"
