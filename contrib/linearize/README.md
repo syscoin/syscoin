@@ -51,6 +51,29 @@ output use a separate empty directory. Each file is renamed separately
 once copying completes. Check the exit status before distributing any files.
 The copier checks framing and header hashes. Core validates the blocks on import.
 
+### Repaired NEVM payloads
+
+Copy from a stopped node or a consistent, read-only snapshot. Core can
+append a corrected NEVM payload without changing the block hash. An
+interrupted repair can also leave a later record that the block index
+never selected. The copier therefore scans all the block files even when
+exporting a prefix. It ignores identical duplicates and stops before
+publication if two requested records with the same hash differ.
+
+To resolve a conflict, use the fully validated, repaired node for this
+snapshot. Export the indexed raw block for the reported hash into a fresh
+directory. Use the correct network and data directory for your node.
+
+    mkdir -p indexed
+    syscoin-cli getblock "$hash" 0 > "indexed/$hash.hex"
+
+Set `indexed_blocks=indexed` in the copy configuration and retry on the
+matching snapshot. Use the ordinary lowercase RPC hash in the filename,
+even with `rev_hash_bytes`. A file selects only a byte-for-byte matching
+local block without its eight-byte disk prefix. An absent match stops
+the export. Do not reuse files from a different snapshot or choose a
+record based on its position.
+
 Required configuration file settings:
 * `output_file`: The file that will contain the final blockchain.
       or

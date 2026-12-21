@@ -16,7 +16,7 @@ import hashlib
 import datetime
 import time
 import tempfile
-import glob
+from array import array
 from collections import namedtuple
 
 settings = {}
@@ -55,29 +55,15 @@ def mkblockmap(blkindex):
         blkmap[hash] = height
     return blkmap
 
-# This gets the first block file ID that exists from the input block
-# file directory.
-def getFirstBlockFileId(block_dir_path):
-    # First, this sets up a pattern to search for block files, for
-    # example 'blkNNNNN.dat'.
-    blkFilePattern = os.path.join(block_dir_path, "blk[0-9][0-9][0-9][0-9][0-9].dat")
-
-    # This search is done with glob
-    blkFnList = glob.glob(blkFilePattern)
-
-    if len(blkFnList) == 0:
-        print("blocks not pruned - starting at 0")
-        return 0
-    # We then get the lexicographic minimum, which should be the first
-    # block file name.
-    firstBlkFilePath = min(blkFnList)
-    firstBlkFn = os.path.basename(firstBlkFilePath)
-
-    # now, the string should be ['b','l','k','N','N','N','N','N','.','d','a','t']
-    # So get the ID by choosing:              3   4   5   6   7
-    # The ID is not necessarily 0 if this is a pruned node.
-    blkId = int(firstBlkFn[3:8])
-    return blkId
+def block_file_range(directory):
+    # A pruned snapshot may start above zero. Never skip an interior gap
+    # or stop at the first complete prefix: later files may contain repairs.
+    with os.scandir(directory) as entries:
+        numbers = [int(entry.name[3:8]) for entry in entries
+                   if re.fullmatch(r'blk[0-9]{5}\.dat', entry.name)]
+    if not numbers:
+        raise ValueError(f'No block files in {directory}')
+    return min(numbers), max(numbers)
 
 # Block header and extent on disk
 BlockExtent = namedtuple('BlockExtent', ['fn', 'offset', 'inhdr', 'blkhdr', 'size'])
@@ -88,9 +74,18 @@ class BlockDataCopier:
         self.blkindex = blkindex
         self.blkmap = blkmap
 
-        # Get first occurring block file id - for pruned nodes this
-        # will not necessarily be 0
-        self.inFn = getFirstBlockFileId(self.settings['input'])
+        self.inFn, self.lastInFn = block_file_range(settings['input'])
+        # SYSCOIN: the 80-byte header does not identify the NEVM payload.
+        # Keep compact disk positions (12 bytes per height), not whole
+        # blocks, for comparing later copies even after staging the output.
+        self.sourceFiles = array('I', [0]) * len(blkindex)
+        self.sourceOffsets = array('Q', [0]) * len(blkindex)
+        self.indexed = {}
+        if 'indexed_blocks' in settings:
+            with os.scandir(settings['indexed_blocks']) as entries:
+                for entry in entries:
+                    if entry.name.endswith('.hex') and entry.name[:-4] in blkmap:
+                        self.indexed[entry.name[:-4]] = entry.path
         self.inF = None
         self.outFn = 0
         self.outsz = 0
@@ -168,6 +163,31 @@ class BlockDataCopier:
             f.seek(extent.offset)
             return self.readBody(f, extent.size)
 
+    def selectRecord(self, height, extent):
+        block_hash = self.blkindex[height]
+        if block_hash in self.indexed:
+            # Only accept an exact disk match. Do not copy bytes from an
+            # external file or assume the last append reached the index.
+            with open(self.indexed[block_hash], encoding='ascii') as f:
+                indexed = bytes.fromhex(f.read())
+            if (len(indexed) != 80 + extent.size or indexed[:80] != extent.blkhdr
+                    or self.fetchBlock(extent) != indexed[80:]):
+                return False
+
+        if self.sourceOffsets[height]:
+            prefix = extent.inhdr + extent.blkhdr
+            with open(self.inFileName(self.sourceFiles[height]), 'rb') as f:
+                f.seek(self.sourceOffsets[height] - len(prefix))
+                if (self.readBody(f, len(prefix)) != prefix
+                        or self.readBody(f, extent.size) != self.fetchBlock(extent)):
+                    raise ValueError(f'Conflicting records for {block_hash} at height {height}. '
+                                     f'Provide {block_hash}.hex from Core in indexed_blocks.')
+            return False
+
+        self.sourceFiles[height] = extent.fn
+        self.sourceOffsets[height] = extent.offset
+        return True
+
     def copyOneBlock(self):
         '''Find the next block to be written in the input, and copy it to the output.'''
         extent = self.blockExtents.pop(self.blkCountOut)
@@ -202,12 +222,13 @@ class BlockDataCopier:
         print("Done (%i blocks written)" % self.blkCountOut)
 
     def copyBlocks(self):
-        while self.blkCountOut < len(self.blkindex):
+        while self.inFn <= self.lastInFn:
             if not self.inF:
                 fname = self.inFileName(self.inFn)
                 print("Input file " + fname)
                 try:
                     self.inF = open(fname, "rb")
+                    fileSize = os.fstat(self.inF.fileno()).st_size
                 except FileNotFoundError as exc:
                     raise ValueError(f"Missing block data at {fname} after copying "
                                      f"{self.blkCountOut} of {len(self.blkindex)} blocks") from exc
@@ -215,6 +236,9 @@ class BlockDataCopier:
             inhdr = self.inF.read(8)
             # Preallocated block files can end with zero padding.
             if not any(inhdr):
+                while padding := self.inF.read(1024 * 1024):
+                    if padding.strip(b'\0'):
+                        raise ValueError(f"Data after zero padding in {self.inF.name}")
                 self.inF.close()
                 self.inF = None
                 self.inFn = self.inFn + 1
@@ -235,6 +259,8 @@ class BlockDataCopier:
             blk_hdr = self.inF.read(80)
             if len(blk_hdr) != 80:
                 raise ValueError(f"Truncated block header in {self.inF.name}")
+            if self.inF.tell() + inLen > fileSize:
+                raise ValueError(f"Truncated block in {self.inF.name}")
             inExtent = BlockExtent(self.inFn, self.inF.tell(), inhdr, blk_hdr, inLen)
 
             self.hash_str = calc_hash_str(blk_hdr)
@@ -248,6 +274,10 @@ class BlockDataCopier:
 
             blkHeight = self.blkmap[self.hash_str]
             self.blkCountIn += 1
+
+            if not self.selectRecord(blkHeight, inExtent):
+                self.inF.seek(inLen, os.SEEK_CUR)
+                continue
 
             if self.blkCountOut == blkHeight:
                 # If in-order block, just copy
@@ -268,6 +298,11 @@ class BlockDataCopier:
                     self.outOfOrderSize += inLen
                 else: # If no space in cache, seek forward
                     self.inF.seek(inLen, os.SEEK_CUR)
+
+        if self.blkCountOut != len(self.blkindex):
+            missing = self.blkindex[self.blkCountOut]
+            raise ValueError(f"Missing block data for {missing} after copying "
+                             f"{self.blkCountOut} of {len(self.blkindex)} blocks")
 
 
 if __name__ == '__main__':
