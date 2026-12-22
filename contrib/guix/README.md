@@ -86,6 +86,12 @@ and binary SHA-256 checksums. Installation verifies the matching cache
 entry again. When updating the engine, rebuild both targets and update
 both checksums with the revision.
 
+For Linux x86-64 and ARM64 the workflow transfers an unqualified
+`guix-pairing-input-<target>` to a native runner. Only use
+`guix-artifacts-<target>` for release checks. The paired job verifies the
+package digest and starts and restarts both networks offline before
+attesting and uploading the tested package.
+
 The builder tries the pinned Alpine toolchain first. If a mirror has retired
 a package, it tries the image's signed repositories and accepts only a
 byte-identical binary. A checksum mismatch stops the build before the cache
