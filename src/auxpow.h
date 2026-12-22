@@ -78,6 +78,9 @@ public:
   CAuxPow (CAuxPow&&) = default;
   CAuxPow& operator= (CAuxPow&&) = default;
 
+  /** Normalize a newly submitted mining proof without altering its txid. */
+  void StripCoinbaseWitness();
+
   CAuxPow (const CAuxPow&) = delete;
   void operator= (const CAuxPow&) = delete;
 

@@ -215,6 +215,15 @@ CAuxPow::createAuxPowForTemplate(const CPureBlockHeader& header,
   return auxpow;
 }
 
+// SYSCOIN: Normalize mining submissions, not historical wire or disk reads.
+void CAuxPow::StripCoinbaseWitness()
+{
+  if (!coinbaseTx || !coinbaseTx->HasWitness()) return;
+  CMutableTransaction coinbase{*coinbaseTx};
+  for (auto& input : coinbase.vin) input.scriptWitness.SetNull();
+  coinbaseTx = MakeTransactionRef(std::move(coinbase));
+}
+
 CPureBlockHeader&
 CAuxPow::initAuxPow (CBlockHeader& header)
 {
