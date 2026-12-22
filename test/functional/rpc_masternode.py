@@ -4,7 +4,7 @@
 # file COPYING or http://www.opensource.org/licenses/mit-license.php.
 import time
 
-from test_framework.messages import hash256
+from test_framework.messages import COIN, hash256
 from test_framework.test_framework import DashTestFramework
 from test_framework.util import (
     assert_equal,
@@ -23,7 +23,9 @@ class RPCMasternodeTest(DashTestFramework):
         self.add_wallet_options(parser)
 
     def set_test_params(self):
-        self.set_dash_test_params(4, 3, fast_dip3_enforcement=True)
+        self.set_dash_test_params(5, 3, fast_dip3_enforcement=True)
+        self.extra_args[0].append("-txindex=1")
+        self.extra_args[1].append("-txindex=0")
 
     def skip_test_if_missing_module(self):
         self.skip_if_no_wallet()
@@ -373,7 +375,62 @@ class RPCMasternodeTest(DashTestFramework):
         assert_raises_rpc_error(-8, "no active global key",
                                 observer.node.protx_operator_key_info, registration)
 
+    def assert_coinbase_payments(self, blockhash, expected=None):
+        for node in self.nodes[:2]:
+            block = node.getblock(blockhash, 2)
+            result = node.masternode_payments(blockhash)[0]
+            payments = result["masternodes"][0]["payees"]
+            actual = [(payment["script"], payment["amount"]) for payment in payments]
+            coinbase = [(out["scriptPubKey"]["hex"], int(out["value"] * COIN)) for out in block["tx"][0]["vout"]]
+            self.log.info("node=%d height=%d reported=%d coinbase outputs=%s", node.index, block["height"],
+                          result["amount"], [value for _, value in coinbase])
+            assert_equal(result["blockhash"], blockhash)
+            if expected is not None:
+                assert_equal(actual, expected)
+            else:
+                assert actual
+            for output in actual:
+                assert output in coinbase, (output, coinbase)
+                coinbase.remove(output)
+            assert_equal(result["amount"], sum(amount for _, amount in actual))
+
+    def activate_prepared_pq_masternodes(self):
+        # SYSCOIN: Check the first subsidy reduction before the long PQ
+        # preparation catch-up retires these historical payee snapshots.
+        controller = self.nodes[0]
+        self.generate(controller, 151 - controller.getblockcount())
+        self.assert_coinbase_payments(controller.getblockhash(0), [])
+        self.assert_coinbase_payments(controller.getblockhash(1), [])
+        for height in (149, 150, 151):
+            self.assert_coinbase_payments(controller.getblockhash(height))
+        super().activate_prepared_pq_masternodes()
+
+    def test_historical_payments(self):
+        controller = self.nodes[0]
+        # SYSCOIN: a confirmed input lives outside the spending block. Include
+        # fees once, using the spending height's subsidy and parent payee.
+        assert "txindex" in controller.getindexinfo()
+        assert "txindex" not in self.nodes[1].getindexinfo()
+        destination = controller.getnewaddress()
+        txid = controller.sendtoaddress(destination, 1)
+        outputs = controller.getrawtransaction(txid, True)["vout"]
+        index = next(o["n"] for o in outputs if o["scriptPubKey"].get("address") == destination)
+        # Also spend the new output in the same block with an odd fee.
+        raw = controller.createrawtransaction([{"txid": txid, "vout": index}], {controller.getnewaddress(): 0.99989999})
+        child = controller.sendrawtransaction(controller.signrawtransactionwithwallet(raw)["hex"])
+        template = controller.getblocktemplate({"rules": ["segwit"]})
+        assert {txid, child} <= {tx["txid"] for tx in template["transactions"]}
+        fee_block = self.generate(controller, 1)[0]
+        self.generate(controller, 1)
+        total_fees = controller.getblockstats(fee_block, ["totalfee"])["totalfee"]
+        assert total_fees > 10_001
+        assert_equal(total_fees, sum(tx["fee"] for tx in template["transactions"]))
+        expected = [(out["script"], out["amount"]) for out in template["masternode"]]
+        assert expected
+        self.assert_coinbase_payments(fee_block, expected)
+
     def run_test(self):
+        self.test_historical_payments()
         self.test_wire_pq_mnauth()
         self.test_ordinary_manual_connection_does_not_mnauth()
         self.log.info("test that results from `winners` and `payments` RPCs match")
@@ -388,6 +445,7 @@ class RPCMasternodeTest(DashTestFramework):
             height = bi["blocks"]
             blockhash = bi["bestblockhash"]
             winners_payee = self.nodes[0].masternode_winners()[str(height)]
+            self.assert_coinbase_payments(blockhash)
             payments = self.nodes[0].masternode_payments(blockhash)
             assert_equal(len(payments), 1)
             payments_block = payments[0]

@@ -13,16 +13,14 @@
 #include <evo/pq_registry.h>
 #include <net.h>
 #include <validation.h>
-#include <node/transaction.h>
+#include <undo.h>
 #include <rpc/server_util.h>
 #include <llmq/quorums_chainlocks.h>
-#include <index/txindex.h>
 #include <llmq/quorums_utils.h>
 
 #include <limits>
 #include <vector>
 
-using node::GetTransaction;
 RPCHelpMan masternodelist();
 
 static RPCHelpMan masternode_list()
@@ -498,12 +496,46 @@ static RPCHelpMan masternode_winners()
     };
 } 
 
+// SYSCOIN: Undo entries follow non-coinbase transaction and input order.
+// A spent output is usually in an earlier block. A lookup constrained to the
+// spending block silently drops its value, even on a node with a txindex.
+static CAmount GetMasternodeBlockFees(const CBlock& block, const CBlockUndo& undo)
+{
+    if (block.vtx.size() != undo.vtxundo.size() + 1) {
+        throw JSONRPCError(RPC_MISC_ERROR, "Incomplete undo data for masternode payments");
+    }
+
+    CAmount fees{0};
+    for (size_t i = 1; i < block.vtx.size(); ++i) {
+        const auto& tx{*block.vtx[i]};
+        const auto& inputs{undo.vtxundo[i - 1].vprevout};
+        if (inputs.size() != tx.vin.size()) {
+            throw JSONRPCError(RPC_MISC_ERROR, "Incomplete input data for masternode payments");
+        }
+        CAmount input_value{0};
+        for (const auto& coin : inputs) {
+            if (!MoneyRange(coin.out.nValue) || !MoneyRange(input_value + coin.out.nValue)) {
+                throw JSONRPCError(RPC_MISC_ERROR, "Invalid input amount for masternode payments");
+            }
+            input_value += coin.out.nValue;
+        }
+        // As in CheckTxInputs, a SYSX conversion does not fund output zero
+        // from the transaction's native inputs.
+        const CAmount fee{input_value - tx.GetValueOut()};
+        if (!MoneyRange(fee) || !MoneyRange(fees + fee)) {
+            throw JSONRPCError(RPC_MISC_ERROR, "Invalid fees for masternode payments");
+        }
+        fees += fee;
+    }
+    return fees;
+}
+
 RPCHelpMan masternode_payments()
 {
     return RPCHelpMan{"masternode_payments",
         "\nReturns an array of deterministic masternodes and their payments for the specified block\n",
         {         
-            {"blockhash", RPCArg::Type::STR, RPCArg::Optional::OMITTED, "The hash of the starting block."},
+            {"blockhash", RPCArg::Type::STR, RPCArg::Optional::OMITTED, "The hash of the starting block on the active chain."},
             {"count", RPCArg::Type::NUM, RPCArg::Optional::OMITTED, "The number of blocks to return.\n"
                                                                     "Will return <count> previous blocks if <count> is negative.\n"
                                                                     "Both 1 and -1 correspond to the chain tip."},    
@@ -515,9 +547,6 @@ RPCHelpMan masternode_payments()
         },
     [&](const RPCHelpMan& self, const node::JSONRPCRequest& request) -> UniValue
 {
-    if (g_txindex) {
-        g_txindex->BlockUntilSyncedToCurrentChain();
-    }
     CBlockIndex* pindex{nullptr};
     const node::NodeContext& node = EnsureAnyNodeContext(request.context);
     if (request.params[0].isNull()) {
@@ -537,46 +566,37 @@ RPCHelpMan masternode_payments()
     // A temporary vector which is used to sort results properly (there is no "reverse" in/for UniValue)
     std::vector<UniValue> vecPayments;
 
-    while (vecPayments.size() < (size_t)std::abs(nCount) && pindex != nullptr) {
-
-        CBlock block;
-        if (!node.chainman->m_blockman.ReadBlockFromDisk(block, *pindex)) {
-            throw JSONRPCError(RPC_INTERNAL_ERROR, "Can't read block from disk");
-        }
-
-        // Note: we have to actually calculate block reward from scratch instead of simply querying coinbase vout
-        // because miners might collect less coins than they potentially could and this would break our calculations.
-        CAmount nBlockFees{0};
-        for (const auto& tx : block.vtx) {
-            if (tx->IsCoinBase()) {
-                continue;
+    for (int64_t remaining = nCount; remaining != 0 && pindex; remaining += remaining > 0 ? -1 : 1) {
+        auto& chainman = *node.chainman;
+        const auto block{GetBlockChecked(chainman.m_blockman, pindex)};
+        const CAmount fees{block.vtx.size() > 1
+            ? GetMasternodeBlockFees(block, GetUndoChecked(chainman.m_blockman, pindex))
+            : 0};
+        const CAmount subsidy{GetBlockSubsidy(pindex->nHeight, chainman.GetParams().GetConsensus())};
+        std::vector<CTxOut> voutMasternodePayments;
+        CDeterministicMNCPtr dmnPayee;
+        {
+            // The payee resolver looks up the parent by active height. Never
+            // pair a stale block's undo data with another branch's payee.
+            LOCK(cs_main);
+            auto& chain = chainman.ActiveChain();
+            if (!chain.Contains(pindex)) {
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Block is not in the active chain");
             }
-            CAmount nValueIn{0};
-            for (const auto &txin : tx->vin) {
-                uint256 blockHashTmp;
-                CTransactionRef txPrev = GetTransaction( pindex, node.mempool.get(), txin.prevout.hash, blockHashTmp, node.chainman->m_blockman);
-                if(!txPrev) {
-                    LogPrintf("Tx vin not found %s for tx %s\n", txin.prevout.hash.GetHex(), tx->GetHash().GetHex());
-                    continue;
+            if (pindex->pprev) {
+                if (!deterministicMNManager ||
+                    !deterministicMNManager->GetMNPayeeForBlock(pindex->pprev, dmnPayee)) {
+                    throw JSONRPCError(RPC_INTERNAL_ERROR, "Payment state unavailable at requested height");
                 }
-                nValueIn += txPrev->vout[txin.prevout.n].nValue;
+                // Only the Sentry output calculation is historical. Building a
+                // full mining template would also consult current governance.
+                const auto status{CMasternodePayments::GetMasternodeTxOuts(
+                    chain, pindex->nHeight, subsidy, voutMasternodePayments, fees / 2)};
+                if (status == MasternodePaymentStatus::UNAVAILABLE ||
+                    (status == MasternodePaymentStatus::PAYEE) != bool(dmnPayee)) {
+                    throw JSONRPCError(RPC_INTERNAL_ERROR, "Payment state unavailable at requested height");
+                }
             }
-            nBlockFees += nValueIn - tx->GetValueOut();
-        }
-
-        std::vector<CTxOut> voutMasternodePayments, voutDummy;
-        CAmount blockReward = nBlockFees + GetBlockSubsidy(pindex->pprev->nHeight, Params().GetConsensus());
-        CMutableTransaction coinbaseTx;
-        coinbaseTx.vout.resize(1);
-        coinbaseTx.vout[0].nValue = blockReward + nBlockFees;
-        if (!FillBlockPayments(
-                WITH_LOCK(node.chainman->GetMutex(),
-                          return node.chainman->ActiveChain()),
-                coinbaseTx, pindex->nHeight, blockReward, nBlockFees,
-                voutMasternodePayments, voutDummy)) {
-            throw JSONRPCError(
-                RPC_INTERNAL_ERROR,
-                "Payment or governance state is unavailable for payment calculation");
         }
 
         UniValue blockObj(UniValue::VOBJ);
@@ -598,14 +618,6 @@ RPCHelpMan masternode_payments()
             payeesArr.push_back(obj);
         }
 
-        // NOTE: we use _previous_ block to find a payee for the current one
-        CDeterministicMNCPtr dmnPayee;
-        if (!deterministicMNManager->GetMNPayeeForBlock(
-                pindex->pprev, dmnPayee)) {
-            throw JSONRPCError(
-                RPC_INTERNAL_ERROR,
-                "payment audit state is unavailable at requested height");
-        }
         protxObj.pushKV("proTxHash", dmnPayee == nullptr ? "" : dmnPayee->proTxHash.ToString());
         protxObj.pushKV("amount", payedPerMasternode);
         protxObj.pushKV("payees", payeesArr);
