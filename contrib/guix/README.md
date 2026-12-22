@@ -86,6 +86,13 @@ and binary SHA-256 checksums. Installation verifies the matching cache
 entry again. When updating the engine, rebuild both targets and update
 both checksums with the revision.
 
+The builder tries the pinned Alpine toolchain first. If a mirror has retired
+a package, it tries the image's signed repositories and accepts only a
+byte-identical binary. A checksum mismatch stops the build before the cache
+entry is published. Retain a verified copy of each staged binary in
+`SOURCES_PATH` for offline rebuilds. Never update a digest merely to get a
+different build through the check.
+
 To build Syscoin Core reproducibly with all default options, invoke the
 following from the top of a clean repository:
 

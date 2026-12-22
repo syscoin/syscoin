@@ -73,11 +73,11 @@ pub unsafe extern "C" fn syscoin_shrincs_wallet_sign(
         0 => (&[], None),
         1 => (b"SYS_SENTRY_SHRINCS_OWNER_V1", None),
         2 => (b"SYS_SENTRY_SHRINCS_OWNER_V1", Some(0)),
-        3 => (b"SYS_P2MR_SHRINCS_OWNER_DEV", None),
-        4 => (b"SYS_P2MR_SHRINCS_OWNER_DEV", Some(0)),
+        3 => (b"SYS_P2MR_SHRINCS_OWNER_SPEND_V1", None),
+        4 => (b"SYS_P2MR_SHRINCS_OWNER_SPEND_V1", Some(0)),
         5 => (b"SYS_SENTRY_SHRINCS_FUNDING_VOTE_V1", None),
         6 => (b"SYS_P2MR_SHRINCS_COLD_COLLATERAL_V1", None),
-        7 => (b"SYS_P2MR_SHRINCS_DEV", None),
+        7 => (b"SYS_P2MR_SHRINCS_PAYMENT_SPEND_V1", None),
         8 => (b"SYS_P2MR_SHRINCS_VOTING_SPEND_V1", None),
         _ => return 0,
     };
@@ -391,11 +391,11 @@ mod tests {
         for (op, ctx, counter) in [
             (1, &b"SYS_SENTRY_SHRINCS_OWNER_V1"[..], None),
             (2, b"SYS_SENTRY_SHRINCS_OWNER_V1", Some(0)),
-            (3, b"SYS_P2MR_SHRINCS_OWNER_DEV", None),
-            (4, b"SYS_P2MR_SHRINCS_OWNER_DEV", Some(0)),
+            (3, b"SYS_P2MR_SHRINCS_OWNER_SPEND_V1", None),
+            (4, b"SYS_P2MR_SHRINCS_OWNER_SPEND_V1", Some(0)),
             (5, b"SYS_SENTRY_SHRINCS_FUNDING_VOTE_V1", None),
             (6, b"SYS_P2MR_SHRINCS_COLD_COLLATERAL_V1", None),
-            (7, b"SYS_P2MR_SHRINCS_DEV", None),
+            (7, b"SYS_P2MR_SHRINCS_PAYMENT_SPEND_V1", None),
             (8, b"SYS_P2MR_SHRINCS_VOTING_SPEND_V1", None),
         ] {
             let mut out = [0; 5777];

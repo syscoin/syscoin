@@ -157,7 +157,7 @@ bool CheckShrincsOwnerLeaf(Span<const unsigned char> script, Span<const unsigned
 static uint256 ShrincsPaymentCommitment(const uint256& genesis, Span<const unsigned char> key)
 {
     // This domain is fixed by the existing SDK and payment vectors.
-    static const HashWriter tag{TaggedHash("Syscoin/P2MR/SHRINCS/PaymentKey/dev")};
+    static const HashWriter tag{TaggedHash("Syscoin/P2MR/SHRINCS/PaymentKey/v1")};
     return ShrincsKeyCommitment(tag, genesis, key);
 }
 

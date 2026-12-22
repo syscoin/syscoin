@@ -256,7 +256,7 @@ static bool Verify(const char (&context)[N], Bytes key, Bytes digest, Bytes sign
 }
 bool VerifyPayment(Bytes key, Bytes digest, Bytes signature)
 {
-    return Verify("SYS_P2MR_SHRINCS_DEV", key, digest, signature);
+    return Verify("SYS_P2MR_SHRINCS_PAYMENT_SPEND_V1", key, digest, signature);
 }
 bool VerifyOwner(Bytes key, Bytes digest, Bytes signature)
 {
@@ -264,7 +264,7 @@ bool VerifyOwner(Bytes key, Bytes digest, Bytes signature)
 }
 bool VerifyOwnerSpend(Bytes key, Bytes digest, Bytes signature)
 {
-    return Verify("SYS_P2MR_SHRINCS_OWNER_DEV", key, digest, signature);
+    return Verify("SYS_P2MR_SHRINCS_OWNER_SPEND_V1", key, digest, signature);
 }
 
 bool VerifyStatelessOperator(Bytes key, Bytes digest, Bytes signature)
