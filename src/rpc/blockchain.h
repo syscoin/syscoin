@@ -18,6 +18,7 @@
 
 class CBlock;
 class CBlockIndex;
+class CBlockUndo;
 class Chainstate;
 class UniValue;
 namespace node {
@@ -36,6 +37,11 @@ double GetDifficulty(const CBlockIndex* blockindex);
 
 /** Callback for when block tip changed. */
 void RPCNotifyBlockChange(const CBlockIndex*);
+
+// SYSCOIN: Historical payment reporting needs the same pruning and read
+// errors as getblockstats, including for inputs spent from earlier blocks.
+CBlock GetBlockChecked(node::BlockManager& blockman, const CBlockIndex* pblockindex);
+CBlockUndo GetUndoChecked(node::BlockManager& blockman, const CBlockIndex* pblockindex);
 
 /** Block description to JSON */
 UniValue blockToJSON(node::BlockManager& blockman, const CBlock& block, const CBlockIndex* tip, const CBlockIndex* blockindex, TxVerbosity verbosity, Chainstate* chainstate = nullptr) LOCKS_EXCLUDED(cs_main);

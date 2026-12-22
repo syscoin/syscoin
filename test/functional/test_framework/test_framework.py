@@ -1206,7 +1206,7 @@ class DashTestFramework(AuxPoWMiningMixin, SyscoinTestFramework):
 
     def create_simple_node(self):
         idx = len(self.nodes)
-        self.add_nodes(1, extra_args=[self.extra_args[idx]])
+        self.add_nodes(1, offset=idx, extra_args=[self.extra_args[idx]])
         self.start_node(idx)
         for i in range(0, idx):
             self.connect_nodes(i, idx)
