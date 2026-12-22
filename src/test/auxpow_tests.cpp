@@ -864,9 +864,9 @@ BOOST_FIXTURE_TEST_CASE(auxpow_witness_free_rule_uses_pq_activation,
         {historical->GetBlockHeader()}, true, after));
     BOOST_CHECK_EQUAL(after.GetRejectReason(), "bad-auxpow-witness");
     BOOST_CHECK(after.GetResult() == BlockValidationResult::BLOCK_MUTATED);
-    BOOST_CHECK_EQUAL(index->nStatus & BLOCK_FAILED_MASK, 0U);
     {
       LOCK(cs_main);
+      BOOST_CHECK_EQUAL(index->nStatus & BLOCK_FAILED_MASK, 0U);
       BlockValidationState body_state;
       BOOST_CHECK(!chainman.AcceptBlock(historical, body_state, nullptr,
           true, nullptr, nullptr, true));
