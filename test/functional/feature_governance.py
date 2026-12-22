@@ -6,7 +6,7 @@
 import time
 import json
 from test_framework.test_framework import DashTestFramework
-from test_framework.util import assert_equal, assert_raises_rpc_error, satoshi_round, wait_until_helper_internal
+from test_framework.util import assert_equal, assert_raises_rpc_error, satoshi_round, wait_until_helper_internal, force_finish_mnsync
 from decimal import Decimal
 
 GOVERNANCE_PROPAGATION_TIMEOUT = 60
@@ -91,54 +91,70 @@ class SyscoinGovernanceTest (DashTestFramework):
             assert payment_value <= self.budget * Decimal("1.05")
         assert_equal(payments_found, 1 + p1p2_found)
 
-    def have_trigger_for_height(self, sb_block_height, *, objects_only=False):
-        expected = None
-        for node in self.nodes:
-            votes = {
-                key: (trigger["YesCount"], trigger["NoCount"], trigger["AbstainCount"])
-                for key, trigger in node.gobject_list("valid", "triggers").items()
-                if json.loads(trigger["DataString"])["event_block_height"] == sb_block_height
-            }
-            # A delayed NO can cancel an apparent local winner before the other YES votes arrive.
-            if not votes or (not objects_only and any(sum(v) != self.mn_count for v in votes.values())):
-                return False
-            snapshot = votes.keys() if objects_only else votes
-            if expected is not None and snapshot != expected:
-                return False
-            expected = snapshot
-        return bool(expected) and (objects_only or any(yes > no for yes, no, _ in expected.values()))
+    def trigger_votes(self, sb_block_height):
+        return [{
+            key: (trigger["YesCount"], trigger["NoCount"], trigger["AbstainCount"])
+            for key, trigger in node.gobject_list("valid", "triggers").items()
+            if json.loads(trigger["DataString"])["event_block_height"] == sb_block_height
+        } for node in self.nodes]
+
+    def have_final_votes(self, snapshots):
+        # A delayed NO can cancel an apparent winner. Require the full tally on every node.
+        votes = snapshots[0]
+        return (all(snapshot == votes for snapshot in snapshots[1:])
+                and all(sum(v) == self.mn_count for v in votes.values())
+                and any(yes > no for yes, no, _ in votes.values()))
 
     def wait_for_trigger(
             self, sb_block_height,
             timeout=GOVERNANCE_PROPAGATION_TIMEOUT):
+        voting_tip_mined = False
+
         def check_for_trigger():
+            nonlocal voting_tip_mined
             block_count = self.nodes[0].getblockcount()
             maturity_height = sb_block_height - self.sb_maturity_window
-            if block_count >= maturity_height:
-                # PQ trigger signing needs a stable tip, while the bounded
-                # governance request lane needs mocktime to refill. Preserve
-                # one second for each final block plus a validity margin.
-                last_safe_mocktime = (
-                    self.active_proposal_expiry_time -
-                    (sb_block_height - block_count) - 1)
-                if self.mocktime < last_safe_mocktime:
-                    self._throttled_bump_mocktime(
-                        "feature_governance_trigger_wait", step=1)
-                if self.have_trigger_for_height(sb_block_height):
-                    return True
-                # A trigger learned after the maturity tip's callback needs one
-                # more block to solicit votes. Then keep the tip stable for relay.
-                if (block_count == maturity_height and block_count + 1 < sb_block_height and
-                        self.have_trigger_for_height(sb_block_height, objects_only=True)):
-                    self.generate_synced_blocks(1)
+            if block_count < maturity_height:
+                self.bump_mocktime(6)
+                self.sync_blocks()
+                time.sleep(2)
+                # Drain every tip callback before interpreting an empty trigger set.
+                self.generate(self.nodes[0], 1)
                 return False
-            self.bump_mocktime(6)
-            self.sync_blocks()
-            time.sleep(2)
-            self.generate(self.nodes[0], 1, sync_fun=self.no_op)
-            self.sync_blocks()
-            return self.have_trigger_for_height(sb_block_height)
-        self.wait_until(check_for_trigger, timeout=timeout)
+
+            # Leave time for the final blocks and one second of proposal validity.
+            last_safe_mocktime = (
+                self.active_proposal_expiry_time -
+                (sb_block_height - block_count) - 1)
+            if self.mocktime < last_safe_mocktime:
+                self._throttled_bump_mocktime("feature_governance_trigger_wait", step=1)
+            snapshots = self.trigger_votes(sb_block_height)
+            if self.have_final_votes(snapshots):
+                return True
+            if voting_tip_mined or block_count >= sb_block_height - 1:
+                return False
+
+            # SYSCOIN: Only a new tip gives the next payee a chance to create
+            # a missing trigger. Never advance while peers disagree on objects.
+            # After all see the trigger, allow one voting tip and hold it stable.
+            triggers = snapshots[0].keys()
+            if all(snapshot.keys() == triggers for snapshot in snapshots[1:]):
+                voting_tip_mined = bool(triggers)
+                self.generate_synced_blocks(1)
+            return False
+
+        try:
+            self.wait_until(check_for_trigger, timeout=timeout)
+        except AssertionError:
+            self.log.error("Trigger timeout at target=%d voting_tip_mined=%s mocktime=%d",
+                           sb_block_height, voting_tip_mined, self.mocktime)
+            try:
+                self.log.error("Trigger heights and votes %s",
+                               list(zip([n.getblockcount() for n in self.nodes],
+                                        self.trigger_votes(sb_block_height))))
+            except Exception as exc:
+                self.log.error("Trigger snapshot unavailable: %s", exc)
+            raise
 
     def generate_synced_blocks(self, count):
         for _ in range(count):
@@ -627,7 +643,21 @@ class SyscoinGovernanceTest (DashTestFramework):
             # Move until 1 block before the Superblock maturity window starts
             n = sb_immaturity_window - block_count % sb_cycle
             self.generate_synced_blocks(n - 1)
-            self.log.info(f"Waiting for trigger")
+            if i == 1:
+                # SYSCOIN: Model the first eligible payee missing its tip while
+                # syncing. Completing sync alone cannot create a new trigger.
+                self.bump_mocktime(6)
+                for node in self.nodes[1:]:
+                    node.mnsync("reset")
+                self.generate(self.nodes[0], 1)
+                assert_equal(self.nodes[0].getblockcount(), sb_height - self.sb_maturity_window)
+                for node in self.nodes:
+                    force_finish_mnsync(node)
+                    assert not any(
+                        json.loads(obj["DataString"])["event_block_height"] == sb_height
+                        for obj in node.gobject_list("valid", "triggers").values())
+                self.log.info("No trigger after first eligible tip for %d", sb_height)
+            self.log.info("Waiting for trigger at %d", sb_height)
             self.wait_for_trigger(sb_height)
             block_count = self.nodes[0].getblockcount()
             n = sb_height - block_count
