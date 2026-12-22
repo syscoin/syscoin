@@ -106,9 +106,10 @@ jobs:
         uses: actions/cache@v6
         with:
           path: syscoin/depends/sources
-          key: depends-sources-${{ hashFiles('syscoin/depends/packages/*') }}
+          # Different Linux targets stage different Sysgeth binaries before going offline.
+          key: depends-sources-${{ matrix.build_target }}-${{ hashFiles('syscoin/depends/packages/*', 'syscoin/contrib/sysgeth.sh') }}
           restore-keys: |
-            depends-sources-
+            depends-sources-${{ matrix.build_target }}-
 
       # The offline Guix container has neither a network nor a Docker daemon.
       - uses: docker/setup-qemu-action@v3

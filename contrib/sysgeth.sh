@@ -13,7 +13,12 @@ if [[ ! -f $binary && -z ${GUIX_ENVIRONMENT:-} ]]; then
     docker run --rm --platform linux/amd64 \
         golang@sha256:ea30e25680a5470bac02b08bb0e0a735fb75bd0ab7d431b9b95ee0abef362586 \
         sh -ec '
-            apk add --no-cache gcc=15.2.0-r5 musl-dev=1.2.6-r3 linux-headers=7.0.0-r1 git=2.54.1-r0 >&2
+            # Alpine rotates packages on stable mirrors. Only identical output can
+            # pass the architecture-specific checksum before entering the cache.
+            if ! apk add --no-cache gcc=15.2.0-r5 musl-dev=1.2.6-r3 linux-headers=7.0.0-r1 git=2.54.1-r0 >&2; then
+                echo "Pinned packages unavailable. Trying signed repository packages with the same binary digest." >&2
+                apk add --no-cache gcc musl-dev linux-headers git >&2
+            fi
             git init -q /src
             cd /src
             git fetch -q --depth 1 https://github.com/syscoin/go-ethereum.git "$1"
