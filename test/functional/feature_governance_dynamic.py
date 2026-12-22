@@ -582,7 +582,28 @@ class SyscoinGovernanceTest(DashTestFramework):
             # The normal sync also drains each validation callback queue.
             self.generate(self.nodes[0], 1)
             return self.have_trigger_for_height(sb_block_height)
-        self.wait_until(check_for_trigger, timeout=timeout)
+        try:
+            self.wait_until(check_for_trigger, timeout=timeout)
+        except AssertionError:
+            # Record only the observed state. Leave the trigger criteria and time budgets intact.
+            self.log.error(
+                "Trigger wait failed: target=%d voting_tip_mined=%s mocktime=%s expiry=%s",
+                sb_block_height, voting_tip_mined, self.mocktime,
+                getattr(self, "active_proposal_expiry_time", None))
+            for i, node in enumerate(self.nodes):
+                try:
+                    triggers = node.gobject_list("valid", "triggers")
+                    votes = {
+                        h: obj.get("AbsoluteYesCount")
+                        for h, obj in triggers.items()
+                        if json.loads(obj["DataString"]).get("event_block_height") == sb_block_height
+                    }
+                    self.log.error(
+                        "Trigger snapshot: node=%d height=%d synced=%s target_votes=%s",
+                        i, node.getblockcount(), node.mnsync("status").get("IsSynced"), votes)
+                except Exception as exc:
+                    self.log.error("Trigger snapshot unavailable on node %d: %s", i, exc)
+            raise
 
     def mine_superblock_with_trigger_recheck(self, sb_block_height):
         remaining_blocks = sb_block_height - self.nodes[0].getblockcount()
