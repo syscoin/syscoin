@@ -2123,10 +2123,10 @@ BOOST_FIXTURE_TEST_CASE(bridge_claim_height_selects_the_authenticated_payout_for
     };
     // The bridge carries the inner bytes32. Its mint must open with the wallet's SHRINCS key.
     const auto key{ParseHex("c4ad0efb83fc556a191ceb15c5dd816014af7adef512acf90eb30d7b8ae4072514a655445d3b889ab15d9253db1ad5c0")};
-    const uint256 commitment{ParseHex("da39f041063a0390f5346f958350043a6a31bb9e84936f51402d5f9ba5ce93a4")};
+    const uint256 commitment{ParseHex("90e91743a9829cab07165fe1856b2a59a264d5174d760527930e291e68735e0e")};
     const auto root{p2mr::ShrincsPaymentRootFromCommitment(consensus.hashGenesisBlock, commitment)};
     BOOST_REQUIRE_EQUAL(root, p2mr::ShrincsPaymentRoot(consensus.hashGenesisBlock, key));
-    BOOST_CHECK_EQUAL(HexStr(root), "875bc2c4e0cdc22ebac158b6d5ce733d9ab0c82c1b124ebb9db95664a43ce4b8");
+    BOOST_CHECK_EQUAL(HexStr(root), "05481ab81f6fe08b5e84b8822d04926def3c543f0e7d9f6ff6d41896164cb003");
     const WitnessUnknown destination{2, {root.begin(), root.end()}};
     FrameMintWire wire;
     std::copy(commitment.begin(), commitment.end(), wire.call_data.begin() + 100);
@@ -2134,7 +2134,7 @@ BOOST_FIXTURE_TEST_CASE(bridge_claim_height_selects_the_authenticated_payout_for
     ValidNEVMMintFixture post;
     post.mint = wire.Make(NEVMCacheTestKey(12));
     // The SDK computes a different Frame ID for this wallet's commitment.
-    post.mint.nTxHash = uint256{ParseHex("2778d9ff424cd920f45dbf88ae99938aee115829f7f6a8cb3c706f0c8a00374f")};
+    post.mint.nTxHash = uint256{ParseHex("73ed64dbe085d229b7b5d1a29dee056a7262108a1f397a5f97e125bc33e8eafa")};
     std::vector<unsigned char> mint_payload;
     post.mint.SerializeData(mint_payload);
     post.tx.nVersion = SYSCOIN_TX_VERSION_ALLOCATION_MINT;

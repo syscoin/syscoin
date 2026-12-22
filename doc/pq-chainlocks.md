@@ -216,6 +216,16 @@ receive or 1 for change) and a little-endian 32-bit index starting at zero.
 The first 32 bytes of the result followed by the serialized genesis hash
 form the independent 64-byte child master.
 
+The payment key commitment uses the ASCII tag `Syscoin/P2MR/SHRINCS/PaymentKey/v1`
+over the serialized genesis hash and public key. The spend signature contexts are
+`SYS_P2MR_SHRINCS_PAYMENT_SPEND_V1` for payments and
+`SYS_P2MR_SHRINCS_OWNER_SPEND_V1` for owner outputs. Detached Sentry
+authorizations retain `SYS_SENTRY_SHRINCS_OWNER_V1`. These strings are exact,
+with no terminator. Changing the commitment tag changes the payment address
+even for the same key. Regenerate pre-release payment addresses, receive
+requests and fixtures before funding them. Signing journals stay with the
+original keys across upgrades.
+
 `restorewallet` searches 20 addresses ahead per branch and extends the search
 as it finds used addresses. Unlock a restored encrypted wallet to complete
 discovery beyond the addresses it already has on file. If you issued a larger

@@ -455,17 +455,17 @@ class WalletPQKeysTest(SyscoinTestFramework):
             "101112131415161718191a1b1c1d1e1f941152008c340ab4c7f1f124ea67ece4"
             "2acbcb8590e7ad05ac6ff451d2c2a228651197e8")
         assert_equal(selected.importpqkey(known_payment_record)["address"],
-                     "bcrt1zsadu938qehpzawkptzmdtnnn8kdtpjpvrvfyawuah9txffpuujuqnlz4a4")
+                     "bcrt1zq4yp4wqldlsgkh5yhzpz6pyjdhhnc4plpe7e7mlk6svfv9jvkqps9luc7e")
         sdk_payment_record = (
             "syspqkey2:5350514b020208"
             "4dd54da662a96f1532162998a5bb1d26c0a61a8b828d2bc0a519300bb82e314c"
             "44111ce182b4bd777bea0427214bd92866786572434a212c3dfb8c5e80895761"
             "92b18c94c69f839bd717c3a22abeeebb941152008c340ab4c7f1f124ea67ece4"
             "2acbcb8590e7ad05ac6ff451d2c2a22804c6a3b9")
-        sdk_address = "bcrt1z8s6a2xkcpfcsmn7827m6cu9066d6mhrcxeg8uz7qgv2mg0ys5r9s8hzvm9"
+        sdk_address = "bcrt1zpguelv9cnfc2azwxe4cla9dquvfnhd3sn84k0mg28qtzvl5lujwqjk223n"
         assert_equal(selected.importpqkey(sdk_payment_record)["address"], sdk_address)
         assert_equal(selected.validateaddress(sdk_address)["witness_program"],
-                     "3c35d51ad80a710dcfc757b7ac70afd69baddc7836507e0bc04315b43c90a0cb")
+                     "0a399fb0b89a70ae89c6cd71fe95a0e3133bb63099eb67ed0a3816267e9fe49c")
         reused = bytearray.fromhex(known_payment_record.split(":", 1)[1])
         reused[6] = 4  # Changing the role cannot preserve the authenticated opening.
         reused[-4:] = hashlib.sha256(hashlib.sha256(reused[:-4]).digest()).digest()[:4]

@@ -72,7 +72,7 @@ BOOST_FIXTURE_TEST_SUITE(wallet_tests, WalletTestingSetup)
 
 BOOST_AUTO_TEST_CASE(shrincs_owner_conformance)
 {
-    // Reference signatures use the SHA-256 Python implementation and its public test master.
+    // The detached vectors use the SHA-256 reference implementation. Pin the separate v1 spend context for the same public test master.
     const auto bytes{ParseHex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f941152008c340ab4c7f1f124ea67ece42acbcb8590e7ad05ac6ff451d2c2a228")};
     const CKeyingMaterial master{bytes.begin(), bytes.end()};
     const auto digest_bytes{ParseHex("f3fea69ec795ada2e45216dac027934a5eef9439a8bbf079091788c3ee8b3aea")};
@@ -80,7 +80,7 @@ BOOST_AUTO_TEST_CASE(shrincs_owner_conformance)
     const std::pair<ShrincsOwnerOperation, const char*> cases[]{
         {ShrincsOwnerOperation::DETACHED_SHORT, "403002c2681a0ce0007659cbf49a7a955976e462250b038809be5a69dac6a8b2"},
         {ShrincsOwnerOperation::DETACHED, "f76d052bd0a7bc517707a486d9ca6ca1751dbc4be68ccea3601ea7b1ed6ce9af"},
-        {ShrincsOwnerOperation::SPEND, "51329e7d8770210c1c622be0cd9586a557766a4830e85da999e5f2858b30f6ee"},
+        {ShrincsOwnerOperation::SPEND, "e1ecea296d01ff3acd78dedb076ab8370ffe5e9dc6f4db8a3a43bff46e67036e"},
     };
     for (const auto& [operation, expected] : cases) {
         shrincs_dev::PublicKey opening{};
