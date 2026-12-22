@@ -10957,6 +10957,17 @@ static bool CheckBlockHeader(const CBlockHeader& block, BlockValidationState& st
     return true;
 }
 
+// SYSCOIN: Only child-committed bytes can establish a permanent size failure.
+// The actual received size limits still include the replaceable AuxPoW wrapper
+// and PoDA sidecars; this measure is used only to classify their rejection.
+static size_t GetBlockSizeForFailureCache(const CBlock& block, int version)
+{
+    const size_t size{::GetSerializeSize(block, version, SER_SIZE | SER_NO_PODA)};
+    return block.IsAuxpow()
+        ? size - ::GetSerializeSize(*block.auxpow, version, SER_SIZE | SER_NO_PODA)
+        : size;
+}
+
 bool CheckBlock(const CBlock& block, BlockValidationState& state, const Consensus::Params& consensusParams, bool fCheckPOW, bool fCheckMerkleRoot)
 {
     // These are checks that are independent of context.
@@ -10999,8 +11010,7 @@ bool CheckBlock(const CBlock& block, BlockValidationState& state, const Consensu
         // SYSCOIN, pre NEVM we had larger blocks for SPTs mainly
         if(block.GetBlockTime() >= Params().GetConsensus().nNEVMStartTime) {
             const bool committed_invalid = block.vtx.empty() || block.vtx.size() * WITNESS_SCALE_FACTOR > MAX_BLOCK_WEIGHT ||
-                ::GetSerializeSize(block, PROTOCOL_VERSION | SERIALIZE_TRANSACTION_NO_WITNESS,
-                                   SER_SIZE | SER_NO_PODA) * WITNESS_SCALE_FACTOR > MAX_BLOCK_WEIGHT;
+                GetBlockSizeForFailureCache(block, PROTOCOL_VERSION | SERIALIZE_TRANSACTION_NO_WITNESS) * WITNESS_SCALE_FACTOR > MAX_BLOCK_WEIGHT;
             return state.Invalid(committed_invalid ? BlockValidationResult::BLOCK_CONSENSUS : BlockValidationResult::BLOCK_AUX_DATA_INVALID,
                                  "bad-blk-length", "size limits failed");
         }
@@ -11124,6 +11134,17 @@ static bool CheckContextualAuxPow(const CBlockHeader& block,
         block.GetChainId() != consensus.nAuxpowChainId) {
         return state.Invalid(BlockValidationResult::BLOCK_INVALID_HEADER, "bad-auxpow-chainid",
                              "Non-canonical AuxPoW child chain identifier");
+    }
+    // SYSCOIN: Parent witness does not enter the coinbase txid or authenticate
+    // the child. Canonicalize new proofs at PQ activation without changing
+    // historical serialization or poisoning the replaceable child wrapper.
+    if (nHeight >= consensus.nPQActivationHeight && block.auxpow) {
+        const auto coinbase{block.auxpow->getCoinbaseTx()};
+        if (coinbase && coinbase->HasWitness()) {
+            return state.Invalid(BlockValidationResult::BLOCK_MUTATED,
+                                 "bad-auxpow-witness",
+                                 "AuxPoW parent coinbase must be witness-free");
+        }
     }
     if (nHeight < consensus.nNexusStartBlock) {
         return true;
@@ -11414,7 +11435,7 @@ static bool ContextualCheckBlock(const CBlock& block, BlockValidationState& stat
     // the block hash, so we couldn't mark the block as permanently
     // failed).
     // SYSCOIN BEGIN: Modify Bitcoin's weight check for NEVM activation and
-    // distinguish replaceable PoDA sidecars from committed block weight.
+    // distinguish replaceable AuxPoW and PoDA data from committed block weight.
     // Bitcoin original:
     // if (GetBlockWeight(block) > MAX_BLOCK_WEIGHT) {
     //     return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-blk-weight", strprintf("%s : weight limit failed", __func__));
@@ -11422,16 +11443,15 @@ static bool ContextualCheckBlock(const CBlock& block, BlockValidationState& stat
     const auto& consensusParams = chainman.GetParams().GetConsensus();
     bool nevmContext = nHeight >= consensusParams.nNEVMStartBlock;
     if ((fRegTest || nevmContext) && GetBlockWeight(block) > MAX_BLOCK_WEIGHT) {
-        // Old data may legitimately be omitted, but its presence contributes
-        // to weight without changing the committed block identity. Keep witness
-        // weight in the committed measure; only omit the auxiliary sidecars.
+        // Preserve the child's committed witness weight. Parent witness and
+        // the rest of the AuxPoW wrapper cannot establish child invalidity.
         const int64_t committed_weight =
-            ::GetSerializeSize(block, PROTOCOL_VERSION | SERIALIZE_TRANSACTION_NO_WITNESS, SER_SIZE | SER_NO_PODA) * (WITNESS_SCALE_FACTOR - 1) +
-            ::GetSerializeSize(block, PROTOCOL_VERSION, SER_SIZE | SER_NO_PODA);
+            GetBlockSizeForFailureCache(block, PROTOCOL_VERSION | SERIALIZE_TRANSACTION_NO_WITNESS) * (WITNESS_SCALE_FACTOR - 1) +
+            GetBlockSizeForFailureCache(block, PROTOCOL_VERSION);
         return state.Invalid(committed_weight > MAX_BLOCK_WEIGHT ? BlockValidationResult::BLOCK_CONSENSUS : BlockValidationResult::BLOCK_AUX_DATA_INVALID,
                              "bad-blk-weight", strprintf("%s : weight limit failed", __func__));
     }
-    // SYSCOIN END: Apply NEVM weight rules and classify PoDA sidecar failures.
+    // SYSCOIN END: Apply NEVM weight rules and classify replaceable data failures.
     // SYSCOIN BEGIN: Enforce Nexus coinbase and masternode transaction versions.
     bool fNexusActive = nHeight >= consensusParams.nNexusStartBlock;
     // Ensure the coinbase transaction is either standard or explicitly allowed

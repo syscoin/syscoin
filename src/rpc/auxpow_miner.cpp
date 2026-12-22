@@ -354,6 +354,9 @@ AuxpowMiner::submitAuxBlock (const node::JSONRPCRequest& request,
   CDataStream ss(vchAuxPow, SER_GETHASH, PROTOCOL_VERSION);
   std::unique_ptr<CAuxPow> pow(new CAuxPow ());
   ss >> *pow;
+  // SYSCOIN: Bitcoin pools may include the parent coinbase witness. It is not
+  // needed for the txid-based AuxPoW proof and is forbidden by the PQ rules.
+  pow->StripCoinbaseWitness();
   shared_block->SetAuxpow (std::move (pow));
   CHECK_NONFATAL(shared_block->GetHash ().GetHex () == hashHex);
 

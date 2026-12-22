@@ -2176,6 +2176,14 @@ than bypassing policy. Wallet `getauxblock` retains its two-argument submit
 mode. Submitting the AuxPoW still verifies the committed value against the
 actual parent header.
 
+From PQ activation, the parent coinbase embedded in AuxPoW must be serialized
+without witness. `submitauxblock` and the wallet's `getauxblock` submission mode
+strip parent witness before constructing the submitted Syscoin block. Pools
+using `submitblock` must construct the witness-free AuxPoW themselves. This
+does not change the parent coinbase txid, parent Merkle proof, or Bitcoin's
+own coinbase. Historical block decoding and weight calculations are unchanged;
+Syscoin's own transaction witnesses and coinbase witness commitment are retained.
+
 ```text
 BTCCursor {
     int32   sysHeight;  // -1 only for the genesis/null cursor

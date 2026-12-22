@@ -10,11 +10,15 @@
 #include <evo/specialtx.h>
 #include <hash.h> // SYSCOIN: Construct paired modern and legacy AuxPoW commitments.
 #include <llmq/pq_btcc.h>
+#include <kernel/context.h>
+#include <node/blockstorage.h>
+#include <node/kernel_notifications.h>
 #include <validation.h>
 #include <pow.h>
 #include <primitives/block.h>
 #include <rpc/auxpow_miner.h>
 #include <rpc/protocol.h>
+#include <rpc/request.h>
 #include <script/script.h>
 #include <util/strencodings.h>
 #include <util/time.h>
@@ -590,7 +594,9 @@ static std::shared_ptr<CBlock> BuildAuxpowWrapper(
     const uint256& parent_prev,
     const CScript& syscoin_tag,
     bool valid_parent_pow = true,
-    bool valid_auxpow_proof = true)
+    bool valid_auxpow_proof = true,
+    size_t parent_witness_size = 0,
+    size_t parent_script_size = 0)
 {
   auto block{std::make_shared<CBlock>(child)};
   const uint256 child_hash{block->GetHash()};
@@ -609,6 +615,15 @@ static std::shared_ptr<CBlock> BuildAuxpowWrapper(
 
   CMutableTransaction parent_coinbase{*builder.parentBlock.vtx[0]};
   parent_coinbase.vout.emplace_back(/*nValue=*/0, syscoin_tag);
+  if (parent_witness_size != 0) {
+    parent_coinbase.vin[0].scriptWitness.stack = {
+        std::vector<unsigned char>(parent_witness_size, 0)};
+  }
+  if (parent_script_size != 0) {
+    CScript script;
+    script.resize(parent_script_size);
+    parent_coinbase.vout.emplace_back(0, script);
+  }
   builder.parentBlock.vtx[0] =
       MakeTransactionRef(std::move(parent_coinbase));
   builder.parentBlock.hashMerkleRoot = BlockMerkleRoot(builder.parentBlock);
@@ -620,8 +635,9 @@ static std::shared_ptr<CBlock> BuildAuxpowWrapper(
 }
 
 struct NexusAuxpowWrapperSetup : TestChain100Setup {
-  NexusAuxpowWrapperSetup()
-      : TestChain100Setup(ChainType::REGTEST),
+  explicit NexusAuxpowWrapperSetup(bool block_tree_db_in_memory = true)
+      : TestChain100Setup(ChainType::REGTEST, {}, COINBASE_MATURITY,
+                          /*coins_db_in_memory=*/true, block_tree_db_in_memory),
         consensus{const_cast<Consensus::Params&>(Params().GetConsensus())},
         original_nexus_start{consensus.nNexusStartBlock}
   {
@@ -636,6 +652,250 @@ struct NexusAuxpowWrapperSetup : TestChain100Setup {
   Consensus::Params& consensus;
   const int original_nexus_start;
 };
+
+struct DurableAuxpowWrapperSetup : NexusAuxpowWrapperSetup {
+  DurableAuxpowWrapperSetup() : NexusAuxpowWrapperSetup(false) {}
+
+  unsigned int ReopenedStatus(const uint256& hash)
+  {
+    auto& chainman{*Assert(m_node.chainman)};
+    SyncWithValidationInterfaceQueue();
+    ChainstateManager restarted{m_node.kernel->interrupt, chainman.m_options,
+        {.chainparams = chainman.GetParams(),
+         .blocks_dir = m_args.GetBlocksDirPath(),
+         .notifications = *m_node.notifications}};
+    LOCK(cs_main);
+    BOOST_REQUIRE(chainman.m_blockman.WriteBlockIndexDB());
+    const auto path{chainman.m_blockman.m_block_tree_db->StoragePath()};
+    BOOST_REQUIRE(path.has_value());
+    chainman.m_blockman.m_block_tree_db.reset();
+    restarted.m_blockman.m_block_tree_db = std::make_unique<node::BlockTreeDB>(
+        DBParams{.path = *path, .cache_bytes = 1U << 20});
+    struct RestoreIndexDB {
+      ChainstateManager& original;
+      ChainstateManager& reopened;
+      ~RestoreIndexDB()
+      {
+        original.m_blockman.m_block_tree_db =
+            std::move(reopened.m_blockman.m_block_tree_db);
+      }
+    } restore{chainman, restarted};
+    BOOST_REQUIRE(restarted.m_blockman.LoadBlockIndexDB(std::nullopt));
+    const auto* index{restarted.m_blockman.LookupBlockIndex(hash)};
+    BOOST_REQUIRE(index != nullptr);
+    return index->nStatus;
+  }
+};
+
+BOOST_FIXTURE_TEST_CASE(auxpow_size_limits_preserve_retry_after_index_reload,
+                        DurableAuxpowWrapperSetup)
+{
+  auto& chainman{*Assert(m_node.chainman)};
+  for (const bool witness : {true, false}) {
+    const CBlock child{BuildAuxpowChildTemplate(m_node)};
+    const CScript tag{CurrentAuxpowTag(chainman)};
+    const uint256 parent_prev{ArithToUint256(arith_uint256{811})};
+    const auto valid{BuildAuxpowWrapper(child, parent_prev, tag,
+        true, true, /*parent_witness_size=*/32)};
+    const auto oversized{BuildAuxpowWrapper(child, parent_prev, tag, true, true,
+        witness ? MAX_BLOCK_WEIGHT : 0,
+        witness ? 0 : MAX_BLOCK_WEIGHT / WITNESS_SCALE_FACTOR)};
+    BOOST_REQUIRE(valid->GetHash() == oversized->GetHash());
+    BOOST_REQUIRE_GT(GetBlockWeight(*oversized), MAX_BLOCK_WEIGHT);
+    if (witness) {
+      BOOST_CHECK(valid->auxpow->getParentBlockHash() ==
+                  oversized->auxpow->getParentBlockHash());
+    }
+    {
+      LOCK(cs_main);
+      BlockValidationState control;
+      BOOST_REQUIRE_MESSAGE(TestBlockValidity(control, chainman.GetParams(),
+          chainman.ActiveChainstate(), *valid, chainman.ActiveTip(),
+          chainman.m_options.adjusted_time_callback), control.ToString());
+      BlockValidationState state;
+      CBlockIndex* index{nullptr};
+      BOOST_REQUIRE(!chainman.AcceptBlock(oversized, state, &index, true,
+          nullptr, nullptr, true));
+      BOOST_REQUIRE(index != nullptr);
+      BOOST_CHECK_EQUAL(state.GetRejectReason(),
+                        witness ? "bad-blk-weight" : "bad-blk-length");
+      BOOST_CHECK(state.GetResult() == BlockValidationResult::BLOCK_AUX_DATA_INVALID);
+      BOOST_CHECK_EQUAL(index->nStatus & (BLOCK_FAILED_MASK | BLOCK_HAVE_DATA), 0U);
+    }
+    BOOST_CHECK_EQUAL(ReopenedStatus(child.GetHash()) &
+                     (BLOCK_FAILED_MASK | BLOCK_HAVE_DATA), 0U);
+    BOOST_REQUIRE(chainman.ProcessNewBlock(valid, true, true, nullptr));
+    BOOST_CHECK(WITH_LOCK(cs_main, return chainman.ActiveTip()->GetBlockHash()) ==
+                valid->GetHash());
+    BOOST_CHECK_EQUAL(ReopenedStatus(child.GetHash()) & BLOCK_FAILED_MASK, 0U);
+    SetMockTime(GetTime() + 1);
+  }
+  const auto next{BuildAuxpowWrapper(BuildAuxpowChildTemplate(m_node),
+      ArithToUint256(arith_uint256{812}), CurrentAuxpowTag(chainman))};
+  BOOST_REQUIRE(chainman.ProcessNewBlock(next, true, true, nullptr));
+  BOOST_CHECK(WITH_LOCK(cs_main, return chainman.ActiveTip()->GetBlockHash()) ==
+              next->GetHash());
+}
+
+BOOST_FIXTURE_TEST_CASE(auxpow_committed_size_failures_remain_permanent,
+                        DurableAuxpowWrapperSetup)
+{
+  auto& chainman{*Assert(m_node.chainman)};
+  for (const bool witness : {true, false}) {
+    CBlock child{BuildAuxpowChildTemplate(m_node)};
+    CMutableTransaction tx;
+    tx.vin.emplace_back(COutPoint{uint256S("01"), 0});
+    tx.vout.emplace_back(0, CScript{} << OP_TRUE);
+    if (witness) {
+      tx.vin[0].scriptWitness.stack = {
+          std::vector<unsigned char>(MAX_BLOCK_WEIGHT, 0)};
+    } else {
+      tx.vout[0].scriptPubKey.resize(MAX_BLOCK_WEIGHT / WITNESS_SCALE_FACTOR);
+    }
+    child.vtx.push_back(MakeTransactionRef(tx));
+    node::RegenerateCommitments(child, chainman, {});
+    const auto invalid{BuildAuxpowWrapper(child,
+        ArithToUint256(arith_uint256{813}), CurrentAuxpowTag(chainman))};
+    {
+      LOCK(cs_main);
+      BlockValidationState state;
+      CBlockIndex* index{nullptr};
+      BOOST_REQUIRE(!chainman.AcceptBlock(invalid, state, &index, true,
+          nullptr, nullptr, true));
+      BOOST_REQUIRE(index != nullptr);
+      BOOST_CHECK_EQUAL(state.GetRejectReason(),
+                        witness ? "bad-blk-weight" : "bad-blk-length");
+      BOOST_CHECK(state.GetResult() == BlockValidationResult::BLOCK_CONSENSUS);
+      BOOST_CHECK(index->nStatus & BLOCK_FAILED_VALID);
+    }
+    BOOST_CHECK(ReopenedStatus(child.GetHash()) & BLOCK_FAILED_VALID);
+    LOCK(cs_main);
+    BlockValidationState retry;
+    BOOST_CHECK(!chainman.AcceptBlock(invalid, retry, nullptr, true,
+        nullptr, nullptr, true));
+    BOOST_CHECK_EQUAL(retry.GetRejectReason(), "duplicate");
+  }
+}
+
+BOOST_FIXTURE_TEST_CASE(auxpow_mining_submission_normalizes_parent_witness,
+                        NexusAuxpowWrapperSetup)
+{
+  auto& chainman{*Assert(m_node.chainman)};
+  AuxpowMinerForTest miner;
+  CTxMemPool mempool{MemPoolOptionsForTest(m_node)};
+  uint256 target;
+  CBlock child;
+  {
+    LOCK(miner.cs);
+    child = *miner.getCurrentBlock(chainman, mempool, CScript{} << OP_TRUE, target);
+  }
+  const auto submitted{BuildAuxpowWrapper(child,
+      ArithToUint256(arith_uint256{814}), CurrentAuxpowTag(chainman),
+      true, true, /*parent_witness_size=*/32)};
+  CDataStream encoded{SER_NETWORK, PROTOCOL_VERSION};
+  encoded << *submitted->auxpow;
+  node::JSONRPCRequest request;
+  request.nodeContext = &m_node;
+  BOOST_REQUIRE(miner.submitAuxBlock(request, child.GetHash().GetHex(), HexStr(encoded)));
+  LOCK(cs_main);
+  const auto* index{chainman.ActiveTip()};
+  BOOST_REQUIRE(index->GetBlockHash() == child.GetHash());
+  CBlock stored;
+  BOOST_REQUIRE(chainman.m_blockman.ReadBlockFromDisk(stored, *index));
+  BOOST_REQUIRE(stored.auxpow != nullptr);
+  BOOST_CHECK(!stored.auxpow->getCoinbaseTx()->HasWitness());
+  BOOST_CHECK(stored.auxpow->getParentBlockHash() == submitted->auxpow->getParentBlockHash());
+  BOOST_CHECK(stored.vtx[0]->GetWitnessHash() == child.vtx[0]->GetWitnessHash());
+  BOOST_CHECK(submitted->auxpow->getCoinbaseTx()->HasWitness());
+}
+
+BOOST_FIXTURE_TEST_CASE(auxpow_witness_free_rule_uses_pq_activation,
+                        NexusAuxpowWrapperSetup)
+{
+  auto& chainman{*Assert(m_node.chainman)};
+  auto& params{const_cast<Consensus::Params&>(chainman.GetConsensus())};
+  struct RestoreParams {
+    Consensus::Params& params;
+    const int activation{params.nPQActivationHeight};
+    const int nexus{params.nNexusStartBlock};
+    const int dip3{params.DIP0003Height};
+    const int enforcement{params.DIP0003EnforcementHeight};
+    ~RestoreParams()
+    {
+      params.nPQActivationHeight = activation;
+      params.nNexusStartBlock = nexus;
+      params.DIP0003Height = dip3;
+      params.DIP0003EnforcementHeight = enforcement;
+    }
+  } restore{params};
+  CBlock child{BuildAuxpowChildTemplate(m_node)};
+  child.nVersion = 0x20100180;
+  const CScript tag{CurrentAuxpowTag(chainman)};
+  params.DIP0003Height = 100;
+  params.DIP0003EnforcementHeight = 100;
+  for (const int nexus : {101, 200}) {
+    ++child.nTime;
+    params.nNexusStartBlock = nexus;
+    const auto historical{BuildAuxpowWrapper(child,
+        ArithToUint256(arith_uint256{815}), tag, true, true, 32)};
+    const auto canonical{BuildAuxpowWrapper(child,
+        ArithToUint256(arith_uint256{815}), tag)};
+    BOOST_REQUIRE(historical->GetHash() == canonical->GetHash());
+    BOOST_REQUIRE(historical->auxpow->getParentBlockHash() ==
+                  canonical->auxpow->getParentBlockHash());
+    // Historical wire bytes and weight retain their original meaning.
+    CDataStream bytes{SER_NETWORK, PROTOCOL_VERSION};
+    bytes << *historical;
+    CBlock decoded;
+    bytes >> decoded;
+    BOOST_CHECK(decoded.auxpow->getCoinbaseTx()->HasWitness());
+    BOOST_CHECK_EQUAL(GetBlockWeight(decoded), GetBlockWeight(*historical));
+    BOOST_CHECK_GT(GetBlockWeight(decoded), GetBlockWeight(*canonical));
+
+    params.nPQActivationHeight = 102;
+    const CBlockIndex* index{nullptr};
+    BlockValidationState before;
+    BOOST_REQUIRE_MESSAGE(chainman.ProcessNewBlockHeaders(
+        {historical->GetBlockHeader()}, true, before, &index), before.ToString());
+    BOOST_REQUIRE(index != nullptr);
+    params.nPQActivationHeight = 101;
+    BlockValidationState after;
+    BOOST_CHECK(!chainman.ProcessNewBlockHeaders(
+        {historical->GetBlockHeader()}, true, after));
+    BOOST_CHECK_EQUAL(after.GetRejectReason(), "bad-auxpow-witness");
+    BOOST_CHECK(after.GetResult() == BlockValidationResult::BLOCK_MUTATED);
+    BOOST_CHECK_EQUAL(index->nStatus & BLOCK_FAILED_MASK, 0U);
+    {
+      LOCK(cs_main);
+      BlockValidationState body_state;
+      BOOST_CHECK(!chainman.AcceptBlock(historical, body_state, nullptr,
+          true, nullptr, nullptr, true));
+      BOOST_CHECK_EQUAL(body_state.GetRejectReason(), "bad-auxpow-witness");
+      BOOST_CHECK_EQUAL(index->nStatus & (BLOCK_HAVE_DATA | BLOCK_FAILED_MASK), 0U);
+      // Reindex-chainstate reaches ConnectBlock without repeating header
+      // admission. The activated rule must also hold at that boundary.
+      CCoinsViewCache view{&chainman.ActiveChainstate().CoinsTip()};
+      BlockValidationState connect_state;
+      BOOST_CHECK(!chainman.ActiveChainstate().ConnectBlock(*historical,
+          connect_state, const_cast<CBlockIndex*>(index), view, true));
+      BOOST_CHECK_EQUAL(connect_state.GetRejectReason(), "bad-auxpow-witness");
+    }
+    BlockValidationState canonical_state;
+    BOOST_REQUIRE_MESSAGE(chainman.ProcessNewBlockHeaders(
+        {canonical->GetBlockHeader()}, true, canonical_state), canonical_state.ToString());
+
+    CBlock fresh_child{child};
+    ++fresh_child.nNonce;
+    const auto fresh{BuildAuxpowWrapper(fresh_child,
+        ArithToUint256(arith_uint256{815}), tag, true, true, 32)};
+    const CBlockIndex* fresh_index{nullptr};
+    BlockValidationState fresh_state;
+    BOOST_CHECK(!chainman.ProcessNewBlockHeaders(
+        {fresh->GetBlockHeader()}, true, fresh_state, &fresh_index));
+    BOOST_CHECK_EQUAL(fresh_state.GetRejectReason(), "bad-auxpow-witness");
+    BOOST_CHECK(fresh_index == nullptr);
+  }
+}
 
 // SYSCOIN BEGIN: Cover activated AuxPoW identities and canonical parent tags.
 BOOST_FIXTURE_TEST_CASE(
