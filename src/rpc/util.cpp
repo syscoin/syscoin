@@ -310,6 +310,8 @@ public:
     UniValue operator()(const WitnessUnknown& id) const
     {
         UniValue obj(UniValue::VOBJ);
+        // SYSCOIN: P2MR version 2 always opens a script path.
+        if (id.GetWitnessVersion() == 2 && id.GetWitnessProgram().size() == 32) obj.pushKV("isscript", true);
         obj.pushKV("iswitness", true);
         obj.pushKV("witness_version", id.GetWitnessVersion());
         obj.pushKV("witness_program", HexStr(id.GetWitnessProgram()));

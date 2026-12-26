@@ -10,7 +10,6 @@
 #include <nevm/address.h>
 #include <nevm/sha3.h>
 #include <messagesigner.h>
-#include <logging.h>
 #include <util/rbf.h>
 #include <undo.h>
 #include <validationinterface.h>
@@ -18,14 +17,25 @@
 #include <key_io.h>
 #include <logging.h>
 
-#include <algorithm>
-
 std::unique_ptr<CBlockIndexDB> pblockindexdb;
 std::unique_ptr<CNEVMDataDB> pnevmdatadb;
 std::unique_ptr<CNEVMDataBlobDB> pnevmdatablobdb;
 bool fNEVMConnection = false;
 bool fRegTest = false;
 bool fSigNet = false;
+
+namespace {
+bool PreferBlockBlobMetadata(const MapPoDAPayloadMeta& candidate,
+                             const MapPoDAPayloadMeta& current)
+{
+    // SYSCOIN: out-of-order blocks must never shorten a blob's retention.
+    // Equal-MTP duplicates choose the smaller txid so every arrival order
+    // converges on the same informational transaction reference.
+    return candidate.nMedianTime > current.nMedianTime ||
+           (candidate.nMedianTime == current.nMedianTime &&
+            candidate.txid < current.txid);
+}
+} // namespace
 
 bool DisconnectSyscoinTransaction(const CTransaction& tx, NEVMMintTxSet &setMintTxs) {
  
@@ -36,7 +46,46 @@ bool DisconnectSyscoinTransaction(const CTransaction& tx, NEVMMintTxSet &setMint
     return true;       
 }
 
-void CNEVMDataDB::FlushDataToCache(const PoDAMAPMemory& mapPoDA, PoDAFlushSource source)
+bool CNEVMDataDB::BlobExistsOnDisk(const std::vector<uint8_t>& key) const
+{
+    return pnevmdatablobdb->Exists(key);
+}
+
+bool CNEVMDataDB::SyncBlobStore() const
+{
+    return pnevmdatablobdb->Sync();
+}
+
+bool CNEVMDataDB::WriteBlobBatch(CDBBatch& batch)
+{
+    AssertLockHeld(cs_cache);
+    if (batch.SizeEstimate() == 0) return true;
+    m_unsynced_blobs = true;
+    return pnevmdatablobdb->WriteBatch(batch);
+}
+
+bool CNEVMDataDB::SyncBlobs()
+{
+    AssertLockHeld(cs_cache);
+    if (!m_unsynced_blobs) return true;
+    // A synchronous write alone cannot cover earlier rotated blob logs.
+    if (!SyncBlobStore()) return false;
+    m_unsynced_blobs = false;
+    return true;
+}
+
+bool CNEVMDataDB::SyncMetadata()
+{
+    AssertLockHeld(cs_cache);
+    // An earlier periodic flush may have emptied the cache into a now-rotated WAL.
+    if (!m_unsynced_metadata) return true;
+    if (!SyncMetadataStore()) return false;
+    m_unsynced_metadata = false;
+    return true;
+}
+
+void CNEVMDataDB::FlushDataToCache(const PoDAMAPMemory& mapPoDA, PoDAFlushSource source,
+                                   const CBlockIndex* active_tip)
 {
     LOCK(cs_cache);
     if (mapPoDA.empty()) return;
@@ -55,14 +104,22 @@ void CNEVMDataDB::FlushDataToCache(const PoDAMAPMemory& mapPoDA, PoDAFlushSource
         } else {
             have_metadata = Read(key, meta);
             // An unreadable existing row is not evidence of a new mempool blob.
-            if (!have_metadata && Exists(key)) continue;
+            if (!have_metadata && Exists(key)) {
+                if (source == PoDAFlushSource::VerifiedRepair) throw dbwrapper_error("Unreadable PoDA metadata");
+                continue;
+            }
         }
         // Optional sidecar omissions still identify retained references, but do
         // not provide a size or enough information to create a new blob record.
         if (!have_metadata && !have_payload) continue;
-        if (have_metadata && have_payload && meta.nSize != val.nSize) continue;
+        if (have_metadata && have_payload && meta.nSize != val.nSize) {
+            if (source == PoDAFlushSource::VerifiedRepair) throw dbwrapper_error("Inconsistent PoDA metadata");
+            continue;
+        }
 
-        const bool have_blob = have_payload && pnevmdatablobdb->Exists(key);
+        // A requested replacement has already passed the commitment checks.
+        // Presence alone cannot distinguish a corrupt retained copy.
+        const bool have_blob = have_payload && source != PoDAFlushSource::VerifiedRepair && BlobExistsOnDisk(key);
         if (have_payload && !have_blob) {
             batchblob.Write(key, val.vchNEVMData);
         }
@@ -71,20 +128,31 @@ void CNEVMDataDB::FlushDataToCache(const PoDAMAPMemory& mapPoDA, PoDAFlushSource
             continue;
         }
 
-        // Blocks can arrive out of order; the shared blob must keep the newest
-        // observed retention deadline even when its metadata txid is refreshed.
-        const int64_t median_time = source == PoDAFlushSource::Block && have_metadata ?
-            std::max(meta.nMedianTime, val.nMedianTime) : val.nMedianTime;
-        cache_updates.try_emplace(key, val.txid, have_metadata ? meta.nSize : val.nSize, median_time);
-        if (source == PoDAFlushSource::Block) {
+        const auto& preferred_meta = source != PoDAFlushSource::Mempool && have_metadata &&
+            !PreferBlockBlobMetadata(val, meta) ? meta : val;
+        // Retention follows the maximum observed MTP, even on a losing fork.
+        // The receipt must keep a mined txid through duplicate announcements
+        // and renewals, and switch when that transaction has been disconnected.
+        auto receipt_txid = preferred_meta.txid;
+        if (active_tip && have_metadata && meta.txid != val.txid) {
+            AssertLockHeld(cs_main);
+            uint32_t height;
+            if (pblockindexdb && pblockindexdb->ReadBlockHeight(meta.txid, height) &&
+                height <= static_cast<uint32_t>(active_tip->nHeight)) {
+                receipt_txid = meta.txid;
+            } else if (source == PoDAFlushSource::ConnectedBlock) {
+                receipt_txid = val.txid;
+            }
+        }
+        cache_updates.try_emplace(key, receipt_txid, have_metadata ? meta.nSize : val.nSize,
+                                  preferred_meta.nMedianTime);
+        if (source != PoDAFlushSource::Mempool) {
             retained_keys.push_back(key);
         } else if (!have_blob) {
             owner_updates.emplace(key, val.txid);
         }
     }
-    if (batchblob.SizeEstimate() > 0 && !pnevmdatablobdb->WriteBatch(batchblob)) {
-        throw dbwrapper_error("Failed to write NEVM blob data");
-    }
+    if (!WriteBlobBatch(batchblob)) throw dbwrapper_error("Failed to write NEVM blob data");
     for (const auto& [key, meta] : cache_updates) {
         const auto cached = mapCache.find(key);
         if (cached != mapCache.end()) cached->second = meta;
@@ -93,23 +161,26 @@ void CNEVMDataDB::FlushDataToCache(const PoDAMAPMemory& mapPoDA, PoDAFlushSource
     mapCache.merge(cache_updates);
     m_mempool_owners.merge(owner_updates);
 }
-bool CNEVMDataDB::FlushCacheToDisk(const int64_t nMedianTime, bool fSync)
+bool CNEVMDataDB::FlushCacheToDisk(const int64_t nMedianTime, bool fSync,
+                                  bool allow_legacy_testnet_expiry)
 {
     LOCK(cs_cache);
-    if (mapCache.empty() && !fTestNet) return true;
+    const bool prune_on_flush{fTestNet && allow_legacy_testnet_expiry};
+    if (mapCache.empty() && !prune_on_flush) return SyncBlobs() && (!fSync || SyncMetadata());
 
     CDBBatch batch(*this);
     CDBBatch batchblob(*pnevmdatablobdb);
     NEVMDataVec pruned_keys;
-    // only prune on testnet flush, mainnet relies only on CL
-    if (fTestNet) {
+    // Only pre-upgrade testnet used the tip clock on an ordinary flush.
+    // PQ release data is pruned against canonical finality instead.
+    if (prune_on_flush) {
         if (!PruneToBatch(batch, batchblob, nMedianTime, pruned_keys)) {
             LogPrint(BCLog::SYS, "Error: Could not prune nevm blobs\n");
             return false;
         }
     }
     for (const auto& [key, val] : mapCache) {
-        if (fTestNet && nMedianTime > val.nMedianTime + NEVM_DATA_EXPIRE_TIME) continue;
+        if (prune_on_flush && IsNEVMDataExpired(nMedianTime, val.nMedianTime)) continue;
         batch.Write(key, val);
     }
     if (!mapCache.empty()) {
@@ -117,8 +188,12 @@ bool CNEVMDataDB::FlushCacheToDisk(const int64_t nMedianTime, bool fSync)
     }
     // Keep metadata indexed until payload deletion succeeds, so interrupted
     // cleanup can be retried without an unindexed payload leak.
-    if (batchblob.SizeEstimate() > 0 && !pnevmdatablobdb->WriteBatch(batchblob, fSync)) return false;
-    if (!WriteBatch(batch, fSync)) return false;
+    if (!WriteBlobBatch(batchblob) || !SyncBlobs()) return false;
+    if (batch.SizeEstimate() != 0) {
+        m_unsynced_metadata = true;
+        if (!WriteBatch(batch)) return false;
+    }
+    if (fSync && !SyncMetadata()) return false;
     mapCache.clear();
     for (const auto& key : pruned_keys) m_mempool_owners.erase(key);
     return true;
@@ -204,15 +279,10 @@ bool CNEVMDataDB::PruneToBatch(
 {
     AssertLockHeld(cs_cache);
     int nCount = 0;
-    for (const auto& [key, meta] : mapCache) {
-        if (nMedianTime > meta.nMedianTime + NEVM_DATA_EXPIRE_TIME) {
-            batch.Erase(key);
-            batchblob.Erase(key);
-            pruned_keys.push_back(key);
-            ++nCount;
-        }
-    }
-    
+
+    // SYSCOIN: mapCache is the authoritative overlay for duplicate blob
+    // inclusions. Scan disk while the complete overlay is intact and ignore
+    // every shadowed key so stale metadata cannot retain or delete its bytes.
     std::unique_ptr<CDBIterator> pcursor(NewIterator());
     pcursor->SeekToFirst();
     std::vector<uint8_t> vchVersionHash;
@@ -223,13 +293,13 @@ bool CNEVMDataDB::PruneToBatch(
                 pcursor->Next();
                 continue;
             }
-            // Cached block refreshes supersede older persisted retention times.
-            if (mapCache.count(vchVersionHash) != 0) {
+            if (mapCache.find(vchVersionHash) != mapCache.end()) {
                 pcursor->Next();
                 continue;
             }
             if (pcursor->GetValue(meta)) {
-                bool isExpired = nMedianTime > (meta.nMedianTime + NEVM_DATA_EXPIRE_TIME);
+                const bool isExpired{
+                    IsNEVMDataExpired(nMedianTime, meta.nMedianTime)};
                 if (isExpired) {
                     batch.Erase(vchVersionHash);
                     batchblob.Erase(vchVersionHash);
@@ -240,6 +310,15 @@ bool CNEVMDataDB::PruneToBatch(
             pcursor->Next();
         } catch (const std::exception& e) {
             return error("%s() : deserialize error: %s", __func__, e.what());
+        }
+    }
+
+    for (const auto& [key, meta] : mapCache) {
+        if (IsNEVMDataExpired(nMedianTime, meta.nMedianTime)) {
+            batch.Erase(key);
+            batchblob.Erase(key);
+            pruned_keys.push_back(key);
+            ++nCount;
         }
     }
     if(nCount > 0)
@@ -257,8 +336,8 @@ bool CNEVMDataDB::PruneStandalone(const int64_t nMedianTime, bool fSync)
     if (!PruneToBatch(batch, batchblob, nMedianTime, pruned_keys)) {
         return false;
     }
-    if (!pnevmdatablobdb->WriteBatch(batchblob, fSync)) return false;
-    if (!WriteBatch(batch, fSync)) return false;
+    if (pruned_keys.empty()) return true;
+    if (!WriteBlobBatch(batchblob) || !SyncBlobs() || !WriteBatch(batch, fSync)) return false;
     for (const auto& key : pruned_keys) {
         mapCache.erase(key);
         m_mempool_owners.erase(key);

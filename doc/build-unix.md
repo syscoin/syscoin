@@ -7,12 +7,25 @@ Some notes on how to build Syscoin Core in Unix.
 To Build
 ---------------------
 
+Install [rustup](https://rustup.rs/) before building the node. The native PoDA
+verifier uses the pinned nightly in `src/native/rust-toolchain.toml` and links
+into the node. To prefetch dependencies, run `(cd src/native && cargo fetch --locked)`.
+
 ```bash
 ./autogen.sh
 ./configure
 make # use "-j N" for N parallel jobs
 make install # optional
 ```
+
+On Linux x86-64 and ARM64, `make install` includes the paired Sysgeth engine.
+For a native build, run `contrib/sysgeth.sh` as a regular user before
+installation to cache the static build with Docker. For cross builds, stage
+the target explicitly with `SYSGETH_ARCH=aarch64 contrib/sysgeth.sh` or
+`SYSGETH_ARCH=x86_64 contrib/sysgeth.sh`. Docker must be able to run that
+Linux platform. The installer selects the configured target and verifies the
+cached binary against its pinned SHA-256. For a Core-only installation,
+configure with `--without-sysgeth`.
 
 See below for instructions on how to [install the dependencies on popular Linux
 distributions](#linux-distribution-specific-instructions), or the
@@ -44,9 +57,7 @@ Finally, clang (often less resource hungry) can be used instead of gcc, which is
 
 Build requirements:
 
-    sudo apt-get install build-essential libtool autotools-dev automake pkg-config bsdmainutils python3 libgmp-dev
-
-Note that for for Alpine Linux you may need to install `gmp-dev` instead of `libgmp-dev`
+    sudo apt-get install build-essential libtool autotools-dev automake pkg-config bsdmainutils python3
 
 
 Now, you can either build from self-compiled [depends](#dependencies) or install the required dependencies:

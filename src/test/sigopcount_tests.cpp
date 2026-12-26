@@ -230,4 +230,23 @@ BOOST_AUTO_TEST_CASE(GetTxSigOpCost)
     }
 }
 
+// SYSCOIN: Mixed inputs must keep the two sigop weights separate.
+BOOST_AUTO_TEST_CASE(mixed_input_sigop_cost)
+{
+    CCoinsView base;
+    CCoinsViewCache coins{&base};
+    CMutableTransaction spend, create;
+    const CScript redeem = CScript{} << OP_2 << OP_CHECKMULTISIG;
+    BuildTxs(spend, coins, create, GetScriptForDestination(ScriptHash(redeem)), CScript{} << ToByteVector(redeem), {});
+    const auto p2sh = spend.vin.front();
+    BuildTxs(spend, coins, create, CScript{} << OP_0 << std::vector<unsigned char>(20), {}, {});
+    spend.vin.push_back(p2sh);
+    spend.vout.front().scriptPubKey << OP_CHECKSIG;
+    const CTransaction tx{spend};
+    BOOST_CHECK_EQUAL(GetP2SHSigOpCount(tx, coins), 2U);
+    BOOST_CHECK_EQUAL(GetTransactionSigOpCost(tx, coins, SCRIPT_VERIFY_NONE), WITNESS_SCALE_FACTOR);
+    BOOST_CHECK_EQUAL(GetTransactionSigOpCost(tx, coins, SCRIPT_VERIFY_P2SH), 3 * WITNESS_SCALE_FACTOR);
+    BOOST_CHECK_EQUAL(GetTransactionSigOpCost(tx, coins, SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_WITNESS), 3 * WITNESS_SCALE_FACTOR + 1);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

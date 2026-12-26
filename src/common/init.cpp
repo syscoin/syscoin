@@ -7,6 +7,7 @@
 #include <common/init.h>
 #include <logging.h>
 #include <tinyformat.h>
+#include <univalue.h>
 #include <util/fs.h>
 #include <util/translation.h>
 
@@ -15,7 +16,77 @@
 #include <optional>
 
 namespace common {
-std::optional<ConfigError> InitConfig(ArgsManager& args, SettingsAbortFn settings_abort_fn)
+namespace {
+std::map<std::string, std::string> SnapshotValues(const std::map<std::string, SettingsValue>& values)
+{
+    std::map<std::string, std::string> result;
+    for (const auto& [key, value] : values) {
+        result.emplace(key, value.write());
+    }
+    return result;
+}
+
+ConfigError SettingsChanged()
+{
+    return ConfigError{ConfigStatus::FAILED, _("Settings changed during startup. Restart required.")};
+}
+} // namespace
+
+std::optional<ConfigError> ReadDeferredSettings(ArgsManager& args, SettingsSnapshot& snapshot)
+{
+    snapshot = {};
+    std::optional<ConfigError> error;
+    args.LockSettings([&](const Settings& settings) {
+        fs::path path;
+        if (!args.GetSettingsPath(&path)) return;
+        const bool existed = fs::exists(path);
+        std::vector<std::string> details;
+        if (!args.ReadSettingsFile(&details)) {
+            error = ConfigError{ConfigStatus::FAILED, _("Settings file could not be read"), details};
+            return;
+        }
+        fs::path current_path;
+        if (!args.GetSettingsPath(&current_path) || current_path != path || fs::exists(path) != existed) {
+            error = SettingsChanged();
+            return;
+        }
+        snapshot.path = path;
+        snapshot.existed = existed;
+        snapshot.values = SnapshotValues(settings.rw_settings);
+    });
+    return error;
+}
+
+std::optional<ConfigError> WriteDeferredSettings(ArgsManager& args, const SettingsSnapshot& snapshot)
+{
+    std::optional<ConfigError> error;
+    args.LockSettings([&](const Settings& settings) {
+        fs::path path;
+        const bool enabled = args.GetSettingsPath(&path);
+        if (!enabled && !snapshot.path) return;
+        if (!enabled || !snapshot.path || path != *snapshot.path || fs::exists(path) != snapshot.existed) {
+            error = SettingsChanged();
+            return;
+        }
+        std::map<std::string, SettingsValue> current;
+        std::vector<std::string> details;
+        if (!ReadSettings(path, current, details)) {
+            error = ConfigError{ConfigStatus::FAILED, _("Settings file could not be read"), details};
+            return;
+        }
+        if (fs::exists(path) != snapshot.existed || SnapshotValues(current) != snapshot.values ||
+            SnapshotValues(settings.rw_settings) != snapshot.values) {
+            error = SettingsChanged();
+            return;
+        }
+        if (!args.WriteSettingsFile(&details)) {
+            error = ConfigError{ConfigStatus::FAILED_WRITE, _("Settings file could not be written"), details};
+        }
+    });
+    return error;
+}
+
+std::optional<ConfigError> InitConfig(ArgsManager& args, SettingsAbortFn settings_abort_fn, SettingsSnapshot* deferred_settings)
 {
     try {
         if (!CheckDataDirOption(args)) {
@@ -87,6 +158,9 @@ std::optional<ConfigError> InitConfig(ArgsManager& args, SettingsAbortFn setting
                 return ConfigError{ConfigStatus::FAILED, Untranslated(error)};
             }
         }
+
+        // Daemon startup must not publish settings before acquiring the lock.
+        if (deferred_settings) return ReadDeferredSettings(args, *deferred_settings);
 
         // Create settings.json if -nosettings was not specified.
         if (args.GetSettingsPath()) {

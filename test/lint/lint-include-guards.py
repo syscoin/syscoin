@@ -26,7 +26,6 @@ EXCLUDE_FILES_WITH_PREFIX = ['contrib/devtools/syscoin-tidy',
                              'src/tinyformat.h',
                              'src/bench/nanobench.h',
                              'src/test/fuzz/FuzzedDataProvider.h',
-                             'src/dashbls',
                              'src/immer']
 
 

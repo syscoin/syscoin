@@ -18,6 +18,7 @@
 #include <node/transaction.h>
 #include <policy/packages.h>
 #include <policy/policy.h>
+#include <script/p2mr.h>
 #include <policy/rbf.h>
 #include <primitives/transaction.h>
 #include <psbt.h>
@@ -41,6 +42,7 @@
 #include <validation.h>
 #include <validationinterface.h>
 
+#include <limits>
 #include <numeric>
 #include <stdint.h>
 
@@ -51,9 +53,11 @@ using node::FindCoins;
 using node::GetTransaction;
 using node::PSBTAnalysis;
 
+// SYSCOIN BEGIN: Expose the upstream helper for AuxPoW; defaults are in its header.
 void TxToJSON(const CTransaction& tx, const uint256 hashBlock, UniValue& entry,
                      Chainstate& active_chainstate, const CTxUndo* txundo,
                      TxVerbosity verbosity)
+// SYSCOIN END: Expose the upstream helper for AuxPoW; defaults are in its header.
 {
     CHECK_NONFATAL(verbosity >= TxVerbosity::SHOW_DETAILS);
     // Call into TxToUniv() in bitcoin-common to decode the transaction hex.
@@ -78,6 +82,15 @@ void TxToJSON(const CTransaction& tx, const uint256 hashBlock, UniValue& entry,
                 entry.pushKV("confirmations", 0);
         }
     }
+}
+
+static unsigned ExtraPaymentVerificationFlags(const std::any& context)
+{
+    const auto& consensus{Params().GetConsensus()};
+    if (p2mr::ShrincsPreparationStart(consensus) == std::numeric_limits<int>::max()) return 0;
+    auto& chainman{EnsureAnyChainman(context)};
+    LOCK(cs_main);
+    return p2mr::ExtraPaymentVerificationFlags(consensus, chainman.ActiveHeight());
 }
 
 static std::vector<RPCResult> ScriptPubKeyDoc() {
@@ -132,6 +145,7 @@ static std::vector<RPCResult> DecodeTxDoc(const std::string& txid_field_doc)
                 {RPCResult::Type::STR_AMOUNT, "asset_value", /*optional=*/true, "The asset value in " + CURRENCY_UNIT},
             }},
         }},
+        // SYSCOIN BEGIN: Document asset, provider, coinbase, and quorum transaction JSON.
         {RPCResult::Type::OBJ, "systx", /*optional=*/true, "",
         {
             {RPCResult::Type::STR, "txtype", "Transaction type"},
@@ -140,11 +154,11 @@ static std::vector<RPCResult> DecodeTxDoc(const std::string& txid_field_doc)
             {
                 {RPCResult::Type::STR_HEX, "txhash", "Transaction Hash"},
                 {RPCResult::Type::STR_HEX, "blockhash", "Block Hash"},
-                {RPCResult::Type::STR_HEX, "postx", "postx"},
+                {RPCResult::Type::NUM, "postx", "Byte offset of the transaction in the proof"},
                 {RPCResult::Type::STR_HEX, "txroot", "txroot"},
                 {RPCResult::Type::STR, "txparentnodes", "txparentsnode"},
                 {RPCResult::Type::STR, "txpath", "txpath"},
-                {RPCResult::Type::STR, "posReceipt", "pos receipt"},
+                {RPCResult::Type::NUM, "posReceipt", "Byte offset of the receipt in the proof"},
                 {RPCResult::Type::STR, "receiptroot", "receipt root"},
                 {RPCResult::Type::STR, "receiptparentnodes", "Receipt parent nodes"}
             }},
@@ -155,10 +169,19 @@ static std::vector<RPCResult> DecodeTxDoc(const std::string& txid_field_doc)
             {RPCResult::Type::STR_HEX, "collateralHash", "Collateral Hash"},
             {RPCResult::Type::NUM, "collateralIndex", "Collateral Index"},
             {RPCResult::Type::STR, "service", "Service IP"},
-            {RPCResult::Type::STR, "ownerAddress", "Owner Address"},
+            {RPCResult::Type::STR, "ownerAddress", /*optional=*/true, "Sentry owner address, P2MR for PQ registrations"},
             {RPCResult::Type::STR, "votingAddress", "Voting Address"},
             {RPCResult::Type::STR, "payoutAddress", /*optional=*/true, "Payout Address"},
-            {RPCResult::Type::STR_HEX, "pubKeyOperator", "Operator public key"},
+            // SYSCOIN BEGIN: Provider JSON separates historical and PQ keys.
+            {RPCResult::Type::STR_HEX, "legacyPubKeyOperator", /*optional=*/true, "Historical operator public key"},
+            {RPCResult::Type::STR_HEX, "pqVotingCommitment", /*optional=*/true, "Raw P2MR voting address witness program"},
+            {RPCResult::Type::STR_HEX, "pqOwnerCommitment", /*optional=*/true, "Raw P2MR owner address witness program"},
+            {RPCResult::Type::STR, "collateralMode", /*optional=*/true, "P2MR registration policy: funded-p2mr or owner-bound-external"},
+            {RPCResult::Type::STR_HEX, "collateralKeyCommitment", /*optional=*/true, "Collateral-role key commitment (uint256 hex)"},
+            {RPCResult::Type::STR_HEX, "bootstrapOwnerOpening", /*optional=*/true, "Public SHRINCS bootstrap owner key"},
+            {RPCResult::Type::STR, "bootstrapOwnerAddress", /*optional=*/true, "P2MR bootstrap owner address"},
+            {RPCResult::Type::STR_HEX, "bootstrapOwnerNonce", /*optional=*/true, "Live owner derivation nonce (uint256 hex)"},
+            // SYSCOIN END: Provider JSON separates historical and PQ keys.
             {RPCResult::Type::NUM, "operatorReward", "Operator reward"},
             {RPCResult::Type::STR_HEX, "inputsHash", "Inputs Hash"}
         }},
@@ -167,7 +190,10 @@ static std::vector<RPCResult> DecodeTxDoc(const std::string& txid_field_doc)
             {RPCResult::Type::NUM, "version", "Version"},
             {RPCResult::Type::STR_HEX, "proTxHash", "proTxHash"},
             {RPCResult::Type::STR, "service", "Service IP"},
-            {RPCResult::Type::STR, "payoutAddress", /*optional=*/true, "Payout Address"},
+            // SYSCOIN BEGIN: Match service-update JSON field names.
+            {RPCResult::Type::STR, "operatorPayoutAddress", /*optional=*/true, "Operator payout address"},
+            {RPCResult::Type::STR, "nevmAddress", "NEVM address, or empty when unset"},
+            // SYSCOIN END: Match service-update JSON field names.
             {RPCResult::Type::STR_HEX, "inputsHash", "Inputs Hash"}
         }},
         {RPCResult::Type::OBJ, "proUpRegTx", /*optional=*/true, "",
@@ -175,9 +201,19 @@ static std::vector<RPCResult> DecodeTxDoc(const std::string& txid_field_doc)
             {RPCResult::Type::NUM, "version", "Version"},
             {RPCResult::Type::STR_HEX, "proTxHash", "proTxHash"},
             {RPCResult::Type::STR, "votingAddress", "Voting Address"},
-            {RPCResult::Type::STR, "nevmAddress", "NEVM Address"},
+            // SYSCOIN BEGIN: Registrar JSON has voting keys, not an NEVM address.
+            {RPCResult::Type::STR, "ownerAddress", /*optional=*/true, "Successor P2MR owner address"},
             {RPCResult::Type::STR, "payoutAddress", /*optional=*/true, "Payout Address"},
-            {RPCResult::Type::STR_HEX, "pubKeyOperator", "Operator public key"},
+            {RPCResult::Type::STR_HEX, "legacyPubKeyOperator", /*optional=*/true, "Historical operator public key"},
+            {RPCResult::Type::STR_HEX, "pqVotingCommitment", /*optional=*/true, "Raw P2MR voting address witness program, or zero when unset"},
+            {RPCResult::Type::STR_HEX, "pqOwnerCommitment", /*optional=*/true, "Raw successor P2MR owner address witness program, or zero when unset"},
+            {RPCResult::Type::STR_HEX, "pqOwnerDerivationNonce", /*optional=*/true, "Public derivation nonce for the successor owner, or zero for a transfer"},
+            {RPCResult::Type::NUM, "pqOwnerLeafVersion", /*optional=*/true, "Leaf version in the incumbent P2MR owner opening"},
+            {RPCResult::Type::STR_HEX, "pqOwnerOpening", /*optional=*/true, "Incumbent PQ owner public key authorizing the update"},
+            {RPCResult::Type::NUM, "ownerKeyVersion", /*optional=*/true, "Authorizing PQ owner key version, or zero for the legacy owner"},
+            // SYSCOIN END: Registrar JSON has voting keys, not an NEVM address.
+            {RPCResult::Type::NUM, "collateralOutputIndex", /*optional=*/true, "SYSCOIN replacement collateral output index"},
+            {RPCResult::Type::STR_HEX, "collateralKeyCommitment", /*optional=*/true, "Dedicated cold collateral SHRINCS key commitment"},
             {RPCResult::Type::STR_HEX, "inputsHash", "Inputs Hash"}
         }},
         {RPCResult::Type::OBJ, "proUpRevTx", /*optional=*/true, "",
@@ -213,6 +249,7 @@ static std::vector<RPCResult> DecodeTxDoc(const std::string& txid_field_doc)
                 }}
             }}
         }}
+        // SYSCOIN END: Document asset, provider, coinbase, and quorum transaction JSON.
     };
 }
 
@@ -259,7 +296,9 @@ static std::vector<RPCArg> CreateTxDoc()
 
 // Update PSBT with information from the mempool, the UTXO set, the txindex, and the provided descriptors.
 // Optionally, sign the inputs that we can using information from the descriptors.
-PartiallySignedTransaction ProcessPSBT(const std::string& psbt_string, const std::any& context, const HidingSigningProvider& provider, int sighash_type, bool finalize)
+PartiallySignedTransaction ProcessPSBT(const std::string& psbt_string, const std::any& context,
+                                      const HidingSigningProvider& provider, std::optional<int> sign_sighash,
+                                      bool finalize, unsigned extra_flags = 0)
 {
     // Unserialize the transactions
     PartiallySignedTransaction psbtx;
@@ -321,6 +360,10 @@ PartiallySignedTransaction ProcessPSBT(const std::string& psbt_string, const std
     }
 
     const PrecomputedTransactionData& txdata = PrecomputePSBTData(psbtx);
+    if (sign_sighash && !PSBTSighashesMatch(psbtx, *sign_sighash, /*allow_legacy_all=*/true)) {
+        throw JSONRPCTransactionError(TransactionError::SIGHASH_MISMATCH);
+    }
+    const int sighash_type{sign_sighash.value_or(SIGHASH_ALL)};
 
     for (unsigned int i = 0; i < psbtx.tx->vin.size(); ++i) {
         if (PSBTInputSigned(psbtx.inputs.at(i))) {
@@ -331,7 +374,7 @@ PartiallySignedTransaction ProcessPSBT(const std::string& psbt_string, const std
         // Note that SignPSBTInput does a lot more than just constructing ECDSA signatures.
         // We only actually care about those if our signing provider doesn't hide private
         // information, as is the case with `descriptorprocesspsbt`
-        SignPSBTInput(provider, psbtx, /*index=*/i, &txdata, sighash_type, /*out_sigdata=*/nullptr, finalize);
+        SignPSBTInput(provider, psbtx, /*index=*/i, &txdata, sighash_type, /*out_sigdata=*/nullptr, finalize, extra_flags);
     }
 
     // Update script/keypath information using descriptor data.
@@ -339,7 +382,7 @@ PartiallySignedTransaction ProcessPSBT(const std::string& psbt_string, const std
         UpdatePSBTOutput(provider, psbtx, i);
     }
 
-    RemoveUnnecessaryTransactions(psbtx, /*sighash_type=*/1);
+    RemoveUnnecessaryTransactions(psbtx, sighash_type);
 
     return psbtx;
 }
@@ -443,9 +486,10 @@ static RPCHelpMan getrawtransaction()
         }
     // SYSCOIN
     } else {
+        // SYSCOIN: Protect the cache lookup and corresponding active-chain height.
+        LOCK(cs_main);
         uint32_t nBlockHeight;
         if(pblockindexdb != nullptr && pblockindexdb->ReadBlockHeight(hash, nBlockHeight)){     
-            LOCK(cs_main);
             blockindex = chainman.ActiveChain()[nBlockHeight];
         } 
  
@@ -904,7 +948,7 @@ static RPCHelpMan signrawtransactionwithkey()
     ParsePrevouts(request.params[2], &keystore, coins);
 
     UniValue result(UniValue::VOBJ);
-    SignTransaction(mtx, &keystore, coins, request.params[3], result);
+    SignTransaction(mtx, &keystore, coins, request.params[3], result, ExtraPaymentVerificationFlags(request.context));
     return result;
 },
     };
@@ -1628,7 +1672,7 @@ static RPCHelpMan finalizepsbt()
     bool extract = request.params[1].isNull() || (!request.params[1].isNull() && request.params[1].get_bool());
 
     CMutableTransaction mtx;
-    bool complete = FinalizeAndExtractPSBT(psbtx, mtx);
+    bool complete = FinalizeAndExtractPSBT(psbtx, mtx, ExtraPaymentVerificationFlags(request.context));
 
     UniValue result(UniValue::VOBJ);
     CDataStream ssTx(SER_NETWORK, PROTOCOL_VERSION);
@@ -1793,7 +1837,7 @@ static RPCHelpMan utxoupdatepsbt()
         request.params[0].get_str(),
         request.context,
         HidingSigningProvider(&provider, /*hide_secret=*/true, /*hide_origin=*/false),
-        /*sighash_type=*/SIGHASH_ALL,
+        /*sign_sighash=*/std::nullopt,
         /*finalize=*/false);
 
     CDataStream ssTx(SER_NETWORK, PROTOCOL_VERSION);
@@ -1955,7 +1999,7 @@ static RPCHelpMan analyzepsbt()
         throw JSONRPCError(RPC_DESERIALIZATION_ERROR, strprintf("TX decode failed %s", error));
     }
 
-    PSBTAnalysis psbta = AnalyzePSBT(psbtx);
+    PSBTAnalysis psbta = AnalyzePSBT(psbtx, ExtraPaymentVerificationFlags(request.context));
 
     UniValue result(UniValue::VOBJ);
     UniValue inputs_result(UniValue::VARR);
@@ -2027,7 +2071,7 @@ RPCHelpMan descriptorprocesspsbt()
                              {"range", RPCArg::Type::RANGE, RPCArg::Default{1000}, "Up to what index HD chains should be explored (either end or [begin,end])"},
                         }},
                     }},
-                    {"sighashtype", RPCArg::Type::STR, RPCArg::Default{"DEFAULT for Taproot, ALL otherwise"}, "The signature hash type to sign with if not specified by the PSBT. Must be one of\n"
+                    {"sighashtype", RPCArg::Type::STR, RPCArg::Default{"DEFAULT"}, "P2MR requires DEFAULT. For legacy and witness v0 inputs DEFAULT signs with ALL. Explicit input types must match the resulting signature. Must be one of\n"
             "       \"DEFAULT\"\n"
             "       \"ALL\"\n"
             "       \"NONE\"\n"
@@ -2063,18 +2107,22 @@ RPCHelpMan descriptorprocesspsbt()
     int sighash_type = ParseSighashString(request.params[2]);
     bool bip32derivs = request.params[3].isNull() ? true : request.params[3].get_bool();
     bool finalize = request.params[4].isNull() ? true : request.params[4].get_bool();
+    const unsigned extra_flags{ExtraPaymentVerificationFlags(request.context)};
 
     const PartiallySignedTransaction& psbtx = ProcessPSBT(
         request.params[0].get_str(),
         request.context,
         HidingSigningProvider(&provider, /*hide_secret=*/false, !bip32derivs),
         sighash_type,
-        finalize);
+        finalize,
+        extra_flags);
 
     // Check whether or not all of the inputs are now signed
-    bool complete = true;
-    for (const auto& input : psbtx.inputs) {
-        complete &= PSBTInputSigned(input);
+    CMutableTransaction mtx;
+    bool complete{std::all_of(psbtx.inputs.begin(), psbtx.inputs.end(), PSBTInputSigned)};
+    if (complete) {
+        PartiallySignedTransaction final_psbt{psbtx};
+        complete = FinalizeAndExtractPSBT(final_psbt, mtx, extra_flags);
     }
 
     CDataStream ssTx(SER_NETWORK, PROTOCOL_VERSION);
@@ -2085,9 +2133,6 @@ RPCHelpMan descriptorprocesspsbt()
     result.pushKV("psbt", EncodeBase64(ssTx));
     result.pushKV("complete", complete);
     if (complete) {
-        CMutableTransaction mtx;
-        PartiallySignedTransaction psbtx_copy = psbtx;
-        CHECK_NONFATAL(FinalizeAndExtractPSBT(psbtx_copy, mtx));
         CDataStream ssTx_final(SER_NETWORK, PROTOCOL_VERSION);
         ssTx_final << mtx;
         result.pushKV("hex", HexStr(ssTx_final));

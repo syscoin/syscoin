@@ -16,6 +16,25 @@ struct sqlite3;
 namespace wallet {
 class SQLiteDatabase;
 
+/** Keep SQLite initialized while any wallet or slot journal connection is live. */
+class SQLiteConnectionGuard
+{
+    // SQLite configuration and shutdown are not thread-safe. Serialize the
+    // first initialization and the last shutdown, not ordinary DB operations.
+    static Mutex g_mutex;
+    static unsigned int g_users GUARDED_BY(g_mutex);
+
+    int m_result{0};
+
+public:
+    SQLiteConnectionGuard();
+    ~SQLiteConnectionGuard();
+    SQLiteConnectionGuard(const SQLiteConnectionGuard&) = delete;
+    SQLiteConnectionGuard& operator=(const SQLiteConnectionGuard&) = delete;
+
+    int Result() const { return m_result; }
+};
+
 /** RAII class that provides a database cursor */
 class SQLiteCursor : public DatabaseCursor
 {
@@ -84,16 +103,7 @@ private:
 
     const std::string m_file_path;
 
-    /**
-     * This mutex protects SQLite initialization and shutdown.
-     * sqlite3_config() and sqlite3_shutdown() are not thread-safe (sqlite3_initialize() is).
-     * Concurrent threads that execute SQLiteDatabase::SQLiteDatabase() should have just one
-     * of them do the init and the rest wait for it to complete before all can proceed.
-     */
-    static Mutex g_sqlite_mutex;
-    static int g_sqlite_count GUARDED_BY(g_sqlite_mutex);
-
-    void Cleanup() noexcept EXCLUSIVE_LOCKS_REQUIRED(!g_sqlite_mutex);
+    SQLiteConnectionGuard m_sqlite;
 
 public:
     SQLiteDatabase() = delete;

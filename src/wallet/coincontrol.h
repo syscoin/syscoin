@@ -37,6 +37,8 @@ public:
     //! If true, the selection process can add extra unselected inputs from the wallet
     //! while requires all selected inputs be used
     bool m_allow_other_inputs = true;
+    //! SYSCOIN: restrict automatic selection without forcing a sweep of all eligible outputs.
+    std::optional<std::set<COutPoint>> m_allowed_automatic_inputs;
     //! Includes watch only addresses which are solvable
     bool fAllowWatchOnly = false;
     //! Override automatic min/max checks on fee, m_feerate must be set if true

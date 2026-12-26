@@ -8,6 +8,7 @@ Verify that a syscoind node can use an external signer command
 See also rpc_signer.py for tests without wallet context.
 """
 import os
+import json
 import platform
 
 from test_framework.test_framework import SyscoinTestFramework
@@ -52,6 +53,7 @@ class WalletSignerTest(SyscoinTestFramework):
         ]
 
     def skip_test_if_missing_module(self):
+        self.skip_if_no_cli()
         self.skip_if_no_external_signer()
         self.skip_if_no_wallet()
 
@@ -64,7 +66,8 @@ class WalletSignerTest(SyscoinTestFramework):
 
     def run_test(self):
         self.test_valid_signer()
-        self.restart_node(1, [f"-signer={self.mock_invalid_signer_path()}", "-keypool=10"])
+        self.stop_node(1, expected_stderr="Failed to sign: Signer returned a different unsigned transaction")
+        self.start_node(1, [f"-signer={self.mock_invalid_signer_path()}", "-keypool=10"])
         self.test_invalid_signer()
         self.restart_node(1, [f"-signer={self.mock_multi_signers_path()}", "-keypool=10"])
         self.test_multiple_signers()
@@ -204,18 +207,23 @@ class WalletSignerTest(SyscoinTestFramework):
         with open(os.path.join(self.nodes[1].cwd, "mock_psbt"), "w", encoding="utf8") as f:
             f.write(mock_psbt_signed["psbt"])
 
+        # The pre-signed response belongs to a different unsigned transaction.
+        assert_raises_rpc_error(-25, "External signer failed to sign", hww.sendall, [dest], add_to_wallet=False)
+        with open(os.path.join(self.nodes[1].cwd, "mock_signer_rpc"), "w", encoding="utf8") as f:
+            json.dump([str(self.nodes[1].cli.binary), "-regtest", f"-datadir={self.nodes[1].datadir_path}", "-rpcwallet=mock"], f)
+
         self.log.info('Test send using hww1')
 
         # Don't broadcast transaction yet so the RPC returns the raw hex
         res = hww.send(outputs={dest:0.5},add_to_wallet=False)
         assert res["complete"]
-        assert_equal(res["hex"], mock_tx)
+        assert hww.testmempoolaccept([res["hex"]])[0]["allowed"]
 
         self.log.info('Test sendall using hww1')
 
         res = hww.sendall(recipients=[{dest:0.5}, hww.getrawchangeaddress()], add_to_wallet=False)
         assert res["complete"]
-        assert_equal(res["hex"], mock_tx)
+        assert hww.testmempoolaccept([res["hex"]])[0]["allowed"]
         # Broadcast transaction so we can bump the fee
         hww.sendrawtransaction(res["hex"])
 
@@ -223,12 +231,6 @@ class WalletSignerTest(SyscoinTestFramework):
 
         # Now that the transaction is broadcast, bump fee in mock wallet:
         orig_tx_id = res["txid"]
-        mock_psbt_bumped = mock_wallet.psbtbumpfee(orig_tx_id)["psbt"]
-        mock_psbt_bumped_signed = mock_wallet.walletprocesspsbt(psbt=mock_psbt_bumped, sign=True, sighashtype="ALL", bip32derivs=True)
-
-        with open(os.path.join(self.nodes[1].cwd, "mock_psbt"), "w", encoding="utf8") as f:
-            f.write(mock_psbt_bumped_signed["psbt"])
-
         self.log.info('Test bumpfee using hww1')
 
         # Bump fee

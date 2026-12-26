@@ -45,14 +45,14 @@
  *
  * - RandAddPeriodic() seeds everything that fast seeding includes, but additionally:
  *   - A high-precision timestamp
- *   - Dynamic environment data (performance monitoring, ...)
+ *   - Dynamic environment data (clocks, resource usage, ...)
  *   - Strengthen the entropy for 10 ms using repeated SHA512.
  *   This is run once every minute.
  *
  * On first use of the RNG (regardless of what function is called first), all entropy
  * sources used in the 'slow' seeder are included, but also:
  * - 256 bits from the hardware RNG (rdseed or rdrand) when available.
- * - Dynamic environment data (performance monitoring, ...)
+ * - Dynamic environment data (clocks, resource usage, ...)
  * - Static environment data
  * - Strengthen the entropy for 100 ms using repeated SHA512.
  *
@@ -119,6 +119,14 @@ bool GetRandBool(double rate);
  * Thread-safe.
  */
 void GetStrongRandBytes(Span<unsigned char> bytes) noexcept;
+
+/**
+ * Fill an arbitrarily sized span using bounded strong-randomness requests.
+ *
+ * SYSCOIN: ProcRand accepts at most 32 bytes per extraction, while the SHRINCS
+ * operator seed is 48 bytes.
+ */
+void GetStrongRandBytesChunked(Span<unsigned char> bytes) noexcept;
 
 /**
  * Gather entropy from various expensive sources, and feed them to the PRNG state.

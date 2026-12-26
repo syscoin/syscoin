@@ -3,6 +3,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <random.h>
+#include <scheduler.h>
 
 #include <test/util/random.h>
 #include <test/util/setup_common.h>
@@ -11,13 +12,55 @@
 #include <boost/test/unit_test.hpp>
 
 #include <algorithm>
+#include <array> // SYSCOIN: fixed-width PQ entropy buffers.
+#include <cstdint> // SYSCOIN: fixed-width PQ entropy buffers.
 #include <random>
+#include <thread>
 
 BOOST_FIXTURE_TEST_SUITE(random_tests, BasicTestingSetup)
 
 BOOST_AUTO_TEST_CASE(osrandom_tests)
 {
     BOOST_CHECK(Random_SanityCheck());
+}
+
+BOOST_AUTO_TEST_CASE(periodic_entropy_scheduler)
+{
+    // Exercise periodic entropy on the same scheduler as validation callbacks,
+    // including after the former Windows performance-provider sampling interval.
+    for (int i = 0; i < 2; ++i) {
+        SetMockTime(GetTime<std::chrono::seconds>() + 11min);
+        CScheduler scheduler;
+        bool callback_ran{false};
+        scheduler.scheduleFromNow(RandAddPeriodic, 0ms);
+        scheduler.scheduleFromNow([&callback_ran] { callback_ran = true; }, 0ms);
+        std::thread thread([&scheduler] { scheduler.serviceQueue(); });
+        scheduler.StopWhenDrained();
+        thread.join();
+        BOOST_CHECK(callback_ran);
+        BOOST_CHECK(Random_SanityCheck());
+    }
+}
+
+// SYSCOIN: SHRINCS operator key generation needs 48 random bytes even though each
+// underlying strong extraction is intentionally capped at 32 bytes.
+BOOST_AUTO_TEST_CASE(strong_random_chunked_tests)
+{
+    const auto check = [](auto& bytes) {
+        GetStrongRandBytesChunked(bytes);
+        BOOST_CHECK(std::any_of(bytes.begin(), bytes.end(), [](uint8_t byte) {
+            return byte != 0;
+        }));
+    };
+
+    std::array<uint8_t, 0> empty{};
+    GetStrongRandBytesChunked(empty);
+    std::array<uint8_t, 32> exact{};
+    std::array<uint8_t, 33> one_over{};
+    std::array<uint8_t, 48> operator_seed{};
+    check(exact);
+    check(one_over);
+    check(operator_seed);
 }
 
 BOOST_AUTO_TEST_CASE(fastrandom_tests)

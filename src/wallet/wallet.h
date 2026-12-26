@@ -29,12 +29,15 @@
 #include <util/ui_change_type.h>
 #include <wallet/crypter.h>
 #include <wallet/db.h>
+#include <script/p2mr.h>
+#include <wallet/pqkey.h>
 #include <wallet/scriptpubkeyman.h>
 #include <wallet/transaction.h>
 #include <wallet/types.h>
 #include <wallet/walletutil.h>
 
 #include <atomic>
+#include <array>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -45,6 +48,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -57,6 +61,7 @@ class CKey;
 class CKeyID;
 class CPubKey;
 class Coin;
+namespace llmq::pq { struct OwnerKeyRecord; }
 class SigningProvider;
 enum class MemPoolRemovalReason;
 enum class SigningResult;
@@ -158,7 +163,13 @@ static constexpr uint64_t KNOWN_WALLET_FLAGS =
     |   WALLET_FLAG_LAST_HARDENED_XPUB_CACHED
     |   WALLET_FLAG_DISABLE_PRIVATE_KEYS
     |   WALLET_FLAG_DESCRIPTORS
-    |   WALLET_FLAG_EXTERNAL_SIGNER;
+    |   WALLET_FLAG_EXTERNAL_SIGNER
+    |   WALLET_FLAG_PQ_VOTING_KEYS
+    |   WALLET_FLAG_PQ_OWNER_KEYS
+    |   WALLET_FLAG_PQ_COLLATERAL_KEYS
+    |   WALLET_FLAG_PQ_PAYMENT_KEYS
+    |   WALLET_FLAG_PQ_PAYMENT_HD
+    |   WALLET_FLAG_PQ_PAYMENT_HD_RETIRED; // SYSCOIN
 
 static constexpr uint64_t MUTABLE_WALLET_FLAGS =
         WALLET_FLAG_AVOID_REUSE;
@@ -170,7 +181,13 @@ static const std::map<std::string,WalletFlags> WALLET_FLAG_MAP{
     {"last_hardened_xpub_cached", WALLET_FLAG_LAST_HARDENED_XPUB_CACHED},
     {"disable_private_keys", WALLET_FLAG_DISABLE_PRIVATE_KEYS},
     {"descriptor_wallet", WALLET_FLAG_DESCRIPTORS},
-    {"external_signer", WALLET_FLAG_EXTERNAL_SIGNER}
+    {"external_signer", WALLET_FLAG_EXTERNAL_SIGNER},
+    {"pq_voting_keys", WALLET_FLAG_PQ_VOTING_KEYS},
+    {"pq_owner_keys", WALLET_FLAG_PQ_OWNER_KEYS},
+    {"pq_collateral_keys", WALLET_FLAG_PQ_COLLATERAL_KEYS},
+    {"pq_payment_keys", WALLET_FLAG_PQ_PAYMENT_KEYS},
+    {"pq_payment_hd", WALLET_FLAG_PQ_PAYMENT_HD},
+    {"pq_payment_hd_retired", WALLET_FLAG_PQ_PAYMENT_HD_RETIRED}
 };
 
 /** A wrapper to reserve an address from a wallet
@@ -192,7 +209,7 @@ class ReserveDestination
 {
 protected:
     //! The wallet to reserve from
-    const CWallet* const pwallet;
+    CWallet* const pwallet;
     //! The ScriptPubKeyMan to reserve from. Based on type when GetReservedDestination is called
     ScriptPubKeyMan* m_spk_man{nullptr};
     OutputType const type;
@@ -277,6 +294,7 @@ inline std::string PurposeToString(AddressPurpose p)
     case AddressPurpose::RECEIVE: return "receive";
     case AddressPurpose::SEND: return "send";
     case AddressPurpose::REFUND: return "refund";
+    case AddressPurpose::CHANGE: return "change";
     } // no default case so the compiler will warn when a new enum as added
     assert(false);
 }
@@ -286,6 +304,7 @@ inline std::optional<AddressPurpose> PurposeFromString(std::string_view s)
     if (s == "receive") return AddressPurpose::RECEIVE;
     else if (s == "send") return AddressPurpose::SEND;
     else if (s == "refund") return AddressPurpose::REFUND;
+    else if (s == "change") return AddressPurpose::CHANGE;
     return {};
 }
 
@@ -304,7 +323,79 @@ class CWallet final : public WalletStorage, public interfaces::Chain::Notificati
 {
 private:
     CKeyingMaterial vMasterKey GUARDED_BY(cs_wallet);
+    // SYSCOIN BEGIN: Store and decrypt independent SHRINCS voting keys.
+    std::map<PQKeyId, CKeyingMaterial> m_voting_keys GUARDED_BY(cs_wallet);
+    std::map<PQKeyId, std::vector<unsigned char>> m_crypted_voting_keys GUARDED_BY(cs_wallet);
 
+    // SYSCOIN END: Store and decrypt independent SHRINCS voting keys.
+    // SYSCOIN: Owner authority is separate from delegated proposal voting.
+    struct OwnerKeyAssociation {
+        PQKeyId master_public_key{};
+        bool opened{false};
+    };
+    // Signing updates the durable exposure journal before releasing a witness.
+    mutable std::map<PQKeyId, OwnerKeyAssociation> m_owner_successors GUARDED_BY(cs_wallet);
+    // Volatile fallback for legacy/non-journalled wallets only.
+    mutable std::set<PQKeyId> m_fresh_shrincs_owners GUARDED_BY(cs_wallet);
+    bool RetireShrincsCompact(const PQKeyId& identifier) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    std::map<PQKeyId, CKeyingMaterial> m_owner_keys GUARDED_BY(cs_wallet);
+    std::map<PQKeyId, std::vector<unsigned char>> m_crypted_owner_keys GUARDED_BY(cs_wallet);
+    using PQPlainKeyMap = std::map<PQKeyId, CKeyingMaterial>;
+    using PQCryptedKeyMap = std::map<PQKeyId, std::vector<unsigned char>>;
+    PQPlainKeyMap m_collateral_keys GUARDED_BY(cs_wallet);
+    PQCryptedKeyMap m_crypted_collateral_keys GUARDED_BY(cs_wallet);
+    PQPlainKeyMap m_payment_keys GUARDED_BY(cs_wallet);
+    PQCryptedKeyMap m_crypted_payment_keys GUARDED_BY(cs_wallet);
+    // SYSCOIN BEGIN: Independent, deterministic P2MR payment branches.
+    uint256 m_payment_seed_id GUARDED_BY(cs_wallet);
+    CKeyingMaterial m_payment_seed GUARDED_BY(cs_wallet);
+    std::vector<unsigned char> m_crypted_payment_seed GUARDED_BY(cs_wallet);
+    // First encryption retires the plaintext root for discovery and uses a new root for issuance.
+    uint256 m_retired_payment_seed_id GUARDED_BY(cs_wallet);
+    std::vector<unsigned char> m_retired_payment_seed GUARDED_BY(cs_wallet);
+    // Active receive/change branches are 0/1. Retired receive/change branches are 2/3.
+    std::array<std::optional<uint32_t>, 4> m_payment_next GUARDED_BY(cs_wallet);
+    std::array<std::map<uint32_t, PQKeyId>, 4> m_payment_children GUARDED_BY(cs_wallet);
+    std::map<PQKeyId, std::pair<uint8_t, uint32_t>> m_payment_paths GUARDED_BY(cs_wallet);
+    std::optional<int> m_pq_payment_rescan_height GUARDED_BY(cs_wallet);
+    bool ReadPQPaymentSeed(const CKeyingMaterial& master_key, bool retired, CKeyingMaterial& seed) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    bool IsPQPaymentReserve(const PQKeyId& key) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    bool WritePQPaymentCursor(WalletBatch& batch, uint8_t branch, uint32_t next, std::vector<CTxDestination>& changes,
+                              const std::map<uint32_t, PQKeyId>* staged = nullptr) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    bool AdvancePQPaymentCursor(uint8_t branch, uint32_t next, std::optional<int> rescan_height, std::string& error) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    bool IssuePQPaymentKey(bool internal, PQKeyId& key, std::string& error) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    struct PQPaymentSeedRotation {
+        uint256 new_id;
+        std::vector<unsigned char> new_seed;
+        std::vector<unsigned char> retired_seed;
+    };
+    bool EncryptPQPaymentSeed(WalletBatch& batch, const CKeyingMaterial& master_key, PQPaymentSeedRotation& rotation) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    void SetEncryptedPQPaymentSeed(PQPaymentSeedRotation rotation) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    // SYSCOIN END: Independent, deterministic P2MR payment branches.
+    friend class FastWalletRescanFilter; // SYSCOIN: include all dedicated P2MR scripts.
+    struct PQScriptKey {
+        PQKeyRole role;
+        PQKeyId public_key; // For owners, the stored master.
+        OwnerKeyDerivation derivation{};
+        uint256 bootstrap_owner{};
+    };
+    std::map<PQKeyId, uint256> m_collateral_bootstrap_owners GUARDED_BY(cs_wallet);
+    std::map<CScript, PQScriptKey> m_pq_scripts GUARDED_BY(cs_wallet);
+    bool SignP2MRInput(const CMutableTransaction& tx, uint32_t index, const PrecomputedTransactionData& txdata,
+                       const PQScriptKey& key, CScriptWitness& witness, std::string& error) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    bool RecoverOwnerDerivation(const PQKeyId& master_public_key, const PQKeyId& root, const OwnerKeyDerivation& derivation, std::string& error);
+    bool DiscoverConfirmedOwner(const CTransaction& tx, std::string& error) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    void IndexOwnerScript(const PQKeyId& root, const PQKeyId& master, const OwnerKeyDerivation& derivation)
+        EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    PQPlainKeyMap& PQPlainKeys(PQKeyRole role) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    const PQPlainKeyMap& PQPlainKeys(PQKeyRole role) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    PQCryptedKeyMap& PQCryptedKeys(PQKeyRole role) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    const PQCryptedKeyMap& PQCryptedKeys(PQKeyRole role) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    bool HasPQKey(PQKeyRole role, const PQKeyId& public_key) const;
+    bool ReadPQKey(PQKeyRole role, const PQKeyId& public_key, CKeyingMaterial& secret,
+                   std::string& error) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    bool CheckPQDecryptionKey(const CKeyingMaterial& master_key) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    bool GeneratePQKey(PQKeyRole role, PQKeyId& public_key, std::string& error, const std::optional<uint256>& bootstrap_owner = {});
     bool Unlock(const CKeyingMaterial& vMasterKeyIn, bool accept_no_keys = false);
 
     std::atomic<bool> fAbortRescan{false};
@@ -568,14 +659,15 @@ public:
     //! Holds a timestamp at which point the wallet is scheduled (externally) to be relocked. Caller must arrange for actual relocking to occur via Lock().
     int64_t nRelockTime GUARDED_BY(cs_wallet){0};
 
-    // Used to prevent concurrent calls to walletpassphrase RPC.
+    // Serialize authenticated unlocks and P2MR recovery initiated by balance queries.
     Mutex m_unlock_mutex;
     // Used to prevent deleting the passphrase from memory when it is still in use.
     RecursiveMutex m_relock_mutex;
 
     bool Unlock(const SecureString& strWalletPassphrase, bool accept_no_keys = false);
     bool ChangeWalletPassphrase(const SecureString& strOldWalletPassphrase, const SecureString& strNewWalletPassphrase);
-    bool EncryptWallet(const SecureString& strWalletPassphrase);
+    //! SYSCOIN: return true once encryption commits and report subsequent keypool problems separately.
+    bool EncryptWallet(const SecureString& strWalletPassphrase, bilingual_str* warning = nullptr);
 
     void GetKeyBirthTimes(std::map<CKeyID, int64_t> &mapKeyBirth) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     unsigned int ComputeTimeSmart(const CWalletTx& wtx, bool rescanning_old_block) const;
@@ -624,7 +716,15 @@ public:
         //! USER_ABORT.
         uint256 last_failed_block;
     };
-    ScanResult ScanForWalletTransactions(const uint256& start_block, int start_height, std::optional<int> max_height, const WalletRescanReserver& reserver, bool fUpdate, const bool save_progress);
+    ScanResult ScanForWalletTransactions(const uint256& start_block, int start_height, std::optional<int> max_height, const WalletRescanReserver& reserver, bool fUpdate, const bool save_progress, bool discover_owner_history = true);
+    // SYSCOIN: Resume discovery when a locked restore encounters previously unissued payment children.
+    enum class PQPaymentRecovery { COMPLETE, PRUNED, BUSY, ABORTED, FAILED };
+    PQPaymentRecovery RecoverPQPaymentHistory(std::string& error, const std::atomic<bool>* cancelled = nullptr);
+    bool RecoverPQPaymentsOnUnlock(std::string& error) EXCLUSIVE_LOCKS_REQUIRED(m_unlock_mutex);
+    std::optional<int> PQPaymentRescanHeight() const { LOCK(cs_wallet); return m_pq_payment_rescan_height; }
+private:
+    ScanResult ScanWalletRange(const uint256& start_block, int start_height, std::optional<int> max_height, const WalletRescanReserver& reserver, bool fUpdate, bool save_progress, bool scan_owner_records);
+public:
     void transactionRemovedFromMempool(const CTransactionRef& tx, MemPoolRemovalReason reason) override;
     /** Set the next time this wallet should resend transactions to 12-36 hours from now, ~1 day on average. */
     void SetNextResend() { m_next_resend = GetDefaultNextResend(); }
@@ -635,6 +735,7 @@ public:
     OutputType TransactionChangeType(const std::optional<OutputType>& change_type, const std::vector<CRecipient>& vecSend) const;
 
     /** Fetch the inputs and sign with SIGHASH_ALL. */
+    unsigned ExtraPaymentVerificationFlags() const;
     bool SignTransaction(CMutableTransaction& tx) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     /** Sign the tx given the input coins and sighash. */
     bool SignTransaction(CMutableTransaction& tx, const std::map<COutPoint, Coin>& coins, int sighash, std::map<int, bilingual_str>& input_errors) const;
@@ -673,7 +774,7 @@ public:
      * @param[in] mapValue key-values to be set on the transaction.
      * @param[in] orderForm BIP 70 / BIP 21 order form details to be set on the transaction.
      */
-    void CommitTransaction(CTransactionRef tx, mapValue_t mapValue, std::vector<std::pair<std::string, std::string>> orderForm);
+    void CommitTransaction(CTransactionRef tx, mapValue_t mapValue, std::vector<std::pair<std::string, std::string>> orderForm, int change_pos = -1);
 
     /** Pass this transaction to node for mempool insertion and relay to peers if flag set to true */
     bool SubmitTxMemoryPoolAndRelay(CWalletTx& wtx, std::string& err_string, bool relay) const
@@ -877,7 +978,7 @@ public:
      */
     void postInitProcess();
 
-    bool BackupWallet(const std::string& strDest) const;
+    bool BackupWallet(const std::string& strDest);
 
     /* Returns true if HD is enabled */
     bool IsHDEnabled() const;
@@ -891,13 +992,100 @@ public:
     bool WriteGovernanceObject(const Governance::Object& obj) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     /** Returns a vector containing pointers to the governance objects in m_gobjects */
     std::vector<const Governance::Object*> GetGovernanceObjects() EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    /** Independent of spending/operator keys; back up the full wallet after generation. */
+    bool LoadPQKey(PQKeyRole role, const PQKeyId& public_key,
+                   const CKeyingMaterial& secret) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    bool LoadCryptedPQKey(PQKeyRole role, const PQKeyId& public_key,
+                          const std::vector<unsigned char>& secret) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    std::optional<PQKeyId> FindAuthorityOpening(PQKeyRole role, const PQKeyId& commitment) const;
+    std::map<PQKeyId, PQKeyId> KnownOwnerMasters() const;
+    std::optional<PQKeyId> KnownOwnerMaster(const PQKeyId& commitment) const;
+    /** Discover a confirmed successor after importing a portable owner master. */
+    bool DiscoverOwnerAssociation(const PQKeyId& master_public_key, const uint256& pro_tx_hash,
+                                  const llmq::pq::OwnerKeyRecord& active, std::string& error, const COutPoint& collateral = {}, const uint256& bound_owner = {});
+    std::optional<int64_t> PQInputWeight(const CScript& script) const;
+    bool IsPaymentP2MRScript(const CScript& script) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    bool IsOwnerP2MRScript(const CScript& script) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    std::optional<OwnerKeyDerivation> GetOwnerDerivation(const PQKeyId& root) const;
+    bool LoadOwnerSuccessor(const PQKeyId& commitment, const PQKeyId& master_public_key, bool opened, const OwnerKeyDerivation& derivation)
+        EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    bool HasIssuedOwnerCommitment(const PQKeyId& commitment) const;
+    bool MarkOwnerSpendOpening(const CScript& prevout_script, std::string& error) const;
+    bool RecordOwnerAuthorization(const PQKeyId& current, const PQKeyId& next,
+                                 const PreparedOwnerKey& signer, std::string& error);
+    bool PrepareOwnerKey(const PQKeyId& commitment, const uint256& pro_tx_hash,
+                         uint32_t version, const uint256& active_nonce, PreparedOwnerKey& key, std::string& error, const COutPoint& collateral = {}) const;
+    bool SignShrincsOwner(const PreparedOwnerKey&, const uint256&, bool spend, std::vector<unsigned char>&, std::string&) const;
+    bool GenerateVotingKey(PQKeyId& public_key, std::string& error);
+    bool HasVotingKey(const PQKeyId& public_key) const;
+    // SYSCOIN BEGIN: Preserve independent PQ keys in legacy wallet dumps.
+    bool ExportVotingKeys(std::map<PQKeyId, CKeyingMaterial>& keys, std::string& error) const;
+    /** Validate the complete batch, then persist new keys and their mandatory flag atomically. */
+    bool ImportVotingKeys(const std::map<PQKeyId, CKeyingMaterial>& keys, std::string& error);
+    // SYSCOIN END: Preserve independent PQ keys in legacy wallet dumps.
+    /** The only signing domain exposed for these reusable keys is proposal funding. */
+    bool GetVotingOpening(const PQKeyId& id, shrincs_dev::PublicKey& opening, std::string& error) const;
+    bool SignVotingAuthorization(const PQKeyId& id, const uint256& digest,
+                                 PQStatelessSignature& signature, std::string& error) const;
+    /** Independent owner authority; never derived from a voting or spending key. */
+    bool GenerateCollateralKey(PQKeyId& public_key, std::string& error, const std::optional<uint256>& bootstrap_owner = {});
+    std::optional<uint256> CollateralBootstrapOwner(const PQKeyId& cold_key) const;
+    bool LoadBoundCollateral(const PQKeyId& cold_key, const uint256& bootstrap_owner) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    bool RecordBootstrapPolicy(const PQKeyId& live_root, const uint256& digest, std::string& error);
+    bool CanFundColdCollateral(const CScript& source, const uint256& target_cold_commitment) const;
+    bool PrepareBootstrapOwner(const PQKeyId& bootstrap_root, const COutPoint& collateral, const uint256& nonce,
+                               PreparedOwnerKey& key, std::string& error) const;
+    bool GeneratePaymentKey(PQKeyId& public_key, std::string& error);
+    // SYSCOIN BEGIN: Deterministic payment key recovery.
+    static constexpr unsigned int PQ_PAYMENT_LOOKAHEAD{20};
+    bool EnsurePQPaymentSeed(std::string& error);
+    bool TopUpPQPaymentKeys(std::string& error, unsigned int lookahead = PQ_PAYMENT_LOOKAHEAD);
+    bool NeedsPQPaymentTopUp() const;
+    bool MarkPQPaymentKeysUsed(const CTransaction& tx, std::string& error) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    bool RecordPQPaymentReceipts(const CTransaction& tx) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    bool LoadPQPaymentSeed(const uint256& id, const CKeyingMaterial& seed) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    bool LoadCryptedPQPaymentSeed(const uint256& id, const std::vector<unsigned char>& bytes) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    bool LoadRetiredPQPaymentSeed(const uint256& id, const std::vector<unsigned char>& bytes) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    bool LoadPQPaymentChild(uint8_t branch, uint32_t index, const PQKeyId& key) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    bool LoadPQPaymentCursor(uint8_t branch, uint32_t next) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    bool LoadPQPaymentRescanHeight(int height) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    bool ValidatePQPaymentChain() const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    // SYSCOIN END: Deterministic payment key recovery.
+    util::Result<CTxDestination> GeneratePaymentDestination(bool internal);
+    bool ResetShrincsCompactBinding();
+    bool GenerateOwnerKey(PQKeyId& public_key, std::string& error);
+    bool HasOwnerKey(const PQKeyId& public_key) const;
+    bool ExportOwnerKeys(std::map<PQKeyId, CKeyingMaterial>& keys, std::string& error) const;
+    bool ImportOwnerKeys(const std::map<PQKeyId, CKeyingMaterial>& keys, std::string& error);
+    // SYSCOIN: Only explicitly backed-up payment keys can carry address-book metadata.
+    using PQPaymentDumpAddresses = std::map<PQKeyId, std::pair<AddressPurpose, std::string>>;
+    /** Persist the imported PQ keys, address metadata and known owner openings in one transaction. */
+    bool ImportPQKeys(const std::map<PQKeyId, CKeyingMaterial>& voting_keys,
+                      const std::map<PQKeyId, CKeyingMaterial>& owner_keys, std::string& error,
+                      const std::map<PQKeyId, CKeyingMaterial>& collateral_keys = {},
+                      const std::set<PQKeyId>& opened_owners = {},
+                      const std::vector<OwnerDumpPath>& owner_paths = {},
+                      const std::map<PQKeyId, CKeyingMaterial>& payment_keys = {},
+                      const std::map<PQKeyId, uint256>& bound_collateral = {},
+                      const PQPaymentDumpAddresses& payment_addresses = {});
+    /** All locally stored public keys, including unregistered keys; safe while locked. */
+    std::vector<PQKeyInfo> ListPQKeys() const;
+    /** Export one key and its roles, or clear the output on failure. Requires unlock. */
+    bool ExportPQKey(const PQKeyId& public_key, PQKeyExport& key, std::string& error) const;
+    /** Add explicitly tagged roles atomically; never overwrite conflicting secret material. */
+    bool ImportPQKey(const PQKeyExport& key, std::string& error);
+    /** Export requested role maps from one wallet snapshot, publishing none on failure. */
+    bool ExportPQKeys(std::map<PQKeyId, CKeyingMaterial>& voting_keys,
+                      std::map<PQKeyId, CKeyingMaterial>& owner_keys, std::string& error,
+                      std::map<PQKeyId, CKeyingMaterial>* collateral_keys = nullptr,
+                      std::map<PQKeyId, CKeyingMaterial>* payment_keys = nullptr) const;
     /**
      * Blocks until the wallet state is up-to-date to /at least/ the current
      * chain at the time this function is entered
      * Obviously holding cs_main/cs_wallet when going into this call may cause
      * deadlock
      */
-    void BlockUntilSyncedToCurrentChain() const LOCKS_EXCLUDED(::cs_main) EXCLUSIVE_LOCKS_REQUIRED(!cs_wallet);
+    void BlockUntilSyncedToCurrentChain(bool recover_payments = true) LOCKS_EXCLUDED(::cs_main) EXCLUSIVE_LOCKS_REQUIRED(!cs_wallet, !m_unlock_mutex);
 
     /** set a single wallet flag */
     void SetWalletFlag(uint64_t flags);
@@ -1052,6 +1240,18 @@ public:
  */
 void MaybeResendWalletTxs(WalletContext& context);
 
+/** SYSCOIN: Relock an authenticated wallet if any remaining unlock step fails. */
+class WalletUnlockGuard
+{
+    CWallet* m_wallet;
+public:
+    explicit WalletUnlockGuard(CWallet& wallet) : m_wallet(&wallet) { AssertLockHeld(wallet.m_unlock_mutex); }
+    WalletUnlockGuard(const WalletUnlockGuard&) = delete;
+    WalletUnlockGuard& operator=(const WalletUnlockGuard&) = delete;
+    void dismiss() { m_wallet = nullptr; }
+    ~WalletUnlockGuard();
+};
+
 /** RAII object to check and reserve a wallet rescan */
 class WalletRescanReserver
 {
@@ -1061,8 +1261,13 @@ private:
     CWallet& m_wallet;
     bool m_could_reserve{false};
     NowFn m_now;
+    const std::atomic<bool>* const m_cancelled;
 public:
-    explicit WalletRescanReserver(CWallet& w) : m_wallet(w) {}
+    explicit WalletRescanReserver(CWallet& w, const std::atomic<bool>* cancelled = nullptr)
+        : m_wallet(w), m_cancelled(cancelled) {}
+
+    // SYSCOIN: Closing a GUI wallet cancels only the recovery it started.
+    bool isAborted() const { return m_wallet.IsAbortingRescan() || (m_cancelled && m_cancelled->load()); }
 
     bool reserve(bool with_passphrase = false)
     {

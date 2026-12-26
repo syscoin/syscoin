@@ -56,6 +56,8 @@ enum class ChainstateLoadStatus {
     FAILURE_INCOMPATIBLE_DB,
     FAILURE_INSUFFICIENT_DBCACHE,
     INTERRUPTED,
+    // SYSCOIN: Still offer the GUI rebuild, but the error already explains the required full reindex.
+    FAILURE_REINDEX_REQUIRED,
 };
 
 //! Chainstate load status code and optional error string.

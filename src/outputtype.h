@@ -19,9 +19,12 @@ enum class OutputType {
     P2SH_SEGWIT,
     BECH32,
     BECH32M,
+    P2MR,
     UNKNOWN,
 };
 
+// Descriptor managers enumerate secp output types. P2MR payment keys live in
+// the wallet's independent PQ key store and are selected explicitly.
 static constexpr auto OUTPUT_TYPES = std::array{
     OutputType::LEGACY,
     OutputType::P2SH_SEGWIT,

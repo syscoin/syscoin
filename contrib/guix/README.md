@@ -57,6 +57,48 @@ and examples](#common-guix-build-invocation-patterns-and-examples) section below
 before starting a build. For a full list of customization options, see the
 [recognized environment variables][env-vars-list] section.*
 
+On an x86_64 or aarch64 Linux builder, install Python 3 for the first source
+fetch. The script stages Cargo from the pinned Rust nightly.
+The build caches the locked verifier sources and Rust distribution components
+in `$SOURCES_PATH/native` (default `depends/sources/native`). The offline phase
+rechecks the hashes and uses the pinned compiler inside the container. When
+updating the verifier, refresh `native_vendor_sha256` in `libexec/native.bash`.
+That digest selects a new source directory while reusing the Rust downloads.
+The digest includes Cargo's source replacement config and both generated
+trees, `verifier/src/generated` and `circuit_defs/setups/generated`. A new
+Git revision changes the config even when every vendored file is identical.
+Recreate the bundle in an empty directory with the pinned Cargo, then check
+the full digest using the same ordering as `native_inputs`.
+Check Rust component hashes against the dated Rust distribution manifest.
+
+Linux x86-64 and ARM64 packages include the managed Sysgeth client.
+Guix stages each selected engine in `$SOURCES_PATH` (default
+`depends/sources`) before isolation. The first build needs Docker support
+for each selected Linux platform. To populate both entries manually, run
+
+```sh
+SYSGETH_ARCH=x86_64 contrib/sysgeth.sh
+SYSGETH_ARCH=aarch64 contrib/sysgeth.sh
+```
+
+Both builds use the same Sysgeth revision with separate Go image digests
+and binary SHA-256 checksums. Installation verifies the matching cache
+entry again. When updating the engine, rebuild both targets and update
+both checksums with the revision.
+
+For Linux x86-64 and ARM64 the workflow transfers an unqualified
+`guix-pairing-input-<target>` to a native runner. Only use
+`guix-artifacts-<target>` for release checks. The paired job verifies the
+package digest and starts and restarts both networks offline before
+attesting and uploading the tested package.
+
+The builder tries the pinned Alpine toolchain first. If a mirror has retired
+a package, it tries the image's signed repositories and accepts only a
+byte-identical binary. A checksum mismatch stops the build before the cache
+entry is published. Retain a verified copy of each staged binary in
+`SOURCES_PATH` for offline rebuilds. Never update a digest merely to get a
+different build through the check.
+
 To build Syscoin Core reproducibly with all default options, invoke the
 following from the top of a clean repository:
 

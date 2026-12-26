@@ -9,6 +9,9 @@
 
 #include <net.h>
 
+#include <llmq/pq_chainlock_types.h> // SYSCOIN: ChainLock share relay state.
+#include <llmq/pq_chainlock_relay.h> // SYSCOIN: already-ready live share batches.
+
 #include <addrdb.h>
 #include <addrman.h>
 #include <banman.h>
@@ -421,6 +424,25 @@ bool CConnman::AlreadyConnectedToAddress(const CAddress& addr)
     return FindNode(addr.ToStringAddrPort());
 }
 
+// SYSCOIN: Serialize outbound attempts to the same canonical endpoint.
+bool CConnman::ReservePendingOutboundAddress(const CService& addr)
+{
+    if (!addr.IsValid()) return true;
+    LOCK(m_nodes_mutex);
+    if (m_pending_outbound_addresses.count(addr) != 0 ||
+        FindNode(addr, /*fExcludeDisconnecting=*/false)) {
+        return false;
+    }
+    return m_pending_outbound_addresses.emplace(addr).second;
+}
+
+void CConnman::ReleasePendingOutboundAddress(const CService& addr)
+{
+    if (!addr.IsValid()) return;
+    LOCK(m_nodes_mutex);
+    m_pending_outbound_addresses.erase(addr);
+}
+
 bool CConnman::CheckIncomingNonce(uint64_t nonce)
 {
     LOCK(m_nodes_mutex);
@@ -492,6 +514,21 @@ CNode* CConnman::ConnectNode(CAddress addrConnect, const char *pszDest, bool fCo
             }
         }
     }
+
+    // SYSCOIN: Keep the endpoint reserved across the blocking dial.
+    const CService pending_address{addrConnect};
+    if (!ReservePendingOutboundAddress(pending_address)) {
+        LogPrintf("Failed to open new connection, connection or attempt already exists\n");
+        return nullptr;
+    }
+    const auto release_pending_address{[this](const CService* address) {
+        if (address == nullptr) return;
+        ReleasePendingOutboundAddress(*address);
+    }};
+    std::unique_ptr<const CService, decltype(release_pending_address)>
+        pending_address_guard{pending_address.IsValid() ? &pending_address
+                                                        : nullptr,
+                              release_pending_address};
 
     // Connect
     bool connected = false;
@@ -596,6 +633,8 @@ CNode* CConnman::ConnectNode(CAddress addrConnect, const char *pszDest, bool fCo
     // We're making a new connection, harvest entropy from the time (and our peer count)
     RandAddEvent((uint32_t)id);
 
+    // SYSCOIN: OpenNetworkConnection now owns the reservation handoff.
+    pending_address_guard.release();
     return pnode;
 }
 
@@ -691,7 +730,8 @@ void CNode::CopyStats(CNodeStats& stats)
     {
         LOCK(cs_mnauth);
         X(verifiedProRegTxHash);
-        X(verifiedPubKeyHash);
+        X(verifiedGlobalKeyHash);
+        X(verifiedGlobalKeyVersion);
     }
     X(m_masternode_connection);
     X(m_conn_type);
@@ -1637,7 +1677,40 @@ std::pair<size_t, bool> CConnman::SocketSendData(CNode& node) const
     std::optional<bool> expected_more;
 
     while (true) {
-        if (it != node.vSendMsg.end()) {
+        if (it != node.vSendMsg.end() && it->m_forwarded_chainlock_share) {
+            // SYSCOIN: group only adjacent forwarded shares already waiting for this socket.
+            // A local share, repair or another command ends the group immediately.
+            if (std::get<0>(node.m_transport->GetBytesToSend(true)).empty()) {
+                std::array<std::span<const uint8_t>, llmq::pq::MAX_LIVE_SHARE_BATCH> shares;
+                size_t count{0};
+                size_t usage{0};
+                for (auto next{it}; next != node.vSendMsg.end() && count < shares.size(); ++next) {
+                    if (!next->m_forwarded_chainlock_share || next->m_type != NetMsgType::PQCLSHARE ||
+                        next->data.size() < 32 || it->data.size() < 32 ||
+                        !std::equal(it->data.begin(), it->data.begin() + 32, next->data.begin())) break;
+                    shares[count++] = next->data;
+                    usage += next->GetMemoryUsage();
+                }
+                CSerializedNetMsg batch;
+                if (count > 1) {
+                    batch.data = llmq::pq::EncodeLiveShareBatch(std::span{shares}.first(count));
+                    batch.m_type = NetMsgType::PQCLBATCH;
+                }
+                if (batch.data.empty()) {
+                    count = 1;
+                    usage = it->GetMemoryUsage();
+                }
+                auto& outgoing{count == 1 ? *it : batch};
+                // The transport takes the payload. Save a copy only when recording wire traffic.
+                const bool capture{gArgs.GetBoolArg("-capturemessages", false)};
+                const auto captured{capture ? outgoing.Copy() : CSerializedNetMsg{}};
+                if (node.m_transport->SetMessageToSend(outgoing)) {
+                    if (capture) CaptureMessage(node.addr, captured.m_type, captured.data, false);
+                    node.m_send_memusage -= usage;
+                    std::advance(it, count);
+                }
+            }
+        } else if (it != node.vSendMsg.end()) {
             // If possible, move one message from the send queue to the transport. This fails when
             // there is an existing message still being sent, or (for v2 transports) when the
             // handshake has not yet completed.
@@ -1816,7 +1889,11 @@ void CConnman::CreateNodeFromAcceptedSocket(std::unique_ptr<Sock>&& sock,
     int nMaxInbound = nMaxConnections - m_max_outbound;
     // SYSCOIN
     int nVerifiedInboundMasternodes = 0;
-    AddWhitelistPermissionFlags(permission_flags, addr);
+    // SYSCOIN BEGIN: Backport onion permission isolation; determine the listener before whitelisting.
+    const bool inbound_onion = std::find(m_onion_binds.begin(), m_onion_binds.end(), addr_bind) != m_onion_binds.end();
+    // Onion inbound connections do not reveal the remote peer's IP address.
+    if (!inbound_onion) AddWhitelistPermissionFlags(permission_flags, addr);
+    // SYSCOIN END: Backport onion permission isolation; determine the listener before whitelisting.
     if (NetPermissions::HasFlag(permission_flags, NetPermissionFlags::Implicit)) {
         NetPermissions::ClearFlag(permission_flags, NetPermissionFlags::Implicit);
         if (gArgs.GetBoolArg("-whitelistforcerelay", DEFAULT_WHITELISTFORCERELAY)) NetPermissions::AddFlag(permission_flags, NetPermissionFlags::ForceRelay);
@@ -1903,7 +1980,7 @@ void CConnman::CreateNodeFromAcceptedSocket(std::unique_ptr<Sock>&& sock,
         nodeServices = static_cast<ServiceFlags>(nodeServices | NODE_BLOOM);
     }
 
-    const bool inbound_onion = std::find(m_onion_binds.begin(), m_onion_binds.end(), addr_bind) != m_onion_binds.end();
+    // SYSCOIN: inbound_onion is computed before applying IP whitelist permissions above.
     // The V2Transport transparently falls back to V1 behavior when an incoming V1 connection is
     // detected, so use it whenever we signal NODE_P2P_V2.
     const bool use_v2transport(nodeServices & NODE_P2P_V2);
@@ -2062,11 +2139,13 @@ void CConnman::NotifyNumConnectionsChanged()
         nodes_size = m_nodes.size();
     }
 
+    // SYSCOIN BEGIN: Reset masternode sync when connectivity crosses zero.
     // If we had zero connections before and new connections now or if we just dropped
     // to zero connections reset the sync process if its outdated.
     if ((nodes_size > 0 && nPrevNodeCount == 0) || (nodes_size == 0 && nPrevNodeCount > 0)) {
         masternodeSync.Reset();
     }
+    // SYSCOIN END: Reset masternode sync when connectivity crosses zero.
 
     if(nodes_size != nPrevNodeCount) {
         nPrevNodeCount = nodes_size;
@@ -2679,6 +2758,7 @@ void CConnman::ThreadOpenConnections(const std::vector<std::string> connect)
                 } // no default case, so the compiler can warn about missing cases
             }
         }
+        // SYSCOIN BEGIN: Collect authenticated masternodes during outbound selection.
         std::set<uint256> setConnectedMasternodes;
         {
             LOCK(m_nodes_mutex);
@@ -2689,6 +2769,7 @@ void CConnman::ThreadOpenConnections(const std::vector<std::string> connect)
                 }
             }
         }
+        // SYSCOIN END: Collect authenticated masternodes during outbound selection.
         ConnectionType conn_type = ConnectionType::OUTBOUND_FULL_RELAY;
         auto now = GetTime<std::chrono::microseconds>();
         bool anchor = false;
@@ -2894,6 +2975,7 @@ void CConnman::ThreadOpenConnections(const std::vector<std::string> connect)
         }
     }
 }
+// SYSCOIN: Deterministic-masternode connection and probe scheduler.
 void CConnman::ThreadOpenMasternodeConnections()
 {
     AssertLockNotHeld(m_unused_i2p_sessions_mutex);
@@ -2938,6 +3020,8 @@ void CConnman::ThreadOpenMasternodeConnections()
         // NOTE: Process only one pending masternode at a time
 
         MasternodeProbeConn isProbe = MasternodeProbeConn::Is_Not_Connection;
+        bool direct_pending{false};
+        uint256 fallback_identity;
 
         const auto getPendingQuorumNodes = [&]() EXCLUSIVE_LOCKS_REQUIRED(cs_vPendingMasternodes) {
             AssertLockHeld(cs_vPendingMasternodes);
@@ -2953,10 +3037,32 @@ void CConnman::ThreadOpenMasternodeConnections()
                         // we probably connected to it before it became a masternode
                         // or maybe we are still waiting for mnauth
                         (void)ForNode(addr2, [&](CNode* pnode) {
-                            if (pnode->nTimeFirstMessageReceived.load() != 0s && GetTime<std::chrono::seconds>() - pnode->nTimeFirstMessageReceived.load() > 5s) {
-                                // clearly not expecting mnauth to take that long even if it wasn't the first message
-                                // we received (as it should normally), disconnect
-                                LogPrint(BCLog::NET_NETCONN, "CConnman::%s -- dropping non-mnauth connection to %s, service=%s\n", _func_, proRegTxHash.ToString(), addr2.ToStringAddrPort());
+                            const CMNAuthPendingState pending{
+                                pnode->GetMNAuthPending()};
+                            const int64_t now_micros{
+                                TicksSinceEpoch<std::chrono::microseconds>(
+                                    SteadyClock::now())};
+                            if (pending.IsPending() &&
+                                (pending.deadline_micros <= 0 ||
+                                 now_micros < 0 ||
+                                 now_micros >= pending.deadline_micros)) {
+                                LogPrint(BCLog::NET_NETCONN,
+                                         "CConnman::%s -- MNAUTH phase %d timed out for %s, service=%s\n",
+                                         _func_, static_cast<uint8_t>(pending.phase),
+                                         proRegTxHash.ToString(),
+                                         addr2.ToStringAddrPort());
+                                pnode->fDisconnect = true;
+                                return true;
+                            }
+                            if (pending.phase == CMNAuthPendingPhase::NONE &&
+                                pnode->nTimeFirstMessageReceived.load() != 0s &&
+                                GetTime<std::chrono::seconds>() -
+                                        pnode->nTimeFirstMessageReceived.load() >=
+                                    MNAUTH_SETUP_GRACE) {
+                                LogPrint(BCLog::NET_NETCONN,
+                                         "CConnman::%s -- missing MNAUTH state for %s, service=%s\n",
+                                         _func_, proRegTxHash.ToString(),
+                                         addr2.ToStringAddrPort());
                                 pnode->fDisconnect = true;
                                 return true;
                             }
@@ -2995,6 +3101,22 @@ void CConnman::ThreadOpenMasternodeConnections()
                     continue;
                 }
 
+                const auto connection_status{
+                    GetMasternodeConnectionStatus(dmn->pdmnState->addr)};
+                if (connection_status == MasternodeConnectionStatus::ORDINARY) {
+                    (void)ForNode(dmn->pdmnState->addr, AllNodes,
+                                  [](CNode* pnode) {
+                                      pnode->fDisconnect = true;
+                                      return true;
+                                  });
+                    ++it;
+                    continue;
+                }
+                if (connection_status != MasternodeConnectionStatus::NONE) {
+                    ++it;
+                    continue;
+                }
+
                 ++it;
 
                 int64_t lastAttempt = mmetaman->GetMetaInfo(dmn->proTxHash)->GetLastOutboundAttempt();
@@ -3011,18 +3133,58 @@ void CConnman::ThreadOpenMasternodeConnections()
             // don't hold lock while calling OpenMasternodeConnection as cs_main is locked deep inside
             LOCK2(m_nodes_mutex, cs_vPendingMasternodes);
 
-            if (!vPendingMasternodes.empty()) {
-                auto dmn = mnList.GetValidMN(vPendingMasternodes.front());
-                vPendingMasternodes.erase(vPendingMasternodes.begin());
-                if (dmn && !connectedNodes.count(dmn->pdmnState->addr) && !IsMasternodeOrDisconnectRequested(dmn->pdmnState->addr)) {
+            for (auto it = vPendingMasternodes.begin();
+                 it != vPendingMasternodes.end();) {
+                auto dmn = mnList.GetValidMN(*it);
+                if (!dmn) {
+                    it = vPendingMasternodes.erase(it);
+                } else if (const auto connection_status{
+                               GetMasternodeConnectionStatus(
+                                   dmn->pdmnState->addr)};
+                           connection_status ==
+                           MasternodeConnectionStatus::DEDICATED) {
+                    const bool persistent_connection{ForNode(
+                        dmn->pdmnState->addr, AllNodes,
+                        [](CNode* pnode) {
+                            return !pnode->fDisconnect &&
+                                   pnode->m_masternode_connection &&
+                                   !pnode->m_masternode_probe_connection;
+                        })};
+                    if (persistent_connection) {
+                        it = vPendingMasternodes.erase(it);
+                    } else {
+                        ++it;
+                    }
+                } else if (connection_status ==
+                           MasternodeConnectionStatus::ORDINARY) {
+                    (void)ForNode(dmn->pdmnState->addr, AllNodes,
+                                  [](CNode* pnode) {
+                                      pnode->fDisconnect = true;
+                                      return true;
+                                  });
+                    ++it;
+                } else if (connection_status ==
+                           MasternodeConnectionStatus::NONE) {
+                    const int64_t last_attempt{
+                        mmetaman->GetMetaInfo(dmn->proTxHash)
+                            ->GetLastOutboundAttempt()};
+                    if (nANow - last_attempt <
+                        chainParams.LLMQConnectionRetryTimeout()) {
+                        ++it;
+                        continue;
+                    }
                     LogPrint(BCLog::NET_NETCONN, "CConnman::%s -- opening pending masternode connection to %s, service=%s\n", _func_, dmn->proTxHash.ToString(), dmn->pdmnState->addr.ToStringAddrPort());
+                    direct_pending = true;
                     return dmn;
+                } else {
+                    ++it;
                 }
             }
 
             if (const auto pending = getPendingQuorumNodes(); !pending.empty()) {
                 // not-null
                 auto dmn = pending[GetRand(pending.size())];
+                if (IsMasternodeFallbackOnly(dmn->proTxHash)) fallback_identity = dmn->proTxHash;
                 LogPrint(BCLog::NET_NETCONN, "CConnman::%s -- opening quorum connection to %s, service=%s\n",
                          _func_, dmn->proTxHash.ToString(), dmn->pdmnState->addr.ToStringAddrPort());
                 return dmn;
@@ -3031,7 +3193,6 @@ void CConnman::ThreadOpenMasternodeConnections()
             if (const auto pending = getPendingProbes(); !pending.empty()) {
                 // not-null
                 auto dmn = pending[GetRand(pending.size())];
-                masternodePendingProbes.erase(dmn->proTxHash);
                 isProbe = MasternodeProbeConn::Is_Connection;
 
                 LogPrint(BCLog::NET_NETCONN, "CConnman::%s -- probing masternode %s, service=%s\n", _func_, dmn->proTxHash.ToString(), dmn->pdmnState->addr.ToStringAddrPort());
@@ -3050,17 +3211,32 @@ void CConnman::ThreadOpenMasternodeConnections()
 
         mmetaman->GetMetaInfo(connectToDmn->proTxHash)->SetLastOutboundAttempt(nANow);
 
-        OpenMasternodeConnection(CAddress(connectToDmn->pdmnState->addr, NODE_NETWORK), isProbe);
-        // should be in the list now if connection was opened
-        bool connected = ForNode(connectToDmn->pdmnState->addr, AllNodes, [&](CNode* pnode) {
-            if (pnode->fDisconnect) {
-                return false;
+        const bool connected{OpenMasternodeConnection(
+            CAddress(connectToDmn->pdmnState->addr, NODE_NETWORK), isProbe, fallback_identity)};
+        // The plan may have expired while the network connection was opening.
+        if (!fallback_identity.IsNull()) {
+            AssertLockNotHeld(cs_vPendingMasternodes);
+            RetireMasternodeFallbackConnections();
+        }
+        if (connected && (direct_pending ||
+                          isProbe == MasternodeProbeConn::Is_Connection)) {
+            LOCK(cs_vPendingMasternodes);
+            if (direct_pending) {
+                vPendingMasternodes.erase(
+                    std::remove(vPendingMasternodes.begin(),
+                                vPendingMasternodes.end(),
+                                connectToDmn->proTxHash),
+                    vPendingMasternodes.end());
             }
-            return true;
-        });
+            if (isProbe == MasternodeProbeConn::Is_Connection) {
+                masternodePendingProbes.erase(connectToDmn->proTxHash);
+            }
+        }
         if (!connected) {
             LogPrint(BCLog::NET_NETCONN, "CConnman::%s -- connection failed for masternode  %s, service=%s\n", __func__, connectToDmn->proTxHash.ToString(), connectToDmn->pdmnState->addr.ToStringAddrPort());
-            // Will take a few consequent failed attempts to PoSe-punish a MN.
+            // SYSCOIN: Probe failures update local reconnect diagnostics only.
+            // Availability is not consensus evidence and must never mutate the
+            // deterministic-masternode PoSe state.
             if (mmetaman->GetMetaInfo(connectToDmn->proTxHash)->OutboundFailedTooManyTimes()) {
                 LogPrint(BCLog::NET_NETCONN, "CConnman::%s -- failed to connect to masternode %s too many times\n", __func__, connectToDmn->proTxHash.ToString());
             }
@@ -3167,7 +3343,7 @@ void CConnman::ThreadOpenAddedConnections()
 }
 
 // SYSCOIN if successful, this moves the passed grant to the constructed node
-void CConnman::OpenNetworkConnection(const CAddress& addrConnect, bool fCountFailure, CSemaphoreGrant&& grant_outbound, const char *pszDest, ConnectionType conn_type, bool use_v2transport, MasternodeConn masternode_connection, MasternodeProbeConn masternode_probe_connection)
+void CConnman::OpenNetworkConnection(const CAddress& addrConnect, bool fCountFailure, CSemaphoreGrant&& grant_outbound, const char *pszDest, ConnectionType conn_type, bool use_v2transport, MasternodeConn masternode_connection, MasternodeProbeConn masternode_probe_connection, const uint256& fallback_identity)
 {
     AssertLockNotHeld(m_unused_i2p_sessions_mutex);
     assert(conn_type != ConnectionType::INBOUND);
@@ -3209,6 +3385,17 @@ void CConnman::OpenNetworkConnection(const CAddress& addrConnect, bool fCountFai
         return;
     }
 
+    // SYSCOIN: Hold the endpoint reservation until this node is published.
+    const CService pending_address{pnode->addr};
+    const auto release_pending_address{[this](const CService* address) {
+        if (address == nullptr) return;
+        ReleasePendingOutboundAddress(*address);
+    }};
+    std::unique_ptr<const CService, decltype(release_pending_address)>
+        pending_address_guard{pending_address.IsValid() ? &pending_address
+                                                        : nullptr,
+                              release_pending_address};
+
     {
         LOCK(pnode->m_sock_mutex);
         LogPrint(BCLog::NET_NETCONN, "CConnman::%s -- successfully connected to %s, sock=%d, peer=%d\n", __func__, getIpStr(), pnode->m_sock->Get(), pnode->GetId());
@@ -3219,6 +3406,7 @@ void CConnman::OpenNetworkConnection(const CAddress& addrConnect, bool fCountFai
     // SYSCOIN
     if (masternode_connection == MasternodeConn::Is_Connection) {
         pnode->m_masternode_connection = true;
+        pnode->m_masternode_fallback_identity = fallback_identity;
     }
     if (masternode_probe_connection == MasternodeProbeConn::Is_Connection)
         pnode->m_masternode_probe_connection = true;
@@ -3233,9 +3421,25 @@ void CConnman::OpenNetworkConnection(const CAddress& addrConnect, bool fCountFai
     }
 }
 // SYSCOIN
-void CConnman::OpenMasternodeConnection(const CAddress &addrConnect, MasternodeProbeConn probe) {
+bool CConnman::OpenMasternodeConnection(const CAddress &addrConnect, MasternodeProbeConn probe, const uint256& fallback_identity) {
     AssertLockNotHeld(m_unused_i2p_sessions_mutex);
-    OpenNetworkConnection(addrConnect, false, CSemaphoreGrant(), nullptr, ConnectionType::OUTBOUND_FULL_RELAY, /*use_v2transport=*/false, MasternodeConn::Is_Connection, probe);
+    const auto existing{GetMasternodeConnectionStatus(addrConnect)};
+    if (existing == MasternodeConnectionStatus::DEDICATED) {
+        return probe == MasternodeProbeConn::Is_Connection ||
+               ForNode(addrConnect, AllNodes, [](CNode* pnode) {
+                   return !pnode->fDisconnect &&
+                          pnode->m_masternode_connection &&
+                          !pnode->m_masternode_probe_connection;
+               });
+    }
+    if (existing != MasternodeConnectionStatus::NONE) return false;
+
+    OpenNetworkConnection(addrConnect, false, CSemaphoreGrant(), nullptr, ConnectionType::OUTBOUND_FULL_RELAY, /*use_v2transport=*/false, MasternodeConn::Is_Connection, probe, fallback_identity);
+    return ForNode(addrConnect, AllNodes, [&](CNode* pnode) {
+        return !pnode->fDisconnect && pnode->m_masternode_connection &&
+               (probe == MasternodeProbeConn::Is_Connection ||
+                !pnode->m_masternode_probe_connection);
+    });
 }
 
 Mutex NetEventsInterface::g_msgproc_mutex;
@@ -3249,6 +3453,8 @@ void CConnman::ThreadMessageHandler()
     while (!flagInterruptMsgProc)
     {
         bool fMoreWork = false;
+        // SYSCOIN: Apply bounded PQ MNAUTH worker results on this thread.
+        m_msgproc->ProcessAsyncCompletions();
         // SYSCOIN
         bool fSkipSendMessagesForMasternodes = true;
         if (TicksSinceEpoch<std::chrono::milliseconds>(SystemClock::now()) - nLastSendMessagesTimeMasternodes >= 100) {
@@ -3692,8 +3898,10 @@ void CConnman::StopThreads()
     }
     if (threadMessageHandler.joinable())
         threadMessageHandler.join();
+    // SYSCOIN BEGIN: Join the dedicated masternode connection thread.
     if (threadOpenMasternodeConnections.joinable())
         threadOpenMasternodeConnections.join();
+    // SYSCOIN END: Join the dedicated masternode connection thread.
     if (threadOpenConnections.joinable())
         threadOpenConnections.join();
     if (threadOpenAddedConnections.joinable())
@@ -3839,13 +4047,52 @@ bool CConnman::AddPendingMasternode(const uint256& proTxHash)
     return true;
 }
 
-void CConnman::SetMasternodeQuorumNodes(const uint256& quorumHash, const std::unordered_set<uint256, StaticSaltedHasher>& proTxHashes)
+bool CConnman::IsMasternodeFallbackOnly(const uint256& identity) const
 {
-    LOCK(cs_vPendingMasternodes);
-    auto it = masternodeQuorumNodes.emplace(quorumHash, proTxHashes);
-    if (!it.second) {
-        it.first->second = proTxHashes;
+    AssertLockHeld(cs_vPendingMasternodes);
+    if (masternodePendingProbes.contains(identity) ||
+        std::find(vPendingMasternodes.begin(), vPendingMasternodes.end(), identity) != vPendingMasternodes.end()) return false;
+    bool fallback{false};
+    for (const auto& [group, members] : masternodeQuorumNodes) {
+        if (!members.contains(identity)) continue;
+        const auto extras{m_masternode_fallback_members.find(group)};
+        if (extras == m_masternode_fallback_members.end() || !extras->second.contains(identity)) return false;
+        fallback = true;
     }
+    return fallback;
+}
+
+void CConnman::RetireMasternodeFallbackConnections()
+{
+    // Take references before the intent lock: the connector can take the node
+    // lock while reading intent. Never close pre-existing shared connections.
+    const NodesSnapshot snapshot{*this, AllNodes};
+    LOCK(cs_vPendingMasternodes);
+    for (CNode* node : snapshot.Nodes()) {
+        const auto& dialed_identity{node->m_masternode_fallback_identity};
+        if (dialed_identity.IsNull() || node->IsInboundConn() || node->IsManualConn() ||
+            node->m_masternode_probe_connection) continue;
+        const auto authenticated_identity{node->GetVerifiedProRegTxHash()};
+        const auto& identity{authenticated_identity.IsNull() ? dialed_identity : authenticated_identity};
+        if (masternodePendingProbes.contains(identity) ||
+            std::find(vPendingMasternodes.begin(), vPendingMasternodes.end(), identity) != vPendingMasternodes.end()) continue;
+        const bool needed{std::any_of(masternodeQuorumNodes.begin(), masternodeQuorumNodes.end(),
+            [&](const auto& group) { return group.second.contains(identity); })};
+        if (!needed) node->fDisconnect = true;
+    }
+}
+
+void CConnman::SetMasternodeQuorumNodes(const uint256& quorumHash,
+    const std::unordered_set<uint256, StaticSaltedHasher>& proTxHashes,
+    const std::unordered_set<uint256, StaticSaltedHasher>& fallback_members)
+{
+    {
+        LOCK(cs_vPendingMasternodes);
+        masternodeQuorumNodes[quorumHash] = proTxHashes;
+        if (fallback_members.empty()) m_masternode_fallback_members.erase(quorumHash);
+        else m_masternode_fallback_members[quorumHash] = fallback_members;
+    }
+    RetireMasternodeFallbackConnections();
 }
 
 void CConnman::SetMasternodeQuorumRelayMembers(const uint256& quorumHash, const std::unordered_set<uint256, StaticSaltedHasher>& proTxHashes)
@@ -3861,63 +4108,25 @@ void CConnman::SetMasternodeQuorumRelayMembers(const uint256& quorumHash, const 
     // Update existing connections
     ForEachNode([&](CNode* pnode) {
         auto verifiedProRegTxHash = pnode->GetVerifiedProRegTxHash();
-        if (!verifiedProRegTxHash.IsNull() && !pnode->m_masternode_iqr_connection && IsMasternodeQuorumRelayMember(verifiedProRegTxHash)) {
-            // Tell our peer that we're interested in plain LLMQ recovered signatures.
-            // Otherwise the peer would only announce/send messages resulting from QRECSIG,
-            // e.g. InstantSend locks or ChainLocks. SPV and regular full nodes should not send
-            // this message as they are usually only interested in the higher level messages.
-            const CNetMsgMaker msgMaker(pnode->GetCommonVersion());
-            PushMessage(pnode, msgMaker.Make(NetMsgType::QSENDRECSIGS));
+        if (!verifiedProRegTxHash.IsNull() && !pnode->m_masternode_iqr_connection &&
+            IsMasternodeQuorumRelayMember(verifiedProRegTxHash)) {
+            // SYSCOIN: MNAUTH already authenticates the peer. The local flag
+            // enables the restricted PQ-share relay path without negotiating
+            // the retired recovered-signature subscription.
             pnode->m_masternode_iqr_connection = true;
         }
     });
 }
 
-bool CConnman::HasMasternodeQuorumNodes(const uint256& quorumHash)
-{
-    LOCK(cs_vPendingMasternodes);
-    return masternodeQuorumNodes.count(quorumHash);
-}
-
-
-std::unordered_set<uint256, StaticSaltedHasher> CConnman::GetMasternodeQuorums()
-{
-    LOCK(cs_vPendingMasternodes);
-    std::unordered_set<uint256, StaticSaltedHasher> result;
-    for (const auto& p : masternodeQuorumNodes) {
-        result.emplace(p.first);
-    }
-    
-    return result;
-}
-
-void CConnman::GetMasternodeQuorumNodes(const uint256& quorumHash,std::unordered_set<NodeId>& nodes) const
-{
-    LOCK2(m_nodes_mutex, cs_vPendingMasternodes);
-    nodes.clear();
-    auto it = masternodeQuorumNodes.find(quorumHash);
-    if (it == masternodeQuorumNodes.end()) {
-        return;
-    }
-    const auto& proRegTxHashes = it->second;
-
-    for (const auto pnode : m_nodes) {
-        if (pnode->fDisconnect) {
-            continue;
-        }
-        auto verifiedProRegTxHash = pnode->GetVerifiedProRegTxHash();
-        if (!pnode->qwatch && (verifiedProRegTxHash.IsNull() || !proRegTxHashes.count(verifiedProRegTxHash))) {
-            continue;
-        }
-        nodes.emplace(pnode->GetId());
-    }
-}
-
 void CConnman::RemoveMasternodeQuorumNodes(const uint256& quorumHash)
 {
-    LOCK(cs_vPendingMasternodes);
-    masternodeQuorumNodes.erase(quorumHash);
-    masternodeQuorumRelayMembers.erase(quorumHash);
+    {
+        LOCK(cs_vPendingMasternodes);
+        masternodeQuorumNodes.erase(quorumHash);
+        masternodeQuorumRelayMembers.erase(quorumHash);
+        m_masternode_fallback_members.erase(quorumHash);
+    }
+    RetireMasternodeFallbackConnections();
 }
 
 bool CConnman::IsMasternodeQuorumNode(const CNode* pnode)
@@ -4186,6 +4395,241 @@ static std::unique_ptr<Transport> MakeTransport(NodeId id, bool use_v2transport,
     }
 }
 
+// SYSCOIN BEGIN: Per-peer ChainLock share offers and repair requests.
+// The scheduler sends shares while the message thread receives availability
+// and repair requests. Each active statement variant has a fixed-size ledger of
+// offers and repairs; a peer cannot allocate entries by inventing references.
+struct CNode::ChainLockShareRelayState {
+    using MemberBits = std::array<llmq::pq::QuorumBitmap, llmq::pq::ACTIVE_QUORUMS>;
+    struct Offers {
+        uint256 statement;
+        MemberBits offered{};
+        MemberBits ordinary{};
+        MemberBits repaired{};
+    };
+    struct Requests {
+        uint256 statement;
+        MemberBits requested{};
+        std::chrono::steady_clock::time_point next_window{};
+    };
+    llmq::pq::ChainLockRelayAvailability availability;
+    // A miss arriving on the message thread with an older context must not
+    // evict an outstanding outgoing offer published by the scheduler.
+    std::array<Offers, 2> sent{};
+    std::array<Requests, 2> received{};
+    struct Possession {
+        uint256 statement;
+        MemberBits members{};
+        std::chrono::steady_clock::time_point expires{};
+    };
+    std::array<Possession, 2> possession{};
+    // Store only collector row positions. The verified signatures stay in the
+    // live collector. One full roster bitmap per variant bounds a slow link.
+    struct Deferred {
+        uint256 statement;
+        MemberBits members{};
+        uint16_t count{0};
+        uint16_t cursor{0};
+        std::chrono::steady_clock::time_point expires{};
+    };
+    std::array<Deferred, 2> deferred{};
+    size_t next_variant{0};
+
+
+    template<typename Entry>
+    static Entry* Find(std::array<Entry, 2>& entries, const uint256& id)
+    {
+        for (auto& entry : entries) if (entry.statement == id) return &entry;
+        return nullptr;
+    }
+
+    Offers* Repairable(const llmq::pq::ChainLockShareRef& ref, bool allow_fallback)
+    {
+        const auto signer{ref.GetSignerPosition()};
+        auto* offers{Find(sent, ref.statement_logical_id)};
+        if (!signer || !offers) return nullptr;
+        const auto& available{allow_fallback ? offers->offered : offers->ordinary};
+        return llmq::pq::IsQuorumMemberSet(available[signer->quorum_slot], signer->member_index) &&
+               !llmq::pq::IsQuorumMemberSet(offers->repaired[signer->quorum_slot], signer->member_index) ? offers : nullptr;
+    }
+
+    template<typename Entry>
+    static Entry& ForStatement(std::array<Entry, 2>& entries, const uint256& id, const uint256& other_statement)
+    {
+        if (auto* found{Find(entries, id)}) return *found;
+        // A replacement can move a surviving statement between variant slots.
+        // Evict only a retired statement, irrespective of the collector's order.
+        auto& entry{entries[0].statement.IsNull() || entries[0].statement != other_statement
+                        ? entries[0] : entries[1]};
+        entry = {};
+        entry.statement = id;
+        return entry;
+    }
+};
+
+CNode::~CNode() = default;
+
+void CNode::SetVerifiedMasternode(const uint256& identity, const uint256& key_hash,
+                                  uint32_t version, const CService& service)
+{
+    LOCK(cs_mnauth);
+    if (verifiedProRegTxHash != identity || verifiedGlobalKeyHash != key_hash || verifiedGlobalKeyVersion != version) {
+        // SYSCOIN: a new authenticated session must advertise its own holdings.
+        LOCK(m_chainlock_share_relay_mutex);
+        m_chainlock_share_relay.reset();
+    }
+    verifiedProRegTxHash = identity;
+    verifiedGlobalKeyHash = key_hash;
+    verifiedGlobalKeyVersion = version;
+    verifiedMasternodeService = service;
+}
+
+void CNode::DeferForwardedShare(const uint256& identity, const uint256& other_statement,
+                                const llmq::pq::ChainLockShareRef& ref, std::chrono::steady_clock::time_point now)
+{
+    const auto signer{ref.GetSignerPosition()};
+    if (identity.IsNull() || ref.statement_logical_id.IsNull() || !signer) return;
+    LOCK(cs_mnauth);
+    if (verifiedProRegTxHash != identity) return;
+    LOCK(m_chainlock_share_relay_mutex);
+    if (!m_chainlock_share_relay) m_chainlock_share_relay = std::make_unique<ChainLockShareRelayState>();
+    auto& pending{ChainLockShareRelayState::ForStatement(m_chainlock_share_relay->deferred, ref.statement_logical_id, other_statement)};
+    if (!pending.count || now >= pending.expires) {
+        pending = {};
+        pending.statement = ref.statement_logical_id;
+        pending.expires = now + 15min;
+    }
+    auto& members{pending.members[signer->quorum_slot]};
+    if (!llmq::pq::IsQuorumMemberSet(members, signer->member_index)) {
+        llmq::pq::SetQuorumMember(members, signer->member_index);
+        ++pending.count;
+    }
+}
+
+bool CNode::HasDeferredShares(std::chrono::steady_clock::time_point now) const
+{
+    LOCK(m_chainlock_share_relay_mutex);
+    if (!m_chainlock_share_relay) return false;
+    for (const auto& pending : m_chainlock_share_relay->deferred) {
+        if (pending.count && now < pending.expires) return true;
+    }
+    return false;
+}
+
+bool CNode::TakeDeferredShare(const uint256& identity, std::chrono::steady_clock::time_point now,
+                              llmq::pq::ChainLockShareRef& ref)
+{
+    LOCK(cs_mnauth);
+    if (identity.IsNull() || verifiedProRegTxHash != identity) return false;
+    LOCK(m_chainlock_share_relay_mutex);
+    if (!m_chainlock_share_relay) return false;
+    auto& state{*m_chainlock_share_relay};
+    constexpr size_t positions{llmq::pq::ACTIVE_QUORUMS * llmq::pq::QUORUM_SIZE};
+    for (size_t i{0}; i < state.deferred.size(); ++i) {
+        const size_t variant{(state.next_variant + i) % state.deferred.size()};
+        auto& pending{state.deferred[variant]};
+        if (!pending.count || now >= pending.expires) continue;
+        for (size_t offset{0}; offset < positions; ++offset) {
+            const size_t index{(pending.cursor + offset) % positions};
+            auto& members{pending.members[index / llmq::pq::QUORUM_SIZE]};
+            const auto member{static_cast<uint16_t>(index % llmq::pq::QUORUM_SIZE)};
+            if (!llmq::pq::IsQuorumMemberSet(members, member)) continue;
+            members[member / 8] &= static_cast<uint8_t>(~(1U << (member % 8)));
+            --pending.count;
+            pending.cursor = static_cast<uint16_t>((index + 1) % positions);
+            state.next_variant = (variant + 1) % state.deferred.size();
+            ref = {pending.statement, static_cast<uint16_t>(index)};
+            return true;
+        }
+        assert(false); // pending.count counts exactly the marked positions.
+    }
+    return false;
+}
+
+void CNode::SetChainLockRelayAvailability(const llmq::pq::ChainLockRelayAvailability& availability)
+{
+    LOCK(m_chainlock_share_relay_mutex);
+    if (!m_chainlock_share_relay) m_chainlock_share_relay = std::make_unique<ChainLockShareRelayState>();
+    m_chainlock_share_relay->availability = availability;
+}
+
+bool CNode::OfferDescriptorShare(const uint256& other_statement, const uint256& roster_id,
+                                 const llmq::pq::ChainLockShareRef& ref, bool fallback_only)
+{
+    const auto signer{ref.GetSignerPosition()};
+    LOCK(m_chainlock_share_relay_mutex);
+    if (!signer || !m_chainlock_share_relay) return false;
+    const auto& availability{m_chainlock_share_relay->availability};
+    const auto it{std::find(availability.roster_ids.begin(), availability.roster_ids.end(), roster_id)};
+    if (it == availability.roster_ids.end() ||
+        !llmq::pq::IsQuorumMemberSet(availability.members[it - availability.roster_ids.begin()], signer->member_index)) return false;
+    auto& offers{ChainLockShareRelayState::ForStatement(m_chainlock_share_relay->sent, ref.statement_logical_id, other_statement)};
+    if (llmq::pq::IsQuorumMemberSet(offers.repaired[signer->quorum_slot], signer->member_index)) return false;
+    llmq::pq::SetQuorumMember(offers.offered[signer->quorum_slot], signer->member_index);
+    if (!fallback_only) llmq::pq::SetQuorumMember(offers.ordinary[signer->quorum_slot], signer->member_index);
+    return true;
+}
+
+bool CNode::RequestShareRepair(const uint256& other_statement, const llmq::pq::ChainLockShareRef& ref,
+                               std::chrono::steady_clock::time_point now)
+{
+    const auto signer{ref.GetSignerPosition()};
+    if (!signer) return false;
+    LOCK(m_chainlock_share_relay_mutex);
+    if (!m_chainlock_share_relay) m_chainlock_share_relay = std::make_unique<ChainLockShareRelayState>();
+    auto& requests{ChainLockShareRelayState::ForStatement(m_chainlock_share_relay->received, ref.statement_logical_id, other_statement)};
+    if (now >= requests.next_window) {
+        requests.requested = {};
+        requests.next_window = now + 15s;
+    }
+    auto& requested{requests.requested[signer->quorum_slot]};
+    if (llmq::pq::IsQuorumMemberSet(requested, signer->member_index)) return false;
+    llmq::pq::SetQuorumMember(requested, signer->member_index);
+    return true;
+}
+
+bool CNode::HasShareRepair(const llmq::pq::ChainLockShareRef& ref) const
+{
+    LOCK(m_chainlock_share_relay_mutex);
+    return m_chainlock_share_relay && m_chainlock_share_relay->Repairable(ref, true);
+}
+
+void CNode::RememberSharePossession(const uint256& other_statement, const llmq::pq::ChainLockShareRef& ref)
+{
+    const auto signer{ref.GetSignerPosition()};
+    if (!signer) return;
+    LOCK(m_chainlock_share_relay_mutex);
+    if (!m_chainlock_share_relay) m_chainlock_share_relay = std::make_unique<ChainLockShareRelayState>();
+    auto& known{ChainLockShareRelayState::ForStatement(m_chainlock_share_relay->possession, ref.statement_logical_id, other_statement)};
+    const auto now{SteadyClock::now()};
+    if (now >= known.expires) {
+        known.members = {};
+        known.expires = now + 15s;
+    }
+    llmq::pq::SetQuorumMember(known.members[signer->quorum_slot], signer->member_index);
+}
+
+bool CNode::HasSharePossession(const llmq::pq::ChainLockShareRef& ref) const
+{
+    const auto signer{ref.GetSignerPosition()};
+    LOCK(m_chainlock_share_relay_mutex);
+    if (!signer || !m_chainlock_share_relay) return false;
+    const auto* known{ChainLockShareRelayState::Find(m_chainlock_share_relay->possession, ref.statement_logical_id)};
+    return known && SteadyClock::now() < known->expires &&
+           llmq::pq::IsQuorumMemberSet(known->members[signer->quorum_slot], signer->member_index);
+}
+
+bool CNode::TakeShareRepair(const llmq::pq::ChainLockShareRef& ref, bool allow_fallback)
+{
+    LOCK(m_chainlock_share_relay_mutex);
+    auto* offers{m_chainlock_share_relay ? m_chainlock_share_relay->Repairable(ref, allow_fallback) : nullptr};
+    if (!offers) return false;
+    const auto signer{ref.GetSignerPosition()};
+    llmq::pq::SetQuorumMember(offers->repaired[signer->quorum_slot], signer->member_index);
+    return true;
+}
+// SYSCOIN END: Per-peer ChainLock share offers and repair requests.
+
 CNode::CNode(NodeId idIn,
              std::shared_ptr<Sock> sock,
              const CAddress& addrIn,
@@ -4270,7 +4714,7 @@ void CConnman::PushMessage(CNode* pnode, CSerializedNetMsg&& msg)
     AssertLockNotHeld(m_total_bytes_sent_mutex);
     size_t nMessageSize = msg.data.size();
     LogPrint(BCLog::NET, "sending %s (%d bytes) peer=%d\n", msg.m_type, nMessageSize, pnode->GetId());
-    if (gArgs.GetBoolArg("-capturemessages", false)) {
+    if (!msg.m_forwarded_chainlock_share && gArgs.GetBoolArg("-capturemessages", false)) {
         CaptureMessage(pnode->addr, msg.m_type, msg.data, /*is_incoming=*/false);
     }
 
@@ -4311,6 +4755,7 @@ void CConnman::PushMessage(CNode* pnode, CSerializedNetMsg&& msg)
     }
     if (nBytesSent) RecordBytesSent(nBytesSent);
 }
+// SYSCOIN BEGIN: Extend Bitcoin ForNode callbacks with address and condition filters.
 bool CConnman::ForNode(const CService& addr, std::function<bool(const CNode* pnode)> cond, std::function<bool(CNode* pnode)> func)
 {
     CNode* found = nullptr;
@@ -4336,11 +4781,30 @@ bool CConnman::ForNode(NodeId id, std::function<bool(const CNode* pnode)> cond, 
     }
     return found != nullptr && cond(found) && func(found);
 }
+// SYSCOIN END: Extend Bitcoin ForNode callbacks with address and condition filters.
 // SYSCOIN
 bool CConnman::IsMasternodeOrDisconnectRequested(const CService& addr) {
-    return ForNode(addr, AllNodes, [](CNode* pnode){
-        return pnode->m_masternode_connection || pnode->fDisconnect;
-    });
+    const auto status{GetMasternodeConnectionStatus(addr)};
+    return status == MasternodeConnectionStatus::DEDICATED ||
+           status == MasternodeConnectionStatus::DISCONNECTING;
+}
+
+CConnman::MasternodeConnectionStatus
+CConnman::GetMasternodeConnectionStatus(const CService& addr) const
+{
+    LOCK(m_nodes_mutex);
+    MasternodeConnectionStatus result{MasternodeConnectionStatus::NONE};
+    for (const CNode* pnode : m_nodes) {
+        if (static_cast<CService>(pnode->addr) != addr) continue;
+        if (result != MasternodeConnectionStatus::NONE ||
+            pnode->fDisconnect) {
+            return MasternodeConnectionStatus::DISCONNECTING;
+        }
+        result = pnode->m_masternode_connection
+            ? MasternodeConnectionStatus::DEDICATED
+            : MasternodeConnectionStatus::ORDINARY;
+    }
+    return result;
 }
 
 CConnman::NodesSnapshot::NodesSnapshot(const CConnman& connman, std::function<bool(const CNode* pnode)> filter,

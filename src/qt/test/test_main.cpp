@@ -105,6 +105,13 @@ int main(int argc, char* argv[])
     WalletTests test5(app.node());
     num_test_failures += QTest::qExec(&test5);
 
+    // SYSCOIN: Qt 5 sanitizer runs need independent watchdogs for both PQ tests.
+    PQPaymentBalanceTests payment_balance_tests(app.node());
+    num_test_failures += QTest::qExec(&payment_balance_tests);
+
+    PQCoinControlTests coin_control_tests(app.node());
+    num_test_failures += QTest::qExec(&coin_control_tests);
+
     AddressBookTests test6(app.node());
     num_test_failures += QTest::qExec(&test6);
 #endif

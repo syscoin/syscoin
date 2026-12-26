@@ -10,15 +10,25 @@
 #include <checkqueue.h>
 #include <clientversion.h>
 #include <consensus/amount.h>
+#include <consensus/pq_migration_config.h>
 #include <consensus/tx_check.h>
+#include <consensus/tx_verify.h>
 #include <consensus/validation.h>
 #include <core_io.h>
+#include <test/util/pq_role_key.h>
+#include <evo/pq_providertx.h>
+#include <evo/specialtx_payload.h>
+#include <evo/pq_registry.h>
 #include <key.h>
 #include <key_io.h>
+#include <llmq/pq_btcc.h> // SYSCOIN: PQ BTCC activation schedule coverage.
 #include <nevm/nevm.h>
 #include <nevm/sha3.h>
+#include <node/miner.h>
 #include <policy/policy.h>
 #include <policy/settings.h>
+#include <pow.h>
+#include <script/p2mr.h>
 #include <script/script.h>
 #include <script/script_error.h>
 #include <script/sign.h>
@@ -27,10 +37,12 @@
 #include <services/assetconsensus.h>
 #include <streams.h>
 #include <test/util/json.h>
+#include <test/util/nevm_mint.h>
 #include <test/util/random.h>
 #include <test/util/script.h>
 #include <test/util/transaction_utils.h>
 #include <test/util/txmempool.h>
+#include <timedata.h>
 #include <util/strencodings.h>
 #include <util/string.h>
 #include <validation.h>
@@ -72,6 +84,7 @@ static std::map<std::string, unsigned int> mapFlagNames = {
     {std::string("WITNESS_PUBKEYTYPE"), (unsigned int)SCRIPT_VERIFY_WITNESS_PUBKEYTYPE},
     {std::string("CONST_SCRIPTCODE"), (unsigned int)SCRIPT_VERIFY_CONST_SCRIPTCODE},
     {std::string("TAPROOT"), (unsigned int)SCRIPT_VERIFY_TAPROOT},
+    {std::string("P2MR"), (unsigned int)SCRIPT_VERIFY_P2MR}, // SYSCOIN
     {std::string("DISCOURAGE_UPGRADABLE_PUBKEYTYPE"), (unsigned int)SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_PUBKEYTYPE},
     {std::string("DISCOURAGE_OP_SUCCESS"), (unsigned int)SCRIPT_VERIFY_DISCOURAGE_OP_SUCCESS},
     {std::string("DISCOURAGE_UPGRADABLE_TAPROOT_VERSION"), (unsigned int)SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_TAPROOT_VERSION},
@@ -533,10 +546,14 @@ BOOST_AUTO_TEST_CASE(syscoin_mint_parent_node_offsets)
     check({}, 0, {}, std::numeric_limits<uint16_t>::max(), false);
 }
 
-BOOST_FIXTURE_TEST_CASE(syscoin_mint_mempool_reservation_ownership, TestingSetup)
+namespace {
+
+// Parsed placeholders exercise mempool bookkeeping only. Their proofs are
+// never submitted to validation or included in a block template.
+CTransactionRef MempoolMintPlaceholder(const uint256& proof, const COutPoint& input)
 {
     CMintSyscoin mint;
-    mint.nTxHash = uint256S("a1");
+    mint.nTxHash = proof;
     mint.voutAssets.emplace_back(1, std::vector<CAssetOutValue>{{0, 1}});
     mint.vchTxParentNodes = {0x80};
     mint.vchReceiptParentNodes = {0x80};
@@ -544,18 +561,34 @@ BOOST_FIXTURE_TEST_CASE(syscoin_mint_mempool_reservation_ownership, TestingSetup
     mint.SerializeData(mint_data);
     CMutableTransaction mtx;
     mtx.nVersion = SYSCOIN_TX_VERSION_ALLOCATION_MINT;
-    mtx.vin.emplace_back(COutPoint{uint256S("a0"), 0});
+    mtx.vin.emplace_back(input);
     mtx.vout.emplace_back(10000, GetScriptForDestination(WitnessV0KeyHash{uint160(ParseHex("0100000000000000000000000000000000000000"))}));
     mtx.vout.emplace_back(0, CScript() << OP_RETURN << mint_data);
     mtx.LoadAssets();
-    const auto tx = MakeTransactionRef(mtx);
+    return MakeTransactionRef(mtx);
+}
+
+CTransactionRef MempoolMintChild(const CTransactionRef& parent)
+{
+    CMutableTransaction child;
+    child.vin.emplace_back(COutPoint{parent->GetHash(), 0});
+    child.vout.emplace_back(parent->vout[0].nValue - 1000, CScript{} << OP_TRUE);
+    return MakeTransactionRef(child);
+}
+
+} // namespace
+
+BOOST_FIXTURE_TEST_CASE(syscoin_mint_mempool_reservation_ownership, TestingSetup)
+{
+    const auto tx{MempoolMintPlaceholder(uint256S("a1"), COutPoint{uint256S("a0"), 0})};
+    const CMintSyscoin mint(*tx);
     BOOST_REQUIRE(!CMintSyscoin(*tx).IsNull());
 
     CTxMemPool& pool = *Assert(m_node.mempool);
     LOCK2(cs_main, pool.cs);
     BOOST_REQUIRE_EQUAL(setMintTxsMempool.count(mint.nTxHash), 0U);
     // This parsed placeholder exercises bookkeeping only; its proof is never submitted for validation.
-    pool.addUnchecked(TestMemPoolEntryHelper{}.FromTx(tx));
+    pool.addUnchecked(TestMemPoolEntryHelper{}.Time(Now<NodeSeconds>()).FromTx(tx));
     BOOST_CHECK_EQUAL(setMintTxsMempool.count(mint.nTxHash), 1U);
 
     for (const bool test_accept : {false, true}) {
@@ -573,6 +606,139 @@ BOOST_FIXTURE_TEST_CASE(syscoin_mint_mempool_reservation_ownership, TestingSetup
     pool.removeRecursive(*tx, MemPoolRemovalReason::EXPIRY);
     BOOST_CHECK_EQUAL(setMintTxsMempool.count(mint.nTxHash), 0U);
     BOOST_CHECK(!pool.exists(GenTxid::Txid(tx->GetHash())));
+}
+
+BOOST_FIXTURE_TEST_CASE(syscoin_mint_mempool_confirmation_conflicts, TestChain100Setup)
+{
+    CTxMemPool& pool{*Assert(m_node.mempool)};
+    LOCK2(cs_main, pool.cs);
+    const auto proof{uint256S("b1")};
+    const auto pending{MempoolMintPlaceholder(proof, COutPoint{uint256S("b0"), 0})};
+    const auto child{MempoolMintChild(pending)};
+    const auto grandchild{MempoolMintChild(child)};
+    const auto unrelated{MempoolMintPlaceholder(uint256S("b2"), COutPoint{uint256S("b3"), 0})};
+    for (const auto& tx : {pending, child, grandchild, unrelated}) {
+        BOOST_REQUIRE(pool.addUnchecked(TestMemPoolEntryHelper{}.Time(Now<NodeSeconds>()).FromTx(tx)));
+    }
+
+    // Block cleanup receives a different owner with disjoint ordinary inputs.
+    const auto confirmed{MempoolMintPlaceholder(proof, COutPoint{uint256S("b4"), 0})};
+    BOOST_REQUIRE(confirmed->GetHash() != pending->GetHash());
+    BOOST_REQUIRE(confirmed->vin[0].prevout != pending->vin[0].prevout);
+    pool.removeForBlock({confirmed}, 1, /*pindexPrev=*/nullptr);
+    BOOST_REQUIRE_EQUAL(pool.size(), 1U);
+    BOOST_CHECK(pool.exists(GenTxid::Txid(unrelated->GetHash())));
+    BOOST_CHECK_EQUAL(setMintTxsMempool.count(proof), 0U);
+    BOOST_CHECK_EQUAL(setMintTxsMempool.count(uint256S("b2")), 1U);
+
+    // Repeated cleanup is harmless, and unrelated proof ownership survives.
+    pool.removeForBlock({confirmed}, 1, /*pindexPrev=*/nullptr);
+    BOOST_CHECK_EQUAL(pool.size(), 1U);
+    pool.removeRecursive(*unrelated, MemPoolRemovalReason::EXPIRY);
+    BOOST_CHECK_EQUAL(setMintTxsMempool.count(uint256S("b2")), 0U);
+    BOOST_REQUIRE_EQUAL(pool.size(), 0U);
+    const auto block_template{node::BlockAssembler{
+        m_node.chainman->ActiveChainstate(), &pool}.CreateNewBlock(CScript{} << OP_TRUE)};
+    BOOST_CHECK_EQUAL(block_template->block.vtx.size(), 1U);
+}
+
+BOOST_FIXTURE_TEST_CASE(syscoin_mint_mempool_exact_confirmation, TestingSetup)
+{
+    CTxMemPool& pool{*Assert(m_node.mempool)};
+    LOCK2(cs_main, pool.cs);
+    const auto proof{uint256S("c1")};
+    const auto confirmed{MempoolMintPlaceholder(proof, COutPoint{uint256S("c0"), 0})};
+    const auto child{MempoolMintChild(confirmed)};
+    BOOST_REQUIRE(pool.addUnchecked(TestMemPoolEntryHelper{}.Time(Now<NodeSeconds>()).FromTx(confirmed)));
+    BOOST_REQUIRE(pool.addUnchecked(TestMemPoolEntryHelper{}.Time(Now<NodeSeconds>()).FromTx(child)));
+    pool.removeForBlock({confirmed}, 1, /*pindexPrev=*/nullptr);
+    BOOST_REQUIRE_EQUAL(pool.size(), 1U);
+    BOOST_CHECK(pool.exists(GenTxid::Txid(child->GetHash())));
+    BOOST_CHECK_EQUAL(setMintTxsMempool.count(proof), 0U);
+    pool.removeRecursive(*child, MemPoolRemovalReason::EXPIRY);
+
+    // Reuse after removal must point to the new owner, including after expiry.
+    const auto replacement{MempoolMintPlaceholder(proof, COutPoint{uint256S("c2"), 0})};
+    BOOST_REQUIRE(pool.addUnchecked(TestMemPoolEntryHelper{}.Time(Now<NodeSeconds>()).FromTx(replacement)));
+    pool.removeRecursive(*replacement, MemPoolRemovalReason::EXPIRY);
+    BOOST_CHECK_EQUAL(setMintTxsMempool.count(proof), 0U);
+    BOOST_REQUIRE(pool.addUnchecked(TestMemPoolEntryHelper{}.Time(Now<NodeSeconds>()).FromTx(replacement)));
+    pool.removeForBlock({confirmed}, 1, /*pindexPrev=*/nullptr);
+    BOOST_CHECK_EQUAL(pool.size(), 0U);
+    BOOST_CHECK_EQUAL(setMintTxsMempool.count(proof), 0U);
+}
+
+BOOST_FIXTURE_TEST_CASE(syscoin_mint_mempool_reorg_cleanup, TestChain100Setup)
+{
+    // Keep an ordinary, mature coinbase spend valid across the disconnection.
+    mineBlocks(1);
+    auto& chainstate{m_node.chainman->ActiveChainstate()};
+    CTxMemPool& pool{*Assert(m_node.mempool)};
+    const auto ordinary{CreateValidMempoolTransaction(
+        m_coinbase_txns.front(), 0, 1, coinbaseKey,
+        GetScriptForDestination(WitnessV0KeyHash{coinbaseKey.GetPubKey()}),
+        m_coinbase_txns.front()->vout[0].nValue - 10000, /*submit=*/false)};
+    const auto proof{uint256S("d1")};
+    const auto pending{MempoolMintPlaceholder(proof, COutPoint{uint256S("d0"), 0})};
+    const auto child{MempoolMintChild(pending)};
+    CBlockIndex* disconnected_tip;
+    {
+        LOCK2(cs_main, pool.cs);
+        disconnected_tip = m_node.chainman->ActiveTip();
+        BOOST_REQUIRE_EQUAL(disconnected_tip->nHeight, 101);
+        const auto accepted{m_node.chainman->ProcessTransaction(MakeTransactionRef(ordinary))};
+        BOOST_REQUIRE_MESSAGE(accepted.m_result_type == MempoolAcceptResult::ResultType::VALID,
+                              accepted.m_state.ToString());
+        BOOST_REQUIRE(pool.addUnchecked(TestMemPoolEntryHelper{}.Time(Now<NodeSeconds>()).FromTx(pending)));
+        BOOST_REQUIRE(pool.addUnchecked(TestMemPoolEntryHelper{}.Time(Now<NodeSeconds>()).FromTx(child)));
+        BOOST_CHECK_EQUAL(setMintTxsMempool.count(proof), 1U);
+    }
+
+    // Marking an inactive sibling performs empty reconciliation but does not
+    // roll back branch state, so it must preserve pending mint ownership.
+    CBlockHeader inactive_header{disconnected_tip->GetBlockHeader()};
+    ++inactive_header.nTime;
+    inactive_header.nNonce = 0;
+    while (!CheckProofOfWork(inactive_header.GetHash(), inactive_header.nBits,
+                            m_node.chainman->GetConsensus())) {
+        ++inactive_header.nNonce;
+    }
+    BlockValidationState header_state;
+    BOOST_REQUIRE_MESSAGE(m_node.chainman->ProcessNewBlockHeaders(
+        {inactive_header}, /*min_pow_checked=*/true, header_state), header_state.ToString());
+    {
+        LOCK(cs_main);
+        auto* inactive{m_node.chainman->m_blockman.LookupBlockIndex(inactive_header.GetHash())};
+        BOOST_REQUIRE(inactive != nullptr);
+        BlockValidationState conflict_state;
+        BOOST_REQUIRE_MESSAGE(chainstate.MarkConflictingBlock(conflict_state, inactive),
+                              conflict_state.ToString());
+        BOOST_CHECK(m_node.chainman->ActiveTip() == disconnected_tip);
+        LOCK(pool.cs);
+        BOOST_REQUIRE_EQUAL(pool.size(), 3U);
+        BOOST_CHECK_EQUAL(setMintTxsMempool.count(proof), 1U);
+    }
+    BlockValidationState state;
+    BOOST_REQUIRE_MESSAGE(chainstate.InvalidateBlock(state, disconnected_tip), state.ToString());
+    {
+        LOCK2(cs_main, pool.cs);
+        BOOST_REQUIRE_EQUAL(m_node.chainman->ActiveHeight(), 100);
+        BOOST_REQUIRE_EQUAL(pool.size(), 1U);
+        BOOST_REQUIRE(pool.exists(GenTxid::Txid(ordinary.GetHash())));
+        BOOST_REQUIRE_EQUAL(setMintTxsMempool.count(proof), 0U);
+
+        // Only the legitimate ordinary transaction reaches the real assembler.
+        const auto block_template{node::BlockAssembler{chainstate, &pool}.CreateNewBlock(CScript{} << OP_TRUE)};
+        BOOST_REQUIRE_EQUAL(block_template->block.vtx.size(), 2U);
+        BOOST_CHECK(block_template->block.vtx[1]->GetHash() == ordinary.GetHash());
+
+        // Repeated reconciliation and reservation reuse remain consistent.
+        BOOST_REQUIRE(pool.addUnchecked(TestMemPoolEntryHelper{}.Time(Now<NodeSeconds>()).FromTx(pending)));
+        pool.RemoveMintTransactionsForReorg();
+        pool.RemoveMintTransactionsForReorg();
+        BOOST_CHECK_EQUAL(setMintTxsMempool.count(proof), 0U);
+        BOOST_CHECK_EQUAL(pool.size(), 1U);
+    }
 }
 
 BOOST_AUTO_TEST_CASE(syscoin_mint_compares_roots_before_proof_parsing)
@@ -940,6 +1106,468 @@ BOOST_AUTO_TEST_CASE(syscoin_mint_typed_transaction_schemas)
     pnevmtxmintdb = std::move(previous_mint_db);
 }
 
+BOOST_AUTO_TEST_CASE(syscoin_mint_database_read_errors_are_retryable)
+{
+    struct FaultRootsDB : CNEVMTxRootsDB {
+        using CNEVMTxRootsDB::CNEVMTxRootsDB;
+        bool fail_reads{false};
+        size_t disk_reads{0};
+        bool ReadTxRootsFromDisk(const uint256& hash, NEVMTxRoot& roots) override
+        {
+            ++disk_reads;
+            if (fail_reads) throw dbwrapper_error("injected NEVM roots read failure");
+            return CNEVMTxRootsDB::ReadTxRootsFromDisk(hash, roots);
+        }
+    };
+    struct FaultMintDB : CNEVMMintedTxDB {
+        using CNEVMMintedTxDB::CNEVMMintedTxDB;
+        bool fail_reads{false};
+        size_t disk_reads{0};
+        bool ExistsTxOnDisk(const uint256& hash) override
+        {
+            ++disk_reads;
+            if (fail_reads) throw dbwrapper_error("injected NEVM mint read failure");
+            return CNEVMMintedTxDB::ExistsTxOnDisk(hash);
+        }
+    };
+    struct RestoreDatabases {
+        std::unique_ptr<CNEVMTxRootsDB> roots{std::move(pnevmtxrootsdb)};
+        std::unique_ptr<CNEVMMintedTxDB> mints{std::move(pnevmtxmintdb)};
+        ~RestoreDatabases()
+        {
+            pnevmtxrootsdb = std::move(roots);
+            pnevmtxmintdb = std::move(mints);
+        }
+    } restore_databases;
+    auto roots = std::make_unique<FaultRootsDB>(DBParams{
+        .path = "mint_read_error_roots", .cache_bytes = 1 << 20,
+        .memory_only = true, .wipe_data = true});
+    auto mints = std::make_unique<FaultMintDB>(DBParams{
+        .path = "mint_read_error_txs", .cache_bytes = 1 << 20,
+        .memory_only = true, .wipe_data = true});
+    auto* const roots_db{roots.get()};
+    auto* const mint_db{mints.get()};
+    pnevmtxrootsdb = std::move(roots);
+    pnevmtxmintdb = std::move(mints);
+
+    const auto& params{Params().GetConsensus()};
+    const uint32_t height = std::max(params.nNexusStartBlock, params.nCLReceiptStartBlock);
+    const WitnessV0KeyHash destination{uint160{}};
+    auto fixture{MakeValidNEVMMintFixture(params, height, destination, uint256S("db01"))};
+    fixture.tx.vin.emplace_back(COutPoint{uint256S("db02"), 0});
+    const CTransaction tx{fixture.tx};
+    const auto& mint{fixture.mint};
+    const NEVMTxRootMap valid_roots{{mint.nBlockHash, {mint.nTxRoot, mint.nReceiptRoot}}};
+    roots_db->FlushDataToCache(valid_roots);
+    BOOST_REQUIRE(roots_db->FlushCacheToDisk()); // Force the injected disk-read seam.
+    const NEVMMintTxSet initial_reservations{uint256S("db03")};
+    const auto initial_global_mints{WITH_LOCK(cs_main, return setMintTxsMempool)};
+    const CAssetsMap initial_outputs{{1, 1}};
+
+    for (const bool just_check : {false, true}) {
+        for (const bool roots_failure : {true, false}) {
+            BOOST_TEST_CONTEXT("just_check=" << just_check << " roots_failure=" << roots_failure) {
+                NEVMMintTxSet reservations{initial_reservations};
+                CAssetsMap assets_in;
+                CAssetsMap assets_out{initial_outputs};
+                roots_db->fail_reads = roots_failure;
+                mint_db->fail_reads = !roots_failure;
+                const size_t root_reads{roots_db->disk_reads};
+                const size_t mint_reads{mint_db->disk_reads};
+                TxValidationState failed_state;
+                BOOST_CHECK(!CheckSyscoinInputs(params, tx, tx.GetHash(), failed_state,
+                    height, just_check, reservations, assets_in, assets_out));
+                BOOST_CHECK(failed_state.IsError());
+                BOOST_CHECK(!failed_state.IsInvalid());
+                BOOST_CHECK_EQUAL(failed_state.GetResult(), TxValidationResult::TX_RESULT_UNSET);
+                BOOST_CHECK_EQUAL(failed_state.GetRejectReason(), roots_failure
+                    ? "injected NEVM roots read failure" : "injected NEVM mint read failure");
+                BOOST_CHECK_EQUAL(roots_db->disk_reads, root_reads + 1);
+                BOOST_CHECK_EQUAL(mint_db->disk_reads, mint_reads + (roots_failure ? 0 : 1));
+                BOOST_CHECK(reservations == initial_reservations);
+                BOOST_CHECK(assets_in.empty());
+                BOOST_CHECK(assets_out == initial_outputs);
+                BOOST_CHECK(WITH_LOCK(cs_main, return setMintTxsMempool == initial_global_mints));
+
+                roots_db->fail_reads = false;
+                mint_db->fail_reads = false;
+                BOOST_CHECK(!mint_db->ExistsTx(mint.nTxHash));
+                BOOST_REQUIRE(mint_db->FlushCacheToDisk());
+                BOOST_CHECK(!mint_db->Exists(mint.nTxHash));
+
+                // The identical proof and caller-owned state succeed as soon as
+                // the local read fault is removed, including check-only calls.
+                TxValidationState retry_state;
+                BOOST_CHECK_MESSAGE(CheckSyscoinInputs(params, tx, tx.GetHash(), retry_state,
+                    height, just_check, reservations, assets_in, assets_out), retry_state.ToString());
+                BOOST_CHECK(retry_state.IsValid());
+                BOOST_CHECK_EQUAL(reservations.size(), initial_reservations.size() + 1);
+                BOOST_CHECK_EQUAL(reservations.count(mint.nTxHash), 1U);
+                BOOST_CHECK(assets_in.empty());
+                BOOST_CHECK(assets_out.empty());
+                BOOST_CHECK(!mint_db->ExistsTx(mint.nTxHash));
+                BOOST_CHECK(WITH_LOCK(cs_main, return setMintTxsMempool == initial_global_mints));
+            }
+        }
+    }
+
+    const auto check_invalid = [&](const CTransaction& invalid_tx, const std::string& reason) {
+        for (const bool just_check : {false, true}) {
+            NEVMMintTxSet reservations{initial_reservations};
+            CAssetsMap assets_in;
+            CAssetsMap assets_out{initial_outputs};
+            TxValidationState state;
+            BOOST_CHECK(!CheckSyscoinInputs(params, invalid_tx, invalid_tx.GetHash(), state,
+                height, just_check, reservations, assets_in, assets_out));
+            BOOST_CHECK(state.IsInvalid());
+            BOOST_CHECK(!state.IsError());
+            BOOST_CHECK_EQUAL(state.GetResult(), just_check
+                ? TxValidationResult::TX_CONSENSUS : TxValidationResult::TX_CONFLICT);
+            BOOST_CHECK_EQUAL(state.GetRejectReason(), reason);
+            BOOST_CHECK(reservations == initial_reservations);
+            BOOST_CHECK(assets_in.empty());
+            BOOST_CHECK(assets_out == initial_outputs);
+            BOOST_CHECK(WITH_LOCK(cs_main, return setMintTxsMempool == initial_global_mints));
+        }
+    };
+
+    // A normal missing read and a positive consumed-transfer lookup retain
+    // their consensus-invalid classification.
+    BOOST_REQUIRE(roots_db->FlushErase({mint.nBlockHash}));
+    check_invalid(tx, "mint-txroot-missing");
+    roots_db->FlushDataToCache(valid_roots);
+    BOOST_REQUIRE(roots_db->FlushCacheToDisk());
+    mint_db->FlushDataToCache({mint.nTxHash});
+    BOOST_REQUIRE(mint_db->FlushCacheToDisk());
+    check_invalid(tx, "mint-exists");
+    BOOST_REQUIRE(mint_db->FlushErase({mint.nTxHash}));
+
+    CMintSyscoin invalid_proof{tx};
+    invalid_proof.vchTxPath = {0x01}; // The committed leaf has an empty nibble path.
+    std::vector<unsigned char> payload;
+    invalid_proof.SerializeData(payload);
+    auto invalid_mtx{fixture.tx};
+    invalid_mtx.vout.back().scriptPubKey = CScript{} << OP_RETURN << payload;
+    invalid_mtx.LoadAssets();
+    check_invalid(CTransaction{invalid_mtx}, "mint-verify-receipt-proof");
+
+    // A malformed RLP exception still describes invalid supplied proof data.
+    CMintSyscoin malformed_proof{tx};
+    malformed_proof.posReceipt = 0;
+    malformed_proof.vchReceiptParentNodes = {0x81}; // Truncated one-byte RLP string.
+    malformed_proof.SerializeData(payload);
+    invalid_mtx.vout.back().scriptPubKey = CScript{} << OP_RETURN << payload;
+    invalid_mtx.LoadAssets();
+    check_invalid(CTransaction{invalid_mtx}, "BadRLP");
+    BOOST_CHECK(!mint_db->ExistsTx(mint.nTxHash));
+}
+
+namespace {
+CMutableTransaction MakeOutboundBurn(const std::vector<COutPoint>& inputs, uint64_t asset, CAmount amount, const CTxOut& change)
+{
+    CBurnSyscoin burn;
+    burn.voutAssets.emplace_back(asset, std::vector<CAssetOutValue>{{1, static_cast<uint64_t>(amount)}});
+    burn.vchNEVMAddress.assign(20, 1);
+    std::vector<unsigned char> payload;
+    burn.SerializeData(payload);
+    CMutableTransaction tx;
+    tx.nVersion = SYSCOIN_TX_VERSION_ALLOCATION_BURN_TO_NEVM;
+    for (const auto& prevout : inputs) tx.vin.emplace_back(prevout);
+    tx.vout = {change, CTxOut{0, CScript{} << OP_RETURN << payload}};
+    tx.LoadAssets();
+    return tx;
+}
+
+struct NEVMBurnChainSetup : TestChain100Setup {
+    NEVMBurnChainSetup()
+        : TestChain100Setup{ChainType::REGTEST, {"-pqpreparationheight=550", "-pqactivationheight=1442",
+              "-pqchainlockepochorigin=1440", "-pqregistrationcutoffblocks=144", "-pqfuturehorizonepochs=8",
+              "-clreceiptstartheight=550", "-checkmempool=1"}} {}
+};
+} // namespace
+
+BOOST_AUTO_TEST_CASE(shrincs_preparation_phase)
+{
+    constexpr int disabled{std::numeric_limits<int>::max()};
+    constexpr unsigned shrincs_flags{SCRIPT_VERIFY_SHRINCS_PAYMENT | SCRIPT_VERIFY_SHRINCS_OWNER | SCRIPT_VERIFY_P2MR_TYPED_SENTRY};
+    for (const auto chain : {ChainType::MAIN, ChainType::TESTNET, ChainType::SIGNET, ChainType::REGTEST}) {
+        ArgsManager args;
+        const auto params{CreateChainParams(args, chain)->GetConsensus()};
+        BOOST_CHECK_EQUAL(p2mr::ShrincsPreparationStart(params), disabled);
+        BOOST_CHECK_EQUAL(p2mr::PaymentVerificationFlagsAtHeight(params, disabled), 0U);
+    }
+
+    auto params{Params().GetConsensus()};
+    constexpr int P{10}, A{2305};
+    params.DIP0003Height = 9;
+    params.SegwitHeight = 8;
+    params.nPQPreparationHeight = P;
+    params.nPQActivationHeight = A;
+    params.nPQChainLockEpochOrigin = 1440;
+    params.nPQRegistrationCutoffBlocks = 288;
+    params.nPQFutureHorizonEpochs = 8;
+    BOOST_CHECK_EQUAL(p2mr::ShrincsPreparationStart(params), P);
+    BOOST_CHECK_EQUAL(p2mr::PaymentVerificationFlagsAtHeight(params, P - 1), 0U);
+    BOOST_CHECK_EQUAL(p2mr::PaymentVerificationFlagsAtHeight(params, P), shrincs_flags);
+    BOOST_CHECK_EQUAL(p2mr::ExtraPaymentVerificationFlags(params, P - 2), 0U);
+    BOOST_CHECK_EQUAL(p2mr::ExtraPaymentVerificationFlags(params, P - 1), shrincs_flags);
+    BOOST_CHECK_EQUAL(p2mr::ExtraPaymentVerificationFlags(params, -1), 0U);
+    BOOST_CHECK_EQUAL(p2mr::ExtraPaymentVerificationFlags(params, disabled), 0U);
+
+    // Preparation enables the SHRINCS suites without changing the provider era.
+    BOOST_CHECK(Consensus::CheckPQLegacyReplay(params, A - 1) == Consensus::PQLegacyReplayResult::ALLOWED);
+    BOOST_CHECK(Consensus::CheckPQLegacyReplay(params, A) == Consensus::PQLegacyReplayResult::RETIRED);
+    BOOST_CHECK_EQUAL(p2mr::PaymentVerificationFlagsAtHeight(params, A - 1), shrincs_flags);
+    BOOST_CHECK_EQUAL(p2mr::PaymentVerificationFlagsAtHeight(params, A), shrincs_flags);
+    BOOST_CHECK(!Consensus::IsPQProviderMempoolTransitionTip(params, A - 2));
+    BOOST_CHECK(Consensus::IsPQProviderMempoolTransitionTip(params, A - 1));
+
+    // The registry admits the version-2 format on the same derived boundary.
+    // Finality isn't required to opt in during preparation.
+    params.nPQActivationHeight = disabled;
+    llmq::pq::PQRegistryConfig registry;
+    BOOST_REQUIRE(llmq::pq::GetPQRegistryConfig(params, registry) == llmq::pq::PQRegistryDeploymentResult::VALID);
+    BOOST_CHECK_EQUAL(registry.shrincs_preparation_start, P);
+    BOOST_CHECK_EQUAL(p2mr::PaymentVerificationFlagsAtHeight(params, P), shrincs_flags);
+
+    params.SegwitHeight = P + 2;
+    BOOST_CHECK_EQUAL(p2mr::PaymentVerificationFlagsAtHeight(params, P + 1), 0U);
+    BOOST_CHECK_EQUAL(p2mr::PaymentVerificationFlagsAtHeight(params, P + 2), shrincs_flags);
+    BOOST_REQUIRE(llmq::pq::GetPQRegistryConfig(params, registry) == llmq::pq::PQRegistryDeploymentResult::VALID);
+    BOOST_CHECK_EQUAL(registry.shrincs_preparation_start, P + 2);
+    params.SegwitHeight = disabled;
+    BOOST_CHECK_EQUAL(p2mr::PaymentVerificationFlagsAtHeight(params, A), 0U);
+}
+
+BOOST_AUTO_TEST_CASE(nevm_burn_payment_opening)
+{
+    auto params{Params().GetConsensus()};
+    const int activation{600};
+    params.nPQActivationHeight = activation;
+    params.nPQPreparationHeight = activation - 10;
+    const auto& genesis{params.hashGenesisBlock};
+    const llmq::pq::test::OwnerKey key{12};
+    const COutPoint prevout{uint256::ONEV, 1};
+    const auto burn{MakeOutboundBurn({prevout}, params.nSYSXAsset, CENT, CTxOut{CENT, CScript{} << OP_TRUE})};
+    const auto check_inputs = [&](const CMutableTransaction& spend, const CTxOut& coin, int height) {
+        CCoinsView base;
+        CCoinsViewCache view{&base};
+        view.AddCoin(prevout, Coin{coin, 1, false}, false);
+        CAssetsMap assets_in, assets_out;
+        CAmount fee;
+        TxValidationState state;
+        const bool valid{Consensus::CheckTxInputs(CTransaction{spend}, state, view, height, fee, assets_in, assets_out, params)};
+        if (!valid) BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-nevm-burn-payment-input");
+        return valid;
+    };
+    const auto verify_script = [&](const CMutableTransaction& spend, const CTxOut& coin) {
+        const CTransaction tx{spend};
+        PrecomputedTransactionData data;
+        data.Init(tx, {coin});
+        const TransactionSignatureChecker checker{&tx, 0, coin.nValue, data, MissingDataBehavior::FAIL};
+        return VerifyScript(tx.vin[0].scriptSig, coin.scriptPubKey, &tx.vin[0].scriptWitness,
+                            SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_WITNESS | SCRIPT_VERIFY_P2MR |
+                                p2mr::PaymentVerificationFlagsAtHeight(params, activation), checker, nullptr, &genesis);
+    };
+
+    for (const auto& [network, role] : {
+             std::pair{genesis, p2mr::Role::PAYMENT}, std::pair{uint256::ONEV, p2mr::Role::PAYMENT},
+             std::pair{genesis, p2mr::Role::COLLATERAL}, std::pair{genesis, p2mr::Role::OWNER},
+             std::pair{genesis, p2mr::Role::VOTING}}) {
+        CTxOut coin{2 * CENT, key.Output(network, role)};
+        coin.assetInfo.nAsset = params.nSYSXAsset;
+        coin.assetInfo.nValue = CENT;
+        CMutableTransaction spend{burn};
+        PrecomputedTransactionData data;
+        data.Init(spend, {coin}, true);
+        BOOST_REQUIRE(key.Spend(network, spend, 0, data, spend.vin[0].scriptWitness, role));
+        BOOST_REQUIRE(verify_script(spend, coin));
+        BOOST_CHECK(check_inputs(spend, coin, activation - 1));
+        const bool payment{network == genesis && role == p2mr::Role::PAYMENT};
+        BOOST_CHECK_EQUAL(check_inputs(spend, coin, activation), payment);
+        BOOST_CHECK_EQUAL(check_inputs(spend, coin, activation + 1), payment);
+        if (!payment) continue;
+
+        // Even a matching root cannot turn an unrecognized payment suite
+        // into a valid bridge opening.
+        auto future_spend{spend};
+        auto& future_stack{future_spend.vin[0].scriptWitness.stack};
+        constexpr uint8_t future_leaf_version{0xc6};
+        future_stack[3][0] = future_leaf_version | 1;
+        const uint256 sibling{Span{future_stack[3]}.subspan(1)};
+        const uint256 future_root{ComputeTapbranchHash(ComputeTapleafHash(future_leaf_version, future_stack[2]), sibling)};
+        CTxOut future_coin{coin};
+        future_coin.scriptPubKey = CScript{} << OP_2 << ToByteVector(future_root);
+        BOOST_CHECK(verify_script(future_spend, future_coin));
+        BOOST_CHECK(!check_inputs(future_spend, future_coin, activation));
+
+        CTxOut other_root{coin};
+        other_root.scriptPubKey.back() ^= 1;
+        BOOST_CHECK(!check_inputs(spend, other_root, activation));
+        auto malformed{spend};
+        malformed.vin[0].scriptSig << OP_0;
+        BOOST_CHECK(!check_inputs(malformed, coin, activation));
+        for (size_t i{0}; i < spend.vin[0].scriptWitness.stack.size(); ++i) {
+            malformed = spend;
+            malformed.vin[0].scriptWitness.stack[i].pop_back();
+            BOOST_CHECK(!check_inputs(malformed, coin, activation));
+        }
+        malformed = spend;
+        malformed.vin[0].scriptWitness.stack.back().back() ^= 1;
+        BOOST_CHECK(!check_inputs(malformed, coin, activation));
+        malformed = spend;
+        malformed.vin[0].scriptWitness.stack.emplace_back(1, ANNEX_TAG);
+        BOOST_CHECK(!check_inputs(malformed, coin, activation));
+        malformed = spend;
+        malformed.vin[0].scriptWitness.stack.clear();
+        BOOST_CHECK(!check_inputs(malformed, coin, activation));
+    }
+
+    // A native v2 tapscript opening can pass ordinary script verification
+    // without the payment leaf. Exercise the same spend across the boundary.
+    const CScript leaf{CScript{} << OP_TRUE};
+    const uint256 sibling{ComputeTapleafHash(TAPROOT_LEAF_TAPSCRIPT, CScript{} << OP_RETURN)};
+    const uint256 root{ComputeTapbranchHash(ComputeTapleafHash(TAPROOT_LEAF_TAPSCRIPT, leaf), sibling)};
+    CTxOut coin{2 * CENT, CScript{} << OP_2 << ToByteVector(root)};
+    CMutableTransaction spend{burn};
+    std::vector<unsigned char> control{TAPROOT_LEAF_TAPSCRIPT | 1};
+    control.insert(control.end(), sibling.begin(), sibling.end());
+    spend.vin[0].scriptWitness.stack = {{leaf.begin(), leaf.end()}, control};
+    BOOST_REQUIRE(verify_script(spend, coin));
+    BOOST_CHECK(check_inputs(spend, coin, activation)); // SYS-only prevout
+    coin.assetInfo.nAsset = params.nSYSXAsset;
+    coin.assetInfo.nValue = CENT;
+    BOOST_CHECK(check_inputs(spend, coin, activation - 1));
+    BOOST_CHECK(!check_inputs(spend, coin, activation));
+    for (const int version : {2, SYSCOIN_TX_VERSION_SYSCOIN_BURN_TO_ALLOCATION,
+                              SYSCOIN_TX_VERSION_ALLOCATION_BURN_TO_SYSCOIN, SYSCOIN_TX_VERSION_ALLOCATION_SEND}) {
+        spend.nVersion = version;
+        BOOST_CHECK(check_inputs(spend, coin, activation));
+        BOOST_CHECK(verify_script(spend, coin));
+    }
+    params.nPQActivationHeight = std::numeric_limits<int>::max();
+    spend.nVersion = SYSCOIN_TX_VERSION_ALLOCATION_BURN_TO_NEVM;
+    BOOST_CHECK(check_inputs(spend, coin, params.nPQActivationHeight));
+}
+
+BOOST_FIXTURE_TEST_CASE(nevm_burn_payment_block_and_mempool, NEVMBurnChainSetup)
+{
+    auto& chainman{*m_node.chainman};
+    auto& chainstate{chainman.ActiveChainstate()};
+    const auto& params{chainman.GetConsensus()};
+    mineBlocks(params.nPQActivationHeight - 2 - WITH_LOCK(cs_main, return chainman.ActiveHeight()));
+    const llmq::pq::test::OwnerKey key{15};
+    const auto payment{key.Output(params.hashGenesisBlock, p2mr::Role::PAYMENT)};
+    const auto& coinbase{*m_coinbase_txns.front()};
+    const CScript ecdsa{coinbase.vout[0].scriptPubKey};
+    FillableSigningProvider keys;
+    BOOST_REQUIRE(keys.AddKey(coinbaseKey));
+    const auto sign_ecdsa = [&](CMutableTransaction& tx, unsigned int index, const CTxOut& coin) {
+        SignatureData sigdata;
+        BOOST_REQUIRE(SignSignature(keys, coin.scriptPubKey, tx, index, coin.nValue, SIGHASH_ALL, sigdata));
+    };
+
+    // Fund disjoint burns so the valid mixed-fee transaction survives both cutovers.
+    const auto ecdsa_witness{GetScriptForDestination(WitnessV0KeyHash{coinbaseKey.GetPubKey()})};
+    CAssetAllocation allocation;
+    allocation.voutAssets.emplace_back(params.nSYSXAsset, std::vector<CAssetOutValue>{{0, CENT}, {1, CENT}, {2, CENT}});
+    std::vector<unsigned char> payload;
+    allocation.SerializeData(payload);
+    CMutableTransaction funding;
+    funding.nVersion = SYSCOIN_TX_VERSION_SYSCOIN_BURN_TO_ALLOCATION;
+    funding.vin.emplace_back(coinbase.GetHash(), 0);
+    funding.vout = {{CENT, payment}, {CENT, ecdsa_witness}, {CENT, payment}, {CENT, ecdsa_witness},
+                    {3 * CENT, CScript{} << OP_RETURN << payload},
+                    {coinbase.vout[0].nValue - 7 * CENT - 50'000, ecdsa}};
+    funding.LoadAssets();
+    sign_ecdsa(funding, 0, coinbase.vout[0]);
+    const auto make_burn = [&](unsigned int pq_index, unsigned int ecdsa_index, CAmount amount) {
+        auto tx{MakeOutboundBurn({{funding.GetHash(), pq_index}, {funding.GetHash(), ecdsa_index}},
+                                 params.nSYSXAsset, amount, {2 * CENT - 50'000, ecdsa})};
+        PrecomputedTransactionData data;
+        data.Init(tx, {funding.vout[pq_index], funding.vout[ecdsa_index]}, true);
+        BOOST_REQUIRE(key.Spend(params.hashGenesisBlock, tx, 0, data, tx.vin[0].scriptWitness, p2mr::Role::PAYMENT));
+        sign_ecdsa(tx, 1, funding.vout[ecdsa_index]);
+        return tx;
+    };
+    const auto good{make_burn(0, 3, CENT)};          // Payment asset plus ordinary SYS fee.
+    const auto mixed{make_burn(2, 1, 2 * CENT)};    // Payment asset plus an ECDSA asset.
+    CMutableTransaction child;
+    child.vin.emplace_back(mixed.GetHash(), 0);
+    child.vout.emplace_back(CENT, ecdsa);
+    sign_ecdsa(child, 0, mixed.vout[0]);
+    const auto admit = [&](const CMutableTransaction& tx) {
+        LOCK(cs_main);
+        return chainman.ProcessTransaction(MakeTransactionRef(tx));
+    };
+    const auto require_admitted = [&](const CMutableTransaction& tx) {
+        const auto result{admit(tx)};
+        BOOST_REQUIRE_MESSAGE(result.m_result_type == MempoolAcceptResult::ResultType::VALID, result.m_state.ToString());
+    };
+    const auto in_pool = [&](const CMutableTransaction& tx) { return m_node.mempool->exists(GenTxid::Txid(tx.GetHash())); };
+    const auto check_block = [&](const std::vector<CMutableTransaction>& txs, std::string_view reason) {
+        const CBlock block{CreateBlock(txs, ecdsa, chainstate)};
+        LOCK(cs_main);
+        BlockValidationState state;
+        const bool valid{TestBlockValidity(state, chainman.GetParams(), chainstate, block, chainman.ActiveTip(), GetAdjustedTime)};
+        BOOST_REQUIRE_MESSAGE(valid == reason.empty(), state.ToString());
+        BOOST_CHECK_EQUAL(state.GetRejectReason(), reason);
+    };
+
+    require_admitted(funding);
+    require_admitted(good);
+    require_admitted(mixed);
+    require_admitted(child);
+    check_block({funding, mixed}, {});
+    mineBlocks(1); // A - 1 becomes the tip, with the burns and their funding still unconfirmed.
+    auto* predecessor{WITH_LOCK(cs_main, return chainman.ActiveTip())};
+    BOOST_REQUIRE_EQUAL(predecessor->nHeight + 1, params.nPQActivationHeight);
+    BOOST_CHECK(in_pool(funding));
+    BOOST_CHECK(in_pool(good));
+    BOOST_CHECK(!in_pool(mixed));
+    BOOST_CHECK(!in_pool(child));
+    BOOST_CHECK_EQUAL(admit(mixed).m_state.GetRejectReason(), "bad-nevm-burn-payment-input");
+    check_block({funding, mixed}, "bad-nevm-burn-payment-input");
+    check_block({funding, good}, {});
+
+    WITH_LOCK(m_node.mempool->cs, m_node.mempool->removeRecursive(CTransaction{good}, MemPoolRemovalReason::EXPIRY));
+    for (const bool omit_signature : {false, true}) {
+        auto damaged{good};
+        if (omit_signature) {
+            damaged.vin[1].scriptWitness.stack.clear();
+        } else {
+            auto& signature{damaged.vin[1].scriptWitness.stack[0]};
+            signature[signature.size() - 2] ^= 1;
+        }
+        // Same txid, different fee witness. Ordinary script execution must still run.
+        BOOST_REQUIRE(damaged.GetHash() == good.GetHash());
+        BOOST_CHECK(admit(damaged).m_result_type == MempoolAcceptResult::ResultType::INVALID);
+        check_block({funding, damaged}, "block-validation-failed");
+    }
+    // A freshly signed fee input cannot redirect the change or substitute its
+    // prevout without a new signature from the asset owner.
+    for (const bool replace_prevout : {false, true}) {
+        auto changed{good};
+        if (replace_prevout) changed.vin[1].prevout.n = 5;
+        else ++changed.vout[0].nValue;
+        sign_ecdsa(changed, 1, funding.vout[changed.vin[1].prevout.n]);
+        check_block({funding, changed}, "block-validation-failed");
+    }
+    require_admitted(good);
+
+    BlockValidationState state;
+    BOOST_REQUIRE_MESSAGE(chainstate.InvalidateBlock(state, predecessor), state.ToString());
+    BOOST_REQUIRE_EQUAL(WITH_LOCK(cs_main, return chainman.ActiveHeight()), params.nPQActivationHeight - 2);
+    require_admitted(mixed);
+    require_admitted(child);
+    WITH_LOCK(cs_main, chainstate.ResetBlockFailureFlags(predecessor));
+    BOOST_REQUIRE_MESSAGE(chainstate.ActivateBestChain(state), state.ToString());
+    BOOST_REQUIRE(WITH_LOCK(cs_main, return chainman.ActiveTip()) == predecessor);
+    BOOST_CHECK(!in_pool(mixed));
+    BOOST_CHECK(!in_pool(child));
+    BOOST_CHECK(in_pool(good));
+}
+
 BOOST_AUTO_TEST_CASE(syscoin_bridge_raw_allocation_canonicality)
 {
     const uint32_t fork_height = (uint32_t)Params().GetConsensus().nCLReceiptStartBlock;
@@ -1098,31 +1726,83 @@ BOOST_AUTO_TEST_CASE(syscoin_bridge_uses_clreceipt_activation)
                 regtest_v2->GetConsensus().vchSyscoinVaultManager);
 }
 
-BOOST_AUTO_TEST_CASE(syscoin_btcc_activation_is_independent)
+// SYSCOIN: The PQ BTCC schedule is independent from legacy bridge receipts.
+BOOST_AUTO_TEST_CASE(syscoin_pq_btcc_activation_is_independent)
 {
     const auto main = CreateChainParams(*m_node.args, ChainType::MAIN);
     const auto testnet = CreateChainParams(*m_node.args, ChainType::TESTNET);
-    BOOST_CHECK_EQUAL(main->GetConsensus().nBTCCStartBlock, std::numeric_limits<int>::max());
-    BOOST_CHECK_EQUAL(testnet->GetConsensus().nBTCCStartBlock, std::numeric_limits<int>::max());
+    BOOST_CHECK(!llmq::pq::GetBTCCScheduleConfig(main->GetConsensus()).IsValid());
+    BOOST_CHECK(!llmq::pq::GetBTCCScheduleConfig(testnet->GetConsensus()).IsValid());
 
     ArgsManager args_cl;
     args_cl.ForceSetArg("-clreceiptstartheight", "123");
     const auto regtest_cl = CreateChainParams(args_cl, ChainType::REGTEST);
     BOOST_CHECK_EQUAL(regtest_cl->GetConsensus().nCLReceiptStartBlock, 123);
-    BOOST_CHECK_EQUAL(regtest_cl->GetConsensus().nBTCCStartBlock, std::numeric_limits<int>::max());
-    BOOST_CHECK(!IsBTCCDeploymentConfigured(regtest_cl->GetConsensus()));
-    BOOST_CHECK(!IsBTCCSignHeight(regtest_cl->GetConsensus(), 1000002));
-    BOOST_CHECK(!IsBTCCCarrierHeight(regtest_cl->GetConsensus(), 1000007));
+    BOOST_CHECK(!llmq::pq::GetBTCCScheduleConfig(regtest_cl->GetConsensus()).IsValid());
 
-    ArgsManager args_btcc;
-    args_btcc.ForceSetArg("-btccstartheight", "321");
-    const auto regtest_btcc = CreateChainParams(args_btcc, ChainType::REGTEST);
-    BOOST_CHECK_EQUAL(regtest_btcc->GetConsensus().nCLReceiptStartBlock, std::numeric_limits<int>::max());
-    BOOST_CHECK_EQUAL(regtest_btcc->GetConsensus().nBTCCStartBlock, 321);
-    BOOST_CHECK(IsBTCCDeploymentConfigured(regtest_btcc->GetConsensus()));
-    BOOST_CHECK(!IsBTCCSignHeight(regtest_btcc->GetConsensus(), 321));
-    BOOST_CHECK(IsBTCCSignHeight(regtest_btcc->GetConsensus(), 322));
-    BOOST_CHECK(IsBTCCCarrierHeight(regtest_btcc->GetConsensus(), 327));
+    ArgsManager args_pq_btcc;
+    args_pq_btcc.ForceSetArg("-pqbtcccandidateorigin", "407");
+    const auto regtest_pq_btcc = CreateChainParams(args_pq_btcc, ChainType::REGTEST);
+    const auto config{llmq::pq::GetBTCCScheduleConfig(regtest_pq_btcc->GetConsensus())};
+    BOOST_REQUIRE(config.IsValid());
+    BOOST_CHECK(!llmq::pq::IsBTCCCandidateHeight(config, 406));
+    BOOST_CHECK(llmq::pq::IsBTCPREVCommitmentHeight(regtest_pq_btcc->GetConsensus(), 407));
+    BOOST_CHECK(!llmq::pq::IsBTCPREVCommitmentHeight(regtest_pq_btcc->GetConsensus(), 416));
+    BOOST_CHECK(llmq::pq::IsBTCPREVCommitmentHeight(regtest_pq_btcc->GetConsensus(), 417));
+
+    ArgsManager args_genesis_origin;
+    args_genesis_origin.ForceSetArg("-pqbtcccandidateorigin", "0");
+    const auto regtest_genesis_origin =
+        CreateChainParams(args_genesis_origin, ChainType::REGTEST);
+    const auto genesis_config{llmq::pq::GetBTCCScheduleConfig(
+        regtest_genesis_origin->GetConsensus())};
+    BOOST_REQUIRE(genesis_config.IsValid());
+    BOOST_CHECK(llmq::pq::IsBTCCCandidateHeight(genesis_config, 0));
+    // SYSCOIN: Genesis is a schedule sentinel, not an AuxPoW BTCPREV carrier.
+    BOOST_CHECK(!llmq::pq::IsBTCPREVCommitmentHeight(
+        regtest_genesis_origin->GetConsensus(), 0));
+    BOOST_CHECK(llmq::pq::IsBTCPREVCommitmentHeight(
+        regtest_genesis_origin->GetConsensus(), 10));
+}
+
+BOOST_AUTO_TEST_CASE(syscoin_regtest_nevm_start_height_range)
+{
+    for (const char* value : {"0", "-1", "2147483648", "4294967297", "1x", ""}) {
+        ArgsManager args;
+        args.ForceSetArg("-nevmstartheight", value);
+        BOOST_CHECK_THROW(CreateChainParams(args, ChainType::REGTEST), std::runtime_error);
+    }
+    for (const int height : {1, 2050, std::numeric_limits<int32_t>::max()}) {
+        ArgsManager args;
+        args.ForceSetArg("-nevmstartheight", std::to_string(height));
+        BOOST_CHECK_EQUAL(CreateChainParams(args, ChainType::REGTEST)->GetConsensus().nNEVMStartBlock, height);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(syscoin_pq_recovery_refresh_is_regtest_only)
+{
+    ArgsManager override_args;
+    override_args.ForceSetArg("-pqrecoveryrefresh", "1100:4:2:2:2:1:1:20");
+    for (const auto chain : {ChainType::MAIN, ChainType::TESTNET, ChainType::SIGNET}) {
+        const auto public_params{CreateChainParams(ArgsManager{}, chain)};
+        BOOST_CHECK_EQUAL(public_params->GetConsensus().nPQRecoveryRefreshActivationHeight, -1);
+        BOOST_CHECK_EQUAL(public_params->GetConsensus().nPQRecoveryRefreshGraceGroups, 0U);
+        BOOST_CHECK_EXCEPTION(CreateChainParams(override_args, chain), std::runtime_error,
+            [](const std::runtime_error& error) {
+                return std::string{error.what()} == "PQ deployment overrides are valid only on regtest";
+            });
+    }
+    const auto regtest{CreateChainParams(override_args, ChainType::REGTEST)};
+    const auto& consensus{regtest->GetConsensus()};
+    BOOST_CHECK_EQUAL(consensus.nPQRecoveryRefreshActivationHeight, 1100);
+    BOOST_CHECK_EQUAL(consensus.nPQRecoveryRefreshGraceGroups, 1U);
+    BOOST_CHECK_EQUAL(consensus.nPQRecoveryRefreshSnapshotLagBlocks, 4U);
+    BOOST_CHECK_EQUAL(consensus.nPQRecoveryRefreshEntropyDelayBlocks, 2U);
+    BOOST_CHECK_EQUAL(consensus.nPQRecoveryRefreshCarrierDelayBlocks, 2U);
+    BOOST_CHECK_EQUAL(consensus.nPQRecoveryRefreshCarrierMinDepthBlocks, 2U);
+    BOOST_CHECK_EQUAL(consensus.nPQRecoveryRefreshSnapshotMinWorkBlocks, 1U);
+    BOOST_CHECK_EQUAL(consensus.nPQRecoveryRefreshCarrierMinWorkBlocks, 1U);
+    BOOST_CHECK_EQUAL(consensus.nPQRecoveryReadinessWindowBlocks, 20U);
 }
 
 struct BridgeV2CutoverTestingSetup : BasicTestingSetup {
@@ -1274,6 +1954,464 @@ BOOST_FIXTURE_TEST_CASE(syscoin_mint_manager_switches_at_bridge_v2_height, Bridg
 
     pnevmtxrootsdb = std::move(previous_roots_db);
     pnevmtxmintdb = std::move(previous_mint_db);
+}
+
+BOOST_FIXTURE_TEST_CASE(syscoin_mint_direct_vault_receipt, NEVMBurnChainSetup)
+{
+    const auto& params{Params().GetConsensus()};
+    const uint32_t activation{static_cast<uint32_t>(params.nPQActivationHeight)};
+    const WitnessV0KeyHash destination{uint160{}};
+    const uint256 commitment{1};
+    const auto make_proof = [&](uint8_t block, std::optional<uint256> payment, const NEVMMintReceiptLayout& layout) {
+        auto mint{MakeValidNEVMMintFixture(params, activation, destination, uint256{block}, payment, layout).mint};
+        pnevmtxrootsdb->FlushDataToCache({{mint.nBlockHash, {mint.nTxRoot, mint.nReceiptRoot}}});
+        return mint;
+    };
+    const auto check = [&](const CMintSyscoin& mint, uint32_t height, std::string_view reason) {
+        TxValidationState state;
+        NEVMMintTxSet reserved;
+        uint64_t guid{0};
+        CAmount amount{0};
+        std::string address;
+        std::optional<uint256> payment;
+        BOOST_REQUIRE_MESSAGE(CheckSyscoinMintInternal(mint, state, true, true, height, reserved, guid,
+                                                       amount, address, &payment) == reason.empty(), state.ToString());
+        BOOST_CHECK_EQUAL(state.GetRejectReason(), reason);
+        if (reason.empty()) {
+            BOOST_CHECK(!payment);
+            BOOST_CHECK_EQUAL(guid, 1U);
+            BOOST_CHECK_EQUAL(amount, 1);
+        }
+    };
+
+    auto direct{make_proof(77, {}, {})};
+    check(direct, activation - 1, "");
+    check(direct, activation, "mint-frame-proof-required");
+    const auto tx_hash{direct.nTxHash};
+    direct.nTxHash = uint256{2};
+    check(direct, activation - 1, "mint-verify-tx-hash");
+    direct.nTxHash = tx_hash;
+
+    const NEVMMintReceiptLayout intermediary{dev::bytes(20, 0x42)};
+    const auto indirect{make_proof(78, commitment, intermediary)};
+    check(indirect, activation, "mint-frame-proof-required");
+    const auto legacy{make_proof(79, {}, intermediary)};
+    check(legacy, activation - 1, "mint-invalid-contract-manager");
+    check(legacy, activation, "mint-frame-proof-required");
+    const auto eoa{make_proof(80, commitment, {})};
+    check(eoa, activation - 1, "mint-missing-freeze-log");
+    check(eoa, activation, "mint-frame-proof-required");
+
+    // The receipt layout changes above reuse the same transaction bytes.
+    pnevmtxmintdb->FlushDataToCache({direct.nTxHash});
+    check(direct, activation, "mint-exists");
+}
+
+BOOST_FIXTURE_TEST_CASE(syscoin_frame_mint_relay_carrier, TestingSetup)
+{
+    const FrameMintWire wire;
+    auto mint{wire.Make(uint256{1})};
+    const auto encode = [&] {
+        dev::bytes payload;
+        mint.SerializeData(payload);
+        return CScript{} << OP_RETURN << payload;
+    };
+    const auto pad_to = [&](size_t size) {
+        auto script{encode()};
+        BOOST_REQUIRE_LE(script.size(), size);
+        mint.vchTxParentNodes.resize(mint.vchTxParentNodes.size() + size - script.size(), 0);
+        script = encode();
+        while (script.size() > size) {
+            mint.vchTxParentNodes.pop_back();
+            script = encode();
+        }
+        while (script.size() < size) {
+            mint.vchTxParentNodes.push_back(0);
+            script = encode();
+        }
+        BOOST_REQUIRE_EQUAL(script.size(), size);
+        return script;
+    };
+    const auto carrier = [](const CScript& script) {
+        CMutableTransaction tx;
+        tx.nVersion = SYSCOIN_TX_VERSION_ALLOCATION_MINT;
+        tx.vin.emplace_back(COutPoint{uint256{2}, 0});
+        tx.vout.emplace_back(CENT, GetScriptForDestination(WitnessV0KeyHash{uint160{}}));
+        tx.vout.emplace_back(0, script);
+        tx.LoadAssets();
+        return tx;
+    };
+    const auto standard = [](const CMutableTransaction& tx, bool active, std::optional<unsigned> limit = MAX_OP_RETURN_RELAY) {
+        std::string reason;
+        return IsStandardTx(CTransaction{tx}, limit, g_bare_multi, g_dust, reason, true, false, active);
+    };
+
+    // Only the carrier policy is under test; consensus authenticates the trie.
+    auto tx{carrier(pad_to(MAX_SCRIPT_SIZE + 1))};
+    BOOST_CHECK(standard(tx, true));
+    BOOST_CHECK(!standard(tx, false));
+    BOOST_CHECK(!standard(tx, true, std::nullopt));
+    tx = carrier(pad_to(MAX_STANDARD_FRAME_MINT_SCRIPT_SIZE));
+    BOOST_CHECK(standard(tx, true));
+    CMutableTransaction decoded;
+    BOOST_REQUIRE(DecodeHexTx(decoded, EncodeHexTx(CTransaction{tx}), true, true));
+    BOOST_REQUIRE_EQUAL(decoded.vout.size(), 2U);
+    BOOST_CHECK_EQUAL(decoded.vout[1].scriptPubKey.size(), MAX_STANDARD_FRAME_MINT_SCRIPT_SIZE);
+    auto other{tx};
+    other.nVersion = 2;
+    BOOST_CHECK(!standard(other, true));
+    tx = carrier(pad_to(MAX_STANDARD_FRAME_MINT_SCRIPT_SIZE + 1));
+    BOOST_CHECK(!standard(tx, true));
+
+    mint = wire.Make(uint256{1});
+    tx = carrier(pad_to(MAX_SCRIPT_SIZE + 1));
+    mint.vchReceiptParentNodes[mint.posReceipt - 1] = 0x02;
+    BOOST_CHECK(!standard(carrier(encode()), true));
+    mint = wire.Make(uint256{1});
+    pad_to(MAX_SCRIPT_SIZE + 1);
+    dev::bytes payload;
+    mint.SerializeData(payload);
+    CScript noncanonical;
+    noncanonical << OP_RETURN << OP_PUSHDATA4;
+    for (unsigned shift{0}; shift < 32; shift += 8) {
+        noncanonical.push_back(static_cast<unsigned char>(payload.size() >> shift));
+    }
+    noncanonical.insert(noncanonical.end(), payload.begin(), payload.end());
+    BOOST_CHECK(!standard(carrier(noncanonical), true));
+}
+
+BOOST_FIXTURE_TEST_CASE(syscoin_frame_mint_large_receipt_proof, NEVMBurnChainSetup)
+{
+    auto params{Params().GetConsensus()};
+    const auto height{static_cast<uint32_t>(params.nPQActivationHeight)};
+    params.nBridgeV2StartBlock = height;
+    params.nCLReceiptStartBlock = height;
+    for (size_t log_bytes : {2U, 8192U, 18000U, 38000U}) {
+        FrameMintWire wire;
+        wire.unrelated_log_bytes = log_bytes;
+        auto mint{wire.Make(uint256{static_cast<uint8_t>(log_bytes / 8192 + 2)})};
+        pnevmtxrootsdb->FlushDataToCache({{mint.nBlockHash, {mint.nTxRoot, mint.nReceiptRoot}}});
+        dev::bytes payload;
+        mint.SerializeData(payload);
+        const auto script{CScript{} << OP_RETURN << payload};
+        BOOST_REQUIRE_LE(script.size(), MAX_STANDARD_FRAME_MINT_SCRIPT_SIZE);
+        if (log_bytes == 18000U) BOOST_REQUIRE_GT(script.size(), MAX_SCRIPT_SIZE);
+        const uint256 commitment{wire.commitment};
+        CMutableTransaction mtx;
+        mtx.nVersion = SYSCOIN_TX_VERSION_ALLOCATION_MINT;
+        mtx.vin.emplace_back(COutPoint{uint256{4}, 0});
+        mtx.vout.emplace_back(CENT, CScript{} << OP_2 << ToByteVector(p2mr::ShrincsPaymentRootFromCommitment(params.hashGenesisBlock, commitment)));
+        mtx.vout.emplace_back(0, script);
+        mtx.LoadAssets();
+        const CTransaction tx{mtx};
+        const auto& asset{tx.vout[0].assetInfo};
+        std::string reason;
+        BOOST_REQUIRE(IsStandardTx(tx, MAX_OP_RETURN_RELAY, g_bare_multi, g_dust, reason, true, false, true));
+        NEVMMintTxSet reserved;
+        TxValidationState state;
+        CAssetsMap in, out{{asset.nAsset, asset.nValue}};
+        BOOST_REQUIRE_MESSAGE(CheckSyscoinInputs(params, tx, tx.GetHash(), state, height, true, reserved, in, out), state.ToString());
+    }
+}
+
+BOOST_FIXTURE_TEST_CASE(syscoin_mint_frame_cutover, NEVMBurnChainSetup)
+{
+    // Use the same PQ activation that the node exposes as bridgeActivationHeight.
+    auto params{Params().GetConsensus()};
+    const auto height{static_cast<uint32_t>(params.nPQActivationHeight)};
+    params.nBridgeV2StartBlock = height - 1;
+    const FrameMintWire wire;
+    const uint256 commitment{wire.commitment};
+    const auto script = [&](const uint256& key) {
+        return CScript{} << OP_2 << ToByteVector(p2mr::ShrincsPaymentRootFromCommitment(params.hashGenesisBlock, key));
+    };
+    const auto check = [&](CMintSyscoin& mint, uint32_t at, const CScript& destination,
+                           NEVMMintTxSet& reserved, std::string_view reason) {
+        pnevmtxrootsdb->FlushDataToCache({{mint.nBlockHash, {mint.nTxRoot, mint.nReceiptRoot}}});
+        dev::bytes payload;
+        mint.SerializeData(payload);
+        CMutableTransaction mtx;
+        mtx.nVersion = SYSCOIN_TX_VERSION_ALLOCATION_MINT;
+        mtx.vout.emplace_back(10000, destination);
+        mtx.vout.emplace_back(0, CScript{} << OP_RETURN << payload);
+        mtx.LoadAssets();
+        const CTransaction tx{std::move(mtx)};
+        const auto& asset{tx.vout[0].assetInfo};
+        CAssetsMap in, out{{asset.nAsset, asset.nValue}};
+        TxValidationState state;
+        const auto before{reserved.size()};
+        const bool valid{CheckSyscoinInputs(params, tx, tx.GetHash(), state, at, true, reserved, in, out)};
+        BOOST_REQUIRE_MESSAGE(valid == reason.empty(), state.ToString() << " expected " << reason);
+        BOOST_CHECK_EQUAL(state.GetRejectReason(), reason);
+        BOOST_CHECK_EQUAL(reserved.size(), before + valid);
+        if (valid) BOOST_CHECK_EQUAL(reserved.count(mint.nTxHash), 1U);
+    };
+
+    NEVMMintTxSet reserved;
+    const WitnessV0KeyHash legacy{uint160{}};
+    auto old{MakeValidNEVMMintFixture(params, height - 1, legacy, uint256{1})};
+    check(old.mint, height - 1, GetScriptForDestination(legacy), reserved, "");
+    reserved.clear();
+    check(old.mint, height, script(commitment), reserved, "mint-frame-proof-required");
+    auto eoa{MakeValidNEVMMintFixture(params, height, legacy, uint256{3}, commitment)};
+    check(eoa.mint, height, script(commitment), reserved, "mint-frame-proof-required");
+    auto mint{wire.Make(uint256{2})};
+    check(mint, height - 1, script(commitment), reserved, "mint-verify-tx-hash");
+    params.nBridgeV2StartBlock = height + 1;
+    check(mint, height, script(commitment), reserved, "mint-frame-proof-required");
+    params.nBridgeV2StartBlock = height;
+    params.nCLReceiptStartBlock = height + 1;
+    check(mint, height, script(commitment), reserved, "mint-frame-proof-required");
+    params.nCLReceiptStartBlock = height;
+    check(mint, height, script(uint256{1}), reserved, "mint-mismatch-destination");
+    check(mint, height, script(commitment), reserved, "");
+    check(mint, height, script(commitment), reserved, "mint-duplicate-transfer");
+    reserved.clear();
+
+    uint8_t block{3};
+    const auto trial = [&](auto mutate, std::string_view reason = "mint-invalid-frame-deposit") {
+        auto candidate{wire};
+        mutate(candidate);
+        auto m{candidate.Make(uint256{block++})};
+        NEVMMintTxSet local;
+        check(m, height, script(commitment), local, reason);
+    };
+    trial([](auto& w) { w.chain = 57; });
+    trial([](auto& w) { w.tx_type = 2; }, "mint-frame-proof-required");
+    trial([](auto& w) { w.receipt_type = 1; }, "mint-frame-proof-required");
+    trial([](auto& w) { w.path = {0}; }, "mint-frame-proof-required");
+    trial([](auto& w) { w.path = {1}; }, "");
+    trial([](auto& w) { w.proofs = false; }, "");
+    trial([](auto& w) { w.witness_end ^= 1; }, "mint-verify-tx-hash");
+    trial([](auto& w) { w.duplicate_call = true; });
+    trial([](auto& w) { w.duplicate_log = true; });
+    trial([](auto& w) { w.misplaced = true; });
+    trial([](auto& w) { w.omit_result = true; });
+    trial([](auto& w) { w.no_event = true; });
+    trial([](auto& w) { w.failed_roll = true; }, "");
+    trial([](auto& w) { w.reverted_group = true; });
+    trial([](auto& w) { w.status = 0; });
+    trial([](auto& w) { w.status = 2; });
+    trial([](auto& w) { w.mode = 0; w.value = 0; });
+    trial([](auto& w) { w.sender.back() ^= 1; });
+    trial([](auto& w) { w.emitter.back() ^= 1; });
+    trial([](auto& w) { w.vault.back() ^= 1; });
+    trial([](auto& w) { w.freezer.front() = 1; });
+    trial([](auto& w) { w.freezer.back() ^= 1; });
+    trial([](auto& w) { w.guid.back() ^= 1; });
+    trial([](auto& w) { w.guid.front() = 1; });
+    trial([](auto& w) { w.event_data[31] ^= 1; });
+    trial([](auto& w) { w.event_data[32] ^= 1; });
+    trial([](auto& w) { w.value += 1; });
+    for (const size_t index : {0, 4, 35, 67, 99, 131}) {
+        trial([&](auto& w) { w.call_data[index] ^= 1; });
+    }
+    trial([](auto& w) { w.call_data.push_back(0); });
+    trial([](auto& w) { w.call_data.resize(100); });
+    trial([](auto& w) {
+        std::fill(w.call_data.begin() + 100, w.call_data.end(), 0);
+        std::fill(w.event_data.begin() + 32, w.event_data.end(), 0);
+    });
+    params.nNEVMChainID = 57;
+    trial([](auto& w) { w.chain = 57; }, "");
+    trial([](auto& w) { w.chain = 57; w.proofs = false; }, "");
+    params.nNEVMChainID = 5700;
+
+    // SYSCOIN: these Frame IDs were computed independently with the SDK.
+    // GUID 42 uses six decimals. Token 123 maps to index 7 for its registry.
+    const auto token = [&](uint64_t guid, uint64_t raw, uint64_t quantity, uint8_t token_id,
+                           const char* frame_id) {
+        auto t{wire};
+        t.value = 0;
+        std::fill(t.call_data.begin() + 48, t.call_data.begin() + 68, 0x66);
+        WriteBE64(t.call_data.data() + 28, raw);
+        t.call_data[99] = token_id;
+        WriteBE64(t.guid.data() + 24, guid);
+        WriteBE64(t.event_data.data() + 24, quantity);
+        const auto verify = [&](const FrameMintWire& input, uint64_t allocation, uint64_t amount,
+                                std::string_view reason) {
+            auto m{input.Make(uint256{block++})};
+            m.nTxHash = uint256{ParseHex(frame_id)};
+            m.voutAssets.clear();
+            m.voutAssets.emplace_back(allocation, std::vector<CAssetOutValue>{{0, amount}});
+            NEVMMintTxSet local;
+            check(m, height, script(commitment), local, reason);
+        };
+        verify(t, guid, quantity, "");
+        verify(t, params.nSYSXAsset, quantity, "mint-mismatch-destination");
+        verify(t, guid, quantity + 1, "mint-mismatch-destination");
+        for (const auto invalid : {uint64_t{0}, params.nSYSXAsset, token_id ? uint64_t{42} : (uint64_t{1} << 32) | 42}) {
+            auto bad{t};
+            WriteBE64(bad.guid.data() + 24, invalid);
+            verify(bad, guid, quantity, "mint-invalid-frame-deposit");
+        }
+        auto bad{t};
+        bad.value = 1;
+        verify(bad, guid, quantity, "mint-invalid-frame-deposit");
+        bad = t;
+        bad.call_data[36] = 1;
+        verify(bad, guid, quantity, "mint-invalid-frame-deposit");
+        if (token_id) {
+            bad = t;
+            WriteBE64(bad.event_data.data() + 24, quantity + 1);
+            verify(bad, guid, quantity + 1, "mint-invalid-frame-deposit");
+        }
+    };
+    token(42, 1000000, COIN, 0, "5e5e871a71cea614ff9e63e29afab76952235b1338e74386c7e6f1eedbebf163");
+    constexpr uint64_t nft{(uint64_t{7} << 32) | 42};
+    token(nft, 1, 1, 123, "acbb1235862944572f931a6529b32082ecfc1c76f19e9f031ae52a241eb9a0ef");
+    token(nft, 5, 5, 123, "ce8f5d314d490934db437cc29e797b1535f0b855b7f31f43d0363158c95f8234");
+
+    auto other_index{wire};
+    other_index.path = {1};
+    auto mismatched{other_index.Make(uint256{block++})};
+    mismatched.vchTxPath = wire.path;
+    mismatched.vchReceiptParentNodes = mint.vchReceiptParentNodes;
+    mismatched.nReceiptRoot = mint.nReceiptRoot;
+    check(mismatched, height, script(commitment), reserved, "mint-verify-tx-proof");
+    mint.vchTxPath = {1};
+    check(mint, height, script(commitment), reserved, "mint-verify-receipt-proof");
+    mint.vchTxPath = wire.path;
+    for (const auto offset : {mint.posTx, static_cast<uint16_t>(mint.posTx - 1)}) {
+        const auto& bytes{mint.vchTxParentNodes};
+        mint.nTxHash = uint256{dev::sha3(dev::bytesConstRef(bytes.data() + offset, bytes.size() - offset)).asBytes()};
+        check(mint, height, script(commitment), reserved, "mint-verify-tx-hash");
+    }
+    mint.nTxHash = wire.ExpectedID();
+    pnevmtxmintdb->FlushDataToCache({mint.nTxHash});
+    check(mint, height, script(commitment), reserved, "mint-exists");
+}
+
+BOOST_AUTO_TEST_CASE(syscoin_mint_authorization_survives_untrusted_representation_changes)
+{
+    struct RestoreDatabases {
+        std::unique_ptr<CNEVMTxRootsDB> roots{std::move(pnevmtxrootsdb)};
+        std::unique_ptr<CNEVMMintedTxDB> mints{std::move(pnevmtxmintdb)};
+        ~RestoreDatabases()
+        {
+            pnevmtxrootsdb = std::move(roots);
+            pnevmtxmintdb = std::move(mints);
+        }
+    } restore;
+    pnevmtxrootsdb = std::make_unique<CNEVMTxRootsDB>(DBParams{
+        .path = "mint_authorization_roots", .cache_bytes = 1 << 20,
+        .memory_only = true, .wipe_data = true});
+    pnevmtxmintdb = std::make_unique<CNEVMMintedTxDB>(DBParams{
+        .path = "mint_authorization_replay", .cache_bytes = 1 << 20,
+        .memory_only = true, .wipe_data = true});
+    const auto& params{Params().GetConsensus()};
+    const uint32_t height = std::max(params.nNexusStartBlock, params.nCLReceiptStartBlock);
+    const WitnessV0KeyHash destination{uint160{}};
+    auto fixture{MakeValidNEVMMintFixture(params, height, destination, uint256S("bc01"))};
+    const COutPoint funding{uint256S("bc02"), 0};
+    fixture.tx.vin.emplace_back(funding);
+    // This test starts at the authenticated-root boundary. Mutated proof bytes
+    // never receive new authority: the stored roots remain fixed throughout.
+    pnevmtxrootsdb->FlushDataToCache({{fixture.mint.nBlockHash,
+        {fixture.mint.nTxRoot, fixture.mint.nReceiptRoot}}});
+    BOOST_REQUIRE(pnevmtxrootsdb->FlushCacheToDisk());
+
+    const auto transaction = [](const CMintSyscoin& mint, CMutableTransaction tx) {
+        CDataStream encoded(SER_NETWORK, PROTOCOL_VERSION);
+        encoded << mint;
+        const auto bytes{MakeUCharSpan(encoded)};
+        const std::vector<unsigned char> payload{bytes.begin(), bytes.end()};
+        tx.vout[1].scriptPubKey = CScript{} << OP_RETURN << payload;
+        // Reparse the wire form, rather than preserving in-memory assetInfo
+        // from a previous payload after modifying its output commitments.
+        CDataStream wire(SER_NETWORK, PROTOCOL_VERSION);
+        wire << tx;
+        CMutableTransaction decoded;
+        wire >> decoded;
+        return CTransaction{std::move(decoded)};
+    };
+    const auto check = [&](const CTransaction& tx, NEVMMintTxSet& reservations,
+                           const bool just_check, const std::string& reason,
+                           const CAssetCoinInfo& funding_asset = CAssetCoinInfo{}) {
+        CCoinsView empty;
+        CCoinsViewCache inputs{&empty};
+        inputs.AddCoin(funding, Coin{CTxOut{1000000, CScript{} << OP_TRUE,
+                                         funding_asset}, 1, false}, false);
+        TxValidationState state;
+        CAmount fee{0};
+        CAssetsMap assets_in, assets_out;
+        BOOST_REQUIRE_MESSAGE(Consensus::CheckTxInputs(tx, state, inputs, height,
+            fee, assets_in, assets_out), state.ToString());
+        const bool accepted{CheckSyscoinInputs(params, tx, tx.GetHash(), state,
+            height, just_check, reservations, assets_in, assets_out)};
+        BOOST_CHECK_EQUAL(accepted, reason.empty());
+        if (!reason.empty()) {
+            BOOST_CHECK(state.IsInvalid());
+            BOOST_CHECK(!state.IsError());
+            if (reason != "any") BOOST_CHECK_EQUAL(state.GetRejectReason(), reason);
+        } else {
+            BOOST_CHECK(state.IsValid());
+            BOOST_CHECK(assets_in.empty());
+            BOOST_CHECK(assets_out.empty());
+        }
+    };
+    const CTransaction valid{transaction(fixture.mint, fixture.tx)};
+    for (const bool just_check : {false, true}) {
+        NEVMMintTxSet reservations;
+        check(valid, reservations, just_check, "");
+        BOOST_REQUIRE_EQUAL(reservations.count(fixture.mint.nTxHash), 1U);
+        BOOST_CHECK(!pnevmtxmintdb->ExistsTx(fixture.mint.nTxHash));
+        auto alternate{fixture.tx};
+        alternate.nLockTime = 1; // A different Core txid cannot reuse the burn.
+        check(transaction(fixture.mint, alternate), reservations, just_check,
+              "mint-duplicate-transfer");
+
+        const auto reject = [&](const CMintSyscoin& mint,
+                                const CMutableTransaction& tx,
+                                const std::string& reason,
+                                const CAssetCoinInfo& asset = CAssetCoinInfo{}) {
+            NEVMMintTxSet attempt;
+            check(transaction(mint, tx), attempt, just_check, reason, asset);
+            BOOST_CHECK(attempt.empty());
+        };
+        auto redirected{fixture.tx};
+        redirected.vout[0].scriptPubKey = GetScriptForDestination(
+            WitnessV0KeyHash{uint160(ParseHex("0100000000000000000000000000000000000000"))});
+        reject(fixture.mint, redirected, "mint-mismatch-destination");
+        CMintSyscoin extra_amount{valid};
+        extra_amount.voutAssets[0].values.emplace_back(2, 1);
+        auto extra_output{fixture.tx};
+        extra_output.vout.emplace_back(0, redirected.vout[0].scriptPubKey);
+        reject(extra_amount, extra_output, "mint-output-mismatch");
+        CMintSyscoin extra_asset{valid};
+        extra_asset.voutAssets.emplace_back(2, std::vector<CAssetOutValue>{{2, 1}});
+        reject(extra_asset, extra_output, "assetallocation-single-asset");
+        CMintSyscoin unspendable{valid};
+        unspendable.voutAssets[0].values[0].n = 1;
+        reject(unspendable, fixture.tx, "mint-mismatch-destination");
+        reject(fixture.mint, fixture.tx, "mint-no-asset-inputs", CAssetCoinInfo{1, 1});
+
+        // Every single-byte mutation is checked against the original roots.
+        // Recompute the claimed transaction hash to reach the proof check
+        // instead of relying only on its earlier hash comparison.
+        for (const bool mutate_receipt : {false, true}) {
+            const auto& bytes = mutate_receipt ? fixture.mint.vchReceiptParentNodes
+                                              : fixture.mint.vchTxParentNodes;
+            for (size_t i = 0; i < bytes.size(); ++i) {
+                BOOST_TEST_CONTEXT("receipt=" << mutate_receipt << " byte=" << i) {
+                    CMintSyscoin altered{valid};
+                    (mutate_receipt ? altered.vchReceiptParentNodes : altered.vchTxParentNodes)[i] ^= 1;
+                    if (!mutate_receipt) {
+                        const auto hash{dev::sha3(dev::bytesConstRef(
+                            altered.vchTxParentNodes.data() + altered.posTx,
+                            altered.vchTxParentNodes.size() - altered.posTx)).asBytes()};
+                        std::copy(hash.begin(), hash.end(), altered.nTxHash.begin());
+                    }
+                    reject(altered, fixture.tx, "any");
+                }
+            }
+        }
+    }
+    pnevmtxmintdb->FlushDataToCache({fixture.mint.nTxHash});
+    BOOST_REQUIRE(pnevmtxmintdb->FlushCacheToDisk());
+    NEVMMintTxSet next_block;
+    check(valid, next_block, false, "mint-exists");
+    BOOST_CHECK(next_block.empty());
 }
 
 BOOST_AUTO_TEST_CASE(asset_amount_aggregate_range_checks)
@@ -1715,6 +2853,87 @@ BOOST_AUTO_TEST_CASE(test_witness)
     UpdateInput(input1.vin[0], CombineSignatures(input1, input2, output1));
     CheckWithFlag(output1, input1, SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_WITNESS, true);
     CheckWithFlag(output1, input1, STANDARD_SCRIPT_VERIFY_FLAGS, true);
+}
+
+BOOST_AUTO_TEST_CASE(pq_owner_data_relay_limits)
+{
+    using namespace llmq::pq;
+    CMutableTransaction tx;
+    tx.nVersion = SYSCOIN_TX_VERSION_PQ_GLOBAL_KEY;
+    tx.vin.emplace_back(COutPoint{uint256{1}, 0});
+    tx.vin[0].scriptSig << std::vector<unsigned char>(65, 0);
+    GlobalKeyTxPayload registration;
+    registration.operation = GlobalKeyOperation::ROTATE;
+    registration.owner_type = GlobalKeyOwner::P2MR;
+    registration.pro_tx_hash = uint256{2};
+    registration.candidate.key_version = 2;
+    registration.candidate.public_key[0] = 1;
+    auto& child = registration.candidate.child_key_commitment;
+    child.generation = 1;
+    child.tree_id = uint256{3};
+    child.root = uint256{4};
+    registration.transaction_inputs_hash = CalcTxInputsHash(CTransaction{tx});
+    registration.owner_key_version = 1;
+    registration.owner_leaf_version = shrincs_dev::OWNER_SUITE;
+    registration.shrincs_owner_opening[0] = 1;
+    registration.next_owner_commitment[0] = 2;
+    // Relay checks encoding and input binding. Consensus verifies the signatures.
+    registration.shrincs_owner_authorization.assign(shrincs_dev::STATELESS_SIGNATURE_BYTES, 0xff);
+    registration.authorization[0] = registration.candidate_pop[0] = 0xff;
+    CDataStream stream{SER_NETWORK, PROTOCOL_VERSION};
+    stream << registration;
+    const auto payload{ToByteVector(MakeUCharSpan(stream))};
+    BOOST_REQUIRE_EQUAL(payload.size(), GlobalKeyTxPayload::MAX_WIRE_SIZE);
+    tx.vout.emplace_back(0, CScript{} << OP_RETURN << payload);
+    const auto check = [](const CMutableTransaction& candidate, bool standard, const std::string& expected = "scriptpubkey",
+                          bool active = true, std::optional<unsigned> limit = MAX_OP_RETURN_RELAY) {
+        std::string reason;
+        BOOST_CHECK_EQUAL(IsStandardTx(CTransaction{candidate}, limit, g_bare_multi, g_dust, reason, active, active), standard);
+        BOOST_CHECK_EQUAL(reason, standard ? "" : expected);
+    };
+    check(tx, true);
+    check(tx, false, "scriptpubkey", false);
+    check(tx, false, "scriptpubkey", true, std::nullopt);
+    auto changed = tx;
+    ++changed.vin[0].prevout.n;
+    check(changed, false);
+    for (size_t i : {0U, 1U}) {
+        changed = tx;
+        changed.vout[0].scriptPubKey[4 + i] ^= 1;
+        check(changed, false);
+    }
+    for (auto op : {OP_0, OP_RETURN}) {
+        changed = tx;
+        changed.vout[0].scriptPubKey << op;
+        check(changed, false);
+    }
+    CScript noncanonical;
+    noncanonical << OP_RETURN << OP_PUSHDATA4;
+    for (unsigned shift = 0; shift < 32; shift += 8) {
+        noncanonical.push_back(static_cast<unsigned char>(payload.size() >> shift));
+    }
+    noncanonical.insert(noncanonical.end(), payload.begin(), payload.end());
+    changed = tx;
+    changed.vout[0].scriptPubKey = noncanonical;
+    check(changed, false);
+    changed = tx;
+    changed.vout[0].nValue = 1;
+    check(changed, false);
+    changed = tx;
+    changed.vout.push_back(tx.vout[0]);
+    check(changed, false, "multi-op-return");
+    for (int version : {int{SYSCOIN_TX_VERSION_MN_REGISTER}, int{SYSCOIN_TX_VERSION_MN_UPDATE_REGISTRAR}}) {
+        changed = tx;
+        changed.nVersion = version;
+        check(changed, false);
+        changed.vout[0].scriptPubKey = CScript{} << OP_RETURN << std::vector<unsigned char>(MAX_SCRIPT_SIZE - 4);
+        check(changed, true);
+        changed.vout[0].scriptPubKey = CScript{} << OP_RETURN << std::vector<unsigned char>(MAX_SCRIPT_SIZE - 3);
+        check(changed, false);
+    }
+    changed = tx;
+    changed.nVersion = 2;
+    check(changed, false);
 }
 
 BOOST_AUTO_TEST_CASE(test_IsStandard)

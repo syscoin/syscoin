@@ -16,6 +16,9 @@
 #include <key_io.h>
 #include <logging.h>
 #include <core_io.h>
+#include <memusage.h>
+#include <node/pq_legacy_database.h>
+#include <script/p2mr.h>
 
 #include <algorithm>
 #include <unordered_set>
@@ -127,7 +130,197 @@ static bool ReadABIUint64(
     return true;
 }
 
-bool CheckSyscoinMintInternal(
+namespace {
+constexpr uint8_t NEVM_FRAME_TYPE{6};
+
+// keccak256("TokenFreezeP2MR(uint64,address,uint256,bytes32)").
+const dev::bytes& PaymentTopic()
+{
+    static const dev::bytes topic{ParseHex("790f91d89f22b48ca9aba89e835563a1103758239443bbd46a57d746ad87dbe6")};
+    return topic;
+}
+
+bool FrameUint(const dev::RLP& field, size_t width)
+{
+    return field.isInt() && field.size() <= width;
+}
+
+bool FramePair(const dev::RLP& pair, size_t width)
+{
+    return pair.itemCount() == 2 && FrameUint(pair[0], width) && FrameUint(pair[1], width);
+}
+
+dev::h256 TypedFrameHash(const dev::RLPStream& stream)
+{
+    dev::bytes bytes{NEVM_FRAME_TYPE};
+    bytes.insert(bytes.end(), stream.out().begin(), stream.out().end());
+    return dev::sha3(bytes);
+}
+
+struct FrameDeposit {
+    uint256 id;
+    uint256 commitment;
+    uint64_t asset{0};
+    CAmount amount{0};
+};
+
+// The two proven leaves share an index. The receipt payer need not be the
+// sender, and unrelated frames can log or fail independently of this call.
+bool MatchFrameDeposit(const dev::RLP& call, const dev::RLP& event, const dev::bytes& sender,
+                       uint64_t sysx, FrameDeposit& deposit)
+{
+    // freezeBurnP2MR(uint256,address,uint256,bytes32).
+    static const dev::bytes selector{ParseHex("bb456cb8")};
+    const auto data{call[5].toBytesConstRef()};
+    const auto topics{event[1]};
+    if (data.size() != 132 || !std::equal(selector.begin(), selector.end(), data.begin()) ||
+        !std::all_of(data.begin() + 36, data.begin() + 48, [](uint8_t c) { return c == 0; }) ||
+        topics.itemCount() != 3 || event[2].size() != 64 || topics[2].size() != 32) return false;
+
+    const auto args{event[2].toBytes()};
+    uint64_t guid{0}, sats{0};
+    const auto freezer{topics[2].toBytes()};
+    if (!ReadABIUint64(topics[1].toBytes(), 0, true, guid) || guid == 0 ||
+        !std::all_of(freezer.begin(), freezer.begin() + 12, [](uint8_t c) { return c == 0; }) ||
+        !std::equal(sender.begin(), sender.end(), freezer.begin() + 12) ||
+        !ReadABIUint64(args, 0, true, sats) || sats == 0 || sats > MAX_MONEY) return false;
+
+    if (!std::equal(args.begin() + 32, args.end(), data.begin() + 100)) return false;
+    const auto units{dev::fromBigEndian<dev::u256>(data.cropped(4, 32))};
+    const auto value{call[4].toInt<dev::u256>()};
+    const bool native{std::all_of(data.begin() + 48, data.begin() + 68, [](uint8_t c) { return c == 0; })};
+    const bool indexed{std::any_of(data.begin() + 68, data.begin() + 100, [](uint8_t c) { return c != 0; })};
+    if (native) {
+        if (guid != sysx || indexed || value != units || units != dev::u256{sats} * 10000000000ULL) return false;
+    } else {
+        // SYSCOIN: the authenticated V2 vault event supplies the registered
+        // asset and scaled ERC-20 amount. The high word is a registry index,
+        // not the raw 256-bit token ID. ERC-721/1155 quantities are unscaled.
+        const auto asset_id{static_cast<uint32_t>(guid)};
+        if (asset_id == 0 || asset_id == sysx || value != 0 || units == 0 ||
+            indexed != ((guid >> 32) != 0) || (indexed && units != sats)) return false;
+    }
+    deposit.asset = guid;
+    std::copy(args.begin() + 32, args.end(), deposit.commitment.begin());
+    deposit.amount = static_cast<CAmount>(sats);
+    return !deposit.commitment.IsNull();
+}
+
+// A single replay key covers the whole transaction. Scan every frame even
+// after finding the vault event to reject ambiguous deposits.
+bool CheckFrameEvents(const Consensus::Params& params, const dev::RLP& logs, const dev::RLP& frame,
+                      const dev::bytes& sender, bool vault_call, FrameDeposit& deposit)
+{
+    const auto log_count{logs.itemCount()};
+    for (size_t j{0}; j < log_count; ++j) {
+        const auto log{logs[j]};
+        if (log.itemCount() != 3 || log[0].size() != 20 || !log[1].isList() || !log[2].isData()) return false;
+        const auto topics{log[1]};
+        const auto topic_count{topics.itemCount()};
+        if (topic_count > 4) return false;
+        for (size_t k{0}; k < topic_count; ++k) {
+            if (topics[k].size() != 32) return false;
+        }
+        if (log[0].toBytes() != params.vchSyscoinVaultManager || topic_count == 0) continue;
+        const auto topic{topics[0].toBytes()};
+        if (topic == params.vchTokenFreezeMethod) return false;
+        if (topic != PaymentTopic()) continue;
+        if (!vault_call || deposit.amount != 0 ||
+            !MatchFrameDeposit(frame, log, sender, params.nSYSXAsset, deposit)) return false;
+    }
+    return true;
+}
+
+// SYSCOIN: The Frame ID commits to the signing preimage and the ordered
+// witness digests. Reuse authenticated RLP except for PROOF data, which
+// signs [claim, witnessLength]. Execution authorization comes from NEVM.
+bool DecodeFrameDeposit(const Consensus::Params& params, const dev::RLP& tx,
+                        const dev::RLP& receipt, FrameDeposit& deposit)
+{
+    constexpr unsigned VERIFY{1}, SENDER{2}, PROOF{3};
+    constexpr unsigned APPROVE_PAYMENT{1}, APPROVE_EXECUTION{2}, ATOMIC{4};
+    constexpr unsigned FAILED{0}, SUCCESS{1}, SKIPPED{2};
+    const auto& vault{params.vchSyscoinVaultManager};
+    if (vault.size() != 20 || vault == dev::bytes(20) ||
+        tx.itemCount() != 7 || !FrameUint(tx[0], 4) || tx[0].toInt<unsigned>() != params.nNEVMChainID ||
+        !tx[1].isList() || tx[1].itemCount() != 0 || !FrameUint(tx[2], 8) ||
+        tx[2].toInt<uint64_t>() == UINT64_MAX || tx[3].size() != 20 ||
+        !FramePair(tx[5], 32) || !tx[6].isList() || tx[6].itemCount() != 0 ||
+        receipt.itemCount() != 3 || !FrameUint(receipt[0], 8) || receipt[1].size() != 20) return false;
+
+    const auto sender{tx[3].toBytes()};
+    const auto frames{tx[4]}, results{receipt[2]};
+    const auto count{frames.itemCount()};
+    if (sender == dev::bytes(20) || count == 0 || count > 64 || results.itemCount() != count) return false;
+
+    dev::RLPStream signing{7};
+    for (size_t i{0}; i < 4; ++i) signing.append(tx[i]);
+    signing.appendList(count);
+    dev::bytes digests;
+    bool seen_call{false}, proof_prefix{true};
+    bool atomic{false}, skipped{false}, retained{false};
+    for (size_t i{0}; i < count; ++i) {
+        const auto frame{frames[i]}, result{results[i]};
+        if (frame.itemCount() != 6 || !FrameUint(frame[0], 1) || !FrameUint(frame[1], 1) ||
+            !frame[2].isData() || (frame[2].size() != 0 && frame[2].size() != 20) ||
+            !FramePair(frame[3], 8) || !FrameUint(frame[4], 32) || !frame[5].isData() ||
+            result.itemCount() != 3 || !FrameUint(result[0], 1) ||
+            !FramePair(result[1], 8) || !result[2].isList()) return false;
+
+        const unsigned mode{frame[0].toInt()}, flags{frame[1].toInt()}, status{result[0].toInt()};
+        const auto target{frame[2].size() == 0 ? sender : frame[2].toBytes()};
+        const auto gas{frame[3]}, used{result[1]}, logs{result[2]};
+        const bool has_logs{logs.itemCount() != 0};
+        if (mode > PROOF || flags > 7 || (mode != SENDER && frame[4].size() != 0) ||
+            ((flags & APPROVE_EXECUTION) && target != sender) || ((flags & ATOMIC) && i + 1 == count) ||
+            ((atomic || (flags & ATOMIC)) &&
+             (mode == VERIFY || (flags & (APPROVE_PAYMENT | APPROVE_EXECUTION)))) ||
+            status > SKIPPED || (status == SKIPPED) != skipped || (skipped && used[0].size() != 0) ||
+            used[0].toInt<uint64_t>() > gas[0].toInt<uint64_t>() ||
+            used[1].toInt<uint64_t>() > gas[1].toInt<uint64_t>() ||
+            (status != SUCCESS && (mode == VERIFY || mode == PROOF || has_logs || used[1].size()))) {
+            return false;
+        }
+
+        // A later failure in an atomic group rolls back earlier effects too.
+        if (status == FAILED && retained) return false;
+        atomic = flags & ATOMIC;
+        skipped = atomic && status != SUCCESS;
+        retained = atomic && (retained || has_logs || used[1].size());
+
+        if (mode == PROOF) {
+            const auto data{frame[5].toBytesConstRef()};
+            if (!proof_prefix || flags || gas[1].size() || data.size() < 64 ||
+                std::all_of(data.begin(), data.begin() + 32, [](uint8_t c) { return c == 0; }) ||
+                used[0].toInt<uint64_t>() != gas[0].toInt<uint64_t>() || has_logs) return false;
+            signing.appendList(6);
+            for (size_t j{0}; j < 5; ++j) signing.append(frame[j]);
+            signing.appendList(2).append(data.cropped(0, 64)).append(dev::u256{data.size() - 64});
+            const auto digest{dev::sha3(data.cropped(64)).asBytes()};
+            digests.insert(digests.end(), digest.begin(), digest.end());
+        } else {
+            proof_prefix = false;
+            signing.append(frame);
+        }
+
+        const bool vault_call{target == vault};
+        if (vault_call) {
+            if (seen_call || mode != SENDER || status != SUCCESS) return false;
+            seen_call = true;
+        }
+        if (!CheckFrameEvents(params, logs, frame, sender, vault_call, deposit)) return false;
+    }
+    if (!seen_call || deposit.amount == 0) return false;
+    signing.append(tx[5]).append(tx[6]);
+    dev::RLPStream identity{2};
+    identity.append(TypedFrameHash(signing)).append(dev::sha3(digests));
+    deposit.id = uint256{TypedFrameHash(identity).asBytes()};
+    return true;
+}
+} // namespace
+
+static bool CheckSyscoinMintInternal(
+    const Consensus::Params& consensus,
     const CMintSyscoin &mintSyscoin,
     TxValidationState &state,
     const bool &fJustCheck,
@@ -136,7 +329,9 @@ bool CheckSyscoinMintInternal(
     NEVMMintTxSet &setMintTxs,
     uint64_t &nAssetFromLog,
     CAmount &outputAmount,
-    std::string &witnessAddress) {
+    std::string &witnessAddress,
+    std::optional<uint256>* payment_commitment) {
+    if (payment_commitment) payment_commitment->reset();
     NEVMTxRoot txRootDB;
     if (!pnevmtxrootsdb || !pnevmtxrootsdb->ReadTxRoots(mintSyscoin.nBlockHash, txRootDB)) {
         return FormatSyscoinErrorMessage(state, "mint-txroot-missing", fJustCheck);
@@ -174,10 +369,10 @@ bool CheckSyscoinMintInternal(
     const dev::RLP rlpTxValue(vchTxValueRef);
     const dev::bytesConstRef vchTxPathRef(mintSyscoin.vchTxPath.data(), mintSyscoin.vchTxPath.size());
 
-    const dev::h256 txHash = dev::sha3(vchTxValueRef);
-    std::vector<unsigned char> vchTxHash(txHash.asBytes());
-    std::reverse(vchTxHash.begin(), vchTxHash.end());
-    if (uint256S(HexStr(vchTxHash)) != mintSyscoin.nTxHash) {
+    // SYSCOIN: the same height gates P2MR outputs and the Frame that authorizes
+    // the vault deposit. There is no intervening EOA-to-P2MR deposit format.
+    const bool frame_active{p2mr::IsActive(consensus.nPQActivationHeight, nHeight)};
+    if (!frame_active && uint256{dev::sha3(vchTxValueRef).asBytes()} != mintSyscoin.nTxHash) {
         return FormatSyscoinErrorMessage(state, "mint-verify-tx-hash", fJustCheck);
     }
     // A positive replay lookup can reject before the expensive MPT proofs. A
@@ -196,6 +391,32 @@ bool CheckSyscoinMintInternal(
                      rlpTxRoot, &txEnvelopeType)) {
         return FormatSyscoinErrorMessage(state, "mint-verify-tx-proof", fJustCheck);
     }
+    if (frame_active) {
+        // After cutover there is no legacy fallback. Both type bytes are
+        // authenticated by the MPT proofs at the same canonical RLP index.
+        if (!payment_commitment || !fBridgeCanonicalActive ||
+            !p2mr::IsActive(consensus.nBridgeV2StartBlock, nHeight) ||
+            txEnvelopeType != NEVM_FRAME_TYPE || receiptEnvelopeType != NEVM_FRAME_TYPE ||
+            !FrameUint(dev::RLP{vchTxPathRef}, 8)) {
+            return FormatSyscoinErrorMessage(state, "mint-frame-proof-required", fJustCheck);
+        }
+        FrameDeposit deposit;
+        if (!DecodeFrameDeposit(consensus, rlpTxValue, rlpReceiptValue, deposit)) {
+            return FormatSyscoinErrorMessage(state, "mint-invalid-frame-deposit", fJustCheck);
+        }
+        if (deposit.id != mintSyscoin.nTxHash) {
+            return FormatSyscoinErrorMessage(state, "mint-verify-tx-hash", fJustCheck);
+        }
+        if (setMintTxs.count(deposit.id)) {
+            return state.Invalid(TxValidationResult::TX_MINT_DUPLICATE, "mint-duplicate-transfer");
+        }
+        nAssetFromLog = deposit.asset;
+        outputAmount = deposit.amount;
+        witnessAddress.clear();
+        *payment_commitment = deposit.commitment;
+        return true;
+    }
+
     // Before activation, type 0x7f failed proof matching under the historical
     // exclusive-bound parser. Preserve that rejection while using the correct
     // inclusive EIP-2718 decoder.
@@ -221,7 +442,6 @@ bool CheckSyscoinMintInternal(
     if (!rlpLogs.isList() || itemCount < 1 || itemCount > 10) {
         return FormatSyscoinErrorMessage(state, "mint-invalid-receipt-logs-count", fJustCheck);
     }
-    const Consensus::Params& consensus = Params().GetConsensus();
     // Inclusive cutover: below H prove legacy vault; at/above H prove V2 vault.
     // Uses nBridgeV2StartBlock (not nCLReceiptStartBlock) so canonical receipt
     // hardening can remain active while V2 is still undeployed.
@@ -231,10 +451,10 @@ bool CheckSyscoinMintInternal(
             : consensus.vchSyscoinVaultManager;
     const std::vector<unsigned char>& vchFreezeTopic = consensus.vchTokenFreezeMethod;
 
+    nAssetFromLog = 0;
+    outputAmount = 0;
+    witnessAddress.clear();
     for (size_t i = 0; i < itemCount; ++i) {
-        nAssetFromLog = 0;
-        outputAmount = 0;
-        witnessAddress.clear();
         const dev::RLP& rlpLog = rlpLogs[i];
         if (!rlpLog.isList() || rlpLog.itemCount() < 3) {
             continue;
@@ -254,7 +474,7 @@ bool CheckSyscoinMintInternal(
         if (fBridgeCanonicalActive && rlpLog.itemCount() != 3) {
             return FormatSyscoinErrorMessage(state, "mint-log-invalid-field-count", fJustCheck);
         }
-        // TokenFreeze(uint64,address,uint256,string) has exactly two indexed arguments.
+        // The historical vault event has two indexed arguments.
         if ((fBridgeCanonicalActive && rlpLogTopics.itemCount() != 3) ||
             (!fBridgeCanonicalActive && rlpLogTopics.itemCount() < 3)) {
             return FormatSyscoinErrorMessage(state, "mint-log-invalid-topics-count", fJustCheck);
@@ -388,19 +608,34 @@ bool CheckSyscoinMintInternal(
     if(nChainID != (dev::u256(Params().GetConsensus().nNEVMChainID))) {
         return FormatSyscoinErrorMessage(state, "mint-invalid-chainid", fJustCheck);
     }
-    dev::bytes vchAddress = rlpTxValue[toFieldIndex].toBytes(dev::RLP::VeryStrict);
+    const dev::bytes vchAddress = rlpTxValue[toFieldIndex].toBytes(dev::RLP::VeryStrict);
     if (vchAddress.size() != 20) {
         return FormatSyscoinErrorMessage(state, "mint-invalid-address-length", fJustCheck);
     }
-    const dev::Address address160(vchAddress);
-    // Verify "to" address matches the height-selected vault manager.
-    if (vchManagerAddress != address160.asBytes()) {
+    if (vchManagerAddress != vchAddress) {
         return FormatSyscoinErrorMessage(state, "mint-invalid-contract-manager", fJustCheck);
     }
     
     return true;
 }
-bool CheckSyscoinMint(
+bool CheckSyscoinMintInternal(
+    const CMintSyscoin &mintSyscoin,
+    TxValidationState &state,
+    const bool &fJustCheck,
+    const bool fBridgeCanonicalActive,
+    const uint32_t &nHeight,
+    NEVMMintTxSet &setMintTxs,
+    uint64_t &nAssetFromLog,
+    CAmount &outputAmount,
+    std::string &witnessAddress,
+    std::optional<uint256>* payment_commitment) {
+    return CheckSyscoinMintInternal(Params().GetConsensus(), mintSyscoin, state, fJustCheck,
+                                    fBridgeCanonicalActive, nHeight, setMintTxs, nAssetFromLog,
+                                    outputAmount, witnessAddress, payment_commitment);
+}
+
+static bool CheckSyscoinMint(
+    const Consensus::Params& consensus,
     const CTransaction &tx,
     const uint256 &txHash,
     TxValidationState &state,
@@ -417,24 +652,35 @@ bool CheckSyscoinMint(
         return FormatSyscoinErrorMessage(state, "mint-unserialize-failed", fJustCheck);
     }
     std::string witnessAddress;
+    std::optional<uint256> payment_commitment;
     uint64_t nAssetFromLog;
     CAmount outputAmount;
     const bool fBridgeCanonicalActive =
-        nHeight >= (uint32_t)Params().GetConsensus().nCLReceiptStartBlock;
-    if(!CheckSyscoinMintInternal(mintSyscoin, state, fJustCheck, fBridgeCanonicalActive,
-                                nHeight, setMintTxs, nAssetFromLog, outputAmount, witnessAddress)) {
+        nHeight >= (uint32_t)consensus.nCLReceiptStartBlock;
+    if(!CheckSyscoinMintInternal(consensus, mintSyscoin, state, fJustCheck, fBridgeCanonicalActive,
+                                nHeight, setMintTxs, nAssetFromLog, outputAmount, witnessAddress, &payment_commitment)) {
         return false; // state filled in by CheckSyscoinMintInternal
     }
+    if (p2mr::IsActive(consensus.nPQActivationHeight, nHeight) && !payment_commitment) {
+        return FormatSyscoinErrorMessage(state, "mint-payment-commitment-required", fJustCheck);
+    }
+    const CScript payment_script{payment_commitment ?
+        CScript{} << OP_2 << ToByteVector(p2mr::ShrincsPaymentRootFromCommitment(consensus.hashGenesisBlock, *payment_commitment)) : CScript{}};
     bool bFoundDest = false;
     for (const auto &vout : tx.vout) {
         if (vout.scriptPubKey.IsUnspendable()) {
             continue;
         }
-        CTxDestination dest;
-        if (!ExtractDestination(vout.scriptPubKey, dest)) {
-            return FormatSyscoinErrorMessage(state, "mint-extract-destination", fJustCheck);  
+        bool matches;
+        if (payment_commitment) {
+            matches = vout.scriptPubKey == payment_script;
+        } else {
+            CTxDestination dest;
+            if (!ExtractDestination(vout.scriptPubKey, dest))
+                return FormatSyscoinErrorMessage(state, "mint-extract-destination", fJustCheck);
+            matches = EncodeDestination(dest) == witnessAddress;
         }
-        if (EncodeDestination(dest) == witnessAddress && vout.assetInfo.nAsset == nAssetFromLog && vout.assetInfo.nValue == outputAmount) {
+        if (matches && vout.assetInfo.nAsset == nAssetFromLog && vout.assetInfo.nValue == outputAmount) {
             bFoundDest = true;
             break;
         }
@@ -495,6 +741,20 @@ bool CheckSyscoinMint(
     return true;
 }
 
+bool CheckSyscoinMint(
+    const CTransaction &tx,
+    const uint256 &txHash,
+    TxValidationState &state,
+    const uint32_t &nHeight,
+    const bool &fJustCheck,
+    NEVMMintTxSet &setMintTxs,
+    CAssetsMap &mapAssetIn,
+    CAssetsMap &mapAssetOut
+) {
+    return CheckSyscoinMint(Params().GetConsensus(), tx, txHash, state, nHeight, fJustCheck,
+                            setMintTxs, mapAssetIn, mapAssetOut);
+}
+
 bool DisconnectMintAsset(const CTransaction &tx, NEVMMintTxSet &setMintTxs){
     CMintSyscoin mintSyscoin(tx);
     if(mintSyscoin.IsNull()) {
@@ -522,7 +782,7 @@ bool CheckSyscoinInputs(const Consensus::Params& params, const CTransaction& tx,
             }
         }
         if(IsSyscoinMintTx(tx.nVersion)) {
-            good = CheckSyscoinMint(tx, txHash, state, nHeight, fJustCheck, setMintTxs, mapAssetIn, mapAssetOut);
+            good = CheckSyscoinMint(params, tx, txHash, state, nHeight, fJustCheck, setMintTxs, mapAssetIn, mapAssetOut);
         }
         else if (IsAssetAllocationTx(tx.nVersion)) {
             good = CheckAssetAllocationInputs(tx, txHash, state, nHeight, fJustCheck, mapAssetIn, mapAssetOut);
@@ -530,6 +790,9 @@ bool CheckSyscoinInputs(const Consensus::Params& params, const CTransaction& tx,
         if (good && tx.HasAssets() && mapAssetIn != mapAssetOut) {
             return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-txns-asset-io-mismatch");
         }
+    } catch (const dbwrapper_error& e) {
+        // SYSCOIN: A local database failure says nothing about mint validity.
+        return state.Error(e.what());
     } catch (const std::exception& e) {
         return FormatSyscoinErrorMessage(state, e.what(), fJustCheck);
     } catch (...) {
@@ -624,11 +887,247 @@ bool CheckAssetAllocationInputs(const CTransaction &tx, const uint256& txHash, T
     }  
     return true;
 }
-// called on connect
+// SYSCOIN BEGIN: Revoke roots and retain recovery intent in one durable batch.
+namespace {
+// Legacy root keys serialize to 32 bytes, so this one-byte key cannot collide.
+constexpr uint8_t DB_NEVM_ROOT_DISCONNECT{'D'};
+constexpr uint8_t DB_NEVM_ROOT_PUBLISHED_TIP{'T'};
+constexpr uint8_t DB_NEVM_ROOT_SCHEMA{'V'};
+constexpr uint8_t DB_NEVM_ROOT_UNDO{'U'};
 
+bool SameNEVMRoots(const NEVMTxRoot& left, const NEVMTxRoot& right)
+{
+    return left.nTxRoot == right.nTxRoot && left.nReceiptRoot == right.nReceiptRoot;
+}
+
+bool SameNEVMRoots(const std::optional<NEVMTxRoot>& left,
+                   const std::optional<NEVMTxRoot>& right)
+{
+    return left.has_value() == right.has_value() &&
+           (!left || SameNEVMRoots(*left, *right));
+}
+}
+
+CNEVMTxRootsDB::CNEVMTxRootsDB(const DBParams& params) : CDBWrapper(params)
+{
+    const auto read_record = [this](uint8_t record_key, auto& value,
+                                    std::size_t expected_size, const char* message) {
+        std::unique_ptr<CDBIterator> it{NewIterator()};
+        it->Seek(record_key);
+        it->CheckStatus();
+        uint8_t key;
+        if (!it->Valid() || !it->GetKeyExact(key) || key != record_key) return false;
+        if (it->GetValueSize() != expected_size || !it->GetValueExact(value)) {
+            throw dbwrapper_error(message);
+        }
+        return true;
+    };
+    LOCK(cs_cache);
+    uint32_t schema{0};
+    if (read_record(DB_NEVM_ROOT_SCHEMA, schema, sizeof(schema),
+                    "Invalid NEVM root schema; restart with -reindex")) {
+        if (schema != node::NEVM_ROOT_SCHEMA_VERSION) {
+            throw dbwrapper_error("Unsupported NEVM root schema; restart with -reindex");
+        }
+    } else {
+        // A legacy root table cannot establish whether a missing inverse means
+        // no previous owner. Initialize only an empty database; CDBWrapper may
+        // already have created its own obfuscation metadata.
+        std::unique_ptr<CDBIterator> it{NewIterator()};
+        it->SeekToFirst();
+        if (it->Valid()) {
+            std::string key;
+            if (it->GetKeyExact(key) && key == std::string("\000obfuscate_key", 14)) it->Next();
+        }
+        it->CheckStatus();
+        if (it->Valid()) {
+            throw dbwrapper_error("Legacy NEVM roots lack ownership undo; restart with -reindex to rebuild");
+        }
+        if (!CDBWrapper::Write(DB_NEVM_ROOT_SCHEMA, node::NEVM_ROOT_SCHEMA_VERSION, /*fSync=*/true)) {
+            throw dbwrapper_error("Failed to initialize NEVM root schema");
+        }
+    }
+    NEVMRootDisconnect disconnect;
+    if (read_record(DB_NEVM_ROOT_DISCONNECT, disconnect, 4 * uint256::size(),
+                    "Invalid pending NEVM root disconnect record")) {
+        if (!disconnect.IsValid()) {
+            throw dbwrapper_error("Invalid pending NEVM root disconnect record");
+        }
+        m_pending_disconnect = disconnect;
+    }
+    uint256 published_tip;
+    if (read_record(DB_NEVM_ROOT_PUBLISHED_TIP, published_tip, uint256::size(),
+                    "Invalid published NEVM root tip record")) {
+        if (published_tip.IsNull()) {
+            throw dbwrapper_error("Invalid published NEVM root tip record");
+        }
+        m_published_tip = published_tip;
+    }
+}
+
+std::optional<NEVMRootDisconnect> CNEVMTxRootsDB::GetPendingDisconnect() const
+{
+    LOCK(cs_cache);
+    return m_pending_disconnect;
+}
+
+std::optional<uint256> CNEVMTxRootsDB::GetPublishedTip() const
+{
+    LOCK(cs_cache);
+    return m_published_tip;
+}
+
+bool CNEVMTxRootsDB::ReadRootUndoLocked(const uint256& carrier, NEVMRootUndo& undo)
+{
+    AssertLockHeld(cs_cache);
+    if (const auto cached{m_root_undo.find(carrier)}; cached != m_root_undo.end()) {
+        undo = cached->second;
+        return true;
+    }
+    const auto key{std::make_pair(DB_NEVM_ROOT_UNDO, carrier)};
+    std::unique_ptr<CDBIterator> it{NewIterator()};
+    it->Seek(key);
+    it->CheckStatus();
+    std::pair<uint8_t, uint256> stored_key;
+    if (!it->Valid() || !it->GetKeyExact(stored_key) || stored_key != key) return false;
+    NEVMRootUndo stored;
+    constexpr size_t without_previous{2 + 4 * uint256::size()};
+    constexpr size_t with_previous{without_previous + 2 * uint256::size()};
+    const auto size{it->GetValueSize()};
+    if ((size != without_previous && size != with_previous) || !it->GetValueExact(stored) || carrier.IsNull() ||
+        stored.parent.IsNull() || stored.parent == carrier) {
+        throw dbwrapper_error("Malformed NEVM root undo; restart with -reindex");
+    }
+    undo = std::move(stored);
+    return true;
+}
+
+bool CNEVMTxRootsDB::ReadRootUndo(const uint256& carrier, NEVMRootUndo& undo)
+{
+    LOCK(cs_cache);
+    return ReadRootUndoLocked(carrier, undo);
+}
+
+void CNEVMTxRootsDB::StageConnect(const uint256& carrier, const uint256& parent,
+                                const uint256& block_hash, const NEVMTxRoot& roots)
+{
+    LOCK(cs_cache);
+    if (carrier.IsNull() || parent.IsNull() || carrier == parent || m_pending_disconnect) {
+        throw dbwrapper_error("Cannot stage NEVM root ownership against an unresolved parent");
+    }
+    std::optional<NEVMTxRoot> previous;
+    NEVMTxRoot current;
+    if (ReadTxRootsLocked(block_hash, current)) {
+        previous = current;
+    } else if (!m_pending_erases.contains(block_hash) && CDBWrapper::Exists(block_hash)) {
+        throw dbwrapper_error("Malformed previous NEVM roots; restart with -reindex");
+    }
+    NEVMRootUndo undo;
+    if (ReadRootUndoLocked(carrier, undo)) {
+        if (undo.parent != parent || undo.block_hash != block_hash ||
+            !SameNEVMRoots(undo.roots, roots) ||
+            (!SameNEVMRoots(undo.previous, previous) &&
+             (!previous || !SameNEVMRoots(*previous, roots)))) {
+            throw dbwrapper_error("NEVM root undo conflicts with its carrier or parent ownership");
+        }
+    } else {
+        // Stage the inverse first. A failed allocation can leave extra inverse
+        // metadata, but must never publish a root without its recovery record.
+        m_root_undo.emplace(carrier, NEVMRootUndo{parent, block_hash, roots, previous});
+    }
+    mapCache.insert_or_assign(block_hash, roots);
+    m_pending_erases.erase(block_hash);
+}
+
+bool CNEVMTxRootsDB::FlushRootUndoLocked(bool sync)
+{
+    AssertLockHeld(cs_cache);
+    return nevm_cache_detail::FlushCache(
+        *this, m_root_undo, /*chunk_items=*/4096, sync,
+        [](CDBBatch& batch, const auto& entry) {
+            batch.Write(std::make_pair(DB_NEVM_ROOT_UNDO, entry.first), entry.second);
+        },
+        [this](CDBBatch& batch, bool flush_sync) { return WriteCacheBatch(batch, flush_sync); });
+}
+
+bool CNEVMTxRootsDB::FlushRootUndo(bool sync)
+{
+    LOCK(cs_cache);
+    return FlushRootUndoLocked(sync);
+}
+
+std::size_t CNEVMTxRootsDB::GetRootUndoMemoryUsage() const
+{
+    LOCK(cs_cache);
+    return memusage::DynamicUsage(m_root_undo);
+}
+
+bool CNEVMTxRootsDB::RecordPublishedTip(const uint256& target)
+{
+    LOCK(cs_cache);
+    if (target.IsNull()) return false;
+    // The source cursor must never survive without every inverse needed to
+    // undo its suffix, including roots still waiting in the put cache.
+    if (!FlushRootUndoLocked(/*sync=*/true)) return false;
+    if (m_published_tip == target) return true;
+    CDBBatch batch(*this);
+    batch.Write(DB_NEVM_ROOT_PUBLISHED_TIP, target);
+    if (!WriteCacheBatch(batch, /*sync=*/true)) return false;
+    m_published_tip = target;
+    return true;
+}
+
+bool CNEVMTxRootsDB::BeginDisconnect(const NEVMRootDisconnect& disconnect)
+{
+    LOCK(cs_cache);
+    if (m_pending_disconnect || !disconnect.IsValid()) return false;
+    // A just-connected child can still have a cached-only inverse. The
+    // durable revocation must not outlive the record needed to resolve it.
+    if (!FlushRootUndoLocked(/*sync=*/true)) return false;
+    CDBBatch batch(*this);
+    batch.Write(DB_NEVM_ROOT_DISCONNECT, disconnect);
+    batch.Erase(disconnect.block_hash);
+    if (!WriteCacheBatch(batch, /*sync=*/true)) return false;
+    m_pending_disconnect = disconnect;
+    mapCache.erase(disconnect.block_hash);
+    m_pending_erases.erase(disconnect.block_hash);
+    return true;
+}
+
+bool CNEVMTxRootsDB::CompleteRootRecovery(
+    const uint256& recovered_tip, const std::optional<NEVMTxRoot>& pending_root)
+{
+    LOCK(cs_cache);
+    if (recovered_tip.IsNull()) return false;
+    CDBBatch batch(*this);
+    if (m_pending_disconnect) {
+        const auto& block_hash = m_pending_disconnect->block_hash;
+        if (pending_root) {
+            batch.Write(block_hash, *pending_root);
+        } else {
+            batch.Erase(block_hash);
+        }
+    }
+    batch.Erase(DB_NEVM_ROOT_DISCONNECT);
+    batch.Write(DB_NEVM_ROOT_PUBLISHED_TIP, recovered_tip);
+    if (!WriteCacheBatch(batch, /*sync=*/true)) return false;
+    if (m_pending_disconnect) {
+        mapCache.erase(m_pending_disconnect->block_hash);
+        m_pending_erases.erase(m_pending_disconnect->block_hash);
+    }
+    m_pending_disconnect.reset();
+    m_published_tip = recovered_tip;
+    return true;
+}
+// SYSCOIN END: Revoke roots and retain recovery intent in one durable batch.
+
+// SYSCOIN BEGIN: Retry failed erases without changing ordinary put batching.
 void CNEVMTxRootsDB::FlushDataToCache(const NEVMTxRootMap &mapNEVMTxRoots) {
     LOCK(cs_cache);
     for (const auto& entry : mapNEVMTxRoots) {
+        // SYSCOIN: Only explicit coins recovery can restore a revoked root.
+        if (m_pending_disconnect && m_pending_disconnect->block_hash == entry.first) continue;
+        m_pending_erases.erase(entry.first);
         auto result = mapCache.emplace(entry.first, entry.second);
         if (!result.second) {
             result.first->second = entry.second;
@@ -638,13 +1137,15 @@ void CNEVMTxRootsDB::FlushDataToCache(const NEVMTxRootMap &mapNEVMTxRoots) {
 bool CNEVMTxRootsDB::FlushCacheToDisk(std::size_t CHUNK_ITEMS, bool fSync)
 {
     LOCK(cs_cache);
+    if (!FlushRootUndoLocked(fSync)) return false;
+    if (!FlushPendingErases()) return false;
     if (mapCache.empty()) return true;
 
     const std::size_t count = mapCache.size();
     if (!nevm_cache_detail::FlushCache(
             *this, mapCache, CHUNK_ITEMS, fSync,
             [](CDBBatch& batch, const auto& entry) { batch.Write(entry.first, entry.second); },
-            [this](CDBBatch& batch, bool sync) { return WriteBatch(batch, sync); })) return false;
+            [this](CDBBatch& batch, bool sync) { return WriteCacheBatch(batch, sync); })) return false;
 
     LogPrint(BCLog::SYS,
              "Flushed NEVM-tx-roots cache, %zu items written in %zu-entry chunks\n",
@@ -654,45 +1155,71 @@ bool CNEVMTxRootsDB::FlushCacheToDisk(std::size_t CHUNK_ITEMS, bool fSync)
 
 bool CNEVMTxRootsDB::ReadTxRoots(const uint256& nBlockHash, NEVMTxRoot& txRoot) {
     LOCK(cs_cache);
+    return ReadTxRootsLocked(nBlockHash, txRoot);
+}
+bool CNEVMTxRootsDB::ReadTxRootsLocked(const uint256& nBlockHash, NEVMTxRoot& txRoot) {
+    AssertLockHeld(cs_cache);
+    // SYSCOIN: Reopening the database must preserve the durable revocation.
+    if (m_pending_disconnect && m_pending_disconnect->block_hash == nBlockHash) return false;
+    if (m_pending_erases.contains(nBlockHash)) return false;
     auto it = mapCache.find(nBlockHash);
     if (it != mapCache.end()) {
         txRoot = it->second;
         return true;
     }
-    return Read(nBlockHash, txRoot);
-} 
+    return ReadTxRootsFromDisk(nBlockHash, txRoot);
+}
+void CNEVMTxRootsDB::StageErase(const std::vector<uint256>& block_hashes)
+{
+    AssertLockHeld(cs_cache);
+    for (const auto& hash : block_hashes) {
+        m_pending_erases.insert(hash);
+        mapCache.erase(hash);
+    }
+}
+void CNEVMTxRootsDB::EraseCache(const std::vector<uint256>& block_hashes)
+{
+    LOCK(cs_cache);
+    StageErase(block_hashes);
+}
 bool CNEVMTxRootsDB::FlushErase(const std::vector<uint256> &vecBlockHashes) {
     LOCK(cs_cache);
     if(vecBlockHashes.empty())
         return true;
-    CDBBatch batch(*this);
-    for (const auto& hash: vecBlockHashes) {
-        batch.Erase(hash);
-        auto it = mapCache.find(hash);
-        if (it != mapCache.end()) {
-            mapCache.erase(hash);
-        }
-    }
+    StageErase(vecBlockHashes);
     if(vecBlockHashes.size() > 0)
         LogPrint(BCLog::SYS, "Flushing, erasing %d nevm tx roots\n", vecBlockHashes.size());
-    return WriteBatch(batch, true);
+    return FlushPendingErases();
+}
+bool CNEVMTxRootsDB::FlushPendingErases()
+{
+    AssertLockHeld(cs_cache);
+    if (m_pending_erases.empty()) return true;
+    CDBBatch batch(*this);
+    for (const auto& hash : m_pending_erases) batch.Erase(hash);
+    // Preserve the synchronous durability requested by the original erase.
+    if (!WriteCacheBatch(batch, true)) return false;
+    m_pending_erases.clear();
+    return true;
 }
 void CNEVMMintedTxDB::FlushDataToCache(const NEVMMintTxSet &mapNEVMTxRoots) {
     LOCK(cs_cache);
     for (auto const& key : mapNEVMTxRoots) {
+        m_pending_erases.erase(key);
         mapCache.insert(key);
     }
 }
 bool CNEVMMintedTxDB::FlushCacheToDisk(std::size_t CHUNK_ITEMS, bool fSync)
 {
     LOCK(cs_cache);
+    if (!FlushPendingErases()) return false;
     if (mapCache.empty()) return true;
 
     const std::size_t count = mapCache.size();
     if (!nevm_cache_detail::FlushCache(
             *this, mapCache, CHUNK_ITEMS, fSync,
             [](CDBBatch& batch, const uint256& key) { batch.Write(key, true); },
-            [this](CDBBatch& batch, bool sync) { return WriteBatch(batch, sync); })) return false;
+            [this](CDBBatch& batch, bool sync) { return WriteCacheBatch(batch, sync); })) return false;
 
     LogPrint(BCLog::SYS,
              "Flushed NEVM-minted-tx cache, %zu items written in %zu-entry chunks\n",
@@ -700,26 +1227,45 @@ bool CNEVMMintedTxDB::FlushCacheToDisk(std::size_t CHUNK_ITEMS, bool fSync)
     return true;
 }
 
+void CNEVMMintedTxDB::StageErase(const NEVMMintTxSet& tx_hashes)
+{
+    AssertLockHeld(cs_cache);
+    for (const auto& key : tx_hashes) {
+        m_pending_erases.insert(key);
+        mapCache.erase(key);
+    }
+}
+void CNEVMMintedTxDB::EraseCache(const NEVMMintTxSet& tx_hashes)
+{
+    LOCK(cs_cache);
+    StageErase(tx_hashes);
+}
 bool CNEVMMintedTxDB::FlushErase(const NEVMMintTxSet &mapNEVMTxRoots) {
     LOCK(cs_cache);
     if(mapNEVMTxRoots.empty())
         return true;
-    CDBBatch batch(*this);
-    for (const auto &key : mapNEVMTxRoots) {
-        batch.Erase(key);
-        auto it = mapCache.find(key);
-        if(it != mapCache.end()){
-            mapCache.erase(it);
-        }
-    }
+    StageErase(mapNEVMTxRoots);
     if(mapNEVMTxRoots.size() > 0)
         LogPrint(BCLog::SYS, "Flushing, erasing %d nevm tx mints\n", mapNEVMTxRoots.size());
-    return WriteBatch(batch, true);
+    return FlushPendingErases();
+}
+bool CNEVMMintedTxDB::FlushPendingErases()
+{
+    AssertLockHeld(cs_cache);
+    if (m_pending_erases.empty()) return true;
+    CDBBatch batch(*this);
+    for (const auto& key : m_pending_erases) batch.Erase(key);
+    // Preserve the synchronous durability requested by the original erase.
+    if (!WriteCacheBatch(batch, true)) return false;
+    m_pending_erases.clear();
+    return true;
 }
 bool CNEVMMintedTxDB::ExistsTx(const uint256& nTxHash) {
     LOCK(cs_cache);
-    return (mapCache.find(nTxHash) != mapCache.end()) || Exists(nTxHash);
+    if (m_pending_erases.contains(nTxHash)) return false;
+    return (mapCache.find(nTxHash) != mapCache.end()) || ExistsTxOnDisk(nTxHash);
 }
+// SYSCOIN END: Retry failed erases without changing ordinary put batching.
 std::string stringFromSyscoinTx(const int &nVersion) {
     switch (nVersion) {
 	case SYSCOIN_TX_VERSION_ALLOCATION_SEND:

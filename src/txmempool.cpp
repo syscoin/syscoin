@@ -16,6 +16,7 @@
 #include <policy/policy.h>
 #include <policy/settings.h>
 #include <reverse_iterator.h>
+#include <script/p2mr.h>
 #include <util/check.h>
 #include <util/moneystr.h>
 #include <util/overflow.h>
@@ -26,19 +27,135 @@
 #include <validationinterface.h>
 // SYSCOIN
 #include <util/rbf.h>
+#include <evo/pq_providertx.h>
 #include <evo/specialtx.h>
 #include <evo/providertx.h>
 #include <evo/deterministicmns.h>   
 extern bool EraseMempoolNEVMData(const std::vector<uint8_t>&, const uint256&);
 extern void ReleaseMempoolNEVMDataOwner(const std::vector<uint8_t>&, const uint256&);
 extern NEVMMintTxSet setMintTxsMempool;
-extern std::unordered_map<COutPoint, std::pair<CTransactionRef, CTransactionRef>, SaltedOutpointHasher> mapAssetAllocationConflicts;
+// SYSCOIN: Retained ZDAG conflict identities now belong to each CTxMemPool.
 
 #include <cmath>
 #include <numeric>
 #include <optional>
+#include <stdexcept>
 #include <string_view>
 #include <utility>
+
+// SYSCOIN: begin branch-bound PQ provider mempool helpers.
+namespace {
+
+constexpr std::size_t MAX_PROVIDER_PACKAGE_TRANSACTIONS{64};
+
+std::optional<llmq::pq::GlobalKeyTxPayload> GetPQGlobalKeyPayload(
+    const CTransaction& tx)
+{
+    if (tx.nVersion != SYSCOIN_TX_VERSION_PQ_GLOBAL_KEY) {
+        return std::nullopt;
+    }
+    std::vector<unsigned char> encoded;
+    int output_index{-1};
+    llmq::pq::GlobalKeyTxPayload payload;
+    if (!GetSyscoinData(tx, encoded, output_index) ||
+        !llmq::pq::DecodeGlobalKeyTxPayload(encoded, payload)) {
+        return std::nullopt;
+    }
+    return payload;
+}
+
+std::optional<llmq::pq::RecoveryReadinessTxPayload> GetPQReadinessPayload(
+    const CTransaction& tx)
+{
+    if (tx.nVersion != SYSCOIN_TX_VERSION_PQ_RECOVERY_READINESS) {
+        return std::nullopt;
+    }
+    std::vector<unsigned char> encoded;
+    int output_index{-1};
+    llmq::pq::RecoveryReadinessTxPayload payload;
+    if (!GetSyscoinData(tx, encoded, output_index) ||
+        !llmq::pq::DecodeRecoveryReadinessTxPayload(encoded, payload)) {
+        return std::nullopt;
+    }
+    return payload;
+}
+
+std::optional<uint256> GetPQOperatorUpdate(const CTransaction& tx)
+{
+    if (tx.nVersion == SYSCOIN_TX_VERSION_PQ_GLOBAL_KEY) {
+        const auto payload{GetPQGlobalKeyPayload(tx)};
+        return payload ? std::optional<uint256>{payload->pro_tx_hash}
+                       : std::nullopt;
+    }
+    if (tx.nVersion == SYSCOIN_TX_VERSION_PQ_RECOVERY_READINESS) {
+        const auto payload{GetPQReadinessPayload(tx)};
+        return payload ? std::optional<uint256>{payload->readiness.pro_tx_hash}
+                       : std::nullopt;
+    }
+    if (tx.nVersion == SYSCOIN_TX_VERSION_MN_UPDATE_REVOKE) {
+        const auto mutation{DecodeProviderMutationIdentity(tx)};
+        if (!mutation || !mutation->is_pq_revocation) {
+            return std::nullopt;
+        }
+        return mutation->pro_tx_hash;
+    }
+    return std::nullopt;
+}
+
+bool IsStandalonePQRegistryTx(const CTransaction& tx)
+{
+    return tx.nVersion == SYSCOIN_TX_VERSION_PQ_GLOBAL_KEY ||
+           tx.nVersion == SYSCOIN_TX_VERSION_PQ_RECOVERY_READINESS;
+}
+
+std::optional<CProUpRegTx> GetRegistrarPayload(const CTransaction& tx)
+{
+    if (tx.nVersion != SYSCOIN_TX_VERSION_MN_UPDATE_REGISTRAR) return std::nullopt;
+    CProUpRegTx payload;
+    if (!GetTxPayload(tx, payload)) return std::nullopt;
+    return payload;
+}
+
+bool ChangesPQOwner(const CProUpRegTx& registrar)
+{
+    return registrar.nVersion == CProUpRegTx::PQ_VERSION && !llmq::pq::IsNullOwnerPublicKey(registrar.pqOwnerCommitment);
+}
+
+bool ChangesPQOwner(const llmq::pq::GlobalKeyTxPayload& global)
+{
+    return global.owner_type == llmq::pq::GlobalKeyOwner::P2MR;
+}
+
+bool HasPQRegistryCapacity(std::size_t base,
+                           std::size_t reserved,
+                           std::size_t additional,
+                           std::size_t maximum) noexcept
+{
+    return base <= maximum && reserved <= maximum - base &&
+           additional <= maximum - base - reserved;
+}
+
+bool IsBranchBoundProviderTransaction(const CTransaction& tx) noexcept
+{
+    return tx.nVersion == SYSCOIN_TX_VERSION_MN_REGISTER ||
+           tx.nVersion == SYSCOIN_TX_VERSION_MN_UPDATE_SERVICE ||
+           tx.nVersion == SYSCOIN_TX_VERSION_MN_UPDATE_REGISTRAR ||
+           tx.nVersion == SYSCOIN_TX_VERSION_MN_UPDATE_REVOKE ||
+           tx.nVersion == SYSCOIN_TX_VERSION_PQ_GLOBAL_KEY ||
+           tx.nVersion == SYSCOIN_TX_VERSION_PQ_RECOVERY_READINESS;
+}
+
+bool SpendsOutpoint(const CTransaction& tx,
+                    const COutPoint& outpoint) noexcept
+{
+    return std::any_of(tx.vin.begin(), tx.vin.end(),
+                       [&](const CTxIn& input) {
+                           return input.prevout == outpoint;
+                       });
+}
+
+} // namespace
+// SYSCOIN: end branch-bound PQ provider mempool helpers.
 
 bool TestLockPointValidity(CChain& active_chain, const LockPoints& lp)
 {
@@ -423,6 +540,9 @@ CTxMemPool::CTxMemPool(const Options& opts)
       m_full_rbf{opts.full_rbf},
       m_limits{opts.limits}
 {
+    // SYSCOIN: Reserve at most one tenth of the configured budget for ZDAG evidence.
+    m_max_zdag_conflicts = static_cast<size_t>(std::max<int64_t>(0, opts.max_size_bytes)) /
+        10 / memusage::IncrementalDynamicUsage(mapAssetAllocationConflicts);
 }
 
 bool CTxMemPool::isSpent(const COutPoint& outpoint) const
@@ -440,40 +560,26 @@ void CTxMemPool::AddTransactionsUpdated(unsigned int n)
 {
     nTransactionsUpdated += n;
 }
-// SYSCOIN: These fields describe the chain context in which an update is valid.
-static void UpdateProviderTxKeyMetadata(const CTxMemPoolEntry& entry, const CDeterministicMNList& mnList)
-{
-    const auto& tx = entry.GetTx();
-    if (tx.nVersion != SYSCOIN_TX_VERSION_MN_UPDATE_REGISTRAR && tx.nVersion != SYSCOIN_TX_VERSION_MN_UPDATE_REVOKE) {
-        return;
-    }
-    entry.validForProTxKey.SetNull();
-    entry.isKeyChangeProTx = false;
-    if (tx.nVersion == SYSCOIN_TX_VERSION_MN_UPDATE_REGISTRAR) {
-        CProUpRegTx proTx;
-        if (GetTxPayload(tx, proTx)) {
-            if (const auto dmn = mnList.GetMN(proTx.proTxHash)) {
-                entry.validForProTxKey = ::SerializeHash(dmn->pdmnState->pubKeyOperator);
-                entry.isKeyChangeProTx = dmn->pdmnState->pubKeyOperator != proTx.pubKeyOperator;
-            }
-        }
-    } else {
-        CProUpRevTx proTx;
-        if (GetTxPayload(tx, proTx)) {
-            if (const auto dmn = mnList.GetMN(proTx.proTxHash)) {
-                entry.validForProTxKey = ::SerializeHash(dmn->pdmnState->pubKeyOperator);
-                entry.isKeyChangeProTx = dmn->pdmnState->pubKeyOperator.Get() != CBLSPublicKey();
-            }
-        }
-    }
-}
-
-// SYSCOIN: Use the actual admission tip for provider-index maintenance.
-void CTxMemPool::addUnchecked(const CTxMemPoolEntry &entry, setEntries &setAncestors, bool validFeeEstimate, const CBlockIndex* pindexTip)
+// SYSCOIN: Extend Bitcoin mempool insertion with branch-bound PQ reservations.
+bool CTxMemPool::addUnchecked(
+    const CTxMemPoolEntry& entry,
+    setEntries& setAncestors,
+    bool validFeeEstimate,
+    const CBlockIndex* pq_registry_tip,
+    std::optional<COutPoint> pq_operator_collateral)
 {
     // Add to memory pool without checking anything.
     // Used by AcceptToMemoryPool(), which DOES do
     // all the appropriate checks.
+    const CTransaction& tx = entry.GetTx();
+    const auto pq_operator_hash{GetPQOperatorUpdate(tx)};
+    if (pq_registry_tip != nullptr && pq_operator_hash &&
+        !pq_operator_collateral) {
+        LogPrintf("%s: refusing to add PQ provider transaction %s without "
+                  "resolved collateral\n",
+                  __func__, tx.GetHash().ToString());
+        return false;
+    }
     indexed_transaction_set::iterator newit = mapTx.insert(entry).first;
 
     // Update transaction for any feeDelta created by PrioritiseTransaction
@@ -490,7 +596,6 @@ void CTxMemPool::addUnchecked(const CTxMemPoolEntry &entry, setEntries &setAnces
     // further updated.)
     cachedInnerUsage += entry.DynamicMemoryUsage();
 
-    const CTransaction& tx = newit->GetTx();
     std::set<uint256> setParentTransactions;
     for (unsigned int i = 0; i < tx.vin.size(); i++) {
         mapNextTx.insert(std::make_pair(&tx.vin[i].prevout, &tx));
@@ -524,6 +629,70 @@ void CTxMemPool::addUnchecked(const CTxMemPoolEntry &entry, setEntries &setAnces
     // fully checked by AcceptToMemoryPool() at this point, so we just assume that
     // everything is fine here.
     const uint256 tx_hash{tx.GetHash()};
+    if (const auto global{GetPQGlobalKeyPayload(tx)}) {
+        PQGlobalReservation reservation;
+        reservation.pro_tx_hash = global->pro_tx_hash;
+        reservation.public_key = global->candidate.public_key;
+        const auto& commitment{global->candidate.child_key_commitment};
+        reservation.commitment = {
+            .version = commitment.version,
+            .profile = commitment.profile,
+            .usage_cap = commitment.usage_cap,
+            .depth = commitment.depth,
+            .generation = commitment.generation,
+            .first_epoch = commitment.first_epoch,
+            .tree_id = commitment.tree_id,
+            .root = commitment.root,
+        };
+
+        if (pq_registry_tip != nullptr && deterministicMNManager) {
+            const std::array<uint256, 1> requested{global->pro_tx_hash};
+            llmq::pq::PQRegistryMempoolView view;
+            std::string error;
+            if (deterministicMNManager->GetPQRegistryMempoolView(
+                    pq_registry_tip, requested, view, error)) {
+                const auto* current{view.FindOperator(global->pro_tx_hash)};
+                if (current != nullptr) {
+                    reservation.introduces_operator =
+                        current->state_exists == 0;
+                }
+            } else {
+                LogPrint(BCLog::MEMPOOL,
+                         "%s: failed to classify PQ reservation %s: %s\n",
+                         __func__, tx_hash.ToString(), error);
+            }
+        }
+        mapPQGlobalKeys.emplace(reservation.public_key, tx_hash);
+        const auto [position, inserted]{mapPQGlobalReservations.emplace(
+            tx_hash, std::move(reservation))};
+        if (inserted) {
+            m_pq_operator_introductions +=
+                position->second.introduces_operator ? 1 : 0;
+        }
+    }
+    if (pq_operator_hash) {
+        mapPQOperatorUpdates.emplace(*pq_operator_hash, tx_hash);
+        if (pq_operator_collateral) {
+            mapPQUpdateCollaterals.emplace(*pq_operator_collateral, tx_hash);
+            mapPQUpdateCollateralByTx.emplace(tx_hash,
+                                               *pq_operator_collateral);
+        }
+        if (tx.nVersion == SYSCOIN_TX_VERSION_MN_UPDATE_REVOKE) {
+            mapExclusiveProviderUpdates.emplace(*pq_operator_hash, tx_hash);
+        }
+        if (IsStandalonePQRegistryTx(tx)) {
+            mapProTxRefs.emplace(*pq_operator_hash, tx_hash);
+        }
+    }
+    if (const auto registrar{GetRegistrarPayload(tx)}) {
+        if (registrar->IsCollateralRollover()) mapExclusiveProviderUpdates.emplace(registrar->proTxHash, tx_hash);
+        mapProTxOwnerConsumers.emplace(registrar->proTxHash, tx_hash);
+        if (ChangesPQOwner(*registrar)) mapPQOwnerTransitions.emplace(registrar->proTxHash, tx_hash);
+    }
+    if (const auto global = GetPQGlobalKeyPayload(tx)) {
+        mapProTxOwnerConsumers.emplace(global->pro_tx_hash, tx_hash);
+        if (ChangesPQOwner(*global)) mapPQOwnerTransitions.emplace(global->pro_tx_hash, tx_hash);
+    }
     if (tx.nVersion == SYSCOIN_TX_VERSION_MN_REGISTER) {
         CProRegTx proTx;
         if(GetTxPayload(tx, proTx)) {
@@ -531,8 +700,7 @@ void CTxMemPool::addUnchecked(const CTxMemPoolEntry &entry, setEntries &setAnces
                 mapProTxRefs.emplace(tx_hash, proTx.collateralOutpoint.hash);
             }
             mapProTxAddresses.emplace(proTx.addr, tx_hash);
-            mapProTxPubKeyIDs.emplace(proTx.keyIDOwner, tx_hash);
-            mapProTxBlsPubKeyHashes.emplace(proTx.pubKeyOperator.GetHash(), tx_hash);
+            if (!proTx.keyIDOwner.IsNull()) mapProTxPubKeyIDs.emplace(proTx.keyIDOwner, tx_hash);
             if (!proTx.collateralOutpoint.hash.IsNull()) {
                 mapProTxCollaterals.emplace(proTx.collateralOutpoint, tx_hash);
             } else {
@@ -552,7 +720,6 @@ void CTxMemPool::addUnchecked(const CTxMemPoolEntry &entry, setEntries &setAnces
         CProUpRegTx proTx;
         if(GetTxPayload(tx, proTx)) {
             mapProTxRefs.emplace(proTx.proTxHash, tx_hash);
-            mapProTxBlsPubKeyHashes.emplace(proTx.pubKeyOperator.GetHash(), tx_hash);
         }
     } else if (tx.nVersion == SYSCOIN_TX_VERSION_MN_UPDATE_REVOKE) {
         CProUpRevTx proTx;
@@ -560,17 +727,14 @@ void CTxMemPool::addUnchecked(const CTxMemPoolEntry &entry, setEntries &setAnces
             mapProTxRefs.emplace(proTx.proTxHash, tx_hash);
         }
     }
-    if (tx.nVersion == SYSCOIN_TX_VERSION_MN_UPDATE_REGISTRAR || tx.nVersion == SYSCOIN_TX_VERSION_MN_UPDATE_REVOKE) {
-        // ATMP supplies its actual tip, including during reorg replay.
-        // Direct test insertions retain the existing manager-tip fallback.
-        const auto mnList = pindexTip ? deterministicMNManager->GetListForBlock(pindexTip) : deterministicMNManager->GetListAtChainTip();
-        UpdateProviderTxKeyMetadata(*newit, mnList);
-    }
 
     // Only admitted transactions own global mint reservations. Validation attempts use local sets.
     if (IsSyscoinMintTx(tx.nVersion)) {
         const CMintSyscoin mint(tx);
-        if (!mint.IsNull()) setMintTxsMempool.insert(mint.nTxHash);
+        if (!mint.IsNull()) {
+            mapMintTxs.emplace(mint.nTxHash, tx_hash);
+            setMintTxsMempool.insert(mint.nTxHash);
+        }
     }
 
     TRACE3(mempool, added,
@@ -578,6 +742,7 @@ void CTxMemPool::addUnchecked(const CTxMemPoolEntry &entry, setEntries &setAnces
         entry.GetTxSize(),
         entry.GetFee()
     );
+    return true;
 }
 
 void CTxMemPool::removeUnchecked(txiter it, MemPoolRemovalReason reason)
@@ -602,8 +767,31 @@ void CTxMemPool::removeUnchecked(txiter it, MemPoolRemovalReason reason)
     );
 
     const uint256 hash = it->GetTx().GetHash();
-    for (const CTxIn& txin : it->GetTx().vin)
-        mapNextTx.erase(txin.prevout);
+    // SYSCOIN BEGIN: Preserve the surviving ZDAG spender's input index on eviction.
+    for (const CTxIn& txin : it->GetTx().vin) {
+        const auto next{mapNextTx.find(txin.prevout)};
+        if (next != mapNextTx.end() && next->second == &it->GetTx()) {
+            mapNextTx.erase(txin.prevout);
+        }
+        const auto conflict{mapAssetAllocationConflicts.find(txin.prevout)};
+        if (conflict == mapAssetAllocationConflicts.end()) continue;
+        const auto& [first, second] = conflict->second;
+        if (first != hash && second != hash) continue;
+        const uint256& remaining{first == hash ? second : first};
+        // The removed transaction may own mapNextTx's key even when the
+        // other accepted spender survives eviction, replacement or a reorg.
+        // Retain the warning and consumed allowance until an input confirms.
+        const auto survivor{mapTx.find(remaining)};
+        if (survivor != mapTx.end()) {
+            for (const CTxIn& input : survivor->GetTx().vin) {
+                if (input.prevout == txin.prevout) {
+                    mapNextTx.insert(std::make_pair(&input.prevout, &survivor->GetTx()));
+                    break;
+                }
+            }
+        }
+    }
+    // SYSCOIN END: Preserve the surviving ZDAG spender's input index on eviction.
         
 
     RemoveUnbroadcastTx(hash, true /* add logging because unchecked */ );
@@ -632,33 +820,98 @@ void CTxMemPool::removeUnchecked(txiter it, MemPoolRemovalReason reason)
             }
         }
     };
+    auto erasePQOperatorUpdate = [&](const uint256& proTxHash,
+                                     const uint256& txHash) {
+        const auto update{mapPQOperatorUpdates.find(proTxHash)};
+        if (update != mapPQOperatorUpdates.end() && update->second == txHash) {
+            mapPQOperatorUpdates.erase(update);
+        }
+    };
+    const auto eraseExact = [&](auto& index, const auto& key,
+                                const uint256& txHash) {
+        const auto position{index.find(key)};
+        if (position != index.end() && position->second == txHash) {
+            index.erase(position);
+        }
+    };
     const uint256 tx_hash{it->GetTx().GetHash()};
+    const auto registrar = GetRegistrarPayload(it->GetTx());
+    const auto global_owner = GetPQGlobalKeyPayload(it->GetTx());
+    if (registrar && registrar->IsCollateralRollover()) eraseExact(mapExclusiveProviderUpdates, registrar->proTxHash, tx_hash);
+    if (registrar || global_owner) {
+        const auto& provider_hash = registrar ? registrar->proTxHash : global_owner->pro_tx_hash;
+        eraseExact(mapPQOwnerTransitions, provider_hash, tx_hash);
+        const auto range{mapProTxOwnerConsumers.equal_range(provider_hash)};
+        for (auto ref = range.first; ref != range.second;) {
+            if (ref->second == tx_hash) ref = mapProTxOwnerConsumers.erase(ref);
+            else ++ref;
+        }
+    }
+    const auto global_reservation{mapPQGlobalReservations.find(tx_hash)};
+    if (global_reservation != mapPQGlobalReservations.end()) {
+        const auto key{mapPQGlobalKeys.find(
+            global_reservation->second.public_key)};
+        if (key != mapPQGlobalKeys.end() && key->second == tx_hash) {
+            mapPQGlobalKeys.erase(key);
+        }
+        if (global_reservation->second.introduces_operator) {
+            Assume(m_pq_operator_introductions != 0);
+            if (m_pq_operator_introductions != 0) {
+                --m_pq_operator_introductions;
+            }
+        }
+        mapPQGlobalReservations.erase(global_reservation);
+    }
+    if (const auto operator_hash{GetPQOperatorUpdate(it->GetTx())}) {
+        erasePQOperatorUpdate(*operator_hash, tx_hash);
+        const auto reverse{mapPQUpdateCollateralByTx.find(tx_hash)};
+        if (reverse != mapPQUpdateCollateralByTx.end()) {
+            const auto collateral{
+                mapPQUpdateCollaterals.find(reverse->second)};
+            if (collateral != mapPQUpdateCollaterals.end() &&
+                collateral->second == tx_hash) {
+                mapPQUpdateCollaterals.erase(collateral);
+            }
+            mapPQUpdateCollateralByTx.erase(reverse);
+        }
+        if (it->GetTx().nVersion == SYSCOIN_TX_VERSION_MN_UPDATE_REVOKE) {
+            const auto revoke{mapExclusiveProviderUpdates.find(*operator_hash)};
+            if (revoke != mapExclusiveProviderUpdates.end() && revoke->second == tx_hash) {
+                mapExclusiveProviderUpdates.erase(revoke);
+            }
+        }
+        if (IsStandalonePQRegistryTx(it->GetTx())) {
+            eraseProTxRef(*operator_hash, tx_hash);
+        }
+    }
     if (it->GetTx().nVersion == SYSCOIN_TX_VERSION_MN_REGISTER) {
         CProRegTx proTx;
         if (GetTxPayload(it->GetTx(), proTx)) {
             if (!proTx.collateralOutpoint.IsNull()) {
                 eraseProTxRef(tx_hash, proTx.collateralOutpoint.hash);
             }
-            mapProTxAddresses.erase(proTx.addr);
-            mapProTxPubKeyIDs.erase(proTx.keyIDOwner);
-            mapProTxBlsPubKeyHashes.erase(proTx.pubKeyOperator.GetHash());
-            mapProTxCollaterals.erase(proTx.collateralOutpoint);
-            mapProTxCollaterals.erase(COutPoint(tx_hash, proTx.collateralOutpoint.n));
+            eraseExact(mapProTxAddresses, proTx.addr, tx_hash);
+            if (!proTx.keyIDOwner.IsNull()) eraseExact(mapProTxPubKeyIDs, proTx.keyIDOwner, tx_hash);
+            eraseExact(mapProTxCollaterals, proTx.collateralOutpoint,
+                       tx_hash);
+            eraseExact(mapProTxCollaterals,
+                       COutPoint(tx_hash, proTx.collateralOutpoint.n),
+                       tx_hash);
         }
     } else if (it->GetTx().nVersion == SYSCOIN_TX_VERSION_MN_UPDATE_SERVICE) {
         CProUpServTx proTx;
         if (GetTxPayload(it->GetTx(), proTx)) {
             eraseProTxRef(proTx.proTxHash, tx_hash);
-            mapProTxAddresses.erase(proTx.addr);
+            eraseExact(mapProTxAddresses, proTx.addr, tx_hash);
             if(!proTx.vchNEVMAddress.empty()) {
-                mapProTxNEVMAddresses.erase(proTx.vchNEVMAddress);
+                eraseExact(mapProTxNEVMAddresses, proTx.vchNEVMAddress,
+                           tx_hash);
             }
         }
     } else if (it->GetTx().nVersion == SYSCOIN_TX_VERSION_MN_UPDATE_REGISTRAR) {
         CProUpRegTx proTx;
         if (GetTxPayload(it->GetTx(), proTx)) { 
             eraseProTxRef(proTx.proTxHash, tx_hash);
-            mapProTxBlsPubKeyHashes.erase(proTx.pubKeyOperator.GetHash());
         }
     } else if (it->GetTx().nVersion == SYSCOIN_TX_VERSION_MN_UPDATE_REVOKE) {
         CProUpRevTx proTx;
@@ -669,8 +922,13 @@ void CTxMemPool::removeUnchecked(txiter it, MemPoolRemovalReason reason)
     // remove nevm tx from mempool structure
     if(IsSyscoinMintTx(it->GetTx().nVersion)) {
         CMintSyscoin mintSyscoin(it->GetTx());
-        if(!mintSyscoin.IsNull())
-            setMintTxsMempool.erase(mintSyscoin.nTxHash);
+        if (!mintSyscoin.IsNull()) {
+            const auto owner{mapMintTxs.find(mintSyscoin.nTxHash)};
+            if (owner != mapMintTxs.end() && owner->second == tx_hash) {
+                mapMintTxs.erase(owner);
+                setMintTxsMempool.erase(mintSyscoin.nTxHash);
+            }
+        }
     }
     // Only expiry/trim may delete sole-owned payloads. Every removal releases
     // session ownership so replacement/conflict churn cannot retain owner RAM.
@@ -783,7 +1041,9 @@ bool CTxMemPool::existsConflicts(const CTransaction &tx) const
 void CTxMemPool::removeConflicts(const CTransaction &tx)
 {
     // Remove transactions which depend on inputs of tx, recursively
+    // SYSCOIN BEGIN: Protect masternode-dependent eviction with the chain lock.
     AssertLockHeld(cs_main);
+    // SYSCOIN END: Require the chain lock for masternode-dependent eviction.
     AssertLockHeld(cs);
     for (const CTxIn &txin : tx.vin) {
         auto it = mapNextTx.find(txin.prevout);
@@ -791,6 +1051,8 @@ void CTxMemPool::removeConflicts(const CTransaction &tx)
             const CTransaction &txConflict = *it->second;
             if (txConflict != tx)
             {
+                // SYSCOIN BEGIN: Extend Bitcoin conflict eviction to remove
+                // masternode updates referring to a displaced registration.
                 if (txConflict.nVersion == SYSCOIN_TX_VERSION_MN_REGISTER) {
                     // Remove all other protxes which refer to this protx
                     // NOTE: Can't use equal_range here as every call to removeRecursive might invalidate iterators
@@ -808,6 +1070,7 @@ void CTxMemPool::removeConflicts(const CTransaction &tx)
                         }
                     }
                 }
+                // SYSCOIN END: Evict dependants of the displaced registration.
                 ClearPrioritisation(txConflict.GetHash());
                 removeRecursive(txConflict, MemPoolRemovalReason::CONFLICT);
             }
@@ -825,6 +1088,73 @@ void CTxMemPool::removeProTxNEVMKeyConflicts(const CTransaction &tx, const std::
     }
 }
 
+// SYSCOIN BEGIN: Retain bounded conflict identities and report incomplete ZDAG verification.
+std::optional<std::pair<uint256, uint256>> CTxMemPool::GetZDAGConflict(const COutPoint& outpoint) const
+{
+    AssertLockHeld(cs);
+    const auto it{mapAssetAllocationConflicts.find(outpoint)};
+    return it == mapAssetAllocationConflicts.end() ? std::nullopt
+        : std::make_optional(it->second);
+}
+
+bool CTxMemPool::HasZDAGConflictCapacity(size_t additional) const
+{
+    AssertLockHeld(cs);
+    return mapAssetAllocationConflicts.size() <= m_max_zdag_conflicts &&
+        additional <= m_max_zdag_conflicts - mapAssetAllocationConflicts.size();
+}
+
+size_t CTxMemPool::ZDAGConflictMemoryUsage(size_t count) const
+{
+    AssertLockHeld(cs);
+    return count * memusage::IncrementalDynamicUsage(mapAssetAllocationConflicts);
+}
+
+void CTxMemPool::MarkZDAGVerificationIncomplete()
+{
+    AssertLockHeld(cs);
+    // An authenticated conflict was not retained. Free capacity later cannot
+    // establish that all such conflicts have resolved, so this is process-wide.
+    m_zdag_verification_incomplete = true;
+}
+
+bool CTxMemPool::IsZDAGVerificationIncomplete() const
+{
+    AssertLockHeld(cs);
+    return m_zdag_verification_incomplete;
+}
+
+void CTxMemPool::RegisterZDAGConflict(const COutPoint& outpoint,
+                                     const uint256& txid, const uint256& first_seen)
+{
+    AssertLockHeld(cs);
+    const auto candidate{mapTx.find(txid)};
+    const auto incumbent{mapTx.find(first_seen)};
+    if (candidate == mapTx.end()) return;
+    // Deferred publication runs after trimming. If that removed the incumbent,
+    // restore the surviving candidate's input index before recording evidence.
+    for (const auto& input : candidate->GetTx().vin) {
+        if (input.prevout == outpoint) {
+            mapNextTx.insert(std::make_pair(&input.prevout, &candidate->GetTx()));
+            break;
+        }
+    }
+    const auto spends = [&](const CTransaction& tx) {
+        return std::any_of(tx.vin.begin(), tx.vin.end(), [&](const CTxIn& input) {
+            return input.prevout == outpoint;
+        });
+    };
+    assert(txid != first_seen && spends(candidate->GetTx()));
+    assert(incumbent == mapTx.end() || spends(incumbent->GetTx()));
+    // The incumbent was accepted when PreChecks staged its identity. Its
+    // eviction during trimming cannot erase the observed double-spend warning.
+    assert(HasZDAGConflictCapacity(1));
+    const bool inserted{mapAssetAllocationConflicts.try_emplace(
+        outpoint, txid, first_seen).second};
+    assert(inserted);
+}
+
+// SYSCOIN END: Retain bounded conflict identities and report incomplete ZDAG verification.
 // SYSCOIN
 void CTxMemPool::removeZDAGConflicts(const CTransaction &tx)
 {
@@ -835,18 +1165,22 @@ void CTxMemPool::removeZDAGConflicts(const CTransaction &tx)
         auto it = mapAssetAllocationConflicts.find(txin.prevout);
         // remove the two transactions linked to this prevout in event of a conflict
         if (it != mapAssetAllocationConflicts.end()) {
-            if(it->second.first) {
-                ClearPrioritisation(it->second.first->GetHash());
-                removeRecursive(*it->second.first, MemPoolRemovalReason::CONFLICT);
+            const auto first{get(it->second.first)};
+            const auto second{get(it->second.second)};
+            mapAssetAllocationConflicts.erase(it);
+            if(first) {
+                ClearPrioritisation(first->GetHash());
+                removeRecursive(*first, MemPoolRemovalReason::CONFLICT);
             }
-            if(it->second.second) {
-                ClearPrioritisation(it->second.second->GetHash());
-                removeRecursive(*it->second.second, MemPoolRemovalReason::CONFLICT);
+            if(second) {
+                ClearPrioritisation(second->GetHash());
+                removeRecursive(*second, MemPoolRemovalReason::CONFLICT);
             }
         } 
     }
 }
 
+// SYSCOIN BEGIN: Check every retained conflict when choosing the first ZDAG spender.
 // true if other tx (conflicting) was first in mempool and it was involved in asset double spend
 bool CTxMemPool::isSyscoinConflictIsFirstSeen(const CTransaction &tx) const {
     AssertLockHeld(cs);
@@ -860,13 +1194,13 @@ bool CTxMemPool::isSyscoinConflictIsFirstSeen(const CTransaction &tx) const {
         // if it is one of those transactions that propagated double spent input related to syscoin asset tx
         if (it != mapAssetAllocationConflicts.end()) {
             txiter thisit, conflictit;
-            txiter firstit = mapTx.find(it->second.first->GetHash());
+            txiter firstit = mapTx.find(it->second.first);
             thisit = mapTx.end();
             if(firstit != mapTx.end()){
                 if(firstit->GetTx() == tx)
                     thisit = firstit;
             }
-            txiter secondit = mapTx.find(it->second.second->GetHash());
+            txiter secondit = mapTx.find(it->second.second);
             if(secondit != mapTx.end()){
                 if(secondit->GetTx() == tx) {
                     thisit = secondit;
@@ -881,10 +1215,12 @@ bool CTxMemPool::isSyscoinConflictIsFirstSeen(const CTransaction &tx) const {
             }
             // if first tx found not second, true if first one is tx, otherwise false
             if (firstit != mapTx.end() && secondit == mapTx.end()) {
-                return firstit == thisit;
+                if (firstit != thisit) return false;
+                continue;
             // if second tx found not first, true if second one is tx, otherwise false
             } else if (secondit != mapTx.end() && firstit == mapTx.end()) {
-                return secondit == thisit;
+                if (secondit != thisit) return false;
+                continue;
             // if first tx and second tx are not in mempool
             } else if(firstit == mapTx.end() && secondit == mapTx.end())
                 return false;
@@ -899,7 +1235,7 @@ bool CTxMemPool::isSyscoinConflictIsFirstSeen(const CTransaction &tx) const {
                 return false;
             // if this transaction is non-RBF but conflict signals it, prefer this one regardless of time order
             } else if(!thisRBF && otherRBF) {
-                return true;
+                continue;
             }
             // if conflicting transaction was received before the transaction in question
             // idea is to mine the oldest transaction in event of conflict
@@ -908,28 +1244,20 @@ bool CTxMemPool::isSyscoinConflictIsFirstSeen(const CTransaction &tx) const {
             const auto time2 = thisit->GetTime();
             if(time1 < time2){
                 return false;
-            } else if(time1 == time2) {
-                return thisit->GetTx().GetHash() < conflictit->GetTx().GetHash();
+            } else if(time1 == time2 &&
+                      !(thisit->GetTx().GetHash() < conflictit->GetTx().GetHash())) {
+                return false;
             }
         }
     }
     return true;
 }
 
+// SYSCOIN END: Check every retained conflict when choosing the first ZDAG spender.
 void CTxMemPool::removeProTxPubKeyConflicts(const CTransaction &tx, const CKeyID &keyId)
 {
     if (mapProTxPubKeyIDs.count(keyId)) {
         uint256 conflictHash = mapProTxPubKeyIDs[keyId];
-        if (conflictHash != tx.GetHash() && mapTx.count(conflictHash)) {
-            removeRecursive(mapTx.find(conflictHash)->GetTx(), MemPoolRemovalReason::CONFLICT);
-        }
-    }
-}
-
-void CTxMemPool::removeProTxPubKeyConflicts(const CTransaction &tx, const CBLSLazyPublicKey &pubKey)
-{
-    if (mapProTxBlsPubKeyHashes.count(pubKey.GetHash())) {
-        uint256 conflictHash = mapProTxBlsPubKeyHashes[pubKey.GetHash()];
         if (conflictHash != tx.GetHash() && mapTx.count(conflictHash)) {
             removeRecursive(mapTx.find(conflictHash)->GetTx(), MemPoolRemovalReason::CONFLICT);
         }
@@ -946,142 +1274,150 @@ void CTxMemPool::removeProTxCollateralConflicts(const CTransaction &tx, const CO
     }
 }
 
-// SYSCOIN: Remove all transactions referencing a replaced or spent masternode.
-void CTxMemPool::removeProTxReferences(uint256 proTxHash)
+void CTxMemPool::removeProTxSpentCollateralConflicts(
+    const CTransaction& tx,
+    const CDeterministicMNList& mn_list)
 {
     AssertLockHeld(cs_main);
     AssertLockHeld(cs);
-
-    // Own the key: recursive removal can erase the caller's index entry too.
-    while (true) {
-        auto it = mapProTxRefs.find(proTxHash);
-        if (it == mapProTxRefs.end()) {
-            break;
+    // Remove TXs that refer to a MN for which the collateral was spent
+    auto removeSpentCollateralConflict = [&](const uint256& proTxHash) {
+        LOCK2(cs_main, cs);
+        // Can't use equal_range here as every call to removeRecursive might invalidate iterators
+        while (true) {
+            auto it = mapProTxRefs.find(proTxHash);
+            if (it == mapProTxRefs.end()) {
+                break;
+            }
+            auto conflictIt = mapTx.find(it->second);
+            if (conflictIt != mapTx.end()) {
+                removeRecursive(conflictIt->GetTx(), MemPoolRemovalReason::CONFLICT);
+            } else {
+                // Should not happen as we track referencing TXs in addUnchecked/removeUnchecked.
+                // But lets be on the safe side and not run into an endless loop...
+                LogPrint(BCLog::MEMPOOL, "%s: ERROR: found invalid TX ref in mapProTxRefs, proTxHash=%s, txHash=%s\n", __func__, proTxHash.ToString(), it->second.ToString());
+                mapProTxRefs.erase(it);
+            }
         }
-        auto conflictIt = mapTx.find(it->second);
-        if (conflictIt != mapTx.end()) {
-            removeRecursive(conflictIt->GetTx(), MemPoolRemovalReason::CONFLICT);
-        } else {
-            // Should not happen as we track references in addUnchecked/removeUnchecked.
-            LogPrint(BCLog::MEMPOOL, "%s: ERROR: found invalid TX ref in mapProTxRefs, proTxHash=%s, txHash=%s\n", __func__, proTxHash.ToString(), it->second.ToString());
-            mapProTxRefs.erase(it);
-        }
-    }
-}
-
-// SYSCOIN: Forward state changes can invalidate updates without spending their
-// inputs. Visit only referenced MNs, then release stale reservations recursively.
-void CTxMemPool::removeInvalidProTxReferencesForBlock(node::BlockManager& blockman, const CBlockIndex* pindexNew, CCoinsViewCache& coins)
-{
-    AssertLockHeld(cs_main);
-    AssertLockHeld(cs);
-    assert(pindexNew != nullptr);
-    if (!pindexNew->pprev || mapProTxRefs.empty()) return;
-
-    const auto old_list = deterministicMNManager->GetListForBlock(pindexNew->pprev);
-    const auto new_list = deterministicMNManager->GetListForBlock(pindexNew);
-    std::set<uint256> affected_transactions;
-    for (auto first = mapProTxRefs.begin(); first != mapProTxRefs.end();) {
-        const auto last = mapProTxRefs.upper_bound(first->first);
-        const auto old_mn = old_list.GetMN(first->first);
-        const auto new_mn = new_list.GetMN(first->first);
-        bool changed = old_mn != new_mn;
-        if (old_mn && new_mn && old_mn->pdmnState != new_mn->pdmnState) {
-            const CDeterministicMNStateDiff state_diff(*old_mn->pdmnState, *new_mn->pdmnState);
-            // Payment selection and penalty decay alone cannot change provider validity.
-            constexpr uint32_t ignored_fields = CDeterministicMNStateDiff::Field_nLastPaidHeight |
-                                                CDeterministicMNStateDiff::Field_nPoSePenalty;
-            changed = (state_diff.fields & ~ignored_fields) != 0 ||
-                      old_mn->collateralOutpoint != new_mn->collateralOutpoint ||
-                      old_mn->nOperatorReward != new_mn->nOperatorReward;
-        }
-        if (changed) {
-            for (auto it = first; it != last; ++it) affected_transactions.insert(it->second);
-        }
-        first = last;
-    }
-
-    // Own txids before removing anything: recursive removal erases references
-    // and can remove another transaction that was selected above.
-    for (const auto& txid : affected_transactions) {
-        const auto it = mapTx.find(txid);
-        if (it == mapTx.end()) continue;
-        const auto tx = it->GetSharedTx();
-        TxValidationState state;
-        if (!CheckSpecialTx(blockman, *tx, pindexNew, state, coins,
-                            /*fJustCheck=*/true, /*check_sigs=*/true, &it->GetProTxBLSCache())) {
-            removeRecursive(*tx, MemPoolRemovalReason::CONFLICT);
-        } else {
-            UpdateProviderTxKeyMetadata(*it, new_list);
-        }
-    }
-}
-
-void CTxMemPool::removeProTxSpentCollateralConflicts(const CTransaction &tx, const CDeterministicMNList& mnList)
-{
-    AssertLockHeld(cs_main);
-    AssertLockHeld(cs);
-    // Remove TXs that refer to a MN for which the collateral was spent.
+    };
     for (const auto& in : tx.vin) {
         auto collateralIt = mapProTxCollaterals.find(in.prevout);
         if (collateralIt != mapProTxCollaterals.end()) {
-            // These are not yet mined ProRegTxs. Own the hash before recursive
-            // removal erases the collateral index, and remove the registration
-            // itself as well as its references and ordinary descendants.
-            const uint256 proTxHash{collateralIt->second};
-            removeProTxReferences(proTxHash);
-            if (auto registrationIt = mapTx.find(proTxHash); registrationIt != mapTx.end()) {
-                removeRecursive(registrationIt->GetTx(), MemPoolRemovalReason::CONFLICT);
+            // These are not yet mined ProRegTxs
+            const uint256 pro_reg_txid{collateralIt->second};
+            const auto pending_registration{mapTx.find(pro_reg_txid)};
+            if (pending_registration != mapTx.end()) {
+                removeRecursive(pending_registration->GetTx(),
+                                MemPoolRemovalReason::CONFLICT);
+            } else {
+                mapProTxCollaterals.erase(collateralIt);
             }
         }
-        auto dmn = mnList.GetMNByCollateral(in.prevout);
+        auto dmn = mn_list.GetMNByCollateral(in.prevout);
         if (dmn) {
             // These are updates referring to a mined ProRegTx
-            removeProTxReferences(dmn->proTxHash);
+            removeSpentCollateralConflict(dmn->proTxHash);
         }
     }
 }
 
-void CTxMemPool::removeProTxKeyChangedConflicts(const CTransaction &tx, const uint256& proTxHash, const uint256& newKeyHash)
-{
-    std::set<uint256> conflictingTxs;
-    for (auto its = mapProTxRefs.equal_range(proTxHash); its.first != its.second; ++its.first) {
-        auto txit = mapTx.find(its.first->second);
-        if (txit == mapTx.end()) {
-            continue;
-        }
-        if (txit->validForProTxKey != newKeyHash) {
-            conflictingTxs.emplace(txit->GetTx().GetHash());
-        }
-    }
-    for (const auto& txHash : conflictingTxs) {
-        // SYSCOIN: Removing an earlier ancestor can already remove this txid.
-        if (auto it = mapTx.find(txHash); it != mapTx.end()) {
-            removeRecursive(it->GetTx(), MemPoolRemovalReason::CONFLICT);
-        }
-    }
-}
-
-void CTxMemPool::removeProTxConflicts(const CTransaction &tx, const CDeterministicMNList& mnList)
+void CTxMemPool::removeProTxConflicts(
+    const CTransaction& tx,
+    const CDeterministicMNList& mn_list)
 {
     AssertLockHeld(cs_main);
     AssertLockHeld(cs);
-    removeProTxSpentCollateralConflicts(tx, mnList);
+    removeProTxSpentCollateralConflicts(tx, mn_list);
     const uint256 tx_hash{tx.GetHash()};
+
+    // A connected block can contain a conflicting provider mutation that was
+    // never in this mempool. Copy ids before recursive removal mutates indexes.
+    std::set<uint256> pq_conflicts;
+    if (const auto registrar{GetRegistrarPayload(tx)}) {
+        const auto transition{mapPQOwnerTransitions.find(registrar->proTxHash)};
+        if (transition != mapPQOwnerTransitions.end() && transition->second != tx_hash) pq_conflicts.emplace(transition->second);
+        if (ChangesPQOwner(*registrar)) {
+            const auto refs{mapProTxRefs.equal_range(registrar->proTxHash)};
+            for (auto ref = refs.first; ref != refs.second; ++ref) {
+                if (ref->second == tx_hash) continue;
+                const auto pending{mapTx.find(ref->second)};
+                if (pending == mapTx.end()) continue;
+                const auto global{GetPQGlobalKeyPayload(pending->GetTx())};
+                if (GetRegistrarPayload(pending->GetTx()) || global) pq_conflicts.emplace(ref->second);
+            }
+        }
+    }
+    const auto global_payload{GetPQGlobalKeyPayload(tx)};
+    const auto pq_operator_update{GetPQOperatorUpdate(tx)};
+    const auto provider_mutation{DecodeProviderMutationIdentity(tx)};
+    if (global_payload) {
+        const auto key{
+            mapPQGlobalKeys.find(global_payload->candidate.public_key)};
+        if (key != mapPQGlobalKeys.end() && key->second != tx_hash) {
+            pq_conflicts.emplace(key->second);
+        }
+        const auto refs{
+            mapProTxRefs.equal_range(global_payload->pro_tx_hash)};
+        for (auto ref = refs.first; ref != refs.second; ++ref) {
+            if (ref->second != tx_hash) pq_conflicts.emplace(ref->second);
+        }
+    }
+    if (pq_operator_update) {
+        const auto update{mapPQOperatorUpdates.find(*pq_operator_update)};
+        if (update != mapPQOperatorUpdates.end() && update->second != tx_hash) {
+            pq_conflicts.emplace(update->second);
+        }
+        const auto dmn{mn_list.GetMN(*pq_operator_update)};
+        if (dmn) {
+            const auto replacement{
+                mapProTxCollaterals.find(dmn->collateralOutpoint)};
+            if (replacement != mapProTxCollaterals.end() &&
+                replacement->second != tx_hash) {
+                pq_conflicts.emplace(replacement->second);
+            }
+        }
+    }
+    if (provider_mutation) {
+        const auto revoke{mapExclusiveProviderUpdates.find(provider_mutation->pro_tx_hash)};
+        if (revoke != mapExclusiveProviderUpdates.end() && revoke->second != tx_hash) {
+            pq_conflicts.emplace(revoke->second);
+        }
+    }
+    if (provider_mutation && provider_mutation->RequiresExclusiveBlockUpdate()) {
+        const auto refs{mapProTxRefs.equal_range(provider_mutation->pro_tx_hash)};
+        for (auto ref = refs.first; ref != refs.second; ++ref) {
+            if (ref->second != tx_hash) pq_conflicts.emplace(ref->second);
+        }
+    }
+    if (tx.nVersion == SYSCOIN_TX_VERSION_MN_REGISTER) {
+        CProRegTx registration;
+        if (GetTxPayload(tx, registration) &&
+            !registration.collateralOutpoint.hash.IsNull()) {
+            const auto replaced{
+                mn_list.GetMNByCollateral(registration.collateralOutpoint)};
+            if (replaced) {
+                const auto refs{
+                    mapProTxRefs.equal_range(replaced->proTxHash)};
+                for (auto ref = refs.first; ref != refs.second; ++ref) {
+                    if (ref->second != tx_hash) {
+                        pq_conflicts.emplace(ref->second);
+                    }
+                }
+            }
+        }
+    }
+    for (const auto& conflict_hash : pq_conflicts) {
+        const auto conflict{mapTx.find(conflict_hash)};
+        if (conflict != mapTx.end()) {
+            removeRecursive(conflict->GetTx(), MemPoolRemovalReason::CONFLICT);
+        }
+    }
+
     if (tx.nVersion == SYSCOIN_TX_VERSION_MN_REGISTER) {
         CProRegTx proTx;
         if (!GetTxPayload(tx, proTx)) {
             LogPrint(BCLog::MEMPOOL, "%s: ERROR: Invalid transaction payload, tx: %s\n", __func__, tx_hash.ToString());
             return;
-        }
-
-        if (!proTx.collateralOutpoint.hash.IsNull()) {
-            // Use this block's parent list even when activation connects a
-            // batch of blocks before updating the manager's tip pointer.
-            const auto replaced = mnList.GetMNByCollateral(proTx.collateralOutpoint);
-            if (replaced && replaced->proTxHash != tx_hash) {
-                removeProTxReferences(replaced->proTxHash);
-            }
         }
 
         if (mapProTxAddresses.count(proTx.addr)) {
@@ -1090,8 +1426,7 @@ void CTxMemPool::removeProTxConflicts(const CTransaction &tx, const CDeterminist
                 removeRecursive(mapTx.find(conflictHash)->GetTx(), MemPoolRemovalReason::CONFLICT);
             }
         }
-        removeProTxPubKeyConflicts(tx, proTx.keyIDOwner);
-        removeProTxPubKeyConflicts(tx, proTx.pubKeyOperator);
+        if (!proTx.keyIDOwner.IsNull()) removeProTxPubKeyConflicts(tx, proTx.keyIDOwner);
         if (!proTx.collateralOutpoint.hash.IsNull()) {
             removeProTxCollateralConflicts(tx, proTx.collateralOutpoint);
         } else {
@@ -1111,36 +1446,684 @@ void CTxMemPool::removeProTxConflicts(const CTransaction &tx, const CDeterminist
             }
         }
         removeProTxNEVMKeyConflicts(tx, proTx.vchNEVMAddress);
-    } else if (tx.nVersion == SYSCOIN_TX_VERSION_MN_UPDATE_REGISTRAR) {
-        CProUpRegTx proTx;
-        if (!GetTxPayload(tx, proTx)) {
-            LogPrint(BCLog::MEMPOOL, "%s: ERROR: Invalid transaction payload, tx: %s\n", __func__, tx_hash.ToString());
-            return;
-        }
-
-        removeProTxPubKeyConflicts(tx, proTx.pubKeyOperator);
-        removeProTxKeyChangedConflicts(tx, proTx.proTxHash, ::SerializeHash(proTx.pubKeyOperator));
-    } else if (tx.nVersion == SYSCOIN_TX_VERSION_MN_UPDATE_REVOKE) {
-        CProUpRevTx proTx;
-        if (!GetTxPayload(tx, proTx)) {
-            LogPrint(BCLog::MEMPOOL, "%s: ERROR: Invalid transaction payload, tx: %s\n", __func__, tx_hash.ToString());
-            return;
-        }
-
-        removeProTxKeyChangedConflicts(tx, proTx.proTxHash, ::SerializeHash(CBLSPublicKey()));
     }
 }
+
+// SYSCOIN BEGIN: Indexed package-local provider and PQ conflict validation.
+std::optional<size_t> CTxMemPool::FindPackageProviderTxConflict(
+    const std::vector<CTransactionRef>& package,
+    const CBlockIndex* active_tip) const
+{
+    AssertLockHeld(cs_main);
+    AssertLockHeld(cs);
+    m_last_package_provider_conflict_stats = {};
+
+    std::optional<size_t> first_branch_bound;
+    for (size_t index{0}; index < package.size(); ++index) {
+        if (package[index] &&
+            IsBranchBoundProviderTransaction(*package[index])) {
+            first_branch_bound = index;
+            break;
+        }
+    }
+    if (!first_branch_bound) {
+        // Per-transaction PreChecks already used the indexed ordinary path.
+        return std::nullopt;
+    }
+    if (package.size() > MAX_PROVIDER_PACKAGE_TRANSACTIONS) {
+        return first_branch_bound;
+    }
+
+    std::set<uint256> requested_operators;
+    std::optional<size_t> first_global;
+    for (size_t index{0}; index < package.size(); ++index) {
+        if (!package[index] ||
+            package[index]->nVersion != SYSCOIN_TX_VERSION_PQ_GLOBAL_KEY) {
+            continue;
+        }
+        if (!first_global) first_global = index;
+        const auto payload{GetPQGlobalKeyPayload(*package[index])};
+        if (!payload) return index;
+        requested_operators.insert(payload->pro_tx_hash);
+    }
+    m_last_package_provider_conflict_stats.registry_operator_requests =
+        requested_operators.size();
+
+    llmq::pq::PQRegistryMempoolView view;
+    if (first_global) {
+        if (active_tip == nullptr || !deterministicMNManager ||
+            requested_operators.size() >
+                MAX_PROVIDER_PACKAGE_TRANSACTIONS) {
+            return first_global;
+        }
+        std::vector<uint256> requested{requested_operators.begin(),
+                                       requested_operators.end()};
+        std::string error;
+        if (!deterministicMNManager->GetPQRegistryMempoolView(
+                active_tip, requested, view, error)) {
+            LogPrint(BCLog::MEMPOOL,
+                     "%s: failed to load PQ reservation view: %s\n",
+                     __func__, error);
+            return first_global;
+        }
+    }
+    return FindPackageProviderTxConflict(package, active_tip, view);
+}
+
+std::optional<size_t> CTxMemPool::FindPackageProviderTxConflict(
+    const std::vector<CTransactionRef>& package,
+    const CBlockIndex* active_tip,
+    const llmq::pq::PQRegistryMempoolView& registry_view) const
+{
+    AssertLockHeld(cs_main);
+    AssertLockHeld(cs);
+    m_last_package_provider_conflict_stats
+        .indexed_provider_references_examined = 0;
+
+    CDeterministicMNList mn_list;
+    if (active_tip != nullptr && deterministicMNManager) {
+        try {
+            mn_list = deterministicMNManager->GetListForBlock(active_tip);
+        } catch (const std::exception&) {
+            for (size_t index{0}; index < package.size(); ++index) {
+                if (package[index] &&
+                    (GetPQOperatorUpdate(*package[index]) ||
+                     DecodeProviderMutationIdentity(*package[index]) ||
+                     package[index]->nVersion ==
+                         SYSCOIN_TX_VERSION_MN_REGISTER)) {
+                    return index;
+                }
+            }
+        }
+    }
+    return FindPackageProviderTxConflict(package, mn_list, registry_view);
+}
+
+std::optional<size_t> CTxMemPool::FindPackageProviderTxConflict(
+    const std::vector<CTransactionRef>& package,
+    const CDeterministicMNList& mn_list,
+    const llmq::pq::PQRegistryMempoolView& registry_view) const
+{
+    AssertLockHeld(cs_main);
+    AssertLockHeld(cs);
+
+    if (package.size() > MAX_PROVIDER_PACKAGE_TRANSACTIONS) {
+        for (size_t index{0}; index < package.size(); ++index) {
+            if (package[index] &&
+                IsBranchBoundProviderTransaction(*package[index])) {
+                return index;
+            }
+        }
+        return std::nullopt;
+    }
+
+    // Only package-local reservations need materialization. Existing mempool
+    // reservations remain stable under cs and are queried by their indexes.
+    std::set<uint256> package_pq_operator_updates;
+    std::set<uint256> package_provider_references;
+    std::map<uint256, std::set<uint256>>
+        package_provider_reference_txids;
+    std::set<uint256> package_exclusive_provider_updates;
+    std::set<llmq::pq::GlobalPublicKey> package_global_keys;
+    std::set<CService> package_provider_addresses;
+    std::set<std::vector<unsigned char>> package_provider_nevm_addresses;
+    std::set<CKeyID> package_provider_owner_keys;
+    std::set<uint256> package_owner_transitions;
+    std::set<uint256> package_registrars;
+    std::set<COutPoint> package_provider_collaterals;
+    std::set<COutPoint> spent_inputs;
+    std::map<uint256, const CTransaction*> prior_package_transactions;
+
+    const auto has_pq_operator_update = [&](const uint256& pro_tx_hash) {
+        return package_pq_operator_updates.count(pro_tx_hash) != 0 ||
+               mapPQOperatorUpdates.count(pro_tx_hash) != 0;
+    };
+    const auto has_provider_reference = [&](const uint256& pro_tx_hash) {
+        return package_provider_references.count(pro_tx_hash) != 0 ||
+               mapProTxRefs.count(pro_tx_hash) != 0;
+    };
+    const auto has_exclusive_provider_update = [&](const uint256& pro_tx_hash) {
+        return package_exclusive_provider_updates.count(pro_tx_hash) != 0 ||
+               mapExclusiveProviderUpdates.count(pro_tx_hash) != 0;
+    };
+    const auto has_provider_collateral = [&](const COutPoint& collateral) {
+        return package_provider_collaterals.count(collateral) != 0 ||
+               mapProTxCollaterals.count(collateral) != 0;
+    };
+
+    const auto collect_ancestor_txids =
+        [&](const CTransaction& descendant)
+            EXCLUSIVE_LOCKS_REQUIRED(cs) {
+            std::vector<uint256> pending;
+            pending.reserve(descendant.vin.size());
+            for (const auto& input : descendant.vin) {
+                pending.push_back(input.prevout.hash);
+            }
+            std::set<uint256> visited;
+            while (!pending.empty()) {
+                const uint256 txid{pending.back()};
+                pending.pop_back();
+                if (!visited.insert(txid).second) continue;
+
+                const CTransaction* parent{nullptr};
+                const auto package_parent{
+                    prior_package_transactions.find(txid)};
+                if (package_parent != prior_package_transactions.end()) {
+                    parent = package_parent->second;
+                } else {
+                    const auto mempool_parent{mapTx.find(txid)};
+                    if (mempool_parent != mapTx.end()) {
+                        parent = &mempool_parent->GetTx();
+                    }
+                }
+                if (parent == nullptr) continue;
+                for (const auto& input : parent->vin) {
+                    pending.push_back(input.prevout.hash);
+                }
+            }
+            return visited;
+        };
+
+    const auto has_unordered_provider_reference =
+        [&](const uint256& pro_tx_hash, const CTransaction& replacement)
+            EXCLUSIVE_LOCKS_REQUIRED(cs) {
+            std::optional<std::set<uint256>> ancestors;
+            const auto is_not_ancestor = [&](const uint256& txid)
+                EXCLUSIVE_LOCKS_REQUIRED(cs) {
+                if (!ancestors) {
+                    ancestors.emplace(
+                        collect_ancestor_txids(replacement));
+                }
+                return ancestors->count(txid) == 0;
+            };
+
+            const auto package_refs{
+                package_provider_reference_txids.find(pro_tx_hash)};
+            if (package_refs != package_provider_reference_txids.end()) {
+                for (const auto& txid : package_refs->second) {
+                    if (is_not_ancestor(txid)) return true;
+                }
+            }
+            const auto [first, last]{mapProTxRefs.equal_range(pro_tx_hash)};
+            for (auto reference{first}; reference != last; ++reference) {
+                ++m_last_package_provider_conflict_stats
+                      .indexed_provider_references_examined;
+                if (mapTx.find(reference->second) != mapTx.end() &&
+                    is_not_ancestor(reference->second)) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+    size_t package_operator_introductions{0};
+    for (size_t index{0}; index < package.size(); ++index) {
+        if (!package[index]) continue;
+        const CTransaction& tx{*package[index]};
+        if (const auto registrar{GetRegistrarPayload(tx)}) {
+            const bool changes_owner{ChangesPQOwner(*registrar)};
+            if (package_owner_transitions.count(registrar->proTxHash) || mapPQOwnerTransitions.count(registrar->proTxHash) ||
+                (changes_owner && (package_registrars.count(registrar->proTxHash) || mapProTxOwnerConsumers.count(registrar->proTxHash)))) return index;
+            package_registrars.insert(registrar->proTxHash);
+            if (changes_owner) package_owner_transitions.insert(registrar->proTxHash);
+        }
+        const auto global{GetPQGlobalKeyPayload(tx)};
+        if (global) {
+            const bool changes_owner{ChangesPQOwner(*global)};
+            if (package_owner_transitions.count(global->pro_tx_hash) || mapPQOwnerTransitions.count(global->pro_tx_hash) ||
+                (changes_owner && (package_registrars.count(global->pro_tx_hash) || mapProTxOwnerConsumers.count(global->pro_tx_hash)))) return index;
+            package_registrars.insert(global->pro_tx_hash);
+            if (changes_owner) package_owner_transitions.insert(global->pro_tx_hash);
+        }
+        if (tx.nVersion == SYSCOIN_TX_VERSION_PQ_GLOBAL_KEY && !global) {
+            return index;
+        }
+        const auto pq_operator_update{GetPQOperatorUpdate(tx)};
+        if (tx.nVersion == SYSCOIN_TX_VERSION_PQ_RECOVERY_READINESS &&
+            !pq_operator_update) {
+            return index;
+        }
+        const auto provider_mutation{DecodeProviderMutationIdentity(tx)};
+        const bool exclusive_update = provider_mutation && provider_mutation->RequiresExclusiveBlockUpdate();
+
+        // Registry updates require the target DMN to survive the complete
+        // block. Ordinary provider mutations may precede a collateral spend,
+        // but registry updates cannot coexist with one in either order.
+        for (const auto& input : tx.vin) {
+            const auto dmn{mn_list.GetMNByCollateral(input.prevout)};
+            if (dmn && has_pq_operator_update(dmn->proTxHash)) {
+                return index;
+            }
+        }
+        if (pq_operator_update) {
+            const auto dmn{mn_list.GetMN(*pq_operator_update)};
+            if (dmn &&
+                (SpendsOutpoint(tx, dmn->collateralOutpoint) ||
+                 spent_inputs.count(dmn->collateralOutpoint) != 0 ||
+                 mapNextTx.count(dmn->collateralOutpoint) != 0 ||
+                 has_provider_collateral(dmn->collateralOutpoint))) {
+                return index;
+            }
+        }
+        if (provider_mutation) {
+            const auto dmn{mn_list.GetMN(provider_mutation->pro_tx_hash)};
+            if (dmn &&
+                has_provider_collateral(dmn->collateralOutpoint)) {
+                // An ordinary mutation followed by the replacement can be
+                // consensus-valid, but independent mempool transactions have
+                // no ordering guarantee. Excluding both orders keeps every
+                // template valid without fee-dependent provider semantics.
+                return index;
+            }
+        }
+
+        if (pq_operator_update) {
+            if (package_pq_operator_updates.count(*pq_operator_update) != 0 ||
+                mapPQOperatorUpdates.count(*pq_operator_update) != 0) {
+                return index;
+            }
+            package_pq_operator_updates.insert(*pq_operator_update);
+        }
+        if (provider_mutation &&
+            has_exclusive_provider_update(provider_mutation->pro_tx_hash)) {
+            return index;
+        }
+        if (exclusive_update &&
+            has_provider_reference(provider_mutation->pro_tx_hash)) {
+            return index;
+        }
+
+        if (global) {
+            if (package_global_keys.count(global->candidate.public_key) != 0 ||
+                mapPQGlobalKeys.count(global->candidate.public_key) != 0) {
+                return index;
+            }
+            package_global_keys.insert(global->candidate.public_key);
+            const auto* current{
+                registry_view.FindOperator(global->pro_tx_hash)};
+            if (current == nullptr) return index;
+            const bool introduces_operator{current->state_exists == 0};
+            const size_t next_operator_introductions{
+                package_operator_introductions +
+                (introduces_operator ? 1U : 0U)};
+            if (!HasPQRegistryCapacity(
+                    registry_view.operator_state_count,
+                    m_pq_operator_introductions,
+                    next_operator_introductions,
+                    llmq::pq::MAX_PQ_OPERATOR_STATES)) {
+                return index;
+            }
+            package_operator_introductions = next_operator_introductions;
+        }
+
+        if (tx.nVersion == SYSCOIN_TX_VERSION_MN_REGISTER) {
+            CProRegTx payload;
+            if (!GetTxPayload(tx, payload)) return index;
+            if (package_provider_addresses.count(payload.addr) != 0 ||
+                mapProTxAddresses.count(payload.addr) != 0 ||
+                (!payload.keyIDOwner.IsNull() &&
+                 (package_provider_owner_keys.count(payload.keyIDOwner) != 0 ||
+                  mapProTxPubKeyIDs.count(payload.keyIDOwner) != 0))) {
+                return index;
+            }
+            package_provider_addresses.insert(payload.addr);
+            if (!payload.keyIDOwner.IsNull()) package_provider_owner_keys.insert(payload.keyIDOwner);
+
+            COutPoint collateral{payload.collateralOutpoint};
+            if (collateral.hash.IsNull()) {
+                collateral.hash = tx.GetHash();
+            } else {
+                if (spent_inputs.count(collateral) != 0 ||
+                    mapNextTx.count(collateral) != 0) {
+                    return index;
+                }
+                const auto replaced{mn_list.GetMNByCollateral(collateral)};
+                if (replaced) {
+                    if (has_pq_operator_update(replaced->proTxHash)) {
+                        return index;
+                    }
+                    if (has_unordered_provider_reference(
+                            replaced->proTxHash, tx)) {
+                        // Ordinary mutations may precede a replacement only
+                        // when UTXO ancestry forces that consensus-valid order.
+                        return index;
+                    }
+                }
+            }
+            if (has_provider_collateral(collateral)) {
+                return index;
+            }
+            package_provider_collaterals.insert(collateral);
+            if (!payload.collateralOutpoint.hash.IsNull()) {
+                package_provider_references.insert(tx.GetHash());
+            }
+        } else if (tx.nVersion ==
+                   SYSCOIN_TX_VERSION_MN_UPDATE_SERVICE) {
+            CProUpServTx payload;
+            if (!GetTxPayload(tx, payload)) return index;
+            if (payload.addr != CService() &&
+                (package_provider_addresses.count(payload.addr) != 0 ||
+                 mapProTxAddresses.count(payload.addr) != 0)) {
+                return index;
+            }
+            package_provider_addresses.insert(payload.addr);
+            if (!payload.vchNEVMAddress.empty() &&
+                (package_provider_nevm_addresses.count(
+                     payload.vchNEVMAddress) != 0 ||
+                 mapProTxNEVMAddresses.count(payload.vchNEVMAddress) != 0)) {
+                return index;
+            }
+            if (!payload.vchNEVMAddress.empty()) {
+                package_provider_nevm_addresses.insert(
+                    payload.vchNEVMAddress);
+            }
+        }
+
+        if (provider_mutation) {
+            package_provider_references.insert(provider_mutation->pro_tx_hash);
+            package_provider_reference_txids[provider_mutation->pro_tx_hash].insert(
+                tx.GetHash());
+        } else if (global) {
+            package_provider_references.insert(global->pro_tx_hash);
+            package_provider_reference_txids[global->pro_tx_hash].insert(
+                tx.GetHash());
+        }
+        if (exclusive_update) {
+            package_exclusive_provider_updates.insert(provider_mutation->pro_tx_hash);
+        }
+        for (const auto& input : tx.vin) {
+            spent_inputs.insert(input.prevout);
+        }
+        prior_package_transactions.emplace(tx.GetHash(), &tx);
+    }
+    return std::nullopt;
+}
+// SYSCOIN END: Indexed package-local provider and PQ conflict validation.
+
+bool CTxMemPool::RebuildPQRegistryReservations(
+    const CBlockIndex* active_tip)
+{
+    AssertLockHeld(cs_main);
+    AssertLockHeld(cs);
+
+    std::set<uint256> requested_set;
+    std::vector<uint256> registry_txids;
+    for (const auto& [txid, reservation] : mapPQGlobalReservations) {
+        requested_set.insert(reservation.pro_tx_hash);
+        registry_txids.push_back(txid);
+    }
+    for (const auto& [pro_tx_hash, txid] : mapPQOperatorUpdates) {
+        const auto entry{mapTx.find(txid)};
+        if (entry != mapTx.end() &&
+            entry->GetTx().nVersion == SYSCOIN_TX_VERSION_PQ_RECOVERY_READINESS) {
+            requested_set.insert(pro_tx_hash);
+            registry_txids.push_back(txid);
+        }
+    }
+    if (requested_set.empty()) {
+        m_pq_operator_introductions = 0;
+        return true;
+    }
+    llmq::pq::PQRegistryMempoolView view;
+    std::string error;
+    bool loaded{false};
+    try {
+        loaded = active_tip != nullptr && deterministicMNManager &&
+            requested_set.size() <=
+                llmq::pq::MAX_PQ_MEMPOOL_OPERATOR_REQUESTS &&
+            deterministicMNManager->GetPQRegistryMempoolView(
+                active_tip,
+                std::vector<uint256>{requested_set.begin(), requested_set.end()},
+                view, error);
+    } catch (const std::runtime_error& e) {
+        // A committed tip still needs its connection notifications. Treat a
+        // local read exception like any other unavailable reservation view.
+        error = e.what();
+    }
+    if (!loaded) {
+        LogPrint(BCLog::MEMPOOL,
+                 "%s: dropping PQ reservations after view failure: %s\n",
+                 __func__, error);
+        for (const auto& txid : registry_txids) {
+            const auto entry{mapTx.find(txid)};
+            if (entry != mapTx.end()) {
+                removeRecursive(entry->GetTx(),
+                                MemPoolRemovalReason::REORG);
+            }
+        }
+        return false;
+    }
+
+    return RebuildPQRegistryReservations(view);
+}
+
+bool CTxMemPool::RebuildPQRegistryReservations(
+    const llmq::pq::PQRegistryMempoolView& view)
+{
+    AssertLockHeld(cs_main);
+    AssertLockHeld(cs);
+
+    std::vector<uint256> aged;
+    // An omitted declaration expires even on an ordinary forward tip. Aging
+    // only key reservations leaves tx87 to poison every subsequent template.
+    for (const auto& [_, txid] : mapPQOperatorUpdates) {
+        const auto entry{mapTx.find(txid)};
+        if (entry == mapTx.end() ||
+            entry->GetTx().nVersion != SYSCOIN_TX_VERSION_PQ_RECOVERY_READINESS) {
+            continue;
+        }
+        const auto payload{GetPQReadinessPayload(entry->GetTx())};
+        const auto coordinates{payload
+            ? llmq::pq::DeriveRecoveryRefreshCoordinates(
+                  view.config.schedule, view.config.btcc_schedule,
+                  view.config.recovery_refresh, payload->readiness.group)
+            : std::nullopt};
+        if (!coordinates || view.tip_height < 0 ||
+            view.tip_height >= coordinates->snapshot_height ||
+            payload->readiness.reference_height != coordinates->readiness_reference_height) {
+            aged.push_back(txid);
+        }
+    }
+    for (const auto& [txid, reservation] : mapPQGlobalReservations) {
+        const auto* current{view.FindOperator(reservation.pro_tx_hash)};
+        bool same_commitment{false};
+        if (current != nullptr && current->has_global_key != 0) {
+            const auto& candidate{reservation.commitment};
+            const auto& existing{current->current_commitment};
+            same_commitment =
+                candidate.version == existing.version &&
+                candidate.profile == existing.profile &&
+                candidate.usage_cap == existing.usage_cap &&
+                candidate.depth == existing.depth &&
+                candidate.generation == existing.generation &&
+                candidate.first_epoch == existing.first_epoch &&
+                candidate.tree_id == existing.tree_id &&
+                candidate.root == existing.root;
+        }
+        llmq::pq::ChildKeyTreeCommitment candidate;
+        candidate.version = reservation.commitment.version;
+        candidate.profile = reservation.commitment.profile;
+        candidate.usage_cap = reservation.commitment.usage_cap;
+        candidate.depth = reservation.commitment.depth;
+        candidate.generation = reservation.commitment.generation;
+        candidate.first_epoch = reservation.commitment.first_epoch;
+        candidate.tree_id = reservation.commitment.tree_id;
+        candidate.root = reservation.commitment.root;
+        if (!same_commitment &&
+            (view.has_next_block_schedule == 0 ||
+             !candidate.IsStructurallyValid() ||
+             candidate.first_epoch != view.next_first_mutable_epoch)) {
+            aged.push_back(txid);
+        }
+    }
+    for (const auto& txid : aged) {
+        const auto entry{mapTx.find(txid)};
+        if (entry != mapTx.end()) {
+            removeRecursive(entry->GetTx(), MemPoolRemovalReason::REORG);
+        }
+    }
+
+    m_pq_operator_introductions = 0;
+    for (auto& [_, reservation] : mapPQGlobalReservations) {
+        const auto* current{view.FindOperator(reservation.pro_tx_hash)};
+        reservation.introduces_operator =
+            current == nullptr || current->state_exists == 0;
+        m_pq_operator_introductions +=
+            reservation.introduces_operator ? 1 : 0;
+    }
+
+    struct OrderedReservation {
+        std::chrono::seconds time;
+        uint256 txid;
+    };
+    std::vector<OrderedReservation> ordered;
+    ordered.reserve(mapPQGlobalReservations.size());
+    for (const auto& [txid, _] : mapPQGlobalReservations) {
+        const auto entry{mapTx.find(txid)};
+        if (entry != mapTx.end()) {
+            ordered.push_back({entry->GetTime(), txid});
+        }
+    }
+    std::sort(ordered.begin(), ordered.end(),
+              [](const OrderedReservation& lhs,
+                 const OrderedReservation& rhs) {
+                  return lhs.time < rhs.time ||
+                         (lhs.time == rhs.time && lhs.txid < rhs.txid);
+              });
+
+    const size_t available_operators{
+        view.operator_state_count <= llmq::pq::MAX_PQ_OPERATOR_STATES
+            ? llmq::pq::MAX_PQ_OPERATOR_STATES -
+                  view.operator_state_count
+            : 0};
+    size_t retained_operators{0};
+    std::vector<uint256> overflow;
+    for (const auto& item : ordered) {
+        const auto reservation{mapPQGlobalReservations.find(item.txid)};
+        if (reservation == mapPQGlobalReservations.end()) continue;
+        const bool operator_overflow{
+            reservation->second.introduces_operator &&
+            retained_operators >= available_operators};
+        if (operator_overflow) {
+            overflow.push_back(item.txid);
+            continue;
+        }
+        retained_operators +=
+            reservation->second.introduces_operator ? 1 : 0;
+    }
+    for (const auto& txid : overflow) {
+        const auto entry{mapTx.find(txid)};
+        if (entry != mapTx.end()) {
+            removeRecursive(entry->GetTx(), MemPoolRemovalReason::REORG);
+        }
+    }
+    return true;
+}
+
+void CTxMemPool::RemoveMintTransactionsForReorg()
+{
+    AssertLockHeld(cs_main);
+    AssertLockHeld(cs);
+
+    // Source-root authority and consumed-proof state are branch-dependent.
+    // Drop pending mints without database reads or proof verification under
+    // the global locks. Still-valid transactions can pass admission again.
+    std::vector<uint256> txids;
+    for (const auto& entry : mapTx) {
+        if (IsSyscoinMintTx(entry.GetTx().nVersion)) {
+            txids.push_back(entry.GetTx().GetHash());
+        }
+    }
+    for (const auto& txid : txids) {
+        const auto entry{mapTx.find(txid)};
+        if (entry != mapTx.end()) {
+            removeRecursive(entry->GetTx(), MemPoolRemovalReason::REORG);
+        }
+    }
+}
+
+void CTxMemPool::RemoveProviderTransactionsForReorg()
+{
+    AssertLockHeld(cs_main);
+    AssertLockHeld(cs);
+
+    // Provider authorization and membership are parent-branch state. Reorgs
+    // are rare, and dropping these entries avoids doing attacker-amplifiable
+    // SHRINCS verification while holding the chain and mempool locks. Valid
+    // transactions can be relayed again against the new branch.
+    std::vector<uint256> txids;
+    for (const auto& entry : mapTx) {
+        if (IsBranchBoundProviderTransaction(entry.GetTx())) {
+            txids.push_back(entry.GetTx().GetHash());
+        }
+    }
+    for (const auto& txid : txids) {
+        const auto entry{mapTx.find(txid)};
+        if (entry != mapTx.end()) {
+            removeRecursive(entry->GetTx(), MemPoolRemovalReason::REORG);
+        }
+    }
+}
+
+// SYSCOIN BEGIN: Purge legacy provider payloads at the PQ activation boundary.
+void CTxMemPool::RemoveLegacyProviderTransactionsForPQActivation()
+{
+    AssertLockHeld(cs_main);
+    AssertLockHeld(cs);
+
+    // SYSCOIN: PQ owner enrollments/rotations and owner-authorized global
+    // registrations admitted in preparation can still be mined at activation.
+    // A readiness transaction cannot be admitted before the refresh deployment.
+    std::vector<uint256> txids;
+    for (const auto& entry : mapTx) {
+        const auto& tx{entry.GetTx()};
+        if (!IsBranchBoundProviderTransaction(tx)) continue;
+        if (const auto registrar{GetRegistrarPayload(tx)}; registrar && ChangesPQOwner(*registrar)) continue;
+        if (const auto global{GetPQGlobalKeyPayload(tx)}; global && ChangesPQOwner(*global)) continue;
+        txids.push_back(tx.GetHash());
+    }
+    for (const auto& txid : txids) {
+        const auto entry{mapTx.find(txid)};
+        if (entry != mapTx.end()) {
+            removeRecursive(entry->GetTx(), MemPoolRemovalReason::CONFLICT);
+        }
+    }
+}
+// SYSCOIN END: Purge legacy provider payloads at the PQ activation boundary.
+
+void CTxMemPool::RemoveInvalidNEVMBurnsForPQActivation(CCoinsView& coins, const uint256& genesis)
+{
+    AssertLockHeld(cs_main);
+    AssertLockHeld(cs);
+    CCoinsViewMemPool inputs{&coins, *this};
+    setEntries remove;
+    for (auto it = mapTx.begin(); it != mapTx.end(); ++it) {
+        const CTransaction& tx{it->GetTx()};
+        if (tx.nVersion != SYSCOIN_TX_VERSION_ALLOCATION_BURN_TO_NEVM) continue;
+        // Admission already checked the signatures. Recheck the newly required
+        // asset-input payment opening against both confirmed and unconfirmed prevouts.
+        for (const CTxIn& input : tx.vin) {
+            Coin coin;
+            if (!inputs.GetCoin(input.prevout, coin) || !p2mr::IsValidNEVMBurnInput(genesis, coin.out, input)) {
+                CalculateDescendants(it, remove);
+                break;
+            }
+        }
+    }
+    RemoveStaged(remove, /*updateDescendants=*/false, MemPoolRemovalReason::CONFLICT);
+}
+
 /**
  * Called when a block is connected. Removes from mempool and updates the miner fee estimator.
  */
-// SYSCOIN: Supply the connected block's parent for provider-conflict cleanup.
 void CTxMemPool::removeForBlock(const std::vector<CTransactionRef>& vtx, unsigned int nBlockHeight, const CBlockIndex* pindexPrev)
 {
     AssertLockHeld(cs_main);
     AssertLockHeld(cs);
-    // SYSCOIN: The manager's published tip can still refer to the old branch while a
-    // reorg connects several blocks. Null is only for genesis/no-MN test context.
-    const auto mnList = pindexPrev ? deterministicMNManager->GetListForBlock(pindexPrev) : CDeterministicMNList{};
+    // The manager's published tip may still refer to an earlier branch during a reorg.
+    const auto mn_list = pindexPrev && deterministicMNManager && !mapTx.empty()
+        ? deterministicMNManager->GetListForBlock(pindexPrev)
+        : CDeterministicMNList{};
     std::vector<const CTxMemPoolEntry*> entries;
     for (const auto& tx : vtx)
     {
@@ -1160,10 +2143,26 @@ void CTxMemPool::removeForBlock(const std::vector<CTransactionRef>& vtx, unsigne
             stage.insert(it);
             RemoveStaged(stage, true, MemPoolRemovalReason::BLOCK);
         }
-        removeConflicts(*tx);
-        // SYSCOIN
+        // Proof consumption conflicts independently of ordinary inputs.
+        // Exact confirmation above preserves that transaction's children;
+        // an alternate pending representation and its children are invalid.
+        if (IsSyscoinMintTx(tx->nVersion)) {
+            const CMintSyscoin mint(*tx);
+            if (!mint.IsNull()) {
+                const auto owner{mapMintTxs.find(mint.nTxHash)};
+                if (owner != mapMintTxs.end()) {
+                    const auto entry{mapTx.find(owner->second)};
+                    if (entry != mapTx.end()) {
+                        removeRecursive(entry->GetTx(), MemPoolRemovalReason::CONFLICT);
+                    }
+                }
+            }
+        }
+        // SYSCOIN BEGIN: Snapshot both ZDAG spenders before ordinary conflict removal.
         removeZDAGConflicts(*tx);
-        removeProTxConflicts(*tx, mnList);
+        removeConflicts(*tx);
+        // SYSCOIN END: Snapshot both ZDAG spenders before ordinary conflict removal.
+        removeProTxConflicts(*tx, mn_list);
         ClearPrioritisation(tx->GetHash());
     }
     lastRollingFeeUpdate = GetTime();
@@ -1226,7 +2225,8 @@ void CTxMemPool::check(const CCoinsViewCache& active_coins_tip, int64_t spendhei
                 // does dbl-spend conflict exist, we don't have enough info to check tx otherwise if no conflict
                 if(itzdagconflict != mapAssetAllocationConflicts.end()) {
                     // the tx must be one of the dbl-spend conflicts
-                    assert((itzdagconflict->second.first && *itzdagconflict->second.first == tx) || (itzdagconflict->second.second && *itzdagconflict->second.second == tx));
+                    // SYSCOIN: Conflict evidence owns transaction identities, not payloads.
+                    assert(itzdagconflict->second.first == tx.GetHash() || itzdagconflict->second.second == tx.GetHash());
                 }
             } else {
                 assert(it3->first == &txin.prevout);
@@ -1403,193 +2403,176 @@ TxMempoolInfo CTxMemPool::info(const GenTxid& gtxid) const
 }
 // SYSCOIN
 
-void CTxMemPool::ProviderTxConflictTracker::Add(const CTransaction& tx, const CBlockIndex* pindexTip)
-{
-    AssertLockHeld(cs_main);
-    assert(pindexTip != nullptr);
-
-    const uint256 tx_hash{tx.GetHash()};
-    if (tx.nVersion == SYSCOIN_TX_VERSION_MN_REGISTER) {
-        CProRegTx proTx;
-        if (GetTxPayload(tx, proTx)) {
-            addresses.insert(proTx.addr);
-            owner_keys.insert(proTx.keyIDOwner);
-            operator_keys.insert(proTx.pubKeyOperator.GetHash());
-            if (!proTx.collateralOutpoint.hash.IsNull()) {
-                referenced_mns.insert(tx_hash);
-                collaterals.insert(proTx.collateralOutpoint);
-            } else {
-                collaterals.emplace(tx_hash, proTx.collateralOutpoint.n);
-            }
-        }
-    } else if (tx.nVersion == SYSCOIN_TX_VERSION_MN_UPDATE_SERVICE) {
-        CProUpServTx proTx;
-        if (GetTxPayload(tx, proTx)) {
-            referenced_mns.insert(proTx.proTxHash);
-            addresses.insert(proTx.addr);
-            if (!proTx.vchNEVMAddress.empty()) {
-                nevm_addresses.insert(proTx.vchNEVMAddress);
-            }
-        }
-    } else if (tx.nVersion == SYSCOIN_TX_VERSION_MN_UPDATE_REGISTRAR) {
-        CProUpRegTx proTx;
-        if (GetTxPayload(tx, proTx)) {
-            referenced_mns.insert(proTx.proTxHash);
-            operator_keys.insert(proTx.pubKeyOperator.GetHash());
-            const auto dmn = deterministicMNManager->GetListForBlock(pindexTip).GetMN(proTx.proTxHash);
-            if (dmn && dmn->pdmnState->pubKeyOperator != proTx.pubKeyOperator) {
-                key_changed_mns.insert(proTx.proTxHash);
-            }
-        }
-    } else if (tx.nVersion == SYSCOIN_TX_VERSION_MN_UPDATE_REVOKE) {
-        CProUpRevTx proTx;
-        if (GetTxPayload(tx, proTx)) {
-            referenced_mns.insert(proTx.proTxHash);
-            const auto dmn = deterministicMNManager->GetListForBlock(pindexTip).GetMN(proTx.proTxHash);
-            if (dmn && dmn->pdmnState->pubKeyOperator.Get() != CBLSPublicKey()) {
-                key_changed_mns.insert(proTx.proTxHash);
-            }
-        }
-    }
-    for (const auto& txin : tx.vin) {
-        spent_outpoints.insert(txin.prevout);
-    }
-}
-
-void CTxMemPool::RefreshProviderTxKeyMetadata(const CBlockIndex* pindexTip)
+bool CTxMemPool::existsProviderTxConflict(
+    const CTransaction& tx,
+    const CBlockIndex* active_tip,
+    std::optional<COutPoint>* pq_operator_collateral) const
 {
     AssertLockHeld(cs_main);
     AssertLockHeld(cs);
-    assert(pindexTip != nullptr);
-    const auto mnList = deterministicMNManager->GetListForBlock(pindexTip);
-    for (const auto& entry : mapTx) {
-        UpdateProviderTxKeyMetadata(entry, mnList);
+    if (pq_operator_collateral != nullptr) {
+        pq_operator_collateral->reset();
     }
-}
+    if (std::any_of(
+            tx.vin.begin(), tx.vin.end(), [&](const CTxIn& input) {
+                return mapPQUpdateCollaterals.count(input.prevout) != 0;
+            })) {
+        return true;
+    }
+    if (!IsBranchBoundProviderTransaction(tx)) return false;
+    if (active_tip == nullptr || !deterministicMNManager) return true;
 
-bool CTxMemPool::existsProviderTxConflict(const CTransaction &tx, const CBlockIndex* pindexTip,
-                                        const ProviderTxConflictTracker* package) const {
-    AssertLockHeld(cs_main);
-    AssertLockHeld(cs);
-    assert(pindexTip != nullptr);
+    const auto global{GetPQGlobalKeyPayload(tx)};
+    if (tx.nVersion == SYSCOIN_TX_VERSION_PQ_GLOBAL_KEY && !global) {
+        return true;
+    }
+    const auto pq_operator_update{GetPQOperatorUpdate(tx)};
+    if (tx.nVersion == SYSCOIN_TX_VERSION_PQ_RECOVERY_READINESS &&
+        !pq_operator_update) {
+        return true;
+    }
+    const auto provider_mutation{DecodeProviderMutationIdentity(tx)};
+    if (const auto registrar{GetRegistrarPayload(tx)};
+        registrar && (mapPQOwnerTransitions.count(registrar->proTxHash) ||
+                      (ChangesPQOwner(*registrar) && mapProTxOwnerConsumers.count(registrar->proTxHash)))) return true;
 
-    auto hasKeyChangeInMempool = [&](const uint256& proTxHash) EXCLUSIVE_LOCKS_REQUIRED(cs, cs_main) {
-        AssertLockHeld(cs_main);
-        AssertLockHeld(cs);
-        if (package && package->key_changed_mns.count(proTxHash)) {
+    if (global &&
+        (mapPQOwnerTransitions.count(global->pro_tx_hash) || (ChangesPQOwner(*global) && mapProTxOwnerConsumers.count(global->pro_tx_hash)))) return true;
+    // Resolve conflicts that depend only on exact mempool reservations before
+    // loading branch state. Apart from avoiding unnecessary snapshot work,
+    // this preserves fail-closed conflict detection if the target DMN lookup
+    // itself is unavailable.
+    if (pq_operator_update &&
+        mapPQOperatorUpdates.count(*pq_operator_update) != 0) {
+        return true;
+    }
+    if (provider_mutation &&
+        mapExclusiveProviderUpdates.count(provider_mutation->pro_tx_hash) != 0) {
+        return true;
+    }
+    if (provider_mutation && provider_mutation->RequiresExclusiveBlockUpdate() &&
+        mapProTxRefs.count(provider_mutation->pro_tx_hash) != 0) {
+        return true;
+    }
+    if (global &&
+        mapPQGlobalKeys.count(global->candidate.public_key) != 0) {
+        return true;
+    }
+
+    CDeterministicMNList mn_list;
+    try {
+        mn_list = deterministicMNManager->GetListForBlock(active_tip);
+    } catch (const std::exception&) {
+        return true;
+    }
+
+    const auto collect_ancestor_txids =
+        [&](const CTransaction& descendant)
+            EXCLUSIVE_LOCKS_REQUIRED(cs) {
+            std::vector<uint256> pending;
+            pending.reserve(descendant.vin.size());
+            for (const auto& input : descendant.vin) {
+                pending.push_back(input.prevout.hash);
+            }
+            std::set<uint256> visited;
+            while (!pending.empty()) {
+                const uint256 txid{pending.back()};
+                pending.pop_back();
+                if (!visited.insert(txid).second) continue;
+                const auto parent{mapTx.find(txid)};
+                if (parent == mapTx.end()) continue;
+                for (const auto& input : parent->GetTx().vin) {
+                    pending.push_back(input.prevout.hash);
+                }
+            }
+            return visited;
+        };
+
+    if (pq_operator_update) {
+        const auto dmn{mn_list.GetMN(*pq_operator_update)};
+        if (!dmn) {
+            // Production callers request admission metadata. Test-only
+            // conflict probes may intentionally use a synthetic empty list.
+            return pq_operator_collateral != nullptr;
+        }
+        if (pq_operator_collateral != nullptr) {
+            *pq_operator_collateral = dmn->collateralOutpoint;
+        }
+        if (SpendsOutpoint(tx, dmn->collateralOutpoint) ||
+            mapNextTx.count(dmn->collateralOutpoint) != 0 ||
+            mapProTxCollaterals.count(dmn->collateralOutpoint) != 0) {
             return true;
         }
-        for (auto its = mapProTxRefs.equal_range(proTxHash); its.first != its.second; ++its.first) {
-            auto txit = mapTx.find(its.first->second);
-            if (txit == mapTx.end()) {
-                continue;
-            }
-            if (txit->isKeyChangeProTx) {
-                return true;
-            }
+    }
+    if (provider_mutation) {
+        const auto dmn{mn_list.GetMN(provider_mutation->pro_tx_hash)};
+        if (dmn &&
+            mapProTxCollaterals.count(dmn->collateralOutpoint) != 0) {
+            return true;
         }
-        return false;
-    };
-    const uint256 tx_hash{tx.GetHash()};
+    }
+    if (global) {
+        const std::array<uint256, 1> requested{global->pro_tx_hash};
+        llmq::pq::PQRegistryMempoolView view;
+        std::string error;
+        if (!deterministicMNManager->GetPQRegistryMempoolView(
+                active_tip, requested, view, error)) {
+            return true;
+        }
+        const auto* current{view.FindOperator(global->pro_tx_hash)};
+        if (current == nullptr) return true;
+        const bool introduces_operator{current->state_exists == 0};
+        if (!HasPQRegistryCapacity(
+                view.operator_state_count, m_pq_operator_introductions,
+                introduces_operator ? 1 : 0,
+                llmq::pq::MAX_PQ_OPERATOR_STATES)) {
+            return true;
+        }
+    }
+
     if (tx.nVersion == SYSCOIN_TX_VERSION_MN_REGISTER) {
-        CProRegTx proTx;
-        if (!GetTxPayload(tx, proTx)) {
-            LogPrint(BCLog::MEMPOOL, "%s: ERROR: Invalid transaction payload, tx: %s\n", __func__, tx_hash.ToString());
-            return true; // i.e. can't decode payload == conflict
-        }
-        if (mapProTxAddresses.count(proTx.addr) || mapProTxPubKeyIDs.count(proTx.keyIDOwner) || mapProTxBlsPubKeyHashes.count(proTx.pubKeyOperator.GetHash()) ||
-            (package && (package->addresses.count(proTx.addr) || package->owner_keys.count(proTx.keyIDOwner) || package->operator_keys.count(proTx.pubKeyOperator.GetHash()))))
-            return true;
-        if (!proTx.collateralOutpoint.hash.IsNull()) {
-            if (mapProTxCollaterals.count(proTx.collateralOutpoint) || (package && package->collaterals.count(proTx.collateralOutpoint))) {
-                // there is another ProRegTx that refers to the same collateral
-                return true;
-            }
-            if (mapNextTx.count(proTx.collateralOutpoint) || (package && package->spent_outpoints.count(proTx.collateralOutpoint))) {
-                // there is another tx that spends the collateral
-                return true;
-            }
-            // A replacement can remove the old MN before its update is
-            // processed. Keep the first-seen transaction in the mempool.
-            const auto replaced = deterministicMNManager->GetListForBlock(pindexTip).GetMNByCollateral(proTx.collateralOutpoint);
-            if (replaced && (mapProTxRefs.find(replaced->proTxHash) != mapProTxRefs.end() ||
-                             (package && package->referenced_mns.count(replaced->proTxHash)))) {
-                return true;
-            }
-        }
-        return false;
-    } else if (tx.nVersion == SYSCOIN_TX_VERSION_MN_UPDATE_SERVICE) {
-        CProUpServTx proTx;
-        if (!GetTxPayload(tx, proTx)) {
-            LogPrint(BCLog::MEMPOOL, "%s: ERROR: Invalid transaction payload, tx: %s\n", __func__, tx_hash.ToString());
-            return true; // i.e. can't decode payload == conflict
-        }
-        const auto dmn = deterministicMNManager->GetListForBlock(pindexTip).GetMN(proTx.proTxHash);
-        if (dmn && (mapProTxCollaterals.count(dmn->collateralOutpoint) || (package && package->collaterals.count(dmn->collateralOutpoint)))) {
+        CProRegTx payload;
+        if (!GetTxPayload(tx, payload) ||
+            mapProTxAddresses.count(payload.addr) != 0 ||
+            (!payload.keyIDOwner.IsNull() && mapProTxPubKeyIDs.count(payload.keyIDOwner) != 0)) {
             return true;
         }
-        if(proTx.addr != CService()) {
-            if(mapProTxAddresses.count(proTx.addr) || (package && package->addresses.count(proTx.addr))) {
-                LogPrint(BCLog::MEMPOOL, "%s: ERROR: Duplicate address, tx: %s\n", __func__, tx_hash.ToString());
+        COutPoint collateral{payload.collateralOutpoint};
+        if (collateral.hash.IsNull()) {
+            collateral.hash = tx.GetHash();
+        } else {
+            if (mapNextTx.count(collateral) != 0 ||
+                mapProTxCollaterals.count(collateral) != 0) {
                 return true;
             }
-        }
-        if(!proTx.vchNEVMAddress.empty()) {
-            // Check NEVM address uniqueness
-            if (mapProTxNEVMAddresses.count(proTx.vchNEVMAddress) || (package && package->nevm_addresses.count(proTx.vchNEVMAddress))) {
-                LogPrint(BCLog::MEMPOOL, "%s: ERROR: Duplicate NEVM address, tx: %s\n", __func__, tx_hash.ToString());
-                return true;
+            const auto replaced{mn_list.GetMNByCollateral(collateral)};
+            if (replaced) {
+                if (mapPQOperatorUpdates.count(replaced->proTxHash) != 0) {
+                    return true;
+                }
+                const auto refs{mapProTxRefs.equal_range(replaced->proTxHash)};
+                const auto ancestors{collect_ancestor_txids(tx)};
+                for (auto ref = refs.first; ref != refs.second; ++ref) {
+                    if (mapTx.find(ref->second) != mapTx.end() &&
+                        ancestors.count(ref->second) == 0) {
+                        return true;
+                    }
+                }
             }
         }
-    } else if (tx.nVersion == SYSCOIN_TX_VERSION_MN_UPDATE_REGISTRAR) {
-        CProUpRegTx proTx;
-        if (!GetTxPayload(tx, proTx)) {
-            LogPrint(BCLog::MEMPOOL, "%s: ERROR: Invalid transaction payload, tx: %s\n", __func__, tx_hash.ToString());
-            return true;
-        }
-    
-        auto dmn = deterministicMNManager->GetListForBlock(pindexTip).GetMN(proTx.proTxHash);
-        if (!dmn) {
-            LogPrint(BCLog::MEMPOOL, "%s: ERROR: Masternode is not in the list, proTxHash: %s\n", __func__, proTx.proTxHash.ToString());
-            return true;
-        }
-        if (mapProTxCollaterals.count(dmn->collateralOutpoint) || (package && package->collaterals.count(dmn->collateralOutpoint))) {
-            return true;
-        }
-        // only allow one operator key change in the mempool
-        if (dmn->pdmnState->pubKeyOperator != proTx.pubKeyOperator) {
-            if (hasKeyChangeInMempool(proTx.proTxHash)) {
-                LogPrint(BCLog::MEMPOOL, "%s: ERROR: Key change already in mempool (%s), tx: %s\n", __func__, proTx.pubKeyOperator.Get().ToString(), tx_hash.ToString());
-                return true;
-            }
-        }
-        if(proTx.pubKeyOperator.Get().IsValid()) {
-            if(mapProTxBlsPubKeyHashes.count(proTx.pubKeyOperator.GetHash()) || (package && package->operator_keys.count(proTx.pubKeyOperator.GetHash()))) {
-                LogPrint(BCLog::MEMPOOL, "%s: ERROR: Duplicate operator key (%s), tx: %s\n", __func__, proTx.pubKeyOperator.Get().ToString(), tx_hash.ToString());
-                return true;
-            }
-        }
-    } else if (tx.nVersion == SYSCOIN_TX_VERSION_MN_UPDATE_REVOKE) {
-        CProUpRevTx proTx;
-        if (!GetTxPayload(tx, proTx)) {
-            LogPrint(BCLog::MEMPOOL, "%s: ERROR: Invalid transaction payload, tx: %s\n", __func__, tx_hash.ToString());
-            return true; // i.e. can't decode payload == conflict
-        }
+        return mapProTxCollaterals.count(collateral) != 0;
+    }
 
-        // this method should only be called with validated ProTxs
-        auto dmn = deterministicMNManager->GetListForBlock(pindexTip).GetMN(proTx.proTxHash);
-        if (!dmn) {
-            LogPrint(BCLog::MEMPOOL, "%s: ERROR: Masternode is not in the list, proTxHash: %s\n", __func__, proTx.proTxHash.ToString());
-            return true; // i.e. failed to find validated ProTx == conflict
-        }
-        if (mapProTxCollaterals.count(dmn->collateralOutpoint) || (package && package->collaterals.count(dmn->collateralOutpoint))) {
+    if (tx.nVersion == SYSCOIN_TX_VERSION_MN_UPDATE_SERVICE) {
+        CProUpServTx payload;
+        if (!GetTxPayload(tx, payload)) return true;
+        if (payload.addr != CService() &&
+            mapProTxAddresses.count(payload.addr) != 0) {
             return true;
         }
-        // only allow one operator key change in the mempool
-        if (dmn->pdmnState->pubKeyOperator.Get() != CBLSPublicKey()) {
-            if (hasKeyChangeInMempool(proTx.proTxHash)) {
-                return true;
-            }
+        if (!payload.vchNEVMAddress.empty() &&
+            mapProTxNEVMAddresses.count(payload.vchNEVMAddress) != 0) {
+            return true;
         }
     }
     return false;
@@ -1760,7 +2743,28 @@ void CCoinsViewMemPool::Reset()
 size_t CTxMemPool::DynamicMemoryUsage() const {
     LOCK(cs);
     // Estimate the overhead of mapTx to be 15 pointers + an allocation, as no exact formula for boost::multi_index_contained is implemented.
-    return memusage::MallocUsage(sizeof(CTxMemPoolEntry) + 15 * sizeof(void*)) * mapTx.size() + memusage::DynamicUsage(mapNextTx) + memusage::DynamicUsage(mapDeltas) + memusage::DynamicUsage(vTxHashes) + cachedInnerUsage;
+    return memusage::MallocUsage(sizeof(CTxMemPoolEntry) + 15 * sizeof(void*)) *
+               mapTx.size() +
+           memusage::DynamicUsage(mapNextTx) +
+           memusage::DynamicUsage(mapAssetAllocationConflicts) + // SYSCOIN: Charge retained ZDAG evidence.
+           memusage::DynamicUsage(mapDeltas) +
+           memusage::DynamicUsage(vTxHashes) +
+           memusage::DynamicUsage(mapMintTxs) +
+           // SYSCOIN: Include every bounded PQ/provider reservation index.
+           memusage::DynamicUsage(mapPQOperatorUpdates) +
+           memusage::DynamicUsage(mapPQUpdateCollaterals) +
+           memusage::DynamicUsage(mapPQUpdateCollateralByTx) +
+           memusage::DynamicUsage(mapExclusiveProviderUpdates) +
+           memusage::DynamicUsage(mapPQGlobalKeys) +
+           memusage::DynamicUsage(mapPQGlobalReservations) +
+           memusage::DynamicUsage(mapProTxAddresses) +
+           memusage::DynamicUsage(mapProTxNEVMAddresses) +
+           memusage::DynamicUsage(mapProTxPubKeyIDs) +
+           memusage::DynamicUsage(mapPQOwnerTransitions) +
+           // map and multimap use the same uint256-pair tree-node estimate.
+           memusage::IncrementalDynamicUsage(mapPQOwnerTransitions) * mapProTxOwnerConsumers.size() +
+           memusage::DynamicUsage(mapProTxCollaterals) +
+           cachedInnerUsage;
 }
 
 void CTxMemPool::RemoveUnbroadcastTx(const uint256& txid, const bool unchecked) {
@@ -1797,10 +2801,16 @@ int CTxMemPool::Expire(std::chrono::seconds time)
     return stage.size();
 }
 
-void CTxMemPool::addUnchecked(const CTxMemPoolEntry &entry, bool validFeeEstimate)
+// SYSCOIN: Forward branch-bound PQ reservation context to full insertion.
+bool CTxMemPool::addUnchecked(
+    const CTxMemPoolEntry& entry,
+    bool validFeeEstimate,
+    const CBlockIndex* pq_registry_tip,
+    std::optional<COutPoint> pq_operator_collateral)
 {
     auto ancestors{AssumeCalculateMemPoolAncestors(__func__, entry, Limits::NoLimits())};
-    return addUnchecked(entry, ancestors, validFeeEstimate);
+    return addUnchecked(entry, ancestors, validFeeEstimate,
+                        pq_registry_tip, std::move(pq_operator_collateral));
 }
 
 void CTxMemPool::UpdateChild(txiter entry, txiter child, bool add)

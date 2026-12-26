@@ -99,14 +99,22 @@ void ReceiveCoinsDialog::setModel(WalletModel *_model)
         if (model->wallet().taprootEnabled()) {
             add_address_type(OutputType::BECH32M, tr("Bech32m (Taproot)"), tr("Bech32m (BIP-350) is an upgrade to Bech32, wallet support is still limited."));
         }
+        add_address_type(OutputType::P2MR, tr("P2MR (SHRINCS)"), tr("Creates a SHRINCS receiving address only. This does not change the wallet's default address or change type. P2MR must be active on this network and the wallet must be unlocked."));
 
-        // Set the button to be enabled or disabled based on whether the wallet can give out new addresses.
-        ui->receiveButton->setEnabled(model->wallet().canGetAddresses());
-
-        // Enable/disable the receive button if the wallet is now able/unable to give out new addresses.
-        connect(model, &WalletModel::canGetAddressesChanged, [this] {
-            ui->receiveButton->setEnabled(model->wallet().canGetAddresses());
-        });
+        // SYSCOIN: P2MR uses its own payment seed. A locked wallet can complete recovery on unlock.
+        const auto update_receive_button = [this] {
+            auto& wallet{model->wallet()};
+            const bool p2mr{ui->addressType->currentData().toInt() == static_cast<int>(OutputType::P2MR)};
+            ui->receiveButton->setEnabled(p2mr
+                ? !wallet.privateKeysDisabled() && !wallet.hasExternalSigner() &&
+                      (model->getPaymentRecoveryStatus().isEmpty() || wallet.isLocked())
+                : wallet.canGetAddresses());
+        };
+        connect(ui->addressType, qOverload<int>(&QComboBox::currentIndexChanged), this, update_receive_button);
+        connect(model, &WalletModel::canGetAddressesChanged, this, update_receive_button);
+        connect(model, &WalletModel::paymentRecoveryStatusChanged, this, update_receive_button);
+        connect(model, &WalletModel::encryptionStatusChanged, this, update_receive_button);
+        update_receive_button();
     }
 }
 

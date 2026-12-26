@@ -24,5 +24,9 @@
     },
     "zeromq"
   ],
+  "$comment": "// SYSCOIN: Fix Windows directory renames in the build helper while retaining Boost 1.91.",
+  "overrides": [
+    { "name": "vcpkg-boost", "version": "2026-08-21#1" }
+  ],
   "builtin-baseline": "a51bb4d1434e6d0927ff79db8033bed8522b85df"
 }

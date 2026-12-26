@@ -31,7 +31,7 @@
 extern "C" {
 #endif
 
-#define SYSCOINCONSENSUS_API_VER 2
+#define SYSCOINCONSENSUS_API_VER 4
 
 typedef enum syscoinconsensus_error_t
 {
@@ -42,10 +42,12 @@ typedef enum syscoinconsensus_error_t
     syscoinconsensus_ERR_AMOUNT_REQUIRED,
     syscoinconsensus_ERR_INVALID_FLAGS,
     syscoinconsensus_ERR_SPENT_OUTPUTS_REQUIRED,
-    syscoinconsensus_ERR_SPENT_OUTPUTS_MISMATCH
+    syscoinconsensus_ERR_SPENT_OUTPUTS_MISMATCH,
+    syscoinconsensus_ERR_INVALID_GENESIS
 } syscoinconsensus_error;
 
-/** Script verification flags */
+/** Script verification flags. SYSCOIN P2MR requires P2SH, WITNESS and all spent
+ * outputs. Callers replaying blocks must set it only from PQ preparation height. */
 enum
 {
     syscoinconsensus_SCRIPT_FLAGS_VERIFY_NONE                = 0,
@@ -56,10 +58,16 @@ enum
     syscoinconsensus_SCRIPT_FLAGS_VERIFY_CHECKSEQUENCEVERIFY = (1U << 10), // enable CHECKSEQUENCEVERIFY (BIP112)
     syscoinconsensus_SCRIPT_FLAGS_VERIFY_WITNESS             = (1U << 11), // enable WITNESS (BIP141)
     syscoinconsensus_SCRIPT_FLAGS_VERIFY_TAPROOT             = (1U << 17), // enable TAPROOT (BIPs 341 & 342)
+    syscoinconsensus_SCRIPT_FLAGS_VERIFY_P2MR                = (1U << 21), // SYSCOIN native v2, from PQ preparation
+    syscoinconsensus_SCRIPT_FLAGS_VERIFY_SHRINCS_PAYMENT     = (1U << 22),
+    syscoinconsensus_SCRIPT_FLAGS_VERIFY_SHRINCS_OWNER       = (1U << 23),
+    syscoinconsensus_SCRIPT_FLAGS_VERIFY_P2MR_TYPED_SENTRY   = (1U << 24),
     syscoinconsensus_SCRIPT_FLAGS_VERIFY_ALL                 = syscoinconsensus_SCRIPT_FLAGS_VERIFY_P2SH | syscoinconsensus_SCRIPT_FLAGS_VERIFY_DERSIG |
                                                                syscoinconsensus_SCRIPT_FLAGS_VERIFY_NULLDUMMY | syscoinconsensus_SCRIPT_FLAGS_VERIFY_CHECKLOCKTIMEVERIFY |
                                                                syscoinconsensus_SCRIPT_FLAGS_VERIFY_CHECKSEQUENCEVERIFY | syscoinconsensus_SCRIPT_FLAGS_VERIFY_WITNESS |
-                                                               syscoinconsensus_SCRIPT_FLAGS_VERIFY_TAPROOT
+                                                               syscoinconsensus_SCRIPT_FLAGS_VERIFY_TAPROOT | syscoinconsensus_SCRIPT_FLAGS_VERIFY_P2MR |
+                                                               syscoinconsensus_SCRIPT_FLAGS_VERIFY_SHRINCS_PAYMENT | syscoinconsensus_SCRIPT_FLAGS_VERIFY_SHRINCS_OWNER |
+                                                               syscoinconsensus_SCRIPT_FLAGS_VERIFY_P2MR_TYPED_SENTRY
 };
 
 typedef struct {
@@ -83,6 +91,14 @@ EXPORT_SYMBOL int syscoinconsensus_verify_script_with_amount(const unsigned char
 EXPORT_SYMBOL int syscoinconsensus_verify_script_with_spent_outputs(const unsigned char *scriptPubKey, unsigned int scriptPubKeyLen, int64_t amount,
                                     const unsigned char *txTo        , unsigned int txToLen,
                                     const UTXO *spentOutputs, unsigned int spentOutputsLen,
+                                    unsigned int nIn, unsigned int flags, syscoinconsensus_error* err);
+
+/** As above, with the network genesis hash in 32-byte serialized order.
+ *  Required for voting and cold collateral spends. */
+EXPORT_SYMBOL int syscoinconsensus_verify_script_with_genesis(const unsigned char *scriptPubKey, unsigned int scriptPubKeyLen, int64_t amount,
+                                    const unsigned char *txTo, unsigned int txToLen,
+                                    const UTXO *spentOutputs, unsigned int spentOutputsLen,
+                                    const unsigned char *genesis, unsigned int genesisLen,
                                     unsigned int nIn, unsigned int flags, syscoinconsensus_error* err);
 
 EXPORT_SYMBOL unsigned int syscoinconsensus_version();

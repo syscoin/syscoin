@@ -55,6 +55,9 @@ const int SYSCOIN_TX_VERSION_MN_UPDATE_SERVICE = 81;
 const int SYSCOIN_TX_VERSION_MN_UPDATE_REGISTRAR = 82;
 const int SYSCOIN_TX_VERSION_MN_UPDATE_REVOKE = 83;
 const int SYSCOIN_TX_VERSION_MN_QUORUM_COMMITMENT = 85;
+// SYSCOIN: post-quantum global operator and fixed child-root registration.
+const int SYSCOIN_TX_VERSION_PQ_GLOBAL_KEY = 86;
+const int SYSCOIN_TX_VERSION_PQ_RECOVERY_READINESS = 87;
 
 const int SYSCOIN_TX_VERSION_NEVM_DATA_SHA3 = 137;
 const int SYSCOIN_TX_VERSION_ALLOCATION_BURN_TO_SYSCOIN = 138;
@@ -76,13 +79,17 @@ const size_t NEVM_DATA_LEGACY_VERSIONHASH_SIZE = 32;
 const size_t NEVM_DATA_VERSIONED_HASH_SIZE = 33;
 const uint8_t NEVM_DATA_LEGACY_VERSION_BYTE = 0x00;
 const uint8_t NEVM_DATA_BLAKE2S_VERSION_BYTE = 0x01;
+const uint8_t NEVM_DATA_NATIVE_PROOF_VERSION_BYTE = 0x02;
 enum {
 	ZDAG_NOT_FOUND = -1,
 	ZDAG_STATUS_OK = 0,
 	ZDAG_WARNING_RBF,
     ZDAG_WARNING_NOT_ZDAG_TX,
     ZDAG_WARNING_SIZE_OVER_POLICY,
-	ZDAG_MAJOR_CONFLICT
+    // SYSCOIN BEGIN: Append the evidence-budget warning without renumbering existing statuses.
+	ZDAG_MAJOR_CONFLICT,
+    ZDAG_WARNING_VERIFICATION_INCOMPLETE
+    // SYSCOIN END: Append the evidence-budget warning without renumbering existing statuses.
 };
 
 /** An outpoint - a combination of a transaction hash and an index n into its vout */

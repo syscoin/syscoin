@@ -16,11 +16,15 @@ endif
 
 export PYTHONPATH
 
+# SYSCOIN: Build the independently authenticated Bitcoin header view used by
+# BTCC miner/sentry policy; ordinary full-node builds may configure it out.
 BTCHEADERNODE_BUILD_SCRIPT = $(top_srcdir)/contrib/btcheadernode/build-bitcoin-header-node.sh
 BTCHEADERNODE_PATCH_SCRIPT = $(top_srcdir)/contrib/btcheadernode/generate-headers-only-patch.sh
 BTCHEADERNODE_LOCKFILE = $(top_srcdir)/contrib/btcheadernode/bitcoin.lock
+BTCHEADERNODE_LICENSE_FILE = $(top_srcdir)/contrib/btcheadernode/COPYING.bitcoin-core
 
 btcheadernode-build: $(BTCHEADERNODE_BUILD_SCRIPT) $(BTCHEADERNODE_LOCKFILE) \
+  $(BTCHEADERNODE_LICENSE_FILE) \
   $(top_srcdir)/contrib/btcheadernode/patches/headers-only.diff
 	$(AM_V_at)LDFLAGS="$(LDFLAGS)" $(BTCHEADERNODE_BUILD_SCRIPT) --src-root "$(abs_top_srcdir)" --build-root "$(abs_top_builddir)"
 
@@ -37,25 +41,6 @@ SYSCOIN_WALLET_BIN=$(top_builddir)/src/$(SYSCOIN_WALLET_TOOL_NAME)$(EXEEXT)
 SYSCOIN_NODE_BIN=$(top_builddir)/src/$(SYSCOIN_MP_NODE_NAME)$(EXEEXT)
 SYSCOIN_GUI_BIN=$(top_builddir)/src/$(SYSCOIN_MP_GUI_NAME)$(EXEEXT)
 SYSCOIN_WIN_INSTALLER=$(PACKAGE)-$(PACKAGE_VERSION)-win64-setup$(EXEEXT)
-if TARGET_WINDOWS
-SYSCOIN_GETH_BIN=
-endif
-if TARGET_X86_64_DARWIN
-SYSCOIN_GETH_BIN=
-endif
-if TARGET_ARM64_DARWIN
-SYSCOIN_GETH_BIN=
-endif
-if TARGET_X86_64_LINUX
-SYSCOIN_GETH_BIN=$(top_builddir)/src/bin/linux/x86_64/$(SYSCOIN_GETH)$(EXEEXT)
-endif
-# if TARGET_ARM_LINUX
-# SYSCOIN_GETH_BIN=$(top_builddir)/src/bin/linux/arm/$(SYSCOIN_GETH)$(EXEEXT)
-# endif
-# if TARGET_AARCH64_LINUX
-# SYSCOIN_GETH_BIN=$(top_builddir)/src/bin/linux/aarch64/$(SYSCOIN_GETH)$(EXEEXT)
-# endif
-
 empty :=
 space := $(empty) $(empty)
 
@@ -105,9 +90,8 @@ $(SYSCOIN_WIN_INSTALLER): all-recursive
 	STRIPPROG="$(STRIP)" $(INSTALL_STRIP_PROGRAM) $(SYSCOIN_CLI_BIN) $(top_builddir)/release
 	STRIPPROG="$(STRIP)" $(INSTALL_STRIP_PROGRAM) $(SYSCOIN_TX_BIN) $(top_builddir)/release
 	STRIPPROG="$(STRIP)" $(INSTALL_STRIP_PROGRAM) $(SYSCOIN_WALLET_BIN) $(top_builddir)/release
-	@test -f $(MAKENSIS) && echo 'OutFile "$@"' | cat $(top_builddir)/share/setup.nsi - | $(MAKENSIS) -V2 - || \
-	  echo error: could not build $@
-	@echo built $@
+	@echo 'OutFile "$@"' | cat "$(top_builddir)/share/setup.nsi" - | "$(MAKENSIS)" -V2 -
+	@test -s "$@"
 
 deploy: $(SYSCOIN_WIN_INSTALLER)
 endif
@@ -140,6 +124,43 @@ $(OSX_APP)/Contents/Resources/Base.lproj/InfoPlist.strings:
 OSX_APP_BUILT=$(OSX_APP)/Contents/PkgInfo $(OSX_APP)/Contents/Resources/empty.lproj \
   $(OSX_APP)/Contents/Resources/syscoin.icns $(OSX_APP)/Contents/Info.plist \
   $(OSX_APP)/Contents/MacOS/Syscoin-Qt $(OSX_APP)/Contents/Resources/Base.lproj/InfoPlist.strings
+
+# SYSCOIN: Bundle linked PQ implementation notices in the macOS application.
+OSX_PQ_SHRINCS_LICENSE=$(OSX_APP)/Contents/Resources/licenses/pq-crypto/shrincs/LICENSE.shrincs
+
+$(OSX_PQ_SHRINCS_LICENSE): $(OSX_APP)/Contents/MacOS/Syscoin-Qt
+	$(MKDIR_P) $(@D)
+	$(INSTALL_DATA) $(top_srcdir)/src/native/LICENSE.shrincs $@
+
+OSX_APP_BUILT += $(OSX_PQ_SHRINCS_LICENSE)
+
+# SYSCOIN: Managed BTCC policy is the runtime default for miner/sentry roles.
+# Keep the pinned helper inside the app path ResolveManagedBTCHeaderBinaryPath
+# searches; macdeployqtplus subsequently applies its deep ad-hoc signature.
+if ENABLE_BTCHEADERNODE_BUILD
+OSX_BTCHEADERNODE_DIR=$(OSX_APP)/Contents/Resources/btcheadernode/bin
+OSX_BTCHEADERNODE_BITCOIND=$(OSX_BTCHEADERNODE_DIR)/bitcoind
+OSX_BTCHEADERNODE_CLI=$(OSX_BTCHEADERNODE_DIR)/bitcoin-cli
+OSX_BTCHEADERNODE_LICENSE=$(OSX_APP)/Contents/Resources/btcheadernode/COPYING.bitcoin-core
+
+$(OSX_BTCHEADERNODE_BITCOIND): $(OSX_APP)/Contents/MacOS/Syscoin-Qt
+	$(MKDIR_P) $(@D)
+	$(INSTALL_PROGRAM) $(top_builddir)/src/bin/btcheadernode/bin/bitcoind $@
+	@test -x $@
+
+$(OSX_BTCHEADERNODE_CLI): $(OSX_APP)/Contents/MacOS/Syscoin-Qt
+	$(MKDIR_P) $(@D)
+	$(INSTALL_PROGRAM) $(top_builddir)/src/bin/btcheadernode/bin/bitcoin-cli $@
+	@test -x $@
+
+$(OSX_BTCHEADERNODE_LICENSE): $(OSX_APP)/Contents/MacOS/Syscoin-Qt
+	$(MKDIR_P) $(@D)
+	$(INSTALL_DATA) $(top_builddir)/src/bin/btcheadernode/COPYING.bitcoin-core $@
+	@test -f $@
+
+OSX_APP_BUILT += $(OSX_BTCHEADERNODE_BITCOIND) $(OSX_BTCHEADERNODE_CLI) \
+  $(OSX_BTCHEADERNODE_LICENSE)
+endif
 
 
 if BUILD_DARWIN
@@ -191,7 +212,6 @@ LCOV_FILTER_PATTERN = \
 	-p "/usr/lib/" \
 	-p "/usr/lib64/" \
 	-p "src/immer/" \
-	-p "src/dashbls/" \
 	-p "src/leveldb/" \
 	-p "src/crc32c/" \
 	-p "src/bench/" \
@@ -268,20 +288,31 @@ cov: test_syscoin.coverage/.dirstamp total.coverage/.dirstamp
 
 endif
 
-dist_noinst_SCRIPTS = autogen.sh $(BTCHEADERNODE_BUILD_SCRIPT) $(BTCHEADERNODE_PATCH_SCRIPT)
+dist_noinst_SCRIPTS = autogen.sh contrib/sysgeth.sh $(BTCHEADERNODE_BUILD_SCRIPT) $(BTCHEADERNODE_PATCH_SCRIPT)
 
 EXTRA_DIST = $(DIST_SHARE) $(DIST_CONTRIB) $(WINDOWS_PACKAGING) $(OSX_PACKAGING) $(BIN_CHECKS)
+# SYSCOIN: Ship the pinned source provenance, patch, and black-box contract
+# tests together so release builders cannot omit the managed-view audit trail.
 EXTRA_DIST += \
   contrib/btcheadernode/README.md \
   contrib/btcheadernode/HEADERS_ONLY_PATCH_SPEC.md \
   contrib/btcheadernode/bitcoin.lock \
-  contrib/btcheadernode/patches/headers-only.diff
-
-EXTRA_DIST += \
+  contrib/btcheadernode/COPYING.bitcoin-core \
+  contrib/btcheadernode/test-headers-only.py \
+  contrib/btcheadernode/test-source-provenance.sh \
+  contrib/btcheadernode/test-toolchain-generation.sh \
+  contrib/btcheadernode/patches/headers-only.diff \
+    build_msvc \
+    doc/pq-chainlocks.md \
     test/functional \
     test/fuzz
 
 EXTRA_DIST += \
+    test/util/ci-test-log.py \
+    test/util/ci-test-progress.py \
+    test/util/test-ci-test-progress.py \
+    test/util/test-ci-registry-shards.py \
+    test/util/test-ci-test-log.py \
     test/util/test_runner.py \
     test/util/data/syscoin-util-test.json \
     test/util/data/blanktxv1.hex \

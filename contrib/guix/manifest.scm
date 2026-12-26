@@ -7,6 +7,7 @@
              (gnu packages commencement)
              (gnu packages compression)
              (gnu packages cross-base)
+             ((gnu packages elf) #:select (patchelf))
              (gnu packages file)
              (gnu packages gawk)
              (gnu packages gcc)
@@ -516,6 +517,7 @@ inspecting signatures in Mach-O binaries.")
         findutils
         ;; File transformation
         patch
+        patchelf
         gawk
         sed
         moreutils
@@ -524,8 +526,10 @@ inspecting signatures in Mach-O binaries.")
         bzip2
         gzip
         xz
+        zlib
         ;; Build tools
         gcc-toolchain-12
+        (list gcc-toolchain-12 "static")
         cmake-minimal
         gnu-make
         libtool
@@ -547,7 +551,6 @@ inspecting signatures in Mach-O binaries.")
                  osslsigncode))
           ((string-contains target "-linux-")
            (list bison
-                 (list gcc-toolchain-12 "static")
                  (make-syscoin-cross-toolchain target)))
           ((string-contains target "darwin")
            (list clang-toolchain-18

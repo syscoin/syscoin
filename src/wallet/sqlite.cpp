@@ -106,40 +106,52 @@ static void SetPragma(sqlite3* db, const std::string& key, const std::string& va
     }
 }
 
-Mutex SQLiteDatabase::g_sqlite_mutex;
-int SQLiteDatabase::g_sqlite_count = 0;
+Mutex SQLiteConnectionGuard::g_mutex;
+unsigned int SQLiteConnectionGuard::g_users{0};
+
+SQLiteConnectionGuard::SQLiteConnectionGuard()
+{
+    LOCK(g_mutex);
+    if (g_users == 0) {
+        m_result = sqlite3_config(SQLITE_CONFIG_LOG, ErrorLogCallback, nullptr);
+        if (m_result != SQLITE_OK) return;
+        m_result = sqlite3_config(SQLITE_CONFIG_SERIALIZED);
+        if (m_result != SQLITE_OK) return;
+        // Required even when SQLite was built without automatic initialization.
+        m_result = sqlite3_initialize();
+        if (m_result != SQLITE_OK) {
+            sqlite3_shutdown();
+            return;
+        }
+    }
+    ++g_users;
+}
+
+SQLiteConnectionGuard::~SQLiteConnectionGuard()
+{
+    if (m_result != SQLITE_OK) return;
+    LOCK(g_mutex);
+    if (--g_users == 0) {
+        const int ret = sqlite3_shutdown();
+        if (ret != SQLITE_OK) {
+            LogPrintf("SQLiteConnectionGuard: Failed to shutdown SQLite: %s\n", sqlite3_errstr(ret));
+        }
+    }
+}
 
 SQLiteDatabase::SQLiteDatabase(const fs::path& dir_path, const fs::path& file_path, const DatabaseOptions& options, bool mock)
     : WalletDatabase(), m_mock(mock), m_dir_path(fs::PathToString(dir_path)), m_file_path(fs::PathToString(file_path)), m_use_unsafe_sync(options.use_unsafe_sync)
 {
-    {
-        LOCK(g_sqlite_mutex);
-        LogPrintf("Using SQLite Version %s\n", SQLiteDatabaseVersion());
-        LogPrintf("Using wallet %s\n", m_dir_path);
-
-        if (++g_sqlite_count == 1) {
-            // Setup logging
-            int ret = sqlite3_config(SQLITE_CONFIG_LOG, ErrorLogCallback, nullptr);
-            if (ret != SQLITE_OK) {
-                throw std::runtime_error(strprintf("SQLiteDatabase: Failed to setup error log: %s\n", sqlite3_errstr(ret)));
-            }
-            // Force serialized threading mode
-            ret = sqlite3_config(SQLITE_CONFIG_SERIALIZED);
-            if (ret != SQLITE_OK) {
-                throw std::runtime_error(strprintf("SQLiteDatabase: Failed to configure serialized threading mode: %s\n", sqlite3_errstr(ret)));
-            }
-        }
-        int ret = sqlite3_initialize(); // This is a no-op if sqlite3 is already initialized
-        if (ret != SQLITE_OK) {
-            throw std::runtime_error(strprintf("SQLiteDatabase: Failed to initialize SQLite: %s\n", sqlite3_errstr(ret)));
-        }
+    LogPrintf("Using SQLite Version %s\n", SQLiteDatabaseVersion());
+    LogPrintf("Using wallet %s\n", m_dir_path);
+    if (m_sqlite.Result() != SQLITE_OK) {
+        throw std::runtime_error(strprintf("SQLiteDatabase: Failed to initialize SQLite: %s\n", sqlite3_errstr(m_sqlite.Result())));
     }
-
     try {
         Open();
-    } catch (const std::runtime_error&) {
-        // If open fails, cleanup this object and rethrow the exception
-        Cleanup();
+    } catch (...) {
+        // Close any partial connection before the library guard is released.
+        Close();
         throw;
     }
 }
@@ -167,22 +179,7 @@ void SQLiteBatch::SetupSQLStatements()
 
 SQLiteDatabase::~SQLiteDatabase()
 {
-    Cleanup();
-}
-
-void SQLiteDatabase::Cleanup() noexcept
-{
-    AssertLockNotHeld(g_sqlite_mutex);
-
     Close();
-
-    LOCK(g_sqlite_mutex);
-    if (--g_sqlite_count == 0) {
-        int ret = sqlite3_shutdown();
-        if (ret != SQLITE_OK) {
-            LogPrintf("SQLiteDatabase: Failed to shutdown SQLite: %s\n", sqlite3_errstr(ret));
-        }
-    }
 }
 
 bool SQLiteDatabase::Verify(bilingual_str& error)

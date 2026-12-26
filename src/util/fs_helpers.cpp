@@ -137,14 +137,15 @@ bool FileCommit(FILE* file)
     return true;
 }
 
-void DirectoryCommit(const fs::path& dirname)
+bool DirectoryCommit(const fs::path& dirname)
 {
 #ifndef WIN32
     FILE* file = fsbridge::fopen(dirname, "r");
-    if (file) {
-        fsync(fileno(file));
-        fclose(file);
-    }
+    if (!file) return false;
+    const bool synced{fsync(fileno(file)) == 0};
+    return fclose(file) == 0 && synced;
+#else
+    return false;
 #endif
 }
 

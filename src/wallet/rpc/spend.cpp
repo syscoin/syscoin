@@ -73,7 +73,7 @@ static void InterpretFeeEstimationInstructions(const UniValue& conf_target, cons
         throw JSONRPCError(RPC_INVALID_PARAMETER, "Specify estimate_mode");
     }
 }
-static UniValue FinishTransaction(const std::shared_ptr<CWallet> pwallet, const UniValue& options, const CMutableTransaction& rawTx)
+static UniValue FinishTransaction(const std::shared_ptr<CWallet> pwallet, const UniValue& options, const CMutableTransaction& rawTx, int change_pos)
 {
     // Make a blank psbt
     PartiallySignedTransaction psbtx(rawTx);
@@ -88,7 +88,7 @@ static UniValue FinishTransaction(const std::shared_ptr<CWallet> pwallet, const 
     }
 
     CMutableTransaction mtx;
-    complete = FinalizeAndExtractPSBT(psbtx, mtx);
+    complete = FinalizeAndExtractPSBT(psbtx, mtx, pwallet->ExtraPaymentVerificationFlags());
 
     UniValue result(UniValue::VOBJ);
 
@@ -106,7 +106,7 @@ static UniValue FinishTransaction(const std::shared_ptr<CWallet> pwallet, const 
         CTransactionRef tx(MakeTransactionRef(std::move(mtx)));
         result.pushKV("txid", tx->GetHash().GetHex());
         if (add_to_wallet && !psbt_opt_in) {
-            pwallet->CommitTransaction(tx, {}, /*orderForm=*/{});
+            pwallet->CommitTransaction(tx, {}, /*orderForm=*/{}, change_pos);
         } else {
             result.pushKV("hex", hex);
         }
@@ -158,7 +158,7 @@ UniValue SendMoney(CWallet& wallet, const CCoinControl &coin_control, std::vecto
         throw JSONRPCError(RPC_WALLET_INSUFFICIENT_FUNDS, util::ErrorString(res).original);
     }
     const CTransactionRef& tx = res->tx;
-    wallet.CommitTransaction(tx, std::move(map_value), /*orderForm=*/{});
+    wallet.CommitTransaction(tx, std::move(map_value), /*orderForm=*/{}, res->change_pos);
     if (verbose) {
         UniValue entry(UniValue::VOBJ);
         entry.pushKV("txid", tx->GetHash().GetHex());
@@ -768,7 +768,7 @@ RPCHelpMan fundrawtransaction()
                             {"maxconf", RPCArg::Type::NUM, RPCArg::Optional::OMITTED, "If add_inputs is specified, require inputs with at most this many confirmations."},
                             {"changeAddress", RPCArg::Type::STR, RPCArg::DefaultHint{"automatic"}, "The syscoin address to receive the change"},
                             {"changePosition", RPCArg::Type::NUM, RPCArg::DefaultHint{"random"}, "The index of the change output"},
-                            {"change_type", RPCArg::Type::STR, RPCArg::DefaultHint{"set by -changetype"}, "The output type to use. Only valid if changeAddress is not specified. Options are \"legacy\", \"p2sh-segwit\", \"bech32\", and \"bech32m\"."},
+                            {"change_type", RPCArg::Type::STR, RPCArg::DefaultHint{"set by -changetype"}, "The output type to use. Only valid if changeAddress is not specified. Options are \"legacy\", \"p2sh-segwit\", \"bech32\", \"bech32m\", and \"p2mr\"."},
                             {"includeWatching", RPCArg::Type::BOOL, RPCArg::DefaultHint{"true for watch-only wallets, otherwise false"}, "Also select inputs which are watch only.\n"
                                                           "Only solvable inputs can be used. Watch-only destinations are solvable if the public key and/or output script was imported,\n"
                                                           "e.g. with 'importpubkey' or 'importmulti' with the 'pubkeys' or 'desc' field."},
@@ -865,7 +865,9 @@ RPCHelpMan signrawtransactionwithwallet()
     return RPCHelpMan{"signrawtransactionwithwallet",
                 "\nSign inputs for raw transaction (serialized, hex-encoded).\n"
                 "The second optional argument (may be null) is an array of previous transaction outputs that\n"
-                "this transaction depends on but may not yet be in the block chain." +
+                "this transaction depends on but may not yet be in the block chain.\n"
+                "For a P2MR owner input, supplied details must match a chain coin or funding transaction in this wallet.\n"
+                "An offline owner can sign a PSBT containing the full funding transaction." +
         HELP_REQUIRING_PASSPHRASE,
                 {
                     {"hexstring", RPCArg::Type::STR, RPCArg::Optional::NO, "The transaction hex string"},
@@ -883,7 +885,7 @@ RPCHelpMan signrawtransactionwithwallet()
                             },
                         },
                     },
-                    {"sighashtype", RPCArg::Type::STR, RPCArg::Default{"DEFAULT for Taproot, ALL otherwise"}, "The signature hash type. Must be one of\n"
+                    {"sighashtype", RPCArg::Type::STR, RPCArg::Default{"DEFAULT"}, "P2MR requires DEFAULT. For legacy and witness v0 inputs DEFAULT signs with ALL. Must be one of\n"
             "       \"DEFAULT\"\n"
             "       \"ALL\"\n"
             "       \"NONE\"\n"
@@ -939,8 +941,33 @@ RPCHelpMan signrawtransactionwithwallet()
     }
     pwallet->chain().findCoins(coins);
 
-    // Parse the prevtxs array
+    // SYSCOIN: ParsePrevouts may replace a chain coin with caller-supplied metadata.
+    // Retain trusted owner outputs before parsing: a signature opens the hidden owner key.
+    const bool check_owner_claims{!request.params[1].isNull() && pwallet->IsWalletFlagSet(WALLET_FLAG_PQ_OWNER_KEYS)};
+    std::map<COutPoint, CTxOut> chain_owner_outputs;
+    if (check_owner_claims) {
+        for (const auto& [prevout, coin] : coins) {
+            if (!coin.IsSpent() && pwallet->IsOwnerP2MRScript(coin.out.scriptPubKey)) {
+                chain_owner_outputs.emplace(prevout, coin.out);
+            }
+        }
+    }
     ParsePrevouts(request.params[1], nullptr, coins);
+    if (check_owner_claims) {
+        for (const auto& input : mtx.vin) {
+            const auto& coin{coins.at(input.prevout)};
+            if (coin.IsSpent() || !input.scriptWitness.IsNull() || !pwallet->IsOwnerP2MRScript(coin.out.scriptPubKey)) continue;
+            const CTxOut* funded{nullptr};
+            if (const auto it{chain_owner_outputs.find(input.prevout)}; it != chain_owner_outputs.end()) {
+                funded = &it->second;
+            } else if (const auto* parent{pwallet->GetWalletTx(input.prevout.hash)}; parent && input.prevout.n < parent->tx->vout.size()) {
+                funded = &parent->tx->vout[input.prevout.n];
+            }
+            if (!funded || *funded != coin.out) {
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "P2MR owner input details must match a chain coin or a funding transaction in this wallet");
+            }
+        }
+    }
 
     int nHashType = ParseSighashString(request.params[2]);
 
@@ -1115,10 +1142,11 @@ static RPCHelpMan bumpfee_helper(std::string method_name)
     std::vector<bilingual_str> errors;
     CAmount old_fee;
     CAmount new_fee;
+    int change_pos{-1};
     CMutableTransaction mtx;
     feebumper::Result res;
     // Targeting feerate bump.
-    res = feebumper::CreateRateBumpTransaction(*pwallet, hash, coin_control, errors, old_fee, new_fee, mtx, /*require_mine=*/ !want_psbt, outputs, original_change_index);
+    res = feebumper::CreateRateBumpTransaction(*pwallet, hash, coin_control, errors, old_fee, new_fee, mtx, change_pos, /*require_mine=*/ !want_psbt, outputs, original_change_index);
     if (res != feebumper::Result::OK) {
         switch(res) {
             case feebumper::Result::INVALID_ADDRESS_OR_KEY:
@@ -1152,7 +1180,7 @@ static RPCHelpMan bumpfee_helper(std::string method_name)
         }
 
         uint256 txid;
-        if (feebumper::CommitTransaction(*pwallet, hash, std::move(mtx), errors, txid) != feebumper::Result::OK) {
+        if (feebumper::CommitTransaction(*pwallet, hash, std::move(mtx), errors, txid, change_pos) != feebumper::Result::OK) {
             throw JSONRPCError(RPC_WALLET_ERROR, errors[0].original);
         }
 
@@ -1214,7 +1242,7 @@ RPCHelpMan send()
                     {"add_to_wallet", RPCArg::Type::BOOL, RPCArg::Default{true}, "When false, returns a serialized transaction which will not be added to the wallet or broadcast"},
                     {"change_address", RPCArg::Type::STR, RPCArg::DefaultHint{"automatic"}, "The syscoin address to receive the change"},
                     {"change_position", RPCArg::Type::NUM, RPCArg::DefaultHint{"random"}, "The index of the change output"},
-                    {"change_type", RPCArg::Type::STR, RPCArg::DefaultHint{"set by -changetype"}, "The output type to use. Only valid if change_address is not specified. Options are \"legacy\", \"p2sh-segwit\", \"bech32\" and \"bech32m\"."},
+                    {"change_type", RPCArg::Type::STR, RPCArg::DefaultHint{"set by -changetype"}, "The output type to use. Only valid if change_address is not specified. Options are \"legacy\", \"p2sh-segwit\", \"bech32\", \"bech32m\", and \"p2mr\"."},
                     {"fee_rate", RPCArg::Type::AMOUNT, RPCArg::DefaultHint{"not set, fall back to wallet fee estimation"}, "Specify a fee rate in " + CURRENCY_ATOM + "/vB.", RPCArgOptions{.also_positional = true}},
                     {"include_watching", RPCArg::Type::BOOL, RPCArg::DefaultHint{"true for watch-only wallets, otherwise false"}, "Also select inputs which are watch only.\n"
                                           "Only solvable inputs can be used. Watch-only destinations are solvable if the public key and/or output script was imported,\n"
@@ -1292,7 +1320,7 @@ RPCHelpMan send()
             coin_control.m_allow_other_inputs = rawTx.vin.size() == 0;
             SetOptionsInputWeights(options["inputs"], options);
             FundTransaction(*pwallet, rawTx, fee, change_position, options, coin_control, /*override_min_fee=*/false);
-            return FinishTransaction(pwallet, options, rawTx);
+            return FinishTransaction(pwallet, options, rawTx, change_position);
         }
     };
 }
@@ -1444,7 +1472,12 @@ RPCHelpMan sendall()
 
             CMutableTransaction rawTx{ConstructTransaction(options["inputs"], recipient_key_value_pairs, options["locktime"], rbf)};
             LOCK(pwallet->cs_wallet);
-            std::vector<COutput> all_the_utxos;
+            // SYSCOIN: sendall constructs these outputs directly, before locking inputs or signing.
+            for (const CTxOut& out : rawTx.vout) {
+                if (IsPrematureP2MROutput(*pwallet, out.scriptPubKey)) {
+                    throw JSONRPCError(RPC_WALLET_ERROR, "P2MR is not active at the next block height");
+                }
+            }
 
             CAmount total_input_value(0);
             bool send_max{options.exists("send_max") ? options["send_max"].get_bool() : false};
@@ -1461,7 +1494,16 @@ RPCHelpMan sendall()
                     if (!tx || input.prevout.n >= tx->tx->vout.size() || !(pwallet->IsMine(tx->tx->vout[input.prevout.n]) & (coin_control.fAllowWatchOnly ? ISMINE_ALL : ISMINE_SPENDABLE))) {
                         throw JSONRPCError(RPC_INVALID_PARAMETER, strprintf("Input not found. UTXO (%s:%d) is not part of wallet.", input.prevout.hash.ToString(), input.prevout.n));
                     }
-                    total_input_value += tx->tx->vout[input.prevout.n].nValue;
+                    const CTxOut& prevout{tx->tx->vout[input.prevout.n]};
+                    // SYSCOIN: a manually selected sweep input must also be active.
+                    if (IsPrematureP2MROutput(*pwallet, prevout.scriptPubKey)) {
+                        throw JSONRPCError(RPC_WALLET_ERROR, "P2MR is not active at the next block height");
+                    }
+                    // SYSCOIN: A SYS sweep cannot preserve asset allocations.
+                    if (!prevout.assetInfo.IsNull()) {
+                        throw JSONRPCError(RPC_WALLET_ERROR, "Asset inputs require an asset transaction");
+                    }
+                    total_input_value += prevout.nValue;
                 }
             } else {
                 CoinFilterParams coins_params;
@@ -1545,7 +1587,7 @@ RPCHelpMan sendall()
                 }
             }
 
-            return FinishTransaction(pwallet, options, rawTx);
+            return FinishTransaction(pwallet, options, rawTx, /*change_pos=*/-1);
         }
     };
 }
@@ -1559,7 +1601,7 @@ RPCHelpMan walletprocesspsbt()
                 {
                     {"psbt", RPCArg::Type::STR, RPCArg::Optional::NO, "The transaction base64 string"},
                     {"sign", RPCArg::Type::BOOL, RPCArg::Default{true}, "Also sign the transaction when updating (requires wallet to be unlocked)"},
-                    {"sighashtype", RPCArg::Type::STR, RPCArg::Default{"DEFAULT for Taproot, ALL otherwise"}, "The signature hash type to sign with if not specified by the PSBT. Must be one of\n"
+                    {"sighashtype", RPCArg::Type::STR, RPCArg::Default{"DEFAULT"}, "P2MR requires DEFAULT. Match explicit input types, except that DEFAULT also accepts explicit ALL on legacy and witness v0 inputs in a PSBT with P2MR and all prevouts known. Must be one of\n"
             "       \"DEFAULT\"\n"
             "       \"ALL\"\n"
             "       \"NONE\"\n"
@@ -1583,10 +1625,10 @@ RPCHelpMan walletprocesspsbt()
                 },
         [&](const RPCHelpMan& self, const node::JSONRPCRequest& request) -> UniValue
 {
-    const std::shared_ptr<const CWallet> pwallet = GetWalletForJSONRPCRequest(request);
+    const std::shared_ptr<CWallet> pwallet = GetWalletForJSONRPCRequest(request);
     if (!pwallet) return UniValue::VNULL;
 
-    const CWallet& wallet{*pwallet};
+    CWallet& wallet{*pwallet};
     // Make sure the results are valid at least up to the most recent block
     // the user could have gotten from another RPC command prior to now
     wallet.BlockUntilSyncedToCurrentChain();
@@ -1618,11 +1660,10 @@ RPCHelpMan walletprocesspsbt()
     CDataStream ssTx(SER_NETWORK, PROTOCOL_VERSION);
     ssTx << psbtx;
     result.pushKV("psbt", EncodeBase64(ssTx.str()));
+    CMutableTransaction mtx;
+    complete = complete && FinalizeAndExtractPSBT(psbtx, mtx, wallet.ExtraPaymentVerificationFlags());
     result.pushKV("complete", complete);
     if (complete) {
-        CMutableTransaction mtx;
-        // Returns true if complete, which we already think it is.
-        CHECK_NONFATAL(FinalizeAndExtractPSBT(psbtx, mtx));
         CDataStream ssTx_final(SER_NETWORK, PROTOCOL_VERSION);
         ssTx_final << mtx;
         result.pushKV("hex", HexStr(ssTx_final));
@@ -1676,7 +1717,7 @@ RPCHelpMan walletcreatefundedpsbt()
                             {"maxconf", RPCArg::Type::NUM, RPCArg::Optional::OMITTED, "If add_inputs is specified, require inputs with at most this many confirmations."},
                             {"changeAddress", RPCArg::Type::STR, RPCArg::DefaultHint{"automatic"}, "The syscoin address to receive the change"},
                             {"changePosition", RPCArg::Type::NUM, RPCArg::DefaultHint{"random"}, "The index of the change output"},
-                            {"change_type", RPCArg::Type::STR, RPCArg::DefaultHint{"set by -changetype"}, "The output type to use. Only valid if changeAddress is not specified. Options are \"legacy\", \"p2sh-segwit\", \"bech32\", and \"bech32m\"."},
+                            {"change_type", RPCArg::Type::STR, RPCArg::DefaultHint{"set by -changetype"}, "The output type to use. Only valid if changeAddress is not specified. Options are \"legacy\", \"p2sh-segwit\", \"bech32\", \"bech32m\", and \"p2mr\"."},
                             {"includeWatching", RPCArg::Type::BOOL, RPCArg::DefaultHint{"true for watch-only wallets, otherwise false"}, "Also select inputs which are watch only"},
                             {"lockUnspents", RPCArg::Type::BOOL, RPCArg::Default{false}, "Lock selected unspent outputs"},
                             {"fee_rate", RPCArg::Type::AMOUNT, RPCArg::DefaultHint{"not set, fall back to wallet fee estimation"}, "Specify a fee rate in " + CURRENCY_ATOM + "/vB."},

@@ -20,6 +20,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <tuple>
 #include <type_traits>
@@ -56,6 +57,12 @@ struct WalletMigrationResult;
 using WalletOrderForm = std::vector<std::pair<std::string, std::string>>;
 using WalletValueMap = std::map<std::string, std::string>;
 
+struct CoinControlEstimate {
+    int64_t vsize;
+    CAmount fee;
+    CAmount change;
+};
+
 //! Interface for accessing a wallet.
 class Wallet
 {
@@ -63,7 +70,7 @@ public:
     virtual ~Wallet() {}
 
     //! Encrypt wallet.
-    virtual bool encryptWallet(const SecureString& wallet_passphrase) = 0;
+    virtual bool encryptWallet(const SecureString& wallet_passphrase, bilingual_str& warning) = 0;
 
     //! Return whether wallet is encrypted.
     virtual bool isCrypted() = 0;
@@ -71,7 +78,7 @@ public:
     //! Lock wallet.
     virtual bool lock() = 0;
 
-    //! Unlock wallet.
+    //! Unlock wallet. Returns false for rejected credentials. Recovery errors throw std::runtime_error.
     virtual bool unlock(const SecureString& wallet_passphrase) = 0;
 
     //! Return whether wallet is locked.
@@ -155,7 +162,7 @@ public:
     //! Commit transaction.
     virtual void commitTransaction(CTransactionRef tx,
         WalletValueMap value_map,
-        WalletOrderForm order_form) = 0;
+        WalletOrderForm order_form, int change_pos = -1) = 0;
 
     //! Return whether transaction can be abandoned.
     virtual bool transactionCanBeAbandoned(const uint256& txid) = 0;
@@ -172,7 +179,7 @@ public:
         std::vector<bilingual_str>& errors,
         CAmount& old_fee,
         CAmount& new_fee,
-        CMutableTransaction& mtx) = 0;
+        CMutableTransaction& mtx, int& change_pos) = 0;
 
     //! Sign bump transaction.
     virtual bool signBumpTransaction(CMutableTransaction& mtx) = 0;
@@ -181,7 +188,7 @@ public:
     virtual bool commitBumpTransaction(const uint256& txid,
         CMutableTransaction&& mtx,
         std::vector<bilingual_str>& errors,
-        uint256& bumped_txid) = 0;
+        uint256& bumped_txid, int change_pos) = 0;
 
     //! Get a transaction.
     virtual CTransactionRef getTx(const uint256& txid) = 0;
@@ -216,8 +223,9 @@ public:
     //! Get balances.
     virtual WalletBalances getBalances() = 0;
 
-    //! Get balances if possible without blocking.
-    virtual bool tryGetBalances(WalletBalances& balances, uint256& block_hash) = 0;
+    //! SYSCOIN: Update the supplied balance and its tip without blocking on wallet locks.
+    //! A pending checkpoint returns an empty message while scanning, or a reason it cannot progress.
+    virtual bool tryGetBalances(WalletBalances& balances, uint256& block_hash, bool refresh_balances, std::optional<std::string>& recovery) = 0;
 
     //! Get balance.
     virtual CAmount getBalance() = 0;
@@ -255,6 +263,10 @@ public:
         FeeReason* reason) = 0;
 
     //! Get tx confirm target.
+    //! Estimate an ordinary send using only the specified inputs. Does not reserve a key or sign.
+    virtual std::optional<CoinControlEstimate> estimateCoinControl(const std::vector<COutPoint>& inputs,
+        const std::vector<wallet::CRecipient>& recipients, const wallet::CCoinControl& coin_control) = 0;
+
     virtual unsigned int getConfirmTarget() = 0;
 
     // Return whether HD enabled.

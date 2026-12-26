@@ -28,9 +28,10 @@ from test_framework.psbt import (
     PSBT_IN_HASH256,
     PSBT_IN_NON_WITNESS_UTXO,
     PSBT_IN_WITNESS_UTXO,
+    PSBT_IN_SIGHASH_TYPE,
     PSBT_OUT_TAP_TREE,
 )
-from test_framework.script import CScript, OP_TRUE
+from test_framework.script import CScript, OP_TRUE, SIGHASH_ALL, SIGHASH_DEFAULT, SIGHASH_NONE
 from test_framework.test_framework import SyscoinTestFramework
 from test_framework.util import (
     assert_approx,
@@ -108,6 +109,16 @@ class PSBTTest(SyscoinTestFramework):
         # Have the offline node sign the PSBT (which will remove the non-witness UTXO)
         signed_psbt = offline_node.walletprocesspsbt(psbt_new.to_base64())
         assert not "non_witness_utxo" in mining_node.decodepsbt(signed_psbt["psbt"])["inputs"][0]
+
+        # A final witness does not authenticate conflicting prevout metadata.
+        conflicting = PSBT.from_base64(signed_psbt["psbt"])
+        conflicting.i[0].map[PSBT_IN_NON_WITNESS_UTXO] = bytes.fromhex(prev_tx)
+        original_utxo = conflicting.i[0].map[PSBT_IN_WITNESS_UTXO]
+        for offset in (0, -1):  # Amount and scriptPubKey, respectively.
+            witness_utxo = bytearray(original_utxo)
+            witness_utxo[offset] ^= 1
+            conflicting.i[0].map[PSBT_IN_WITNESS_UTXO] = bytes(witness_utxo)
+            assert_raises_rpc_error(-8, "PSBT is not well-formed", offline_node.walletprocesspsbt, conflicting.to_base64(), False)
 
         # Make sure we can mine the resulting transaction
         txid = mining_node.sendrawtransaction(signed_psbt["hex"])
@@ -977,6 +988,22 @@ class PSBTTest(SyscoinTestFramework):
         alt_psbt = self.nodes[2].descriptorprocesspsbt(psbt=psbt, descriptors=[alt_descriptor], sighashtype="ALL")["psbt"]
         decoded = self.nodes[2].decodepsbt(alt_psbt)
         test_psbt_input_keys(decoded['inputs'][0], ['witness_utxo', 'non_witness_utxo'])
+
+        # Descriptor signing should reject the same explicit conflicts as the wallet.
+        requested = PSBT.from_base64(psbt)
+        requested.i[0].map[PSBT_IN_SIGHASH_TYPE] = SIGHASH_ALL.to_bytes(4, "little")
+        assert self.nodes[2].descriptorprocesspsbt(requested.to_base64(), [descriptor])["complete"]
+        requested.i[0].map[PSBT_IN_SIGHASH_TYPE] = SIGHASH_DEFAULT.to_bytes(4, "little")
+        assert_raises_rpc_error(-22, "Specified sighash value does not match value stored in PSBT",
+                                self.nodes[2].descriptorprocesspsbt, requested.to_base64(), [descriptor])
+        requested.i[0].map[PSBT_IN_SIGHASH_TYPE] = SIGHASH_NONE.to_bytes(4, "little")
+        explicit_none = requested.to_base64()
+        assert_raises_rpc_error(-22, "Specified sighash value does not match value stored in PSBT",
+                                self.nodes[2].descriptorprocesspsbt, explicit_none, [descriptor], "ALL")
+        matched = self.nodes[2].descriptorprocesspsbt(explicit_none, [descriptor], "NONE")
+        assert matched["complete"]
+        updated = self.nodes[2].utxoupdatepsbt(explicit_none)
+        assert_equal(self.nodes[2].decodepsbt(updated)["inputs"][0]["sighash"], "NONE")
 
         # Test that the psbt is not finalized and does not have bip32_derivs unless specified
         processed_psbt = self.nodes[2].descriptorprocesspsbt(psbt=psbt, descriptors=[descriptor], sighashtype="ALL", bip32derivs=True, finalize=False)

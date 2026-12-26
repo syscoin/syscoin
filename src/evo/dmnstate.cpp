@@ -12,6 +12,19 @@
 #include <univalue.h>
 #include <messagesigner.h>
 
+std::string CDeterministicMNState::GetOwnerAddress() const
+{
+    if (pqOwnerKey.HasActiveKey()) return EncodeP2MRAddress(pqOwnerKey.commitment);
+    return keyIDOwner.IsNull() ? std::string{} : EncodeDestination(WitnessV0KeyHash(keyIDOwner));
+}
+
+std::string CDeterministicMNState::GetVotingAddress() const
+{
+    if (pqVotingKey.HasActiveKey()) return EncodeP2MRAddress(pqVotingKey.commitment);
+    if (pqVotingKey.key_version != 0 || keyIDVoting.IsNull()) return {};
+    return EncodeDestination(WitnessV0KeyHash(keyIDVoting));
+}
+
 std::string CDeterministicMNState::ToString() const
 {
     CTxDestination dest;
@@ -27,7 +40,7 @@ std::string CDeterministicMNState::ToString() const
     return strprintf("CDeterministicMNState(nVersion=%d, nRegisteredHeight=%d, nLastPaidHeight=%d, nPoSePenalty=%d, nPoSeRevivedHeight=%d, nPoSeBanHeight=%d, nRevocationReason=%d, "
                      "ownerAddress=%s, pubKeyOperator=%s, votingAddress=%s, addr=%s, payoutAddress=%s, operatorPayoutAddress=%s, nevmAddress=%s)",
                      nVersion, nRegisteredHeight, nLastPaidHeight, nPoSePenalty, nPoSeRevivedHeight, nPoSeBanHeight, nRevocationReason,
-                     EncodeDestination(WitnessV0KeyHash(keyIDOwner)), pubKeyOperator.ToString(), EncodeDestination(WitnessV0KeyHash(keyIDVoting)), addr.ToStringAddrPort(), payoutAddress, operatorPayoutAddress, vchNEVMAddress.empty()? "" : "0x"+HexStr(vchNEVMAddress));
+                     GetOwnerAddress(), pubKeyOperator.ToString(), GetVotingAddress(), addr.ToStringAddrPort(), payoutAddress, operatorPayoutAddress, vchNEVMAddress.empty()? "" : "0x"+HexStr(vchNEVMAddress));
 }
 
 void CDeterministicMNState::ToJson(UniValue& obj) const
@@ -44,8 +57,27 @@ void CDeterministicMNState::ToJson(UniValue& obj) const
     obj.pushKV("PoSeRevivedHeight", nPoSeRevivedHeight);
     obj.pushKV("PoSeBanHeight", nPoSeBanHeight);
     obj.pushKV("revocationReason", nRevocationReason);
-    obj.pushKV("ownerAddress", EncodeDestination(WitnessV0KeyHash(keyIDOwner)));
-    obj.pushKV("votingAddress", EncodeDestination(WitnessV0KeyHash(keyIDVoting)));
+    obj.pushKV("ownerAddress", GetOwnerAddress());
+    if (!boundCollateralKeyCommitment.IsNull()) {
+        obj.pushKV("boundCollateralKeyCommitment", boundCollateralKeyCommitment.GetHex());
+        obj.pushKV("boundCollateralOwnerRoot", HexStr(boundCollateralOwnerRoot));
+    }
+    obj.pushKV("votingAddress", GetVotingAddress());
+    obj.pushKV("ownerKeyType", pqOwnerKey.HasActiveKey() ? "shrincs-sha256" : "ecdsa");
+    if (pqOwnerKey.HasActiveKey()) {
+        obj.pushKV("pqOwnerCommitment", HexStr(pqOwnerKey.commitment));
+        obj.pushKV("pqOwnerKeyVersion", pqOwnerKey.key_version);
+        obj.pushKV("pqOwnerSuite", "shrincs-sha256");
+        obj.pushKV("pqOwnerDerivationNonce", pqOwnerKey.derivation_nonce.GetHex());
+        obj.pushKV("pqOwnerKeyActivationHeight", pqOwnerKey.activated_height);
+        obj.pushKV("pqOwnerKeyEnrollmentHeight", pqOwnerKey.enrolled_height);
+    }
+    if (pqVotingKey.key_version != 0) {
+        if (!keyIDVoting.IsNull()) obj.pushKV("legacyVotingAddress", EncodeDestination(WitnessV0KeyHash(keyIDVoting)));
+        obj.pushKV("pqVotingCommitment", HexStr(pqVotingKey.commitment));
+        obj.pushKV("pqVotingKeyVersion", pqVotingKey.key_version);
+        obj.pushKV("pqVotingKeyActivationHeight", pqVotingKey.activated_height);
+    }
 
     CTxDestination dest;
     if (ExtractDestination(scriptPayout, dest)) {
@@ -73,6 +105,16 @@ UniValue CDeterministicMNStateDiff::ToJson() const
     if (fields & Field_nLastPaidHeight) {
         obj.pushKV("lastPaidHeight", state.nLastPaidHeight);
     }
+    if (fields & Field_collateralOutpoint) {
+        obj.pushKV("collateralHash", collateralOutpoint.hash.ToString());
+        obj.pushKV("collateralIndex", collateralOutpoint.n);
+    }
+    if (fields & Field_boundCollateralKeyCommitment) {
+        obj.pushKV("boundCollateralKeyCommitment", state.boundCollateralKeyCommitment.GetHex());
+    }
+    if (fields & Field_boundCollateralOwnerRoot) {
+        obj.pushKV("boundCollateralOwnerRoot", HexStr(state.boundCollateralOwnerRoot));
+    }
     if (fields & Field_nCollateralHeight) {
         obj.pushKV("collateralHight", state.nCollateralHeight);
     }
@@ -88,11 +130,27 @@ UniValue CDeterministicMNStateDiff::ToJson() const
     if (fields & Field_nRevocationReason) {
         obj.pushKV("revocationReason", state.nRevocationReason);
     }
-    if (fields & Field_keyIDOwner) {
-        obj.pushKV("ownerAddress", EncodeDestination(WitnessV0KeyHash(state.keyIDOwner)));
+    if (fields & (Field_keyIDOwner | Field_pqOwnerKey)) {
+        obj.pushKV("ownerAddress", state.GetOwnerAddress());
     }
-    if (fields & Field_keyIDVoting) {
-        obj.pushKV("votingAddress", EncodeDestination(WitnessV0KeyHash(state.keyIDVoting)));
+    if (fields & (Field_keyIDVoting | Field_pqVotingKey)) {
+        obj.pushKV("votingAddress", state.GetVotingAddress());
+        // A diff must also clear the retained address when the legacy identifier disappears.
+        obj.pushKV("legacyVotingAddress", state.pqVotingKey.key_version != 0 && !state.keyIDVoting.IsNull()
+            ? EncodeDestination(WitnessV0KeyHash(state.keyIDVoting)) : std::string{});
+    }
+    if (fields & Field_pqOwnerKey) {
+        obj.pushKV("pqOwnerCommitment", HexStr(state.pqOwnerKey.commitment));
+        obj.pushKV("pqOwnerKeyVersion", state.pqOwnerKey.key_version);
+        obj.pushKV("pqOwnerSuite", "shrincs-sha256");
+        obj.pushKV("pqOwnerDerivationNonce", state.pqOwnerKey.derivation_nonce.GetHex());
+        obj.pushKV("pqOwnerKeyActivationHeight", state.pqOwnerKey.activated_height);
+        obj.pushKV("pqOwnerKeyEnrollmentHeight", state.pqOwnerKey.enrolled_height);
+    }
+    if (fields & Field_pqVotingKey) {
+        obj.pushKV("pqVotingCommitment", HexStr(state.pqVotingKey.commitment));
+        obj.pushKV("pqVotingKeyVersion", state.pqVotingKey.key_version);
+        obj.pushKV("pqVotingKeyActivationHeight", state.pqVotingKey.activated_height);
     }
     if (fields & Field_scriptPayout) {
         CTxDestination dest;

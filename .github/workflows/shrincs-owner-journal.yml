@@ -1,0 +1,51 @@
+name: SHRINCS owner journal
+
+on:
+  push:
+    branches: ['codex/launch-integration-*']
+  pull_request:
+    paths:
+      - '.github/workflows/shrincs-owner-journal.yml'
+      - 'ci/test/install_ubuntu_packages.sh'
+      - 'src/native/**'
+      - 'src/crypto/shrincs_dev.*'
+      - 'src/wallet/shrincs_slot_journal.h'
+      - 'src/wallet/pqkey.*'
+      - 'src/wallet/wallet.*'
+      - 'src/wallet/rpcevo.cpp'
+      - 'src/wallet/rpc/backup.cpp'
+      - 'src/wallet/test/shrincs_slot_journal_tests.cpp'
+      - 'test/functional/feature_shrincs_owner.py'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: shrincs-owner-journal-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  restart-and-restore:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install native dependencies
+        run: bash ci/test/install_ubuntu_packages.sh build-essential autoconf automake libtool pkg-config bsdmainutils libevent-dev libboost-dev libsqlite3-dev python3
+      - name: Check the native owner and operator signers
+        working-directory: src/native
+        run: cargo test --release --locked
+      - name: Build Core
+        run: |
+          ./autogen.sh
+          ./configure --enable-c++20 --without-gui --without-bdb --with-sqlite=yes \
+            --disable-bench
+          grep -qx USE_SQLITE=true test/config.ini
+          make -j "$(nproc)" -C src syscoind syscoin-cli test/test_syscoin
+      - name: Verify journal concurrency and wallet restart/restore
+        run: |
+          src/test/test_syscoin --run_test=shrincs_slot_journal_tests
+          src/test/test_syscoin --run_test=wallet_tests/shrincs_owner_conformance
+          python3 test/functional/feature_shrincs_owner.py --descriptors --configfile=test/config.ini

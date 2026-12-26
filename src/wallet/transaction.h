@@ -18,6 +18,7 @@
 #include <util/string.h>
 
 #include <list>
+#include <optional>
 #include <variant>
 #include <vector>
 
@@ -193,10 +194,13 @@ public:
      *     "fromaccount"     - serialized strFromAccount value
      *     "n"               - serialized nOrderPos value
      *     "timesmart"       - serialized nTimeSmart value
+     *     "p2mr_change_index" - designated wallet PAYMENT change output, when known
      *     "spent"           - serialized vfSpent value that existed prior to
      *                         2014 (removed in commit 93a18a3)
      */
     mapValue_t mapValue;
+    // SYSCOIN: the designated PAYMENT change output in this transaction's actual output order.
+    std::optional<uint32_t> m_p2mr_change_index;
     std::vector<std::pair<std::string, std::string> > vOrderForm;
     unsigned int fTimeReceivedIsTxTime;
     unsigned int nTimeReceived; //!< time received by this node
@@ -240,6 +244,7 @@ public:
     void Init()
     {
         mapValue.clear();
+        m_p2mr_change_index.reset();
         vOrderForm.clear();
         fTimeReceivedIsTxTime = false;
         nTimeReceived = 0;
@@ -259,6 +264,7 @@ public:
         mapValue_t mapValueCopy = mapValue;
 
         mapValueCopy["fromaccount"] = "";
+        if (m_p2mr_change_index) mapValueCopy["p2mr_change_index"] = ToString(*m_p2mr_change_index);
         if (nOrderPos != -1) {
             mapValueCopy["n"] = ToString(nOrderPos);
         }
@@ -293,6 +299,10 @@ public:
         const auto it_ts = mapValue.find("timesmart");
         nTimeSmart = (it_ts != mapValue.end()) ? static_cast<unsigned int>(LocaleIndependentAtoi<int64_t>(it_ts->second)) : 0;
 
+        if (auto entry{mapValue.extract("p2mr_change_index")}; !entry.empty()) {
+            const auto index{ToIntegral<uint32_t>(entry.mapped())};
+            if (index && *index < tx->vout.size()) m_p2mr_change_index = index;
+        }
         mapValue.erase("fromaccount");
         mapValue.erase("spent");
         mapValue.erase("n");

@@ -33,7 +33,11 @@
 #include <walletinitinterface.h>
 #include <primitives/block.h>
 #include <node/context.h>
+#include <services/nevmconsensus.h>
 #include <masternode/activemasternode.h>
+#include <algorithm>
+#include <array> // SYSCOIN: bounded disk write buffer
+#include <cstddef> // SYSCOIN: std::byte
 #include <map>
 #include <limits>
 #include <unordered_map>
@@ -57,7 +61,8 @@ bool BlockTreeDB::ReadBlockFileInfo(int nFile, CBlockFileInfo& info)
 bool BlockTreeDB::WriteReindexing(bool fReindexing)
 {
     if (fReindexing) {
-        return Write(DB_REINDEX_FLAG, uint8_t{'1'});
+        // SYSCOIN: The migration journal can reach replay-ready before block import starts.
+        return Write(DB_REINDEX_FLAG, uint8_t{'1'}, /*fSync=*/true);
     } else {
         return Erase(DB_REINDEX_FLAG);
     }
@@ -75,14 +80,23 @@ bool BlockTreeDB::ReadLastBlockFile(int& nFile)
 
 bool BlockTreeDB::WriteBatchSync(const std::vector<std::pair<int, const CBlockFileInfo*>>& fileInfo, int nLastFile, const std::vector<const CBlockIndex*>& blockinfo)
 {
+    AssertLockHeld(::cs_main);
     CDBBatch batch(*this);
     for (const auto& [file, info] : fileInfo) {
         batch.Write(std::make_pair(DB_BLOCK_FILES, file), *info);
     }
     batch.Write(DB_LAST_BLOCK, nLastFile);
+    bool publish_poda{false};
     for (const CBlockIndex* bi : blockinfo) {
         batch.Write(std::make_pair(DB_BLOCK_INDEX, bi->GetBlockHash()), CDiskBlockIndex{bi});
+        if ((bi->nStatus & (BLOCK_PODA_CARRIER | BLOCK_PODA_UNCHECKED)) == BLOCK_PODA_CARRIER) publish_poda = true;
     }
+    // A checked carrier can survive a crash as soon as this batch commits,
+    // including direct payload replacements. Persist bytes and their metadata
+    // first without advancing the normal pruning clock.
+    if (publish_poda && pnevmdatadb &&
+        !pnevmdatadb->FlushCacheToDisk(/*nMedianTime=*/0, /*fSync=*/true,
+                                      /*allow_legacy_testnet_expiry=*/false)) return false;
     return WriteBatch(batch, true);
 }
 
@@ -101,6 +115,89 @@ bool BlockTreeDB::ReadFlag(const std::string& name, bool& fValue)
     return true;
 }
 
+// SYSCOIN BEGIN: Persist the local BLS-to-PQ activation handoff atomically.
+namespace {
+const std::string DB_PQ_ACTIVATION_HANDOFF{"pq_activation_handoff_v1"};
+}
+
+bool BlockTreeDB::HasPQActivationHandoff() const
+{
+    return Exists(std::make_pair(DB_FLAG, DB_PQ_ACTIVATION_HANDOFF));
+}
+
+bool BlockTreeDB::WritePQActivationHandoff(
+    const node::PQActivationHandoffRecord& record)
+{
+    return Write(std::make_pair(DB_FLAG, DB_PQ_ACTIVATION_HANDOFF), record,
+                 /*fSync=*/true);
+}
+
+bool BlockTreeDB::ReadPQActivationHandoff(
+    node::PQActivationHandoffRecord& record)
+{
+    return Read(std::make_pair(DB_FLAG, DB_PQ_ACTIVATION_HANDOFF), record);
+}
+// SYSCOIN END: Persist the local BLS-to-PQ activation handoff atomically.
+
+// SYSCOIN: A previous schedule, even a partial one, requires normal binding checks.
+namespace {
+const std::array<std::string, 2> PRIOR_SHRINCS_KEYS{"regtest-shrincs-payment-height", "regtest-shrincs-owner-height"};
+const std::string SHRINCS_PAYMENT_KEY{"shrincs-scheduled-payment-height"};
+const std::string SHRINCS_OWNER_KEY{"shrincs-scheduled-owner-height"};
+}
+
+bool BlockTreeDB::HasShrincsPreparationMarkers() const
+{
+    return Exists(SHRINCS_PAYMENT_KEY) || Exists(SHRINCS_OWNER_KEY) ||
+           std::any_of(PRIOR_SHRINCS_KEYS.begin(), PRIOR_SHRINCS_KEYS.end(),
+                       [this](const auto& key) { return Exists(key); });
+}
+
+bool BlockTreeDB::BindShrincsPreparation(int32_t height, const std::function<bool()>& interrupted, bool regtest)
+{
+    constexpr int32_t disabled{std::numeric_limits<int32_t>::max()};
+    // These keys are compatibility markers, not independent settings. An
+    // experimental index with different rules must be rebuilt, not relabeled.
+    for (const auto& prior_key : PRIOR_SHRINCS_KEYS) {
+        if (Exists(prior_key)) {
+            int32_t old_height;
+            if (!Read(prior_key, old_height) || old_height != disabled) return false;
+        }
+    }
+    const bool payment_saved{Exists(SHRINCS_PAYMENT_KEY)};
+    const bool owner_saved{Exists(SHRINCS_OWNER_KEY)};
+    int32_t saved_height;
+    if (payment_saved && (!Read(SHRINCS_PAYMENT_KEY, saved_height) || saved_height != height)) return false;
+    if (owner_saved && (!Read(SHRINCS_OWNER_KEY, saved_height) || saved_height != height)) return false;
+    if (payment_saved && owner_saved) return true;
+
+    // Do not add disabled markers to unscheduled public chains: a future
+    // release must be able to pin a schedule before its first effective block.
+    if (!regtest && height == disabled) return true;
+
+    // An unmarked payment index may have used either rule. Under a stricter
+    // profile cached successes matter, and under a weaker one cached failures
+    // matter. An unmarked owner index only predates owner-suite support.
+    if (!payment_saved || (!owner_saved && height != disabled)) {
+        const std::unique_ptr<CDBIterator> cursor{NewIterator()};
+        cursor->Seek(std::make_pair(DB_BLOCK_INDEX, uint256{}));
+        while (cursor->Valid()) {
+            if (interrupted && interrupted()) return false;
+            uint8_t type;
+            if (!cursor->GetKey(type)) return false;
+            if (type != DB_BLOCK_INDEX) break;
+            CDiskBlockIndex index;
+            if (!cursor->GetValue(index) || index.nHeight >= height || (index.nStatus & BLOCK_FAILED_MASK)) return false;
+            cursor->Next();
+        }
+        cursor->CheckStatus();
+    }
+    CDBBatch batch{*this};
+    if (!payment_saved) batch.Write(SHRINCS_PAYMENT_KEY, height);
+    if (!owner_saved) batch.Write(SHRINCS_OWNER_KEY, height);
+    return WriteBatch(batch, /*fSync=*/true);
+}
+
 bool BlockTreeDB::LoadBlockIndexGuts(const Consensus::Params& consensusParams, std::function<CBlockIndex*(const uint256&)> insertBlockIndex, const util::SignalInterrupt& interrupt)
 {
     AssertLockHeld(::cs_main);
@@ -114,6 +211,16 @@ bool BlockTreeDB::LoadBlockIndexGuts(const Consensus::Params& consensusParams, s
         if (pcursor->GetKey(key) && key.first == DB_BLOCK_INDEX) {
             CDiskBlockIndex diskindex;
             if (pcursor->GetValue(diskindex)) {
+                // SYSCOIN: The final payment-audit cursor binds both the
+                // logical statement and the exact 801-report witness. A
+                // partial local record cannot be reconstructed safely.
+                if (diskindex.pqPaymentAuditReceiptCursorLogicalId.IsNull() !=
+                    diskindex.pqPaymentAuditReceiptCursorWitnessId.IsNull()) {
+                    return error(
+                        "%s: incomplete payment-audit block index; restart "
+                        "with -reindex",
+                        __func__);
+                }
                 // Construct block index object
                 CBlockIndex* pindexNew = insertBlockIndex(diskindex.ConstructBlockHash());
                 pindexNew->pprev          = insertBlockIndex(diskindex.hashPrev);
@@ -126,7 +233,38 @@ bool BlockTreeDB::LoadBlockIndexGuts(const Consensus::Params& consensusParams, s
                 pindexNew->nTime          = diskindex.nTime;
                 pindexNew->nBits          = diskindex.nBits;
                 pindexNew->nNonce         = diskindex.nNonce;
+                // SYSCOIN: Restore BTCPREV and the receipt accumulators before
+                // ChainLock import or NEVM replay inspects the block index.
                 pindexNew->btcpPrevCommitment = diskindex.btcpPrevCommitment;
+                pindexNew->pqBTCCReceiptCursorHeight = diskindex.pqBTCCReceiptCursorHeight;
+                pindexNew->pqBTCCReceiptCursorSysHash = diskindex.pqBTCCReceiptCursorSysHash;
+                pindexNew->pqBTCCReceiptCursorBTCHash = diskindex.pqBTCCReceiptCursorBTCHash;
+                pindexNew->pqBTCCReceiptStateHash = diskindex.pqBTCCReceiptStateHash;
+                pindexNew->pqBTCCReceiptLatestTargetHeight =
+                    diskindex.pqBTCCReceiptLatestTargetHeight;
+                pindexNew->pqBTCCReceiptLatestCarrierHeight =
+                    diskindex.pqBTCCReceiptLatestCarrierHeight;
+                pindexNew->pqBTCCReceiptLogicalId =
+                    diskindex.pqBTCCReceiptLogicalId;
+                pindexNew->pqPaymentAuditReceiptCursorHeight =
+                    diskindex.pqPaymentAuditReceiptCursorHeight;
+                pindexNew->pqPaymentAuditReceiptCursorEpoch =
+                    diskindex.pqPaymentAuditReceiptCursorEpoch;
+                pindexNew->pqPaymentAuditReceiptCursorSealHash =
+                    diskindex.pqPaymentAuditReceiptCursorSealHash;
+                pindexNew->pqPaymentAuditReceiptCursorLogicalId =
+                    diskindex.pqPaymentAuditReceiptCursorLogicalId;
+                pindexNew->pqPaymentAuditReceiptCursorWitnessId =
+                    diskindex.pqPaymentAuditReceiptCursorWitnessId;
+                pindexNew->pqPaymentAuditReceiptStateHash =
+                    diskindex.pqPaymentAuditReceiptStateHash;
+                pindexNew->pqPaymentProbationStateHash =
+                    diskindex.pqPaymentProbationStateHash;
+                pindexNew->pqRecoveryRefreshGroup = diskindex.pqRecoveryRefreshGroup;
+                pindexNew->pqRecoveryRefreshEntropyBlockHash = diskindex.pqRecoveryRefreshEntropyBlockHash;
+                pindexNew->pqRecoveryRefreshParentWorkHash = diskindex.pqRecoveryRefreshParentWorkHash;
+                pindexNew->pqRecoveryRefreshCommitmentHash = diskindex.pqRecoveryRefreshCommitmentHash;
+                pindexNew->pqRecoveryRefreshWorkValidated = diskindex.pqRecoveryRefreshWorkValidated;
                 pindexNew->nStatus        = diskindex.nStatus;
                 pindexNew->nTx            = diskindex.nTx;
 
@@ -311,11 +449,13 @@ void BlockManager::FindFilesToPruneManual(
             continue;
         }
 
-        PruneOneBlockFile(fileNumber);
+        // SYSCOIN BEGIN: Defer Bitcoin's index mutation until coins are durable.
+        // PruneOneBlockFile(fileNumber);
+        // SYSCOIN END: Defer Bitcoin's index mutation until coins are durable.
         setFilesToPrune.insert(fileNumber);
         count++;
     }
-    LogPrintf("[%s] Prune (Manual): prune_height=%d removed %d blk/rev pairs\n",
+    LogPrintf("[%s] Prune (Manual): prune_height=%d selected %d blk/rev pairs\n",
         chain.GetRole(), last_block_can_prune, count);
 }
 
@@ -375,7 +515,9 @@ void BlockManager::FindFilesToPrune(
                 continue;
             }
 
-            PruneOneBlockFile(fileNumber);
+            // SYSCOIN BEGIN: Defer Bitcoin's index mutation until coins are durable.
+            // PruneOneBlockFile(fileNumber);
+            // SYSCOIN END: Defer Bitcoin's index mutation until coins are durable.
             // Queue up the files for removal
             setFilesToPrune.insert(fileNumber);
             nCurrentUsage -= nBytesToPrune;
@@ -383,7 +525,7 @@ void BlockManager::FindFilesToPrune(
         }
     }
 
-    LogPrint(BCLog::PRUNE, "[%s] target=%dMiB actual=%dMiB diff=%dMiB min_height=%d max_prune_height=%d removed %d blk/rev pairs\n",
+    LogPrint(BCLog::PRUNE, "[%s] target=%dMiB actual=%dMiB diff=%dMiB min_height=%d max_prune_height=%d selected %d blk/rev pairs\n",
              chain.GetRole(), target / 1024 / 1024, nCurrentUsage / 1024 / 1024,
              (int64_t(target) - int64_t(nCurrentUsage)) / 1024 / 1024,
              min_block_to_prune, last_block_can_prune, count);
@@ -392,6 +534,30 @@ void BlockManager::FindFilesToPrune(
 void BlockManager::UpdatePruneLock(const std::string& name, const PruneLockInfo& lock_info) {
     AssertLockHeld(::cs_main);
     m_prune_locks[name] = lock_info;
+}
+
+// SYSCOIN: A marker refresh may only retain more history. In particular, a
+// deep reorg first rewinds every live lock to the fork height; replay metadata
+// must not subsequently raise that conservative rollback floor.
+int BlockManager::UpdatePruneLockLowerOnly(
+    const std::string& name,
+    const PruneLockInfo& lock_info)
+{
+    AssertLockHeld(::cs_main);
+    const auto [entry, inserted]{m_prune_locks.try_emplace(name, lock_info)};
+    if (!inserted) {
+        entry->second.height_first = std::min(
+            entry->second.height_first, lock_info.height_first);
+    }
+    return entry->second.height_first;
+}
+
+// SYSCOIN: Erasing is distinct from setting an unbounded height because reorg
+// handling deliberately rewinds every live prune lock.
+void BlockManager::RemovePruneLock(const std::string& name)
+{
+    AssertLockHeld(::cs_main);
+    m_prune_locks.erase(name);
 }
 
 CBlockIndex* BlockManager::InsertBlockIndex(const uint256& hash)
@@ -497,22 +663,37 @@ bool BlockManager::LoadBlockIndex(const std::optional<uint256>& snapshot_blockha
 bool BlockManager::WriteBlockIndexDB()
 {
     AssertLockHeld(::cs_main);
+    // File metadata may name unfinished undo in an older download file.
+    // Persist those streams before publishing their positions or forgetting
+    // the dirty entries, including across a later process restart.
+    if (!m_dirty_fileinfo.empty() && !FlushBlockFilesForDurability()) return false;
     std::vector<std::pair<int, const CBlockFileInfo*>> vFiles;
     vFiles.reserve(m_dirty_fileinfo.size());
-    for (std::set<int>::iterator it = m_dirty_fileinfo.begin(); it != m_dirty_fileinfo.end();) {
-        vFiles.emplace_back(*it, &m_blockfile_info[*it]);
-        m_dirty_fileinfo.erase(it++);
+    // SYSCOIN BEGIN: Retain dirty file entries while collecting the Bitcoin database batch.
+    for (const int file : m_dirty_fileinfo) {
+        vFiles.emplace_back(file, &m_blockfile_info[file]);
+        // SYSCOIN: Bitcoin erased here; defer clearing until WriteBatchSync succeeds.
+        // m_dirty_fileinfo.erase(it++);
     }
+    // SYSCOIN END: Retain dirty file entries while collecting the Bitcoin database batch.
     std::vector<const CBlockIndex*> vBlocks;
     vBlocks.reserve(m_dirty_blockindex.size());
-    for (std::set<CBlockIndex*>::iterator it = m_dirty_blockindex.begin(); it != m_dirty_blockindex.end();) {
-        vBlocks.push_back(*it);
-        m_dirty_blockindex.erase(it++);
+    // SYSCOIN BEGIN: Retain dirty block entries while collecting the Bitcoin database batch.
+    for (const CBlockIndex* block : m_dirty_blockindex) {
+        vBlocks.push_back(block);
+        // SYSCOIN: Bitcoin erased here; defer clearing until WriteBatchSync succeeds.
+        // m_dirty_blockindex.erase(it++);
     }
+    // SYSCOIN END: Retain dirty block entries while collecting the Bitcoin database batch.
     int max_blockfile = WITH_LOCK(cs_LastBlockFile, return this->MaxBlockfileNum());
     if (!m_block_tree_db->WriteBatchSync(vFiles, max_blockfile, vBlocks)) {
         return false;
     }
+    // SYSCOIN: A failed batch must remain retryable. This method holds
+    // cs_main, so no caller can add new dirty entries between the snapshots
+    // above and here.
+    m_dirty_fileinfo.clear();
+    m_dirty_blockindex.clear();
     return true;
 }
 
@@ -578,12 +759,12 @@ bool BlockManager::LoadBlockIndexDB(const std::optional<uint256>& snapshot_block
     return true;
 }
 
-void BlockManager::ScanAndUnlinkAlreadyPrunedFiles()
+bool BlockManager::ScanAndUnlinkAlreadyPrunedFiles()
 {
     AssertLockHeld(::cs_main);
     int max_blockfile = WITH_LOCK(cs_LastBlockFile, return this->MaxBlockfileNum());
     if (!m_have_pruned) {
-        return;
+        return true;
     }
 
     std::set<int> block_files_to_prune;
@@ -594,6 +775,7 @@ void BlockManager::ScanAndUnlinkAlreadyPrunedFiles()
     }
 
     UnlinkPrunedFiles(block_files_to_prune);
+    return true;
 }
 
 const CBlockIndex* BlockManager::GetLastCheckpoint(const CCheckpointData& data)
@@ -690,7 +872,33 @@ CBlockFileInfo* BlockManager::GetBlockFileInfo(size_t n)
     return &m_blockfile_info.at(n);
 }
 
-bool BlockManager::UndoWriteToDisk(const CBlockUndo& blockundo, FlatFilePos& pos, const uint256& hashBlock) const
+// SYSCOIN BEGIN: Batch the small writes from the disk codec without retaining an entire block.
+template <typename Sink, typename T>
+static void WriteDiskPayload(Sink& output, const T& payload)
+{
+    struct Buffer {
+        Sink& sink;
+        std::array<std::byte, 4096> data;
+        size_t used{0};
+
+        explicit Buffer(Sink& out) : sink{out} {}
+        void flush()
+        {
+            if (used) sink.write(Span{data}.first(used));
+            used = 0;
+        }
+        void write(Span<const std::byte> bytes)
+        {
+            if (bytes.size() > data.size() - used) flush();
+            if (bytes.size() >= data.size()) return sink.write(bytes);
+            std::copy(bytes.begin(), bytes.end(), data.begin() + used);
+            used += bytes.size();
+        }
+    } buffer{output};
+    OverrideStream{&buffer, output.GetType(), output.GetVersion()} << payload;
+    buffer.flush();
+}
+bool BlockManager::UndoWriteToDisk(const CBlockUndo& blockundo, FlatFilePos& pos, const uint256& hashBlock, uint64_t serialized_size) const
 {
     // Open history file to append
     CAutoFile fileout{OpenUndoFile(pos)};
@@ -699,7 +907,6 @@ bool BlockManager::UndoWriteToDisk(const CBlockUndo& blockundo, FlatFilePos& pos
     }
 
     // Write index header
-    const auto serialized_size{GetSerializeSize(blockundo, CLIENT_VERSION)};
     if (serialized_size > std::numeric_limits<uint32_t>::max()) {
         return error("%s: undo record size exceeds its framing limit", __func__);
     }
@@ -712,13 +919,12 @@ bool BlockManager::UndoWriteToDisk(const CBlockUndo& blockundo, FlatFilePos& pos
         return error("%s: ftell failed", __func__);
     }
     pos.nPos = static_cast<uint64_t>(fileOutPos);
-    fileout << blockundo;
-
-    // calculate & write checksum
-    HashWriter hasher{};
-    hasher << hashBlock;
-    hasher << blockundo;
-    fileout << hasher.GetHash();
+    // SYSCOIN: The parent hash seeds the checksum but is not part of the record.
+    HashedSourceWriter writer{fileout, fileout.GetType(), fileout.GetVersion()};
+    static_cast<HashWriter&>(writer) << hashBlock;
+    WriteDiskPayload(writer, blockundo);
+    fileout << writer.GetHash();
+    // SYSCOIN END: Keep disk framing and hashing outside the payload buffer.
 
     return true;
 }
@@ -814,6 +1020,48 @@ bool BlockManager::FlushChainstateBlockFile(int tip_height)
         return FlushBlockFile(cursor->file_num, /*fFinalize=*/false, /*finalize_undo=*/false);
     }
     // No need to log warnings in this case.
+    return true;
+}
+
+// SYSCOIN: Recovery markers must fence all streams whose metadata the next
+// index batch can publish. Undo writes can still target older files after a
+// download cursor advances, including during AssumeUTXO background validation.
+bool BlockManager::FlushBlockFilesForDurability()
+{
+    AssertLockHeld(::cs_main);
+    LOCK(cs_LastBlockFile);
+    if (m_blockfile_info.empty()) return true;
+
+    std::set<int> files{m_dirty_fileinfo};
+    for (const auto& cursor : m_blockfile_cursors) {
+        if (cursor) files.insert(cursor->file_num);
+    }
+    for (const int file : files) {
+        const auto& info{m_blockfile_info.at(file)};
+        const auto flush = [&](FlatFileSeq sequence, uint64_t size) {
+            // Pruning leaves zero-size tombstones in the dirty batch. A
+            // not-yet-connected block can also have no undo stream at all.
+            if (size == 0) return true;
+            const FlatFilePos pos{file, size};
+            std::error_code ec;
+            const auto path{sequence.FileName(pos)};
+            const auto disk_size{fs::file_size(path, ec)};
+            // FlatFileSeq::Open can create an absent file. That must not turn
+            // missing or truncated recovery evidence into a successful fence.
+            if (ec || disk_size < size) {
+                m_opts.notifications.flushError("Recovery block or undo file is missing or truncated.");
+                return error("%s: incomplete recovery stream %s", __func__, fs::PathToString(path));
+            }
+            if (!sequence.Flush(pos, /*finalize=*/false)) {
+                m_opts.notifications.flushError("Flushing recovery block or undo file to disk failed.");
+                return false;
+            }
+            return true;
+        };
+        if (!flush(BlockFileSeq(), info.nSize) ||
+            !flush(UndoFileSeq(), info.nUndoSize)) return false;
+    }
+    // Leave dirty index/file metadata intact until WriteBlockIndexDB succeeds.
     return true;
 }
 
@@ -997,7 +1245,8 @@ bool BlockManager::FindUndoPos(BlockValidationState& state, int nFile, FlatFileP
     return true;
 }
 
-bool BlockManager::WriteBlockToDisk(const CBlock& block, FlatFilePos& pos) const
+// SYSCOIN: Use the exact payload length reserved by SaveBlockToDisk.
+bool BlockManager::WriteBlockToDisk(const CBlock& block, FlatFilePos& pos, uint64_t serialized_size) const
 {
     // Open history file to append
     CAutoFile fileout{OpenBlockFile(pos)};
@@ -1006,7 +1255,6 @@ bool BlockManager::WriteBlockToDisk(const CBlock& block, FlatFilePos& pos) const
     }
 
     // SYSCOIN Write index header
-    const auto serialized_size{GetSerializeSize(block, fileout.GetVersion(), SER_DISK)};
     if (serialized_size > std::numeric_limits<uint32_t>::max()) {
         return error("%s: block record size exceeds its framing limit", __func__);
     }
@@ -1019,7 +1267,7 @@ bool BlockManager::WriteBlockToDisk(const CBlock& block, FlatFilePos& pos) const
         return error("WriteBlockToDisk: ftell failed");
     }
     pos.nPos = static_cast<uint64_t>(fileOutPos);
-    fileout << block;
+    WriteDiskPayload(fileout, block); // SYSCOIN: Coalesce writes without copying large attachments.
 
     return true;
 }
@@ -1033,10 +1281,12 @@ bool BlockManager::WriteUndoDataForBlock(const CBlockUndo& blockundo, BlockValid
     // Write undo information to disk
     if (block.GetUndoPos().IsNull()) {
         FlatFilePos _pos;
-        if (!FindUndoPos(state, block.nFile, _pos, ::GetSerializeSize(blockundo, CLIENT_VERSION) + 40)) {
+        // SYSCOIN: The allocation includes eight framing bytes and the 32-byte checksum.
+        const uint64_t undo_size{::GetSerializeSize(blockundo, CLIENT_VERSION)};
+        if (!FindUndoPos(state, block.nFile, _pos, undo_size + 40)) {
             return error("ConnectBlock(): FindUndoPos failed");
         }
-        if (!UndoWriteToDisk(blockundo, _pos, block.pprev->GetBlockHash())) {
+        if (!UndoWriteToDisk(blockundo, _pos, block.pprev->GetBlockHash(), undo_size)) {
             return FatalError(m_opts.notifications, state, "Failed to write undo data");
         }
         // rev files are written in block height order, whereas blk files are written as blocks come in (often out of order)
@@ -1065,29 +1315,38 @@ bool BlockManager::WriteUndoDataForBlock(const CBlockUndo& blockundo, BlockValid
     return true;
 }
 
+// SYSCOIN: Factor Bitcoin disk reading into a shared block/AuxPoW-header template.
 /* Generic implementation of block reading that can handle
    both a block and its header.  */
 
+// SYSCOIN BEGIN: The in-order reindex scanner already retains this disk record.
 template<typename T>
-bool BlockManager::ReadBlockOrHeader(T& block, const FlatFilePos& pos) const
+bool BlockManager::ReadBlockOrHeader(T& block, const FlatFilePos& pos, BufferedFile* buffered) const
 {
     block.SetNull();
-
-    // Open history file to read
-    CAutoFile filein{OpenBlockFile(pos, true)};
-    if (filein.IsNull()) {
-        return error("ReadBlockFromDisk: OpenBlockFile failed for %s", pos.ToString());
-    }
-
-    // Read block
     try {
-        filein >> block;
-    }
-    catch (const std::exception& e) {
+        if (buffered && buffered->GetType() == SER_DISK && buffered->GetVersion() == CLIENT_VERSION &&
+            buffered->SetPos(pos.nPos)) {
+            try {
+                *buffered >> block;
+            } catch (const std::ios_base::failure&) {
+                // Retry once without the scan limit for legacy records with a short length prefix.
+                return ReadBlockOrHeader(block, pos, nullptr);
+            }
+        } else {
+            CAutoFile filein{OpenBlockFile(pos, true)};
+            if (filein.IsNull()) {
+                return error("ReadBlockFromDisk: OpenBlockFile failed for %s", pos.ToString());
+            }
+            filein >> block;
+        }
+    } catch (const std::exception& e) {
         return error("%s: Deserialize or I/O error - %s at %s", __func__, e.what(), pos.ToString());
     }
+    // SYSCOIN END: The same consensus checks run after either read.
     const auto& consensus = GetConsensus();
     // Check the header
+    // SYSCOIN: Replace Bitcoin CheckProofOfWork with AuxPoW-aware header validation.
     if (!HasValidProofOfWork({block}, consensus))
         return error("ReadBlockFromDisk: Errors in block header at %s", pos.ToString());
 
@@ -1098,6 +1357,7 @@ bool BlockManager::ReadBlockOrHeader(T& block, const FlatFilePos& pos) const
 
     return true;
 }
+// SYSCOIN: Adapt the Bitcoin index-based reader to the block/header template.
 template<typename T>
 bool BlockManager::ReadBlockOrHeader(T& block, const CBlockIndex& pindex) const
 {
@@ -1111,27 +1371,25 @@ bool BlockManager::ReadBlockOrHeader(T& block, const CBlockIndex& pindex) const
     return true;
 }
 
-bool BlockManager::ReadBlockFromDisk(CBlock& block, const FlatFilePos& pos) const
+// SYSCOIN BEGIN: Wrap shared disk readers with optional NEVM auxiliary-data loading.
+bool BlockManager::ReadBlockFromDisk(CBlock& block, const FlatFilePos& pos, BufferedFile* buffered) const
 {
-    auto res = ReadBlockOrHeader(block, pos);
-    // SYSCOIN
-    if(!FillNEVMData(block)) {
-        return error("ReadBlockFromDisk(): FillNEVMData() failed for %s",
-        block.GetHash().GetHex());
+    if (!ReadBlockOrHeader(block, pos, buffered)) return false;
+    if (!FillNEVMData(block)) {
+        return error("ReadBlockFromDisk(): FillNEVMData() failed for %s", block.GetHash().GetHex());
     }
-    return res;
+    return true;
 }
 
 bool BlockManager::ReadBlockFromDisk(CBlock& block, const CBlockIndex& index, bool load_auxiliary_data) const
 {
-    auto res = ReadBlockOrHeader(block, index);
-    // SYSCOIN
-    if(load_auxiliary_data && !FillNEVMData(block)) {
-        return error("ReadBlockFromDisk(): FillNEVMData() failed for %s",
-        index.GetBlockHash().GetHex());
+    if (!ReadBlockOrHeader(block, index)) return false;
+    if (load_auxiliary_data && !FillNEVMData(block)) {
+        return error("ReadBlockFromDisk(): FillNEVMData() failed for %s", index.GetBlockHash().GetHex());
     }
-    return res;
+    return true;
 }
+// SYSCOIN END: Wrap shared disk readers with optional NEVM auxiliary-data loading.
 
 bool BlockManager::ReadBlockHeaderFromDisk(CBlockHeader& block, const CBlockIndex* pindex) const
 {
@@ -1175,7 +1433,9 @@ bool BlockManager::ReadRawBlockFromDisk(std::vector<uint8_t>& block, const FlatF
 
 FlatFilePos BlockManager::SaveBlockToDisk(const CBlock& block, int nHeight, const FlatFilePos* dbp)
 {
-    uint64_t nBlockSize{::GetSerializeSize(block, CLIENT_VERSION, SER_DISK)};
+    // SYSCOIN: A known position already points past the header.
+    const uint64_t serialized_size{::GetSerializeSize(block, CLIENT_VERSION, SER_DISK)};
+    uint64_t nBlockSize{serialized_size};
     FlatFilePos blockPos;
     const auto position_known {dbp != nullptr};
     if (position_known) {
@@ -1191,13 +1451,128 @@ FlatFilePos BlockManager::SaveBlockToDisk(const CBlock& block, int nHeight, cons
         return FlatFilePos();
     }
     if (!position_known) {
-        if (!WriteBlockToDisk(block, blockPos)) {
+        if (!WriteBlockToDisk(block, blockPos, serialized_size)) { // SYSCOIN: Exclude the file header.
             m_opts.notifications.fatalError("Failed to write block");
             return FlatFilePos();
         }
     }
     return blockPos;
 }
+
+// SYSCOIN BEGIN: Durable NEVM payload replacement and reindex adoption.
+bool BlockManager::ReplaceNEVMBlockData(BlockValidationState& state,
+                                       CBlockIndex& index,
+                                       Span<const uint8_t> payload)
+{
+    AssertLockHeld(cs_main);
+    if (!(index.nStatus & BLOCK_HAVE_DATA) || !m_block_tree_db) {
+        return state.Error("nevm-payload-replacement-storage-unavailable");
+    }
+    if (payload.empty() || payload.size() > MAX_NEVM_BLOCK_SIZE) {
+        return state.Error("nevm-payload-replacement-size");
+    }
+    try {
+        // A selective replacement batch must not publish a newly accepted
+        // child before normal flushing has persisted its indexed ancestry.
+        if (!m_block_tree_db->Exists(
+                std::make_pair(kernel::DB_BLOCK_INDEX, index.GetBlockHash()))) {
+            return state.Error("nevm-payload-replacement-index-not-persisted");
+        }
+        CBlock block;
+        if (!ReadBlockFromDisk(block, index, /*load_auxiliary_data=*/false) ||
+            !block.IsNEVM()) {
+            return state.Error("nevm-payload-replacement-block-unavailable");
+        }
+        CBlockUndo undo;
+        const bool have_undo{(index.nStatus & BLOCK_HAVE_UNDO) != 0};
+        if (have_undo && (index.pprev == nullptr || !UndoReadFromDisk(undo, index))) {
+            return state.Error("nevm-payload-replacement-undo-unavailable");
+        }
+        block.vchNEVMBlockData.assign(payload.begin(), payload.end());
+
+        LOCK(cs_LastBlockFile);
+        const FlatFilePos pos{SaveBlockToDisk(block, index.nHeight, nullptr)};
+        if (pos.IsNull()) return state.Error("nevm-payload-replacement-write-failed");
+
+        CDiskBlockIndex replacement{&index};
+        replacement.nFile = pos.nFile;
+        replacement.nDataPos = pos.nPos;
+        // Block and undo positions share nFile. Moving the block therefore
+        // requires copying its undo before either new position is published.
+        if (have_undo && pos.nFile != index.nFile) {
+            FlatFilePos undo_pos;
+            // SYSCOIN: Reuse the size when moving the undo record to the replacement file.
+            const uint64_t undo_size{GetSerializeSize(undo, CLIENT_VERSION)};
+            if (!FindUndoPos(state, pos.nFile, undo_pos, undo_size + 40) ||
+                !UndoWriteToDisk(undo, undo_pos, index.pprev->GetBlockHash(), undo_size)) {
+                return state.Error("nevm-payload-replacement-undo-write-failed");
+            }
+            replacement.nUndoPos = undo_pos.nPos;
+        }
+        if (!FlushBlockFile(pos.nFile, /*fFinalize=*/false, /*finalize_undo=*/false)) {
+            return state.Error("nevm-payload-replacement-flush-failed");
+        }
+        // Do not publish other dirty indexes, whose backing files may not
+        // have been flushed. Retain their dirty entries for the usual flush.
+        if (!m_block_tree_db->WriteBatchSync(
+                {{pos.nFile, &m_blockfile_info[pos.nFile]}}, MaxBlockfileNum(),
+                {&replacement})) {
+            return state.Error("nevm-payload-replacement-index-write-failed");
+        }
+        index.nFile = replacement.nFile;
+        index.nDataPos = replacement.nDataPos;
+        index.nUndoPos = replacement.nUndoPos;
+        m_dirty_blockindex.erase(&index);
+        m_dirty_fileinfo.erase(pos.nFile);
+        return true;
+    } catch (const std::exception& e) {
+        return state.Error(strprintf("nevm-payload-replacement-storage-error:%s", e.what()));
+    }
+}
+
+bool BlockManager::AdoptNEVMBlockDataForReindex(BlockValidationState& state,
+                                              CBlockIndex& index,
+                                              const CBlock& candidate,
+                                              const FlatFilePos& known_pos)
+{
+    AssertLockHeld(cs_main);
+    if (!fReindex || !(index.nStatus & BLOCK_HAVE_DATA) ||
+        (index.nStatus & BLOCK_HAVE_UNDO) || known_pos.nFile < 0 ||
+        known_pos.nPos < BLOCK_SERIALIZATION_HEADER_SIZE) {
+        return state.Error("nevm-payload-reindex-adoption-unavailable");
+    }
+    if (candidate.vchNEVMBlockData.empty() ||
+        candidate.vchNEVMBlockData.size() > MAX_NEVM_BLOCK_SIZE) {
+        return state.Error("nevm-payload-reindex-adoption-size");
+    }
+    try {
+        CBlock original;
+        if (!ReadBlockFromDisk(original, index, /*load_auxiliary_data=*/false) ||
+            !original.IsNEVM()) {
+            return state.Error("nevm-payload-reindex-original-unavailable");
+        }
+        // A shared pure-header hash does not authenticate the mutable AuxPoW
+        // wrapper. Compare the entire disk record after changing only payload.
+        original.vchNEVMBlockData = candidate.vchNEVMBlockData;
+        CDataStream original_bytes{SER_DISK, CLIENT_VERSION};
+        CDataStream candidate_bytes{SER_DISK, CLIENT_VERSION};
+        original_bytes << original;
+        candidate_bytes << candidate;
+        if (!std::equal(original_bytes.begin(), original_bytes.end(),
+                        candidate_bytes.begin(), candidate_bytes.end())) {
+            return state.Error("nevm-payload-reindex-core-block-mismatch");
+        }
+        const FlatFilePos pos{SaveBlockToDisk(candidate, index.nHeight, &known_pos)};
+        if (pos.IsNull()) return state.Error("nevm-payload-reindex-position-failed");
+        m_dirty_blockindex.insert(&index);
+        index.nFile = pos.nFile;
+        index.nDataPos = pos.nPos;
+        return true;
+    } catch (const std::exception& e) {
+        return state.Error(strprintf("nevm-payload-reindex-storage-error:%s", e.what()));
+    }
+}
+// SYSCOIN END: Durable NEVM payload replacement and reindex adoption.
 
 class ImportingNow
 {
@@ -1222,9 +1597,12 @@ void ImportBlocks(ChainstateManager& chainman, std::vector<fs::path> vImportFile
 
     {
         ImportingNow imp{chainman.m_blockman.m_importing};
+        // SYSCOIN: Retain the starting reindex state through activation handling.
+        const bool reindexing{fReindex.load()};
 
         // -reindex
-        if (fReindex) {
+        // SYSCOIN: Use the retained reindex state while the durable marker remains set.
+        if (reindexing) {
             int nFile = 0;
             // Map of disk positions for blocks with unknown parent (only used for reindex);
             // parent hash -> child disk position, multiple children can have the same parent.
@@ -1246,9 +1624,11 @@ void ImportBlocks(ChainstateManager& chainman, std::vector<fs::path> vImportFile
                 }
                 nFile++;
             }
-            WITH_LOCK(::cs_main, chainman.m_blockman.m_block_tree_db->WriteReindexing(false));
-            fReindex = false;
-            LogPrintf("Reindexing finished\n");
+            // SYSCOIN BEGIN: Move Bitcoin reindex completion after best-chain activation handling.
+            // WITH_LOCK(::cs_main, chainman.m_blockman.m_block_tree_db->WriteReindexing(false));
+            // fReindex = false;
+            // LogPrintf("Reindexing finished\n");
+            // SYSCOIN END: Move Bitcoin reindex completion after best-chain activation handling.
             // To avoid ending up in a situation without genesis block, re-try initializing (no-op if reindexing worked):
             chainman.ActiveChainstate().LoadGenesisBlock();
         }
@@ -1275,11 +1655,44 @@ void ImportBlocks(ChainstateManager& chainman, std::vector<fs::path> vImportFile
         // the relevant pointers before the ABC call.
         for (Chainstate* chainstate : WITH_LOCK(::cs_main, return chainman.GetAll())) {
             BlockValidationState state;
-            if (!chainstate->ActivateBestChain(state, nullptr)) {
+            // SYSCOIN BEGIN: Retry temporary NEVM import failures and honor shutdown after activation.
+            const bool activated{chainstate->ActivateBestChainForImport(state)};
+            // Interrupted activation can return success after only a prefix.
+            if (chainman.m_interrupt) return;
+            // SYSCOIN END: Retry temporary NEVM import failures and honor shutdown after activation.
+            if (!activated) {
+                // SYSCOIN BEGIN: Allow durable NEVM repair to defer best-chain activation after import.
+                if (state.IsError() &&
+                    state.GetRejectReason() == "nevm-payload-repair-pending" &&
+                    WITH_LOCK(::cs_main, return chainman.HasDurableNEVMPayloadRepair())) {
+                    // The durable repair marker protects the indexed ancestry
+                    // and active coins. Finish the completed import/reindex
+                    // scan so LoadingBlocks() releases the peer network needed
+                    // to fetch replacement payload bytes.
+                    LogPrintf("Best-chain activation deferred while durable NEVM payload repair is pending\n");
+                    continue;
+                }
+                // SYSCOIN END: Allow durable NEVM repair to defer best-chain activation after import.
                 chainman.GetNotifications().fatalError(strprintf("Failed to connect best block (%s)", state.ToString()));
                 return;
             }
         }
+        // SYSCOIN BEGIN: Complete reindex after activation handling and check durable marker clearing.
+        if (reindexing) {
+            const bool marker_cleared{WITH_LOCK(
+                ::cs_main,
+                return chainman.m_blockman.m_block_tree_db->WriteReindexing(
+                    false))};
+            if (!marker_cleared) {
+                chainman.GetNotifications().fatalError(
+                    "Failed to clear durable reindex marker after best-chain "
+                    "activation");
+                return;
+            }
+            fReindex = false;
+            LogPrintf("Reindexing finished\n");
+        }
+        // SYSCOIN END: Complete reindex after activation handling and check durable marker clearing.
         // SYSCOIN
         if(pdsNotificationInterface)
             pdsNotificationInterface->InitializeCurrentBlockTip(chainman);
@@ -1297,7 +1710,8 @@ void ImportBlocks(ChainstateManager& chainman, std::vector<fs::path> vImportFile
 
         if (fMasternodeMode) {
             assert(activeMasternodeManager);
-            activeMasternodeManager->Init(WITH_LOCK(::cs_main, return chainman.ActiveChain().Tip()));
+            // SYSCOIN: queued import notifications may already have published an operator.
+            activeMasternodeManager->ReconcileActiveTip();
         }
         g_wallet_init_interface.AutoLockMasternodeCollaterals(node);
     } // End scope of ImportingNow
@@ -1317,3 +1731,25 @@ std::ostream& operator<<(std::ostream& os, const BlockfileCursor& cursor) {
     return os;
 }
 } // namespace node
+
+// SYSCOIN: AuxPoW header reconstruction is a block-storage operation. Keeping
+// it beside BlockManager prevents the generic chain index from importing the
+// validation/storage graph, which would make every PQ branch helper cyclic.
+CBlockHeader CBlockIndex::GetBlockHeader(
+    const node::BlockManager& blockman) const
+{
+    CBlockHeader block;
+    block.nVersion = nVersion;
+
+    if (block.IsAuxpow()) {
+        blockman.ReadBlockHeaderFromDisk(block, this);
+        return block;
+    }
+
+    if (pprev) block.hashPrevBlock = pprev->GetBlockHash();
+    block.hashMerkleRoot = hashMerkleRoot;
+    block.nTime = nTime;
+    block.nBits = nBits;
+    block.nNonce = nNonce;
+    return block;
+}

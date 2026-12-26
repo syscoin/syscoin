@@ -19,6 +19,20 @@
 
 struct ConnmanTestMsg : public CConnman {
     using CConnman::CConnman;
+    using CConnman::SocketSendData; // SYSCOIN: exercise share batching through the actual socket writer.
+    using CConnman::CreateNodeFromAcceptedSocket; // SYSCOIN: Exercise inbound onion permissions.
+
+    bool IsTestMasternodeFallbackOnly(const uint256& identity)
+    {
+        LOCK(cs_vPendingMasternodes);
+        return IsMasternodeFallbackOnly(identity);
+    }
+
+    void RetireTestMasternodeFallbackConnections()
+    {
+        AssertLockNotHeld(cs_vPendingMasternodes);
+        RetireMasternodeFallbackConnections();
+    }
 
     void SetPeerConnectTimeout(std::chrono::seconds timeout)
     {
@@ -31,6 +45,23 @@ struct ConnmanTestMsg : public CConnman {
         m_nodes.push_back(&node);
 
         if (node.IsManualOrFullOutboundConn()) ++m_network_conn_counts[node.addr.GetNetwork()];
+    }
+
+    // Run the normal retention sweep without starting socket threads.
+    void DisconnectTestNodes() EXCLUSIVE_LOCKS_REQUIRED(!m_reconnections_mutex, !m_nodes_mutex)
+    {
+        DisconnectNodes();
+    }
+
+    // SYSCOIN: Expose endpoint reservations to fork-specific net tests.
+    bool ReserveTestOutboundAddress(const CService& addr)
+    {
+        return ReservePendingOutboundAddress(addr);
+    }
+
+    void ReleaseTestOutboundAddress(const CService& addr)
+    {
+        ReleasePendingOutboundAddress(addr);
     }
 
     void ClearTestNodes()

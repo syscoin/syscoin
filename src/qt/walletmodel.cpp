@@ -94,28 +94,32 @@ void WalletModel::pollBalanceChanged()
 {
     // Avoid recomputing wallet balances unless a TransactionChanged or
     // BlockTip notification was received.
-    if (!fForceCheckBalanceChanged && m_cached_last_update_tip == getLastBlockProcessed()) return;
+    const bool refresh_balances{fForceCheckBalanceChanged || m_cached_last_update_tip != getLastBlockProcessed()};
+    if (!refresh_balances && m_payment_recovery_status.isEmpty()) return;
 
     // Try to get balances and return early if locks can't be acquired. This
     // avoids the GUI from getting stuck on periodical polls if the core is
     // holding the locks for a longer time - for example, during a wallet
     // rescan.
-    interfaces::WalletBalances new_balances;
-    uint256 block_hash;
-    if (!m_wallet->tryGetBalances(new_balances, block_hash)) {
-        return;
+    auto new_balances{m_cached_balances};
+    uint256 block_hash{m_cached_last_update_tip};
+    std::optional<std::string> recovery;
+    if (!m_wallet->tryGetBalances(new_balances, block_hash, refresh_balances, recovery)) return;
+
+    QString status;
+    if (recovery) {
+        status = recovery->empty() ? tr("Recovering payment history…")
+                                   : tr("Payment history incomplete. %1").arg(QString::fromStdString(*recovery));
     }
-
-    if (fForceCheckBalanceChanged || block_hash != m_cached_last_update_tip) {
-        fForceCheckBalanceChanged = false;
-
-        // Balance and number of transactions might have changed
-        m_cached_last_update_tip = block_hash;
-
-        checkBalanceChanged(new_balances);
-        if(transactionTableModel)
-            transactionTableModel->updateConfirmations();
-    }
+    const bool status_changed{status != m_payment_recovery_status};
+    const bool update_confirmations{fForceCheckBalanceChanged || block_hash != m_cached_last_update_tip};
+    fForceCheckBalanceChanged = false;
+    m_cached_last_update_tip = block_hash;
+    m_payment_recovery_status = status;
+    // Recovery can finish at the same chain tip without a new transaction notification.
+    checkBalanceChanged(new_balances);
+    if (status_changed) Q_EMIT paymentRecoveryStatusChanged(status);
+    if (update_confirmations && transactionTableModel) transactionTableModel->updateConfirmations();
 }
 
 void WalletModel::checkBalanceChanged(const interfaces::WalletBalances& new_balances)
@@ -215,6 +219,7 @@ WalletModel::SendCoinsReturn WalletModel::prepareTransaction(WalletModelTransact
         const auto& res = m_wallet->createTransaction(vecSend, coinControl, /*sign=*/!wallet().privateKeysDisabled(), nChangePosRet, nFeeRequired);
         newTx = res ? *res : nullptr;
         transaction.setTransactionFee(nFeeRequired);
+        transaction.change_pos = nChangePosRet;
         if (fSubtractFeeFromAmount && newTx)
             transaction.reassignAmounts(nChangePosRet);
 
@@ -258,7 +263,7 @@ void WalletModel::sendCoins(WalletModelTransaction& transaction)
         }
 
         auto& newTx = transaction.getWtx();
-        wallet().commitTransaction(newTx, /*value_map=*/{}, std::move(vOrderForm));
+        wallet().commitTransaction(newTx, /*value_map=*/{}, std::move(vOrderForm), transaction.change_pos);
 
         CDataStream ssTx(SER_NETWORK, PROTOCOL_VERSION);
         ssTx << *newTx;
@@ -290,7 +295,8 @@ void WalletModel::sendCoins(WalletModelTransaction& transaction)
         Q_EMIT coinsSent(this, rcp, transaction_array);
     }
 
-    checkBalanceChanged(m_wallet->getBalances()); // update balance immediately, otherwise there could be a short noticeable delay until pollBalanceChanged hits
+    fForceCheckBalanceChanged = true;
+    pollBalanceChanged();
 }
 
 OptionsModel* WalletModel::getOptionsModel() const
@@ -334,9 +340,12 @@ WalletModel::EncryptionStatus WalletModel::getEncryptionStatus() const
     }
 }
 
-bool WalletModel::setWalletEncrypted(const SecureString& passphrase)
+bool WalletModel::setWalletEncrypted(const SecureString& passphrase, QString& warning)
 {
-    return m_wallet->encryptWallet(passphrase);
+    bilingual_str encryption_warning;
+    const bool encrypted{m_wallet->encryptWallet(passphrase, encryption_warning)};
+    warning = QString::fromStdString(encryption_warning.translated);
+    return encrypted;
 }
 
 bool WalletModel::setWalletLocked(bool locked, const SecureString &passPhrase)
@@ -483,7 +492,8 @@ bool WalletModel::bumpFee(uint256 hash, uint256& new_hash)
     CAmount old_fee;
     CAmount new_fee;
     CMutableTransaction mtx;
-    if (!m_wallet->createBumpTransaction(hash, coin_control, errors, old_fee, new_fee, mtx)) {
+    int change_pos{-1};
+    if (!m_wallet->createBumpTransaction(hash, coin_control, errors, old_fee, new_fee, mtx, change_pos)) {
         QMessageBox::critical(nullptr, tr("Fee bump error"), tr("Increasing transaction fee failed") + "<br />(" +
             (errors.size() ? QString::fromStdString(errors[0].translated) : "") +")");
         return false;
@@ -558,7 +568,7 @@ bool WalletModel::bumpFee(uint256 hash, uint256& new_hash)
         return false;
     }
     // commit the bumped transaction
-    if(!m_wallet->commitBumpTransaction(hash, std::move(mtx), errors, new_hash)) {
+    if(!m_wallet->commitBumpTransaction(hash, std::move(mtx), errors, new_hash, change_pos)) {
         QMessageBox::critical(nullptr, tr("Fee bump error"), tr("Could not commit transaction") + "<br />(" +
             QString::fromStdString(errors[0].translated)+")");
         return false;

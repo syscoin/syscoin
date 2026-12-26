@@ -6,34 +6,6 @@
 #include <chain.h>
 #include <tinyformat.h>
 #include <util/time.h>
-#include <node/blockstorage.h>
-// SYSCOIN
-#include <validation.h>
-/* Moved here from the header, because we need auxpow and the logic
-   becomes more involved.  */
-CBlockHeader CBlockIndex::GetBlockHeader(const ChainstateManager& chainman) const
-{
-    CBlockHeader block;
-
-    block.nVersion       = nVersion;
-
-    /* The CBlockIndex object's block header is missing the auxpow.
-       So if this is an auxpow block, read it from disk instead.  We only
-       have to read the actual *header*, not the full block.  */
-    if (block.IsAuxpow())
-    {
-        chainman.m_blockman.ReadBlockHeaderFromDisk(block, this);
-        return block;
-    }
-
-    if (pprev)
-        block.hashPrevBlock = pprev->GetBlockHash();
-    block.hashMerkleRoot = hashMerkleRoot;
-    block.nTime          = nTime;
-    block.nBits          = nBits;
-    block.nNonce         = nNonce;
-    return block;
-}
 CBlockHeader CBlockIndex::GetBlockHeader() const
 {
     CBlockHeader block;
@@ -219,4 +191,71 @@ const CBlockIndex* LastCommonAncestor(const CBlockIndex* pa, const CBlockIndex* 
     // Eventually all chain branches meet at the genesis block.
     assert(pa == pb);
     return pa;
+}
+
+void CBlockIndex::UpdatePoDAHistory(int first_height)
+{
+    AssertLockHeld(cs_main);
+    m_last_poda_carrier = nullptr;
+    m_last_unchecked_poda = nullptr;
+    if (nHeight < first_height) return;
+
+    // Older indexes and assumed-valid snapshot rows have no local PoDA
+    // verdict. Conservatively keep them pending until exact finality covers
+    // them or the block is connected with the new provenance.
+    const bool unknown = !(nStatus & BLOCK_PODA_INDEXED) &&
+                         (IsValid(BLOCK_VALID_SCRIPTS) || IsAssumedValid());
+    m_last_poda_carrier = (unknown || (nStatus & BLOCK_PODA_CARRIER))
+        ? this : (pprev ? pprev->m_last_poda_carrier : nullptr);
+    m_last_unchecked_poda = (unknown || (nStatus & BLOCK_PODA_UNCHECKED))
+        ? this : (pprev ? pprev->m_last_unchecked_poda : nullptr);
+}
+
+bool CBlockIndex::HasUncoveredPoDA(const CBlockIndex* finalized) const
+{
+    AssertLockHeld(cs_main);
+    if (!m_last_unchecked_poda) return false;
+    // After disk replay or a header reorg, a lock cannot stand in for
+    // mandatory recent bytes. Only connected history can end this wait.
+    if ((m_last_unchecked_poda->nStatus & BLOCK_PODA_UNCHECKED) &&
+        GetMedianTimePast() - m_last_unchecked_poda->GetMedianTimePast() <= NEVM_DATA_ENFORCE_TIME_HAVE_DATA) {
+        return true;
+    }
+    return !finalized ||
+           GetAncestor(finalized->nHeight) != finalized ||
+           finalized->GetAncestor(m_last_unchecked_poda->nHeight) != m_last_unchecked_poda;
+}
+
+int CBlockIndex::LimitPoDACarrierPruning(const CBlockIndex* finalized, int first_height,
+                                       int last_prune) const
+{
+    AssertLockHeld(cs_main);
+    const auto* carrier{m_last_poda_carrier};
+    if (!carrier || last_prune < first_height) return last_prune;
+    const bool has_finality{finalized && GetAncestor(finalized->nHeight) == finalized};
+    // Same strict boundary as PoDA's IsNEVMDataExpired(). Header timestamps
+    // are uint32, so subtracting the retention interval cannot overflow.
+    const int64_t keep_from_mtp{has_finality
+        ? finalized->GetMedianTimePast() - NEVM_DATA_EXPIRE_TIME : 0};
+    const auto expired = [&](const CBlockIndex& block) {
+        return has_finality && block.nHeight <= finalized->nHeight &&
+            block.GetMedianTimePast() < keep_from_mtp;
+    };
+    if (expired(*carrier)) return last_prune;
+
+    // Each prefix summarizes its newest carrier. Since MTP is monotone
+    // on a validated branch, the first prefix whose newest carrier is
+    // still protected ends at the oldest protected carrier.
+    int lo{first_height};
+    int hi{carrier->nHeight};
+    while (lo < hi) {
+        const int mid{lo + (hi - lo) / 2};
+        const auto* last_carrier = GetAncestor(mid)->m_last_poda_carrier;
+        if (!last_carrier || expired(*last_carrier)) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return std::min(last_prune, lo - 1);
 }

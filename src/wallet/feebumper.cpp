@@ -9,6 +9,7 @@
 #include <policy/policy.h>
 #include <util/moneystr.h>
 #include <util/rbf.h>
+#include <script/p2mr.h> // SYSCOIN
 #include <util/translation.h>
 #include <wallet/coincontrol.h>
 #include <wallet/feebumper.h>
@@ -22,6 +23,18 @@ namespace wallet {
 //! mined, or conflicts with a mined transaction. Return a feebumper::Result.
 static feebumper::Result PreconditionChecks(const CWallet& wallet, const CWalletTx& wtx, bool require_mine, std::vector<bilingual_str>& errors) EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet)
 {
+    // SYSCOIN BEGIN: Generic fee bumping cannot rebuild provider authorization.
+    if (wtx.tx->IsMnTx()) {
+        errors.push_back(Untranslated("Fee bumping is not supported for masternode transactions"));
+        return feebumper::Result::WALLET_ERROR;
+    }
+    // SYSCOIN END: Generic fee bumping cannot rebuild provider authorization.
+    // SYSCOIN BEGIN: Generic fee bumping cannot preserve asset allocations.
+    if (wtx.tx->HasAssets()) {
+        errors.push_back(Untranslated("Fee bumping is not supported for asset transactions"));
+        return feebumper::Result::WALLET_ERROR;
+    }
+    // SYSCOIN END: Generic fee bumping cannot preserve asset allocations.
     if (wallet.HasWalletSpend(wtx.tx)) {
         errors.push_back(Untranslated("Transaction has descendants in the wallet"));
         return feebumper::Result::INVALID_PARAMETER;
@@ -162,7 +175,7 @@ bool TransactionCanBeBumped(const CWallet& wallet, const uint256& txid)
 }
 
 Result CreateRateBumpTransaction(CWallet& wallet, const uint256& txid, const CCoinControl& coin_control, std::vector<bilingual_str>& errors,
-                                 CAmount& old_fee, CAmount& new_fee, CMutableTransaction& mtx, bool require_mine, const std::vector<CTxOut>& outputs, std::optional<uint32_t> original_change_index)
+                                 CAmount& old_fee, CAmount& new_fee, CMutableTransaction& mtx, int& change_pos, bool require_mine, const std::vector<CTxOut>& outputs, std::optional<uint32_t> original_change_index)
 {
     // For now, cannot specify both new outputs to use and an output index to send change
     if (!outputs.empty() && original_change_index.has_value()) {
@@ -259,7 +272,16 @@ Result CreateRateBumpTransaction(CWallet& wallet, const uint256& txid, const CCo
         const CTxOut& output = txouts.at(i);
         CTxDestination dest;
         ExtractDestination(output.scriptPubKey, dest);
-        if (original_change_index.has_value() ?  original_change_index.value() == i : OutputIsChange(wallet, output)) {
+        // SYSCOIN: a caller-supplied PAYMENT output is an explicit recipient.
+        bool is_change;
+        if (original_change_index) {
+            is_change = *original_change_index == i;
+        } else if (outputs.empty()) {
+            is_change = OutputIsChange(wallet, wtx, i);
+        } else {
+            is_change = !p2mr::IsOutput(output.scriptPubKey) && ScriptIsChange(wallet, output.scriptPubKey);
+        }
+        if (is_change) {
             new_coin_control.destChange = dest;
         } else {
             // SYSCOIN
@@ -331,6 +353,7 @@ Result CreateRateBumpTransaction(CWallet& wallet, const uint256& txid, const CCo
     const auto& txr = *res;
     // Write back new fee if successful
     new_fee = txr.fee;
+    change_pos = txr.change_pos;
 
     // Write back transaction
     mtx = CMutableTransaction(*txr.tx);
@@ -358,7 +381,7 @@ bool SignTransaction(CWallet& wallet, CMutableTransaction& mtx) {
     }
 }
 
-Result CommitTransaction(CWallet& wallet, const uint256& txid, CMutableTransaction&& mtx, std::vector<bilingual_str>& errors, uint256& bumped_txid)
+Result CommitTransaction(CWallet& wallet, const uint256& txid, CMutableTransaction&& mtx, std::vector<bilingual_str>& errors, uint256& bumped_txid, int change_pos)
 {
     LOCK(wallet.cs_wallet);
     if (!errors.empty()) {
@@ -382,7 +405,7 @@ Result CommitTransaction(CWallet& wallet, const uint256& txid, CMutableTransacti
     mapValue_t mapValue = oldWtx.mapValue;
     mapValue["replaces_txid"] = oldWtx.GetHash().ToString();
 
-    wallet.CommitTransaction(tx, std::move(mapValue), oldWtx.vOrderForm);
+    wallet.CommitTransaction(tx, std::move(mapValue), oldWtx.vOrderForm, change_pos);
 
     // mark the original tx as bumped
     bumped_txid = tx->GetHash();

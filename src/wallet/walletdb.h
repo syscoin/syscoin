@@ -7,6 +7,8 @@
 #define SYSCOIN_WALLET_WALLETDB_H
 
 #include <script/sign.h>
+#include <wallet/pqkey.h>
+#include <wallet/crypter.h>
 #include <wallet/db.h>
 #include <wallet/walletutil.h>
 #include <key.h>
@@ -26,6 +28,7 @@ namespace Governance
 } // namespace Governance
 
 namespace wallet {
+struct OwnerKeyDerivation;
 class CKeyPool;
 class CMasterKey;
 class CWallet;
@@ -95,6 +98,22 @@ extern const std::string WATCHMETA;
 extern const std::string WATCHS;
 // SYSCOIN
 extern const std::string GOBJECT;
+extern const std::string PQ_VOTING_KEY;
+extern const std::string PQ_VOTING_CRYPTED_KEY;
+extern const std::string PQ_OWNER_KEY;
+extern const std::string PQ_OWNER_CRYPTED_KEY;
+extern const std::string PQ_BOUND_COLLATERAL;
+extern const std::string PQ_OWNER_SUCCESSOR;
+extern const std::string PQ_COLLATERAL_KEY;
+extern const std::string PQ_COLLATERAL_CRYPTED_KEY;
+extern const std::string PQ_PAYMENT_KEY;
+extern const std::string PQ_PAYMENT_CRYPTED_KEY;
+extern const std::string PQ_PAYMENT_SEED;
+extern const std::string PQ_PAYMENT_CRYPTED_SEED;
+extern const std::string PQ_PAYMENT_RETIRED_SEED;
+extern const std::string PQ_PAYMENT_CHILD;
+extern const std::string PQ_PAYMENT_CURSOR;
+extern const std::string PQ_PAYMENT_RESCAN_HEIGHT;
 
 // Keys in this set pertain only to the legacy wallet (LegacyScriptPubKeyMan) and are removed during migration from legacy to descriptors.
 extern const std::unordered_set<std::string> LEGACY_TYPES;
@@ -301,6 +320,23 @@ public:
     // SYSCOIN
     //! Write a CGovernanceObject to the database
     bool WriteGovernanceObject(const Governance::Object& obj);
+    bool RememberBootstrapPolicy(const PQKeyId& live_root, const uint256& digest);
+    bool WriteBoundCollateral(const PQKeyId& cold_key, const uint256& bootstrap_owner);
+    bool ReadShrincsCompactBinding(uint256& binding);
+    bool WriteShrincsCompactBinding(const uint256& binding);
+    bool WriteOwnerSuccessor(const PQKeyId& commitment, const PQKeyId& master_public_key, bool opened, const OwnerKeyDerivation& derivation);
+    bool WritePQKey(PQKeyRole role, const PQKeyId& public_key, const CKeyingMaterial& secret);
+    bool WriteCryptedPQKey(PQKeyRole role, const PQKeyId& public_key,
+                           const std::vector<unsigned char>& secret, bool erase_plaintext = false);
+    // SYSCOIN: Wallet-scoped PQ payment seed and its external/internal paths.
+    bool WritePQPaymentSeed(const uint256& id, const CKeyingMaterial& seed);
+    bool WriteCryptedPQPaymentSeed(const uint256& id, const std::vector<unsigned char>& ciphertext, bool erase_plaintext = false);
+    bool WriteRetiredPQPaymentSeed(const uint256& id, const std::vector<unsigned char>& ciphertext);
+    bool WritePQPaymentChild(uint8_t branch, uint32_t index, const PQKeyId& public_key);
+    bool ErasePQPaymentChild(uint8_t branch, uint32_t index);
+    bool WritePQPaymentCursor(uint8_t branch, uint32_t next);
+    //! Earliest block to revisit on unlock. -1 clears the marker after recovery.
+    bool WritePQPaymentRescanHeight(int height);
 private:
     std::unique_ptr<DatabaseBatch> m_batch;
     WalletDatabase& m_database;

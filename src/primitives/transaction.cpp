@@ -28,6 +28,7 @@
 #pragma GCC diagnostic pop
 #endif
 
+// SYSCOIN BEGIN: Encode and validate NEVM version hashes.
 bool IsValidNEVMVersionHash(const std::vector<uint8_t>& vchVersionHash)
 {
     if (vchVersionHash.size() == NEVM_DATA_LEGACY_VERSIONHASH_SIZE) {
@@ -36,7 +37,8 @@ bool IsValidNEVMVersionHash(const std::vector<uint8_t>& vchVersionHash)
     if (vchVersionHash.size() != NEVM_DATA_VERSIONED_HASH_SIZE) {
         return false;
     }
-    return vchVersionHash[0] == NEVM_DATA_BLAKE2S_VERSION_BYTE;
+    return vchVersionHash[0] == NEVM_DATA_BLAKE2S_VERSION_BYTE ||
+           vchVersionHash[0] == NEVM_DATA_NATIVE_PROOF_VERSION_BYTE;
 }
 
 bool DecodeNEVMVersionHash(const std::vector<uint8_t>& version_hash, uint8_t& hash_type, std::vector<uint8_t>& hash_digest)
@@ -50,12 +52,21 @@ bool DecodeNEVMVersionHash(const std::vector<uint8_t>& version_hash, uint8_t& ha
         return true;
     }
     hash_type = version_hash[0];
-    hash_digest.assign(version_hash.begin() + 1, version_hash.end());
+    // Preserve the proof namespace in the database and the NEVM index.
+    if (hash_type == NEVM_DATA_NATIVE_PROOF_VERSION_BYTE) {
+        hash_digest = version_hash;
+    } else {
+        hash_digest.assign(version_hash.begin() + 1, version_hash.end());
+    }
     return true;
 }
 
 std::vector<uint8_t> EncodeNEVMVersionHash(const std::vector<uint8_t>& hash_digest, uint8_t hash_type)
 {
+    if (hash_type == NEVM_DATA_NATIVE_PROOF_VERSION_BYTE) {
+        if (hash_digest.size() == NEVM_DATA_VERSIONED_HASH_SIZE && hash_digest[0] == hash_type) return hash_digest;
+        return {};
+    }
     if (hash_digest.size() != NEVM_DATA_LEGACY_VERSIONHASH_SIZE) {
         return {};
     }
@@ -71,6 +82,7 @@ std::vector<uint8_t> EncodeNEVMVersionHash(const std::vector<uint8_t>& hash_dige
     encoded_hash.insert(encoded_hash.end(), hash_digest.begin(), hash_digest.end());
     return encoded_hash;
 }
+// SYSCOIN END: Encode and validate NEVM version hashes.
 
 bool fTestNet = false;
 std::string COutPoint::ToString() const
@@ -476,7 +488,9 @@ bool IsMasternodeTx(const int &nVersion) {
      nVersion == SYSCOIN_TX_VERSION_MN_REGISTER ||
      nVersion == SYSCOIN_TX_VERSION_MN_UPDATE_SERVICE ||
      nVersion == SYSCOIN_TX_VERSION_MN_UPDATE_REGISTRAR ||
-     nVersion == SYSCOIN_TX_VERSION_MN_UPDATE_REVOKE;
+     nVersion == SYSCOIN_TX_VERSION_MN_UPDATE_REVOKE ||
+     nVersion == SYSCOIN_TX_VERSION_PQ_GLOBAL_KEY ||
+     nVersion == SYSCOIN_TX_VERSION_PQ_RECOVERY_READINESS;
 }
 
 int GetSyscoinDataOutput(const CTransaction& tx) {
@@ -724,15 +738,7 @@ int CNEVMData::UnserializeFromData(const std::vector<unsigned char> &vchPayload,
     try {
 		CDataStream dsNEVMData(vchPayload, SER_NETWORK, nVersion);
 		Unser(dsNEVMData);
-        if(vchVersionHash.size() != NEVM_DATA_LEGACY_VERSIONHASH_SIZE) {
-            SetNull();
-            return -1;
-        }
-        if (nVersionHashType != NEVM_DATA_LEGACY_VERSION_BYTE &&
-            nVersionHashType != NEVM_DATA_BLAKE2S_VERSION_BYTE) {
-            SetNull();
-            return -1;
-        }
+        if (IsNull()) return -1;
         if(vchNEVMData && vchNEVMData->size() > MAX_NEVM_DATA_BLOB) {
             SetNull();
             return -1;

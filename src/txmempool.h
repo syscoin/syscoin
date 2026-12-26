@@ -8,6 +8,7 @@
 
 #include <coins.h>
 #include <consensus/amount.h>
+#include <crypto/shrincs_dev.h> // SYSCOIN
 #include <indirectmap.h>
 #include <kernel/cs_main.h>
 #include <kernel/mempool_entry.h>          // IWYU pragma: export
@@ -33,15 +34,18 @@
 
 // SYSCOIN
 #include <pubkey.h>
-#include <bls/bls.h>
 class CBlockIndex;
 class CChain;
-// SYSCOIN: Provider list used by mempool conflict checks.
 class CDeterministicMNList;
 class Chainstate;
-namespace node { class BlockManager; }
+struct PQMempoolTestAccess;
+namespace llmq::pq {
+struct PQRegistryMempoolView;
+}
 
+#include <array>
 #include <atomic>
+#include <cstdint>
 #include <map>
 #include <optional>
 #include <set>
@@ -416,25 +420,39 @@ public:
 
     using Limits = kernel::MemPoolLimits;
 
-    // SYSCOIN: Attempt-local provider indexes for transactions checked but not yet inserted.
-    struct ProviderTxConflictTracker {
-        std::set<CService> addresses;
-        std::set<std::vector<unsigned char>> nevm_addresses;
-        std::set<CKeyID> owner_keys;
-        std::set<uint256> operator_keys;
-        std::set<COutPoint> collaterals;
-        std::set<uint256> referenced_mns;
-        std::set<uint256> key_changed_mns;
-        std::set<COutPoint> spent_outpoints;
-
-        /** Mirror the provider indexes populated by addUnchecked, after validation succeeds. */
-        void Add(const CTransaction& tx, const CBlockIndex* pindexTip) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
-    };
-    // END SYSCOIN
-
     uint64_t CalculateDescendantMaximum(txiter entry) const EXCLUSIVE_LOCKS_REQUIRED(cs);
 private:
     typedef std::map<txiter, setEntries, CompareIteratorByHash> cacheMap;
+
+    // SYSCOIN: begin branch-bound PQ provider reservations.
+    struct PQChildTreeReservation {
+        uint16_t version{0};
+        uint16_t profile{0};
+        uint16_t usage_cap{0};
+        uint16_t depth{0};
+        uint32_t generation{0};
+        uint32_t first_epoch{0};
+        uint256 tree_id;
+        uint256 root;
+
+        friend bool operator==(const PQChildTreeReservation&,
+                               const PQChildTreeReservation&) = default;
+    };
+
+    struct PQGlobalReservation {
+        uint256 pro_tx_hash;
+        shrincs_dev::PublicKey public_key{};
+        PQChildTreeReservation commitment;
+        bool introduces_operator{true};
+    };
+
+    struct PackageProviderConflictStats {
+        std::size_t registry_operator_requests{0};
+        std::size_t indexed_provider_references_examined{0};
+    };
+    mutable PackageProviderConflictStats m_last_package_provider_conflict_stats
+        GUARDED_BY(cs);
+    // SYSCOIN: end branch-bound PQ provider reservations.
 
 
     void UpdateParent(txiter entry, txiter parent, bool add) EXCLUSIVE_LOCKS_REQUIRED(cs);
@@ -447,12 +465,51 @@ private:
      */
     std::set<uint256> m_unbroadcast_txids GUARDED_BY(cs);
     // SYSCOIN
+    // NEVM proof identity -> pending Syscoin transaction owner.
+    std::map<uint256, uint256> mapMintTxs GUARDED_BY(cs);
+    // SYSCOIN BEGIN: Bound retained ZDAG conflict identities without owning payloads.
+    // Retain accepted conflict identities until confirmation without owning payloads.
+    std::map<COutPoint, std::pair<uint256, uint256>> mapAssetAllocationConflicts GUARDED_BY(cs);
+    // Leave at least 90% of the configured pool budget available to transactions.
+    size_t m_max_zdag_conflicts{0};
+    bool m_zdag_verification_incomplete GUARDED_BY(cs){false};
+    // SYSCOIN END: Bound retained ZDAG conflict identities without owning payloads.
     std::multimap<uint256, uint256> mapProTxRefs; // proTxHash -> transaction (all TXs that refer to an existing proTx)
+    // Consensus allows only one PQ registry mutation per operator in a block.
+    std::map<uint256, uint256> mapPQOperatorUpdates; // proTxHash -> transaction
+    std::map<COutPoint, uint256> mapPQUpdateCollaterals;
+    std::map<uint256, COutPoint> mapPQUpdateCollateralByTx;
+    // A PQ revoke excludes every provider mutation for the operator in its block.
+    std::map<uint256, uint256> mapExclusiveProviderUpdates; // PQ revocation or collateral rollover: proTxHash -> transaction
+    std::map<shrincs_dev::PublicKey, uint256> mapPQGlobalKeys;
+    std::map<uint256, PQGlobalReservation> mapPQGlobalReservations;
+    std::size_t m_pq_operator_introductions{0};
     std::map<CService, uint256> mapProTxAddresses;
     std::map<std::vector<unsigned char>, uint256> mapProTxNEVMAddresses;
     std::map<CKeyID, uint256> mapProTxPubKeyIDs;
-    std::map<uint256, uint256> mapProTxBlsPubKeyHashes;
+    // SYSCOIN: An owner transition conflicts with another use of that sentry's current owner.
+    std::map<uint256, uint256> mapPQOwnerTransitions;
+    std::multimap<uint256, uint256> mapProTxOwnerConsumers;
     std::map<COutPoint, uint256> mapProTxCollaterals;
+
+    std::optional<size_t> FindPackageProviderTxConflict(
+        const std::vector<CTransactionRef>& package,
+        const CDeterministicMNList& mn_list,
+        const llmq::pq::PQRegistryMempoolView& registry_view) const
+        EXCLUSIVE_LOCKS_REQUIRED(cs, cs_main);
+    bool RebuildPQRegistryReservations(
+        const llmq::pq::PQRegistryMempoolView& registry_view)
+        EXCLUSIVE_LOCKS_REQUIRED(cs, cs_main);
+    void removeProTxSpentCollateralConflicts(
+        const CTransaction& tx,
+        const CDeterministicMNList& mn_list)
+        EXCLUSIVE_LOCKS_REQUIRED(cs, cs_main);
+    void removeProTxConflicts(const CTransaction& tx,
+                              const CDeterministicMNList& mn_list)
+        EXCLUSIVE_LOCKS_REQUIRED(cs, cs_main);
+
+    friend struct PQMempoolTestAccess;
+    friend struct ZdagMempoolTestAccess; // SYSCOIN: Exercise retained-evidence limits.
 
 
     /**
@@ -512,21 +569,55 @@ public:
     // Note that addUnchecked is ONLY called from ATMP outside of tests
     // and any other callers may break wallet's in-mempool tracking (due to
     // lack of CValidationInterface::TransactionAddedToMempool callbacks).
-    void addUnchecked(const CTxMemPoolEntry& entry, bool validFeeEstimate = true) EXCLUSIVE_LOCKS_REQUIRED(cs, cs_main);
-    // SYSCOIN: Supply the admission tip for provider-index maintenance during reorg replay.
-    void addUnchecked(const CTxMemPoolEntry& entry, setEntries& setAncestors, bool validFeeEstimate = true, const CBlockIndex* pindexTip = nullptr) EXCLUSIVE_LOCKS_REQUIRED(cs, cs_main);
+    // SYSCOIN: Carry branch-bound PQ registry context into insertion.
+    bool addUnchecked(const CTxMemPoolEntry& entry,
+                      bool validFeeEstimate = true,
+                      const CBlockIndex* pq_registry_tip = nullptr,
+                      std::optional<COutPoint> pq_operator_collateral =
+                          std::nullopt)
+        EXCLUSIVE_LOCKS_REQUIRED(cs, cs_main);
+    bool addUnchecked(const CTxMemPoolEntry& entry,
+                      setEntries& setAncestors,
+                      bool validFeeEstimate = true,
+                      const CBlockIndex* pq_registry_tip = nullptr,
+                      std::optional<COutPoint> pq_operator_collateral =
+                          std::nullopt)
+        EXCLUSIVE_LOCKS_REQUIRED(cs, cs_main);
     void removeRecursive(const CTransaction& tx, MemPoolRemovalReason reason) EXCLUSIVE_LOCKS_REQUIRED(cs);
+    // SYSCOIN BEGIN: Expose bounded ZDAG evidence and conservative warning state.
+    std::optional<std::pair<uint256, uint256>> GetZDAGConflict(const COutPoint& outpoint) const
+        EXCLUSIVE_LOCKS_REQUIRED(cs);
+    void RegisterZDAGConflict(const COutPoint& outpoint, const uint256& txid,
+                              const uint256& first_seen) EXCLUSIVE_LOCKS_REQUIRED(cs);
+    bool HasZDAGConflictCapacity(size_t additional) const EXCLUSIVE_LOCKS_REQUIRED(cs);
+    size_t ZDAGConflictMemoryUsage(size_t count) const EXCLUSIVE_LOCKS_REQUIRED(cs);
+    void MarkZDAGVerificationIncomplete() EXCLUSIVE_LOCKS_REQUIRED(cs);
+    bool IsZDAGVerificationIncomplete() const EXCLUSIVE_LOCKS_REQUIRED(cs);
+    // SYSCOIN END: Expose bounded ZDAG evidence and conservative warning state.
     // SYSCOIN
     void removeProTxPubKeyConflicts(const CTransaction &tx, const CKeyID &keyId) EXCLUSIVE_LOCKS_REQUIRED(cs, cs_main);
     void removeProTxNEVMKeyConflicts(const CTransaction &tx, const std::vector<unsigned char> &vchNEVMAddress) EXCLUSIVE_LOCKS_REQUIRED(cs, cs_main);
-    void removeProTxPubKeyConflicts(const CTransaction &tx, const CBLSLazyPublicKey &pubKey) EXCLUSIVE_LOCKS_REQUIRED(cs, cs_main);
     void removeProTxCollateralConflicts(const CTransaction &tx, const COutPoint &collateralOutpoint) EXCLUSIVE_LOCKS_REQUIRED(cs, cs_main);
-    void removeProTxReferences(uint256 proTxHash) EXCLUSIVE_LOCKS_REQUIRED(cs, cs_main);
-    // SYSCOIN: Revalidate references affected by a successfully connected block.
-    void removeInvalidProTxReferencesForBlock(node::BlockManager& blockman, const CBlockIndex* pindexNew, CCoinsViewCache& coins) EXCLUSIVE_LOCKS_REQUIRED(cs, cs_main);
-    void removeProTxSpentCollateralConflicts(const CTransaction &tx, const CDeterministicMNList& mnList) EXCLUSIVE_LOCKS_REQUIRED(cs, cs_main);
-    void removeProTxKeyChangedConflicts(const CTransaction &tx, const uint256& proTxHash, const uint256& newKeyHash) EXCLUSIVE_LOCKS_REQUIRED(cs, cs_main);
-    void removeProTxConflicts(const CTransaction &tx, const CDeterministicMNList& mnList) EXCLUSIVE_LOCKS_REQUIRED(cs, cs_main);
+    std::optional<size_t> FindPackageProviderTxConflict(
+        const std::vector<CTransactionRef>& package,
+        const CBlockIndex* active_tip) const
+        EXCLUSIVE_LOCKS_REQUIRED(cs, cs_main);
+    std::optional<size_t> FindPackageProviderTxConflict(
+        const std::vector<CTransactionRef>& package,
+        const CBlockIndex* active_tip,
+        const llmq::pq::PQRegistryMempoolView& registry_view) const
+        EXCLUSIVE_LOCKS_REQUIRED(cs, cs_main);
+    bool RebuildPQRegistryReservations(const CBlockIndex* active_tip)
+        EXCLUSIVE_LOCKS_REQUIRED(cs, cs_main);
+    void RemoveProviderTransactionsForReorg()
+        EXCLUSIVE_LOCKS_REQUIRED(cs, cs_main);
+    void RemoveMintTransactionsForReorg()
+        EXCLUSIVE_LOCKS_REQUIRED(cs, cs_main);
+    // SYSCOIN: Purge legacy provider payloads before the first PQ-only block.
+    void RemoveLegacyProviderTransactionsForPQActivation()
+        EXCLUSIVE_LOCKS_REQUIRED(cs, cs_main);
+    void RemoveInvalidNEVMBurnsForPQActivation(CCoinsView& coins, const uint256& genesis)
+        EXCLUSIVE_LOCKS_REQUIRED(cs, cs_main);
     bool existsConflicts(const CTransaction& tx) const EXCLUSIVE_LOCKS_REQUIRED(cs, cs_main);
     bool isSyscoinConflictIsFirstSeen(const CTransaction &tx) const EXCLUSIVE_LOCKS_REQUIRED(cs);
     void removeZDAGConflicts(const CTransaction& tx) EXCLUSIVE_LOCKS_REQUIRED(cs, cs_main);
@@ -753,10 +844,11 @@ public:
 
     std::vector<TxMempoolInfo> infoAll() const;
     // SYSCOIN
-    bool existsProviderTxConflict(const CTransaction &tx, const CBlockIndex* pindexTip,
-                                  const ProviderTxConflictTracker* package = nullptr) const EXCLUSIVE_LOCKS_REQUIRED(cs, cs_main);
-    /** Refresh surviving registrar/revoke metadata after a change to the active tip. */
-    void RefreshProviderTxKeyMetadata(const CBlockIndex* pindexTip) EXCLUSIVE_LOCKS_REQUIRED(cs, cs_main);
+    bool existsProviderTxConflict(
+        const CTransaction& tx,
+        const CBlockIndex* active_tip,
+        std::optional<COutPoint>* pq_operator_collateral = nullptr) const
+        EXCLUSIVE_LOCKS_REQUIRED(cs, cs_main);
     size_t DynamicMemoryUsage() const;
 
     /** Adds a transaction to the unbroadcast set */

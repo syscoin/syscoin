@@ -8,6 +8,7 @@
 #include <primitives/transaction.h>
 #include <pubkey.h>
 #include <script/interpreter.h>
+#include <script/p2mr.h> // SYSCOIN
 #include <version.h>
 
 namespace {
@@ -73,19 +74,28 @@ inline int set_error(syscoinconsensus_error* ret, syscoinconsensus_error serror)
 /** Check that all specified flags are part of the libconsensus interface. */
 static bool verify_flags(unsigned int flags)
 {
-    return (flags & ~(syscoinconsensus_SCRIPT_FLAGS_VERIFY_ALL)) == 0;
+    // SYSCOIN: Requesting P2MR verification must enter native witness evaluation.
+    constexpr unsigned int witness_flags{syscoinconsensus_SCRIPT_FLAGS_VERIFY_P2SH | syscoinconsensus_SCRIPT_FLAGS_VERIFY_WITNESS};
+    constexpr unsigned int shrincs_payment{syscoinconsensus_SCRIPT_FLAGS_VERIFY_SHRINCS_PAYMENT};
+    constexpr unsigned int owner{syscoinconsensus_SCRIPT_FLAGS_VERIFY_SHRINCS_OWNER};
+    constexpr unsigned int sentry{syscoinconsensus_SCRIPT_FLAGS_VERIFY_P2MR_TYPED_SENTRY};
+    return (flags & ~syscoinconsensus_SCRIPT_FLAGS_VERIFY_ALL) == 0 &&
+           (!(flags & sentry) || (flags & owner)) &&
+           (!(flags & owner) || (flags & shrincs_payment)) &&
+           (!(flags & shrincs_payment) || (flags & syscoinconsensus_SCRIPT_FLAGS_VERIFY_P2MR)) &&
+           (!(flags & syscoinconsensus_SCRIPT_FLAGS_VERIFY_P2MR) || (flags & witness_flags) == witness_flags);
 }
 
 static int verify_script(const unsigned char *scriptPubKey, unsigned int scriptPubKeyLen, CAmount amount,
                                     const unsigned char *txTo        , unsigned int txToLen,
                                     const UTXO *spentOutputs, unsigned int spentOutputsLen,
-                                    unsigned int nIn, unsigned int flags, syscoinconsensus_error* err)
+                                    unsigned int nIn, unsigned int flags, syscoinconsensus_error* err, const uint256* genesis = nullptr)
 {
     if (!verify_flags(flags)) {
         return set_error(err, syscoinconsensus_ERR_INVALID_FLAGS);
     }
 
-    if (flags & syscoinconsensus_SCRIPT_FLAGS_VERIFY_TAPROOT && spentOutputs == nullptr) {
+    if (flags & (syscoinconsensus_SCRIPT_FLAGS_VERIFY_TAPROOT | syscoinconsensus_SCRIPT_FLAGS_VERIFY_P2MR) && spentOutputs == nullptr) {
         return set_error(err, syscoinconsensus_ERR_SPENT_OUTPUTS_REQUIRED);
     }
 
@@ -111,19 +121,39 @@ static int verify_script(const unsigned char *scriptPubKey, unsigned int scriptP
         if (GetSerializeSize(tx, PROTOCOL_VERSION) != txToLen)
             return set_error(err, syscoinconsensus_ERR_TX_SIZE_MISMATCH);
 
+        const CScript checked_script{scriptPubKey, scriptPubKey + scriptPubKeyLen};
+        // SYSCOIN: The script selected by the C caller and the prevout hashed
+        // for the SHRINCS signature must refer to the same amount and locking rule.
+        if ((flags & syscoinconsensus_SCRIPT_FLAGS_VERIFY_P2MR) && p2mr::IsOutput(checked_script) &&
+            (spent_outputs[nIn].scriptPubKey != checked_script || spent_outputs[nIn].nValue != amount)) {
+            return set_error(err, syscoinconsensus_ERR_SPENT_OUTPUTS_MISMATCH);
+        }
+
         // Regardless of the verification result, the tx did not error.
         set_error(err, syscoinconsensus_ERR_OK);
 
         PrecomputedTransactionData txdata(tx);
 
-        if (spentOutputs != nullptr && flags & syscoinconsensus_SCRIPT_FLAGS_VERIFY_TAPROOT) {
+        if (spentOutputs != nullptr && flags & (syscoinconsensus_SCRIPT_FLAGS_VERIFY_TAPROOT | syscoinconsensus_SCRIPT_FLAGS_VERIFY_P2MR)) {
             txdata.Init(tx, std::move(spent_outputs));
         }
 
-        return VerifyScript(tx.vin[nIn].scriptSig, CScript(scriptPubKey, scriptPubKey + scriptPubKeyLen), &tx.vin[nIn].scriptWitness, flags, TransactionSignatureChecker(&tx, nIn, amount, txdata, MissingDataBehavior::FAIL), nullptr);
+        return VerifyScript(tx.vin[nIn].scriptSig, checked_script, &tx.vin[nIn].scriptWitness, flags, TransactionSignatureChecker(&tx, nIn, amount, txdata, MissingDataBehavior::FAIL), nullptr, genesis);
     } catch (const std::exception&) {
         return set_error(err, syscoinconsensus_ERR_TX_DESERIALIZE); // Error deserializing
     }
+}
+
+int syscoinconsensus_verify_script_with_genesis(const unsigned char *scriptPubKey, unsigned int scriptPubKeyLen, int64_t amount,
+                                    const unsigned char *txTo, unsigned int txToLen,
+                                    const UTXO *spentOutputs, unsigned int spentOutputsLen,
+                                    const unsigned char *genesis, unsigned int genesisLen,
+                                    unsigned int nIn, unsigned int flags, syscoinconsensus_error* err)
+{
+    if (!genesis || genesisLen != uint256::size()) return set_error(err, syscoinconsensus_ERR_INVALID_GENESIS);
+    const uint256 hash{Span{genesis, genesisLen}};
+    if (hash.IsNull()) return set_error(err, syscoinconsensus_ERR_INVALID_GENESIS);
+    return ::verify_script(scriptPubKey, scriptPubKeyLen, amount, txTo, txToLen, spentOutputs, spentOutputsLen, nIn, flags, err, &hash);
 }
 
 int syscoinconsensus_verify_script_with_spent_outputs(const unsigned char *scriptPubKey, unsigned int scriptPubKeyLen, int64_t amount,

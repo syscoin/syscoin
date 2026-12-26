@@ -27,9 +27,10 @@ bool FileCommit(FILE* file);
 
 /**
  * Sync directory contents. This is required on some environments to ensure that
- * newly created files are committed to disk.
+ * newly created files are committed to disk. Returns false on failure or
+ * when directory sync is unavailable (Windows).
  */
-void DirectoryCommit(const fs::path& dirname);
+bool DirectoryCommit(const fs::path& dirname);
 
 bool TruncateFile(FILE* file, uint64_t length);
 

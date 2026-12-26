@@ -258,6 +258,14 @@ void OverviewPage::setClientModel(ClientModel *model)
 void OverviewPage::setWalletModel(WalletModel *model)
 {
     this->walletModel = model;
+    // SYSCOIN: Show the recovery status beside the known wallet balances.
+    disconnect(m_payment_recovery_connection);
+    const auto show_recovery = [label = ui->labelPaymentRecovery](const QString& status) {
+        label->setText(status);
+        label->setVisible(!status.isEmpty());
+    };
+    if (model) m_payment_recovery_connection = connect(model, &WalletModel::paymentRecoveryStatusChanged, ui->labelPaymentRecovery, show_recovery);
+    show_recovery(model ? model->getPaymentRecoveryStatus() : QString{});
     if(model && model->getOptionsModel())
     {
         // Set up transaction list

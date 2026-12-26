@@ -122,7 +122,8 @@ void AskPassphraseDialog::accept()
                                          "</b></qt>");
                 } else {
                     assert(model != nullptr);
-                    if (model->setWalletEncrypted(newpass1)) {
+                    QString warning;
+                    if (model->setWalletEncrypted(newpass1, warning)) {
                         QMessageBox::warning(this, tr("Wallet encrypted"),
                                              "<qt>" +
                                              tr("Your wallet is now encrypted. ") + encryption_reminder +
@@ -131,7 +132,7 @@ void AskPassphraseDialog::accept()
                                              "should be replaced with the newly generated, encrypted wallet file. "
                                              "For security reasons, previous backups of the unencrypted wallet file "
                                              "will become useless as soon as you start using the new, encrypted wallet.") +
-                                             "</b></qt>");
+                                             "</b>" + (warning.isEmpty() ? QString{} : "<br><br>" + warning.toHtmlEscaped()) + "</qt>");
                     } else {
                         QMessageBox::critical(this, tr("Wallet encryption failed"),
                                              tr("Wallet encryption failed due to an internal error. Your wallet was not encrypted."));

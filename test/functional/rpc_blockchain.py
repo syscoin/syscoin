@@ -132,6 +132,7 @@ class BlockchainTest(SyscoinTestFramework):
             'headers',
             'initialblockdownload',
             'mediantime',
+            'p2mr',
             'pruned',
             'size_on_disk',
             'time',
@@ -140,6 +141,10 @@ class BlockchainTest(SyscoinTestFramework):
         ]
         res = self.nodes[0].getblockchaininfo()
 
+        assert_equal(res['p2mr'], {'genesisHash': self.nodes[0].getblockhash(0),
+                                   'nextBlockHeight': res['blocks'] + 1, 'preparationActive': False,
+                                   'shrincsPaymentActive': False, 'shrincsOwnerActive': False,
+                                   'bridgeRequiresP2MR': False, 'bridgeActivationHeight': 0, 'nevmStartHeight': 2050})
         assert_equal(res['time'], TIME_RANGE_END - TIME_RANGE_STEP)
         assert_equal(res['mediantime'], TIME_RANGE_MTP)
 

@@ -305,13 +305,27 @@ class ToolWalletTest(SyscoinTestFramework):
         self.log.debug('Wallet file shasum unchanged\n')
 
     def test_salvage(self):
-        # TODO: Check salvage actually salvages and doesn't break things. https://github.com/syscoin/syscoin/issues/7463
-        self.log.info('Check salvage')
+        self.log.info('Check legacy key salvage and refusal for a wallet with PQ records')
         self.start_node(0)
-        self.nodes[0].createwallet("salvage")
+        node = self.nodes[0]
+        key = node.get_deterministic_priv_key()
+        node.createwallet("salvage", blank=True, descriptors=False)
+        node.get_wallet_rpc("salvage").importprivkey(key.key, rescan=False)
+        # SYSCOIN: Ordinary wallet creation also initializes the P2MR payment seed.
+        node.createwallet("salvage-pq", descriptors=False)
         self.stop_node(0)
 
         self.assert_tool_output('', '-wallet=salvage', 'salvage')
+        pq_file = node.wallets_path / 'salvage-pq' / self.wallet_data_filename
+        original = sha256sum_file(pq_file)
+        self.assert_raises_tool_error(
+            'Salvage does not support wallets containing PQ keys. The original wallet was left unchanged; restore a full wallet backup instead.',
+            '-wallet=salvage-pq', 'salvage')
+        assert_equal(sha256sum_file(pq_file), original)
+        self.start_node(0)
+        node.loadwallet("salvage")
+        assert node.get_wallet_rpc("salvage").getaddressinfo(key.address)["ismine"]
+        self.stop_node(0)
 
     def test_dump_createfromdump(self):
         self.start_node(0)
