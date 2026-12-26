@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # SYSCOIN: Stage the Linux engine for the install target before Guix goes offline.
 set -euo pipefail
-revision=6156bc8fbd660e7b10e24b7c370723bf09193f0b
-checksum=7216c5b5fcedd57bde91e7e1df9d2498e61f9faecba7f14e30e5bd1a230aeda0
-checksum_arm64=3ce6c9d7d37b4fc86fb7beecaedee511b9ad6a1a241d2580cad83c5acdbaa9a8
+revision=e4b293dd2592618c07c243181f0b1a16e9307f22
+checksum=d85ddad05d9cf15f7595eed0e07b0a6904a7d37ae758ead06d23c6d403b1b6b4
+checksum_arm64=42296b5081a407bddef5756cdbb50b3e1baf0399aeb7711d24326f7c0167045d
 sources=${SOURCES_PATH:-$(cd "$(dirname "$0")/.." && pwd)/depends/sources}
 # Cross builds share SOURCES_PATH and may run on a different architecture.
 # Preserve the existing x86-64 cache key for previously staged builds.
