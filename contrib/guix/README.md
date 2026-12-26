@@ -71,13 +71,26 @@ Recreate the bundle in an empty directory with the pinned Cargo, then check
 the full digest using the same ordering as `native_inputs`.
 Check Rust component hashes against the dated Rust distribution manifest.
 
-Linux x86-64 packages include the managed Sysgeth client. Run
-`contrib/sysgeth.sh` to pre-stage it in `$SOURCES_PATH` (default
-`depends/sources`). The first build needs Docker with Linux amd64 support.
-The helper uses the pinned Geth revision and Go image and checks the static
-binary's SHA-256. Both `make install` and Guix use the same check. Guix
-stages it before isolation and verifies it again at installation. When
-updating the engine, update the revision and digest together.
+Linux x86-64 and ARM64 packages include the managed Sysgeth client.
+Guix stages each selected engine in `$SOURCES_PATH` (default
+`depends/sources`) before isolation. The first build needs Docker support
+for each selected Linux platform. To populate both entries manually, run
+
+```sh
+SYSGETH_ARCH=x86_64 contrib/sysgeth.sh
+SYSGETH_ARCH=aarch64 contrib/sysgeth.sh
+```
+
+Both builds use the same Sysgeth revision with separate Go image digests
+and binary SHA-256 checksums. Installation verifies the matching cache
+entry again. When updating the engine, rebuild both targets and update
+both checksums with the revision.
+
+For Linux x86-64 and ARM64 the workflow transfers an unqualified
+`guix-pairing-input-<target>` to a native runner. Only use
+`guix-artifacts-<target>` for release checks. The paired job verifies the
+package digest and starts and restarts both networks offline before
+attesting and uploading the tested package.
 
 The builder tries the pinned Alpine toolchain first. If a mirror has retired
 a package, it tries the image's signed repositories and accepts only a
