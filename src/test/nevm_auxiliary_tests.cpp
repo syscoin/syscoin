@@ -8,6 +8,7 @@
 #include <net_processing.h>
 #include <nevm/sha3.h>
 #include <node/blockconnection.h>
+#include <node/tx_decode.h>
 #include <primitives/block.h>
 #include <primitives/transaction.h>
 #include <script/script.h>
@@ -30,6 +31,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <ios>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -419,6 +421,78 @@ BOOST_AUTO_TEST_CASE(committed_size_omits_only_auxiliary_contributions)
             BOOST_CHECK_EQUAL(committed_weight, GetBlockWeight(committed_block));
         }
     }
+}
+
+BOOST_AUTO_TEST_CASE(tx_reader_preserves_max_poda_and_empty_placeholder)
+{
+    auto tx = MakeAuxiliaryTransaction(NEVM_DATA_BLAKE2S_VERSION_BYTE, std::vector<uint8_t>(MAX_NEVM_DATA_BLOB, 'x'));
+    tx.vin.emplace_back(COutPoint{uint256S("01"), 0});
+    tx.vin.front().scriptWitness.stack = {{1, 2, 3}};
+    tx.vout.emplace_back(0, CScript() << OP_RETURN);
+    const CTransaction original{std::move(tx)};
+    const size_t committed = ::GetSerializeSize(original, PROTOCOL_VERSION, SER_SIZE | SER_NO_PODA);
+    for (const bool include_data : {false, true}) {
+        CDataStream wire{include_data ? int{SER_NETWORK} : SER_NETWORK | SER_NO_PODA, PROTOCOL_VERSION};
+        wire << original;
+        // Both unspendable outputs carry a length on the full wire, even the empty one.
+        const size_t payload = include_data ? MAX_NEVM_DATA_BLOB : 0;
+        BOOST_REQUIRE_EQUAL(wire.size(), committed + payload + (include_data ? GetSizeOfCompactSize(payload) + 1 : 0));
+        CTransactionRef decoded;
+        node::TxMessageReader{wire, {.committed = committed, .poda = payload}} >> decoded;
+        BOOST_CHECK(wire.empty());
+        BOOST_REQUIRE(decoded);
+        BOOST_CHECK(decoded->GetWitnessHash() == original.GetWitnessHash());
+        BOOST_REQUIRE_EQUAL(decoded->vout.size(), 2U);
+        BOOST_CHECK_EQUAL(decoded->vout.front().vchNEVMData.size(), payload);
+        if (include_data) BOOST_CHECK(decoded->vout.front().vchNEVMData == original.vout.front().vchNEVMData);
+        BOOST_CHECK(decoded->vout.back().vchNEVMData.empty());
+        CDataStream weighted{include_data ? int{SER_NETWORK} : SER_NETWORK | SER_NO_PODA, PROTOCOL_VERSION};
+        weighted << *decoded;
+        const size_t weight = GetTransactionWeight(*decoded);
+        CTransactionRef weighted_tx;
+        node::TxMessageReader{weighted, {.weight = weight}} >> weighted_tx;
+        BOOST_CHECK(weighted.empty());
+        BOOST_CHECK_EQUAL(GetTransactionWeight(*weighted_tx), weight);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(tx_reader_shares_poda_across_transactions_but_not_block_tail)
+{
+    auto first = MakeAuxiliaryTransaction(NEVM_DATA_LEGACY_VERSION_BYTE, {'a', 'b'});
+    auto second = MakeAuxiliaryTransaction(NEVM_DATA_BLAKE2S_VERSION_BYTE, {'c', 'd', 'e'});
+    first.vin.emplace_back(COutPoint{uint256S("01"), 0});
+    second.vin.emplace_back(COutPoint{uint256S("01"), 1});
+    CBlock block;
+    block.SetNEVMVersion();
+    block.vtx = {MakeTransactionRef(first), MakeTransactionRef(second)};
+    block.vchNEVMBlockData = {1, 2, 3, 4, 5, 6};
+    const size_t committed = ::GetSerializeSize(first, PROTOCOL_VERSION, SER_SIZE | SER_NO_PODA) +
+                             ::GetSerializeSize(second, PROTOCOL_VERSION, SER_SIZE | SER_NO_PODA);
+    const auto decode = [&](size_t bytes, size_t poda) {
+        CDataStream wire{SER_NETWORK, PROTOCOL_VERSION};
+        wire << block;
+        CBlock decoded;
+        const size_t weight = GetTransactionWeight(*block.vtx[0]) + GetTransactionWeight(*block.vtx[1]);
+        node::TxMessageReader{wire, {.committed = bytes, .weight = weight, .poda = poda}} >> decoded;
+        BOOST_CHECK(wire.empty());
+        BOOST_REQUIRE_EQUAL(decoded.vtx.size(), block.vtx.size());
+        for (size_t i = 0; i < block.vtx.size(); ++i) {
+            BOOST_CHECK(decoded.vtx[i]->GetWitnessHash() == block.vtx[i]->GetWitnessHash());
+            BOOST_CHECK(decoded.vtx[i]->vout == block.vtx[i]->vout);
+        }
+        BOOST_CHECK(decoded.vchNEVMBlockData == block.vchNEVMBlockData);
+    };
+    decode(committed, 5);
+    BOOST_CHECK_EXCEPTION(decode(committed, 4), std::ios_base::failure, HasReason("transaction decode budget exceeded"));
+    BOOST_CHECK_EXCEPTION(decode(committed - 1, 5), std::ios_base::failure, HasReason("transaction decode budget exceeded"));
+
+    // Preserve the sidecar length but stop before the payload and trailing locktime.
+    CDataStream truncated{SER_NETWORK, PROTOCOL_VERSION};
+    truncated << first;
+    truncated.resize(truncated.size() - first.vout.front().vchNEVMData.size() - sizeof(first.nLockTime));
+    node::TxMessageReader reader{truncated, {.poda = 2}};
+    CTransactionRef decoded;
+    BOOST_CHECK_EXCEPTION(reader >> decoded, std::ios_base::failure, HasReason("transaction decode budget exceeded"));
 }
 
 BOOST_AUTO_TEST_CASE(committed_disk_reads_preserve_ordinary_blocks)

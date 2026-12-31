@@ -13,6 +13,7 @@
 #include <kernel/context.h>
 #include <node/blockstorage.h>
 #include <node/kernel_notifications.h>
+#include <node/tx_decode.h> // SYSCOIN: Verify the peer reader retains historical witnesses.
 #include <validation.h>
 #include <pow.h>
 #include <primitives/block.h>
@@ -851,6 +852,19 @@ BOOST_FIXTURE_TEST_CASE(auxpow_witness_free_rule_uses_pq_activation,
     BOOST_CHECK(decoded.auxpow->getCoinbaseTx()->HasWitness());
     BOOST_CHECK_EQUAL(GetBlockWeight(decoded), GetBlockWeight(*historical));
     BOOST_CHECK_GT(GetBlockWeight(decoded), GetBlockWeight(*canonical));
+
+    // SYSCOIN: Parent witnesses must survive peer decoding until the
+    // contextual activation checks can decide validity.
+    CDataStream messages{SER_NETWORK, PROTOCOL_VERSION};
+    messages << historical->GetBlockHeader() << *historical;
+    node::TxMessageReader reader{messages};
+    CBlockHeader wire_header;
+    CBlock wire_block;
+    reader >> wire_header >> wire_block;
+    BOOST_REQUIRE(wire_header.auxpow && wire_block.auxpow);
+    BOOST_CHECK(wire_header.auxpow->getCoinbaseTx()->HasWitness());
+    BOOST_CHECK_EQUAL(GetBlockWeight(wire_block), GetBlockWeight(decoded));
+    BOOST_CHECK(messages.empty());
 
     params.nPQActivationHeight = 102;
     const CBlockIndex* index{nullptr};

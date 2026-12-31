@@ -7,6 +7,7 @@
 #include <clientversion.h>
 #include <common/args.h>
 #include <compat/compat.h>
+#include <consensus/consensus.h> // SYSCOIN: Transaction decode allowance.
 #include <consensus/validation.h>
 #include <cstdint>
 #include <crypto/common.h>
@@ -592,6 +593,23 @@ BOOST_AUTO_TEST_CASE(blocktxn_admission_precedes_variable_decode)
     truncated << blocks[0]->GetHash();
     WriteCompactSize(truncated, 1);
     BOOST_CHECK_THROW(process(node, NetMsgType::BLOCKTXN, truncated), std::ios_base::failure);
+
+    // SYSCOIN: The prefix already consumes part of the allowance. Declaring a
+    // full allowance for scriptSig must fail before reading any script bytes.
+    const auto check_tx_budget = [&](const std::string& type, CDataStream& payload)
+        EXCLUSIVE_LOCKS_REQUIRED(NetEventsInterface::g_msgproc_mutex) {
+        payload << int32_t{CTransaction::CURRENT_VERSION};
+        WriteCompactSize(payload, 1);
+        payload << COutPoint{};
+        WriteCompactSize(payload, MAX_BLOCK_WEIGHT);
+        BOOST_CHECK_EXCEPTION(process(node, type, payload), std::ios_base::failure,
+                              HasReason("transaction decode budget exceeded"));
+    };
+    CDataStream limited_reply{SER_NETWORK, PROTOCOL_VERSION};
+    limited_reply << blocks[0]->GetHash();
+    WriteCompactSize(limited_reply, 1);
+    check_tx_budget(NetMsgType::BLOCKTXN, limited_reply);
+
     BlockTransactions response;
     response.blockhash = blocks[0]->GetHash();
     response.txn = blocks[0]->vtx;
@@ -614,6 +632,10 @@ BOOST_AUTO_TEST_CASE(blocktxn_admission_precedes_variable_decode)
         BOOST_REQUIRE(node.vSendMsg.back().m_type == NetMsgType::GETDATA);
     }
     rejected(node, *blocks[1], 1);
+    CDataStream limited_block{SER_NETWORK, PROTOCOL_VERSION};
+    limited_block << blocks[1]->GetBlockHeader();
+    WriteCompactSize(limited_block, 1);
+    check_tx_budget(NetMsgType::BLOCK, limited_block);
     CDataStream full{SER_NETWORK, PROTOCOL_VERSION};
     full << *blocks[1];
     process(node, NetMsgType::BLOCK, full);
@@ -632,6 +654,11 @@ BOOST_AUTO_TEST_CASE(blocktxn_admission_precedes_variable_decode)
     process(other, NetMsgType::BLOCK, competing);
     BOOST_CHECK(WITH_LOCK(cs_main, return chainman.ActiveTip()->GetBlockHash()) == blocks[3]->GetHash());
     rejected(node, *blocks[3], 1);
+
+    // SYSCOIN: Standalone transaction messages are ignored during initial sync.
+    BOOST_REQUIRE(!chainman.IsInitialBlockDownload());
+    CDataStream limited_tx{SER_NETWORK, PROTOCOL_VERSION};
+    check_tx_budget(NetMsgType::TX, limited_tx);
 }
 // SYSCOIN END: Compact responses must match an actual request before body decoding.
 

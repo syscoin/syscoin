@@ -301,6 +301,7 @@ SYSCOIN_CORE_H = \
   node/peerman_args.h \
   node/psbt.h \
   node/transaction.h \
+  node/tx_decode.h \
   node/interface_ui.h \
   node/txreconciliation.h \
   node/utxo_snapshot.h \
