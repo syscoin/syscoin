@@ -35,6 +35,7 @@
 #include <streams.h>
 #include <test/pq_test_util.h>
 #include <test/util/logging.h>
+#include <test/util/mining.h>
 #include <test/util/net.h> // SYSCOIN: fork connection-role test hooks.
 #include <test/util/pq_registry_read_error.h>
 #include <test/util/random.h>
@@ -375,6 +376,134 @@ void CheckShutdownWaitsForSnapshots(node::NodeContext& node, bool validation_cal
 } // namespace
 
 BOOST_FIXTURE_TEST_SUITE(net_tests, RegTestingSetup)
+
+BOOST_AUTO_TEST_CASE(blocknopoda_admission_precedes_variable_decode)
+{
+    LOCK(NetEventsInterface::g_msgproc_mutex);
+    auto& connman{static_cast<ConnmanTestMsg&>(*m_node.connman)};
+    auto& chainman{*m_node.chainman};
+    const auto saved_time{GetMockTime()};
+    SetMockTime(1'700'000'000);
+    auto& consensus{const_cast<Consensus::Params&>(Params().GetConsensus())};
+    struct Restore {
+        Consensus::Params& params;
+        Consensus::Params saved;
+        std::chrono::seconds time;
+        ~Restore() { params = saved; SetMockTime(time); }
+    } restore{consensus, consensus, saved_time};
+    CNode node{810, nullptr, CAddress{LookupNumeric("192.0.2.81", 8369), NODE_NETWORK},
+               81, 810, CAddress{}, "", ConnectionType::OUTBOUND_FULL_RELAY, false};
+    CNode other{811, nullptr, CAddress{LookupNumeric("192.0.2.82", 8369), NODE_NETWORK},
+                82, 811, CAddress{}, "", ConnectionType::OUTBOUND_FULL_RELAY, false};
+    for (auto* peer : {&node, &other}) {
+        connman.Handshake(*peer, true, ServiceFlags(NODE_NETWORK | NODE_WITNESS),
+                          ServiceFlags(NODE_NETWORK | NODE_WITNESS), PROTOCOL_VERSION, true);
+    }
+    TestOnlyResetTimeData();
+    struct Finalize {
+        PeerManager& peerman;
+        CNode& node;
+        CNode& other;
+        ~Finalize() { peerman.FinalizeNode(other); peerman.FinalizeNode(node); }
+    } finalize{*m_node.peerman, node, other};
+    std::atomic<bool> interrupt{false};
+    const auto process = [&](CNode& from, const std::string& type, CDataStream& payload)
+        EXCLUSIVE_LOCKS_REQUIRED(NetEventsInterface::g_msgproc_mutex) {
+        m_node.peerman->ProcessMessage(from, type, payload,
+                                       GetTime<std::chrono::microseconds>(), interrupt);
+    };
+    // An empty payload is enough to observe whether unsolicited decoding runs.
+    CDataStream empty{SER_NETWORK, PROTOCOL_VERSION};
+    BOOST_CHECK_NO_THROW(process(node, NetMsgType::BLOCKNOPODA, empty));
+
+    const auto blocks{CreateBlockChain(24, Params())};
+    {
+        LOCK(cs_main);
+        // Header-index fixtures model the already validated headers required by
+        // the scheduler; no large body or socket traffic is needed.
+        auto* previous{chainman.ActiveTip()};
+        for (size_t i{0}; i < blocks.size(); ++i) {
+            auto header{blocks[i]->GetBlockHeader()};
+            header.hashPrevBlock = previous->GetBlockHash();
+            if (i > 17) header.nTime += 24 * 60 * 60;
+            previous = chainman.m_blockman.AddToBlockIndex(header, chainman.m_best_header);
+        }
+        consensus.nPODAStartBlock = consensus.nPQActivationHeight = 1;
+        BOOST_REQUIRE(chainman.IsHistoricalPoDA(*chainman.m_best_header->GetAncestor(1)));
+    }
+    const auto best_header{WITH_LOCK(cs_main, return chainman.m_best_header->GetBlockHeader())};
+    const auto schedule = [&](CNode& from) EXCLUSIVE_LOCKS_REQUIRED(NetEventsInterface::g_msgproc_mutex) {
+        CDataStream inv{SER_NETWORK, PROTOCOL_VERSION};
+        inv << std::vector<CInv>{CInv{MSG_BLOCK, best_header.GetHash()}};
+        process(from, NetMsgType::INV, inv);
+        BOOST_REQUIRE(m_node.peerman->SendMessages(&from));
+        std::vector<CInv> requests;
+        {
+            LOCK(from.cs_vSend);
+            for (const auto& message : from.vSendMsg) {
+                if (message.m_type != NetMsgType::GETDATA) continue;
+                CDataStream payload{message.data, SER_NETWORK, PROTOCOL_VERSION};
+                payload >> requests;
+            }
+        }
+        return requests;
+    };
+    const auto requests{schedule(node)};
+    const auto other_requests{schedule(other)};
+    BOOST_REQUIRE(std::find(requests.begin(), requests.end(),
+        CInv{MSG_WITNESS_BLOCK_NO_PODA, blocks.front()->GetHash()}) != requests.end());
+    BOOST_REQUIRE(std::any_of(other_requests.begin(), other_requests.end(),
+        [](const CInv& request) { return request.type == MSG_WITNESS_BLOCK_NO_PODA; }));
+    BOOST_REQUIRE(std::find(other_requests.begin(), other_requests.end(),
+        CInv{MSG_BLOCK | MSG_WITNESS_FLAG, best_header.GetHash()}) != other_requests.end());
+    CNodeStateStats before;
+    BOOST_REQUIRE(m_node.peerman->GetNodeStateStats(node.GetId(), before));
+    BOOST_REQUIRE_EQUAL(before.vHeightInFlight.size(), requests.size());
+    BOOST_REQUIRE_EQUAL(requests.size() + other_requests.size(), blocks.size());
+
+    const auto ignored = [&](CNode& from, const CPureBlockHeader& header)
+        EXCLUSIVE_LOCKS_REQUIRED(NetEventsInterface::g_msgproc_mutex) {
+        CDataStream payload{SER_NETWORK, PROTOCOL_VERSION};
+        payload << header;
+        const auto size{payload.size()};
+        BOOST_CHECK_NO_THROW(process(from, NetMsgType::BLOCKNOPODA, payload));
+        BOOST_CHECK_EQUAL(payload.size(), size);
+    };
+    const CPureBlockHeader requested{*blocks.front()};
+    ignored(other, requested);
+    auto wrong{requested};
+    ++wrong.nNonce;
+    ignored(node, wrong);
+    // A CBlockHeader peek would start decoding the missing AuxPoW transaction.
+    wrong.SetAuxpowVersion(true);
+    ignored(node, wrong);
+    // The second peer also has a recent full-block request, which is not a grant for
+    // a differently tagged response with the same hash.
+    ignored(other, best_header);
+    CNodeStateStats after;
+    BOOST_REQUIRE(m_node.peerman->GetNodeStateStats(node.GetId(), after));
+    BOOST_CHECK(before.vHeightInFlight == after.vHeightInFlight);
+
+    CDataStream truncated{SER_NETWORK, PROTOCOL_VERSION};
+    truncated << requested;
+    BOOST_CHECK_THROW(process(node, NetMsgType::BLOCKNOPODA, truncated), std::ios_base::failure);
+    CDataStream legacy{SER_NETWORK, PROTOCOL_VERSION};
+    legacy << wrong;
+    BOOST_CHECK_THROW(process(other, NetMsgType::BLOCK, legacy), std::ios_base::failure);
+
+    // Restore activation policy after scheduling so this small pre-upgrade
+    // block can exercise the real accepted-response path.
+    consensus = restore.saved;
+    CDataStream valid{SER_NETWORK, PROTOCOL_VERSION};
+    valid << *blocks.front();
+    BOOST_CHECK_NO_THROW(process(node, NetMsgType::BLOCKNOPODA, valid));
+    BOOST_CHECK(valid.empty());
+    BOOST_CHECK(WITH_LOCK(cs_main, return chainman.ActiveTip()->GetBlockHash()) == requested.GetHash());
+    after = {};
+    BOOST_REQUIRE(m_node.peerman->GetNodeStateStats(node.GetId(), after));
+    BOOST_CHECK_EQUAL(after.vHeightInFlight.size(), before.vHeightInFlight.size() - 1);
+    ignored(node, requested);
+}
 
 BOOST_AUTO_TEST_CASE(shutdown_waits_for_scheduler_peer_snapshots)
 {

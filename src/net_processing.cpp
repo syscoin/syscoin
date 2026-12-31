@@ -8854,6 +8854,24 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
             LogPrint(BCLog::NET, "Unexpected block message received from peer %d\n", pfrom.GetId());
             return;
         }
+        if (msg_type == NetMsgType::BLOCKNOPODA) {
+            LOCK(cs_main);
+            const auto* node_state{State(pfrom.GetId())};
+            if (!node_state || std::none_of(
+                    node_state->vBlocksInFlight.begin(), node_state->vBlocksInFlight.end(),
+                    [](const QueuedBlock& item) { return item.without_poda; })) return;
+
+            // SYSCOIN: The fixed committed header identifies the request without expanding
+            // the variable AuxPoW wrapper or transaction body. Peek without copying
+            // the payload so the normal decoder can consume an admitted response.
+            CPureBlockHeader header;
+            SpanReader reader{vRecv.GetType(), vRecv.GetVersion(), MakeUCharSpan(vRecv)};
+            reader >> header;
+            const auto hash{header.GetHash()};
+            if (std::none_of(
+                    node_state->vBlocksInFlight.begin(), node_state->vBlocksInFlight.end(),
+                    [&](const QueuedBlock& item) { return item.without_poda && item.pindex->GetBlockHash() == hash; })) return;
+        }
         std::shared_ptr<CBlock> pblock = std::make_shared<CBlock>();
         vRecv >> *pblock;
         LogPrint(BCLog::NET, "received block %s peer=%d\n", pblock->GetHash().ToString(), pfrom.GetId());
