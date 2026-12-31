@@ -726,6 +726,18 @@ struct LimitedStringFormatter
     }
 };
 
+// SYSCOIN: A message reader may share a budget across nested vectors.
+// Check the whole declaration before even the first batched allocation.
+template<typename T, typename Stream>
+unsigned int ReadVectorSize(Stream& s)
+{
+    const unsigned int count = ReadCompactSize(s);
+    if constexpr (requires { s.template CheckVector<T>(count); }) {
+        s.template CheckVector<T>(count);
+    }
+    return count;
+}
+
 /** Formatter to serialize/deserialize vector elements using another formatter
  *
  * Example:
@@ -757,7 +769,7 @@ struct VectorFormatter
     {
         Formatter formatter;
         v.clear();
-        size_t size = ReadCompactSize(s);
+        size_t size = ReadVectorSize<typename V::value_type>(s);
         size_t allocated = 0;
         while (allocated < size) {
             // For DoS prevention, do not blindly allocate as much as the stream claims to contain.
@@ -923,7 +935,7 @@ void Unserialize(Stream& is, prevector<N, T>& v)
     if constexpr (std::is_same_v<T, unsigned char>) {
         // Limit size per read so bogus size value won't cause out of memory
         v.clear();
-        unsigned int nSize = ReadCompactSize(is);
+        unsigned int nSize = ReadVectorSize<T>(is);
         unsigned int i = 0;
         while (i < nSize) {
             unsigned int blk = std::min(nSize - i, (unsigned int)(1 + 4999999 / sizeof(T)));
@@ -967,7 +979,7 @@ void Unserialize(Stream& is, std::vector<T, A>& v)
     if constexpr (std::is_same_v<T, unsigned char>) {
         // Limit size per read so bogus size value won't cause out of memory
         v.clear();
-        unsigned int nSize = ReadCompactSize(is);
+        unsigned int nSize = ReadVectorSize<T>(is);
         unsigned int i = 0;
         while (i < nSize) {
             unsigned int blk = std::min(nSize - i, (unsigned int)(1 + 4999999 / sizeof(T)));

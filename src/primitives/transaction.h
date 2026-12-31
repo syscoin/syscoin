@@ -248,6 +248,8 @@ inline void UnserializeTransaction(TxType& tx, Stream& s) {
         /* We read a dummy or an empty vin. */
         s >> flags;
         if (flags != 0) {
+            // SYSCOIN: Only the network budget reader tracks these witness-only bytes.
+            if constexpr (requires { s.WitnessEncoding(); }) s.WitnessEncoding();
             s >> tx.vin;
             s >> tx.vout;
         }
@@ -258,9 +260,11 @@ inline void UnserializeTransaction(TxType& tx, Stream& s) {
     if ((flags & 1) && fAllowWitness) {
         /* The witness flag is present, and we support witnesses. */
         flags ^= 1;
+        if constexpr (requires { s.WitnessRead(true); }) s.WitnessRead(true);
         for (size_t i = 0; i < tx.vin.size(); i++) {
             s >> tx.vin[i].scriptWitness.stack;
         }
+        if constexpr (requires { s.WitnessRead(false); }) s.WitnessRead(false);
         if (!tx.HasWitness()) {
             /* It's illegal to encode witnesses when all witness stacks are empty. */
             throw std::ios_base::failure("Superfluous witness record");
@@ -531,7 +535,12 @@ public:
         READWRITE(obj.nValue, obj.scriptPubKey);
         if (obj.scriptPubKey.IsUnspendable() && IsSyscoinNEVMDataTx(s.GetTxVersion())) {
             if (!(s.GetType() & SER_NO_PODA) && s.GetType() & SER_NETWORK) {
-                READWRITE(obj.vchNEVMData);
+                // SYSCOIN: Network sidecars have their own allowance outside the committed form.
+                if constexpr (requires { s.ReadPoDA(obj.vchNEVMData); }) {
+                    s.ReadPoDA(obj.vchNEVMData);
+                } else {
+                    READWRITE(obj.vchNEVMData);
+                }
             } else if(s.GetType() == SER_SIZE) {
                 s.seek(obj.vchNEVMData.size() * NEVM_DATA_SCALE_FACTOR);
             }
@@ -738,7 +747,12 @@ struct CMutableTransaction
 
     template <typename Stream>
     inline void Unserialize(Stream& s) {
-        UnserializeTransaction(*this, s);
+        // SYSCOIN: Only peer messages opt into a shared transaction read budget.
+        if constexpr (requires { s.ReadTransaction(*this); }) {
+            s.ReadTransaction(*this);
+        } else {
+            UnserializeTransaction(*this, s);
+        }
     }
 
     template <typename Stream>

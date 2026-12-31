@@ -7,6 +7,7 @@
 #include <clientversion.h>
 #include <common/args.h>
 #include <compat/compat.h>
+#include <consensus/consensus.h> // SYSCOIN: Transaction decode allowance.
 #include <consensus/validation.h>
 #include <cstdint>
 #include <crypto/common.h>
@@ -592,6 +593,23 @@ BOOST_AUTO_TEST_CASE(blocktxn_admission_precedes_variable_decode)
     truncated << blocks[0]->GetHash();
     WriteCompactSize(truncated, 1);
     BOOST_CHECK_THROW(process(node, NetMsgType::BLOCKTXN, truncated), std::ios_base::failure);
+
+    // SYSCOIN: The prefix already consumes part of the allowance. Declaring a
+    // full allowance for scriptSig must fail before reading any script bytes.
+    const auto check_tx_budget = [&](const std::string& type, CDataStream& payload)
+        EXCLUSIVE_LOCKS_REQUIRED(NetEventsInterface::g_msgproc_mutex) {
+        payload << int32_t{CTransaction::CURRENT_VERSION};
+        WriteCompactSize(payload, 1);
+        payload << COutPoint{};
+        WriteCompactSize(payload, MAX_BLOCK_WEIGHT);
+        BOOST_CHECK_EXCEPTION(process(node, type, payload), std::ios_base::failure,
+                              HasReason("transaction decode budget exceeded"));
+    };
+    CDataStream limited_reply{SER_NETWORK, PROTOCOL_VERSION};
+    limited_reply << blocks[0]->GetHash();
+    WriteCompactSize(limited_reply, 1);
+    check_tx_budget(NetMsgType::BLOCKTXN, limited_reply);
+
     BlockTransactions response;
     response.blockhash = blocks[0]->GetHash();
     response.txn = blocks[0]->vtx;
@@ -614,6 +632,10 @@ BOOST_AUTO_TEST_CASE(blocktxn_admission_precedes_variable_decode)
         BOOST_REQUIRE(node.vSendMsg.back().m_type == NetMsgType::GETDATA);
     }
     rejected(node, *blocks[1], 1);
+    CDataStream limited_block{SER_NETWORK, PROTOCOL_VERSION};
+    limited_block << blocks[1]->GetBlockHeader();
+    WriteCompactSize(limited_block, 1);
+    check_tx_budget(NetMsgType::BLOCK, limited_block);
     CDataStream full{SER_NETWORK, PROTOCOL_VERSION};
     full << *blocks[1];
     process(node, NetMsgType::BLOCK, full);
@@ -632,8 +654,73 @@ BOOST_AUTO_TEST_CASE(blocktxn_admission_precedes_variable_decode)
     process(other, NetMsgType::BLOCK, competing);
     BOOST_CHECK(WITH_LOCK(cs_main, return chainman.ActiveTip()->GetBlockHash()) == blocks[3]->GetHash());
     rejected(node, *blocks[3], 1);
+
+    // SYSCOIN: Standalone transaction messages are ignored during initial sync.
+    BOOST_REQUIRE(!chainman.IsInitialBlockDownload());
+    CDataStream limited_tx{SER_NETWORK, PROTOCOL_VERSION};
+    check_tx_budget(NetMsgType::TX, limited_tx);
 }
 // SYSCOIN END: Compact responses must match an actual request before body decoding.
+
+// SYSCOIN: AuxPoW headers carry a parent transaction even without child transactions.
+BOOST_AUTO_TEST_CASE(headers_parent_transaction_read_budget)
+{
+    LOCK(NetEventsInterface::g_msgproc_mutex);
+    auto& connman{static_cast<ConnmanTestMsg&>(*m_node.connman)};
+    auto& chainman{*m_node.chainman};
+    const auto blocks{CreateBlockChain(3, Params())};
+    SetMockTime(blocks.back()->nTime);
+    CNode node{814, nullptr, CAddress{LookupNumeric("192.0.2.85", 8369), NODE_NETWORK},
+               85, 814, CAddress{}, "", ConnectionType::OUTBOUND_FULL_RELAY, false};
+    connman.Handshake(node, true, ServiceFlags(NODE_NETWORK | NODE_WITNESS),
+                      ServiceFlags(NODE_NETWORK | NODE_WITNESS), PROTOCOL_VERSION, true);
+    TestOnlyResetTimeData();
+    struct Finalize {
+        PeerManager& peerman;
+        CNode& node;
+        ~Finalize() { peerman.FinalizeNode(node); }
+    } finalize{*m_node.peerman, node};
+    std::atomic<bool> interrupt{false};
+    const auto process = [&](CDataStream& payload)
+        EXCLUSIVE_LOCKS_REQUIRED(NetEventsInterface::g_msgproc_mutex) {
+        m_node.peerman->ProcessMessage(node, NetMsgType::HEADERS, payload,
+                                       GetTime<std::chrono::microseconds>(), interrupt);
+    };
+    CPureBlockHeader header{blocks.front()->GetBlockHeader()};
+    header.SetAuxpowVersion(true);
+    for (const bool witness : {false, true}) {
+        CDataStream limited{SER_NETWORK, PROTOCOL_VERSION};
+        WriteCompactSize(limited, 1);
+        limited << header << int32_t{CTransaction::CURRENT_VERSION};
+        if (witness) {
+            limited << uint8_t{0} << uint8_t{1};
+            limited << std::vector<CTxIn>{CTxIn{}} << std::vector<CTxOut>{CTxOut{1, CScript{}}};
+        } else {
+            WriteCompactSize(limited, 1);
+            limited << COutPoint{};
+        }
+        // A small incomplete declaration distinguishes the early budget
+        // rejection from ordinary end-of-stream failure without a large payload.
+        WriteCompactSize(limited, 6U << 20);
+        BOOST_CHECK_EXCEPTION(process(limited), std::ios_base::failure,
+                              HasReason("transaction decode budget exceeded"));
+    }
+
+    // A rejected parent declaration must leave a valid subsequent bundle usable.
+    CDataStream valid{SER_NETWORK, PROTOCOL_VERSION};
+    WriteCompactSize(valid, blocks.size());
+    for (const auto& block : blocks) {
+        valid << block->GetBlockHeader();
+        if (block->IsNEVM()) WriteCompactSize(valid, 0);
+        WriteCompactSize(valid, 0);
+    }
+    BOOST_CHECK_NO_THROW(process(valid));
+    BOOST_CHECK(valid.empty());
+    const auto* best{WITH_LOCK(cs_main, return chainman.m_best_header)};
+    BOOST_REQUIRE(best != nullptr);
+    BOOST_CHECK(best->GetBlockHash() == blocks.back()->GetHash());
+    BOOST_CHECK_EQUAL(best->nHeight, 3);
+}
 
 BOOST_AUTO_TEST_CASE(shutdown_waits_for_scheduler_peer_snapshots)
 {

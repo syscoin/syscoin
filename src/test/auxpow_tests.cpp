@@ -13,6 +13,7 @@
 #include <kernel/context.h>
 #include <node/blockstorage.h>
 #include <node/kernel_notifications.h>
+#include <node/tx_decode.h> // SYSCOIN: Verify the peer reader retains historical witnesses.
 #include <validation.h>
 #include <pow.h>
 #include <primitives/block.h>
@@ -809,6 +810,39 @@ BOOST_FIXTURE_TEST_CASE(auxpow_mining_submission_normalizes_parent_witness,
   BOOST_CHECK(submitted->auxpow->getCoinbaseTx()->HasWitness());
 }
 
+BOOST_FIXTURE_TEST_CASE(auxpow_header_bundle_uses_aggregate_decode_allowance,
+                        NexusAuxpowWrapperSetup)
+{
+  auto& chainman{*Assert(m_node.chainman)};
+  auto child{BuildAuxpowChildTemplate(m_node)};
+  const auto block{BuildAuxpowWrapper(child,
+      ArithToUint256(arith_uint256{818}), CurrentAuxpowTag(chainman),
+      true, true, /*parent_witness_size=*/(2 << 20))};
+  const std::vector<CBlockHeader> headers{block->GetBlockHeader(), block->GetBlockHeader()};
+  const size_t bytes = 2 * GetSerializeSize(headers.front(), PROTOCOL_VERSION);
+  BOOST_REQUIRE_GT(bytes, MAX_BLOCK_WEIGHT);
+  BOOST_REQUIRE_LT(bytes, 6U << 20);
+  const auto decode = [&](node::TxReadLimits limits) {
+    CDataStream wire{SER_NETWORK, PROTOCOL_VERSION};
+    wire << headers;
+    std::vector<CBlockHeader> decoded;
+    node::TxMessageReader{wire, limits} >> decoded;
+    BOOST_CHECK(wire.empty());
+    BOOST_REQUIRE_EQUAL(decoded.size(), headers.size());
+    for (const auto& header : decoded) {
+      BOOST_CHECK_EQUAL(GetSerializeSize(header, PROTOCOL_VERSION), bytes / 2);
+      BOOST_CHECK(header.auxpow->getCoinbaseTx()->GetWitnessHash() ==
+                  block->auxpow->getCoinbaseTx()->GetWitnessHash());
+    }
+  };
+  // SYSCOIN: Each block fits its own allowance. The header bundle has an
+  // existing, independent 6 MiB limit and must share that larger allowance.
+  BOOST_CHECK_THROW(decode({}), std::ios_base::failure);
+  decode({.committed = 6U << 20,
+          .weight = size_t{6U << 20} * WITNESS_SCALE_FACTOR,
+          .allocation = size_t{6U << 20} * node::TxReadLimits::MAX_EXPANSION});
+}
+
 BOOST_FIXTURE_TEST_CASE(auxpow_witness_free_rule_uses_pq_activation,
                         NexusAuxpowWrapperSetup)
 {
@@ -851,6 +885,19 @@ BOOST_FIXTURE_TEST_CASE(auxpow_witness_free_rule_uses_pq_activation,
     BOOST_CHECK(decoded.auxpow->getCoinbaseTx()->HasWitness());
     BOOST_CHECK_EQUAL(GetBlockWeight(decoded), GetBlockWeight(*historical));
     BOOST_CHECK_GT(GetBlockWeight(decoded), GetBlockWeight(*canonical));
+
+    // SYSCOIN: Parent witnesses must survive peer decoding until the
+    // contextual activation checks can decide validity.
+    CDataStream messages{SER_NETWORK, PROTOCOL_VERSION};
+    messages << historical->GetBlockHeader() << *historical;
+    node::TxMessageReader reader{messages};
+    CBlockHeader wire_header;
+    CBlock wire_block;
+    reader >> wire_header >> wire_block;
+    BOOST_REQUIRE(wire_header.auxpow && wire_block.auxpow);
+    BOOST_CHECK(wire_header.auxpow->getCoinbaseTx()->HasWitness());
+    BOOST_CHECK_EQUAL(GetBlockWeight(wire_block), GetBlockWeight(decoded));
+    BOOST_CHECK(messages.empty());
 
     params.nPQActivationHeight = 102;
     const CBlockIndex* index{nullptr};

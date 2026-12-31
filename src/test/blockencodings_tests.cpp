@@ -7,6 +7,7 @@
 #include <consensus/merkle.h>
 #include <consensus/validation.h>
 #include <hash.h> // SYSCOIN: Build witness-commitment test vectors.
+#include <node/tx_decode.h> // SYSCOIN: Network read limits.
 #include <pow.h>
 #include <streams.h>
 #include <test/util/random.h>
@@ -490,5 +491,132 @@ BOOST_AUTO_TEST_CASE(TransactionsRequestDeserializationOverflowTest) {
         BOOST_CHECK(true); // Needed to suppress "Test case [...] did not check any assertions"
     }
 }
+
+// SYSCOIN BEGIN: Small exact boundaries keep these tests independent of host RAM.
+BOOST_AUTO_TEST_CASE(transaction_read_checks_nested_vectors_before_growth)
+{
+    CMutableTransaction tx;
+    tx.vin.resize(2);
+    tx.vout.emplace_back(1, CScript{});
+    for (auto& in : tx.vin) in.scriptWitness.stack.resize(3);
+    const size_t inputs{sizeof(CTransaction) + 2 * sizeof(CTxIn)};
+    const size_t outputs{inputs + sizeof(CTxOut)};
+    const size_t complete{outputs + 6 * sizeof(std::vector<unsigned char>)};
+    const auto decode = [&](CMutableTransaction& dest, size_t budget) {
+        CDataStream wire{SER_NETWORK, PROTOCOL_VERSION};
+        wire << tx;
+        node::TxMessageReader reader{wire, {.allocation = budget}};
+        reader >> dest;
+        BOOST_CHECK(wire.empty());
+    };
+    CMutableTransaction no_inputs, no_outputs, partial, exact;
+    const HasReason limited{"transaction decode budget exceeded"};
+    BOOST_CHECK_EXCEPTION(decode(no_inputs, inputs - 1), std::ios_base::failure, limited);
+    BOOST_CHECK_EQUAL(no_inputs.vin.capacity(), 0U);
+    BOOST_CHECK_EXCEPTION(decode(no_outputs, outputs - 1), std::ios_base::failure, limited);
+    BOOST_CHECK_EQUAL(no_outputs.vout.capacity(), 0U);
+    BOOST_CHECK_EXCEPTION(decode(partial, complete - 1), std::ios_base::failure, limited);
+    BOOST_REQUIRE_EQUAL(partial.vin.size(), 2U);
+    BOOST_CHECK_EQUAL(partial.vin[0].scriptWitness.stack.size(), 3U);
+    BOOST_CHECK_EQUAL(partial.vin[1].scriptWitness.stack.capacity(), 0U);
+    decode(exact, complete);
+    BOOST_CHECK_EQUAL(exact.vin.at(1).scriptWitness.stack.size(), 3U);
+
+    // A byte vector must fit as well as its enclosing stack.
+    tx.vin[1].scriptWitness.stack.back().resize(17, 1);
+    CMutableTransaction short_item, exact_item;
+    BOOST_CHECK_EXCEPTION(decode(short_item, complete + 16), std::ios_base::failure, limited);
+    BOOST_CHECK_EQUAL(short_item.vin.at(1).scriptWitness.stack.at(2).capacity(), 0U);
+    decode(exact_item, complete + 17);
+    BOOST_CHECK_EQUAL(exact_item.vin.at(1).scriptWitness.stack.at(2).size(), 17U);
+}
+
+BOOST_AUTO_TEST_CASE(transaction_read_shares_wire_budget_across_transactions)
+{
+    auto block = BuildBlockTestCase();
+    CMutableTransaction tx{*block.vtx[1]};
+    tx.vin.front().scriptWitness.stack = {{1, 2, 3}, {}};
+    block.vtx[1] = MakeTransactionRef(tx);
+    BlockTransactions reply;
+    reply.txn = block.vtx;
+    const auto check = [](const auto& message, size_t bytes) {
+        const auto decode = [&](size_t budget) {
+            CDataStream wire{SER_NETWORK, PROTOCOL_VERSION};
+            wire << message;
+            std::decay_t<decltype(message)> result;
+            node::TxMessageReader reader{wire, {.committed = budget}};
+            reader >> result;
+            BOOST_CHECK(wire.empty());
+        };
+        BOOST_CHECK_EXCEPTION(decode(bytes - 1), std::ios_base::failure,
+                              HasReason("transaction decode budget exceeded"));
+        decode(bytes);
+    };
+    size_t bytes{0};
+    for (const auto& item : block.vtx) bytes += ::GetSerializeSize(*item, PROTOCOL_VERSION);
+    check(block, bytes);
+    check(reply, bytes);
+    check(CBlockHeaderAndShortTxIDs{block}, ::GetSerializeSize(*block.vtx.front(), PROTOCOL_VERSION));
+}
+
+BOOST_AUTO_TEST_CASE(transaction_read_accepts_weight_boundary)
+{
+    auto block = BuildBlockTestCase();
+    CMutableTransaction tx{*block.vtx[1]};
+    // Keep the same length-prefix width when filling the remaining weight.
+    tx.vin.front().scriptWitness.stack.emplace_back(65536, 1);
+    block.vtx[1] = MakeTransactionRef(tx);
+    const auto remaining = MAX_BLOCK_WEIGHT - GetBlockWeight(block);
+    BOOST_REQUIRE_GT(remaining, 0);
+    tx.vin.front().scriptWitness.stack.front().resize(65536 + remaining, 1);
+    block.vtx[1] = MakeTransactionRef(std::move(tx));
+    BOOST_REQUIRE_EQUAL(GetBlockWeight(block), MAX_BLOCK_WEIGHT);
+    CDataStream wire{SER_NETWORK, PROTOCOL_VERSION};
+    wire << block;
+    CBlock decoded;
+    node::TxMessageReader{wire} >> decoded;
+    BOOST_CHECK(wire.empty());
+    BOOST_CHECK_EQUAL(GetBlockWeight(decoded), MAX_BLOCK_WEIGHT);
+    BOOST_CHECK(decoded.vtx.at(1)->GetWitnessHash() == block.vtx[1]->GetWitnessHash());
+}
+
+BOOST_AUTO_TEST_CASE(transaction_read_charges_shared_consensus_weight)
+{
+    auto block = BuildBlockTestCase();
+    CMutableTransaction tx{*block.vtx[1]};
+    tx.vin.front().scriptWitness.stack = {{1, 2, 3}, {}};
+    block.vtx[1] = MakeTransactionRef(tx);
+    size_t weight{0};
+    for (const auto& item : block.vtx) weight += GetTransactionWeight(*item);
+    BlockTransactions reply;
+    reply.txn = block.vtx;
+    const auto check = [&](const auto& message) {
+        const auto decode = [&](size_t budget) {
+            CDataStream wire{SER_NETWORK, PROTOCOL_VERSION};
+            wire << message;
+            std::decay_t<decltype(message)> result;
+            node::TxMessageReader{wire, {.weight = budget}} >> result;
+            BOOST_CHECK(wire.empty());
+        };
+        BOOST_CHECK_EXCEPTION(decode(weight - 1), std::ios_base::failure,
+                              HasReason("transaction decode budget exceeded"));
+        decode(weight);
+    };
+    check(block);
+    check(reply);
+
+    CDataStream wire{SER_NETWORK, PROTOCOL_VERSION};
+    wire << tx;
+    CMutableTransaction decoded;
+    // The version, witness marker/flag, input count and input are followed
+    // by an output count. Reject its declaration before allocating outputs.
+    const size_t before_outputs = 4 * (sizeof(tx.nVersion) + GetSizeOfCompactSize(tx.vin.size()) +
+        ::GetSerializeSize(tx.vin.front(), PROTOCOL_VERSION) + GetSizeOfCompactSize(tx.vout.size())) + 2;
+    node::TxMessageReader reader{wire, {.weight = before_outputs + 4 * 9 - 1}};
+    BOOST_CHECK_EXCEPTION(reader >> decoded, std::ios_base::failure,
+                          HasReason("transaction decode budget exceeded"));
+    BOOST_CHECK_EQUAL(decoded.vout.capacity(), 0U);
+}
+// SYSCOIN END: Network read boundaries.
 
 BOOST_AUTO_TEST_SUITE_END()
