@@ -2855,6 +2855,8 @@ struct QueuedBlock {
     /** Optional, used for CMPCTBLOCK downloads */
     std::unique_ptr<PartiallyDownloadedBlock> partialBlock;
     bool without_poda{false};
+    // SYSCOIN: A partial block can outlive GETBLOCKTXN during full-block fallback.
+    size_t requested_txn_count{0};
 };
 
 /**
@@ -7176,7 +7178,11 @@ void PeerManagerImpl::ProcessCompactBlockTxns(CNode& pfrom, Peer& peer, const Bl
 
         while (range_flight.first != range_flight.second) {
             auto [node_id, block_it] = range_flight.first->second;
-            if (node_id == pfrom.GetId() && block_it->partialBlock) {
+            // SYSCOIN: Recheck after decoding outside cs_main. Only the local
+            // no-round-trip reconstruction can enter here with an empty vector.
+            if (node_id == pfrom.GetId() && block_it->partialBlock &&
+                block_it->requested_txn_count == block_transactions.txn.size()) {
+                block_it->requested_txn_count = 0;
                 requested_block_from_this_peer = true;
                 break;
             }
@@ -8632,6 +8638,7 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
             if (requested_block_from_this_peer) {
                 // We requested this block for some reason, but our mempool will probably be useless
                 // so we just grab the block via normal getdata
+                range_flight.first->second.second->requested_txn_count = 0; // SYSCOIN: Retire any compact request.
                 std::vector<CInv> vInv(1);
                 vInv[0] = CInv(MSG_BLOCK | GetFetchFlags(*peer), blockhash);
                 m_connman.PushMessage(&pfrom, msgMaker.Make(NetMsgType::GETDATA, vInv));
@@ -8690,6 +8697,7 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
                     // We will try to round-trip any compact blocks we get on failure,
                     // as long as it's first...
                     req.blockhash = pindex->GetBlockHash();
+                    (*queuedBlockIt)->requested_txn_count = req.indexes.size(); // SYSCOIN: Bound this peer's response.
                     m_connman.PushMessage(&pfrom, msgMaker.Make(NetMsgType::GETBLOCKTXN, req));
                 } else if (pfrom.m_bip152_highbandwidth_to &&
                     (!pfrom.IsInboundConn() ||
@@ -8700,6 +8708,7 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
                     // - we already have an outbound attempt in flight(so we'll take what we can get), or
                     // - it's not the final parallel download slot (which we may reserve for first outbound)
                     req.blockhash = pindex->GetBlockHash();
+                    (*queuedBlockIt)->requested_txn_count = req.indexes.size(); // SYSCOIN: Bound this peer's response.
                     m_connman.PushMessage(&pfrom, msgMaker.Make(NetMsgType::GETBLOCKTXN, req));
                 } else {
                     // Give up for this peer and wait for other peer(s)
@@ -8730,6 +8739,7 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
             if (requested_block_from_this_peer) {
                 // We requested this block, but its far into the future, so our
                 // mempool will probably be useless - request the block normally
+                range_flight.first->second.second->requested_txn_count = 0; // SYSCOIN: Retire any compact request.
                 std::vector<CInv> vInv(1);
                 vInv[0] = CInv(MSG_BLOCK | GetFetchFlags(*peer), blockhash);
                 m_connman.PushMessage(&pfrom, msgMaker.Make(NetMsgType::GETDATA, vInv));
@@ -8793,6 +8803,29 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
             return;
         }
 
+        // SYSCOIN BEGIN: Admit only the requested transactions before allocating the vector.
+        {
+            SpanReader reader{vRecv.GetType(), vRecv.GetVersion(), MakeUCharSpan(vRecv)};
+            uint256 hash;
+            reader >> hash;
+            LOCK(cs_main);
+            auto [first, last] = mapBlocksInFlight.equal_range(hash);
+            const auto it{std::find_if(first, last, [&](const auto& entry) { return entry.second.first == pfrom.GetId(); })};
+            if (it == last) return;
+            const auto& queued = *it->second.second;
+            if (!queued.partialBlock) return;
+
+            // A failed InitData can retain a header without ever requesting
+            // transactions. A consumed header instead means a repeated reply,
+            // which FillBlock would reject as invalid.
+            if (!queued.requested_txn_count && !queued.partialBlock->header.IsNull()) return;
+            if (!queued.requested_txn_count || ReadCompactSize(reader) != queued.requested_txn_count) {
+                RemoveBlockRequest(hash, pfrom.GetId());
+                Misbehaving(*peer, 100, "invalid compact block/non-matching block transactions");
+                return;
+            }
+        }
+        // SYSCOIN END: Admit only the requested transactions before allocating the vector.
         BlockTransactions resp;
         vRecv >> resp;
 
