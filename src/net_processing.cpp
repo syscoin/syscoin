@@ -3333,6 +3333,7 @@ private:
     CNodeState* State(NodeId pnode) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
     uint32_t GetFetchFlags(const Peer& peer) const;
+    node::TxReadLimits BlockReadLimits(const CDataStream& payload, NodeId peer_id) const;
 
     std::atomic<std::chrono::microseconds> m_next_inv_to_inbounds{0us};
 
@@ -7262,6 +7263,29 @@ void PeerManagerImpl::ProcessCompactBlockTxns(CNode& pfrom, Peer& peer, const Bl
     return;
 }
 
+// SYSCOIN BEGIN: Preserve the historical wire/weight envelope without scaling
+// object allocations with it. Only the exact validated header requested from
+// this peer can select the older envelope; the normal allocation cap remains.
+node::TxReadLimits PeerManagerImpl::BlockReadLimits(const CDataStream& payload, NodeId peer_id) const
+{
+    if (fRegTest) return {};
+    CPureBlockHeader header;
+    SpanReader reader{payload.GetType(), payload.GetVersion(), MakeUCharSpan(payload)};
+    reader >> header;
+    LOCK(cs_main);
+    const auto* block = m_chainman.m_blockman.LookupBlockIndex(header.GetHash());
+    const auto* peer_state = State(peer_id);
+    if (block && block->IsValid(BLOCK_VALID_TREE) &&
+        block->nHeight < m_chainman.GetConsensus().nNEVMStartBlock && peer_state &&
+        std::any_of(peer_state->vBlocksInFlight.begin(), peer_state->vBlocksInFlight.end(),
+                    [&](const QueuedBlock& request) { return request.pindex == block; })) {
+        return {.committed = MAX_BLOCK_SERIALIZED_SIZE,
+                .weight = size_t{MAX_BLOCK_SERIALIZED_SIZE} * WITNESS_SCALE_FACTOR};
+    }
+    return {};
+}
+// SYSCOIN END: Keep historical weight separate from allocation limits.
+
 void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, CDataStream& vRecv,
                                      const std::chrono::microseconds time_received,
                                      const std::atomic<bool>& interruptMsgProc)
@@ -8554,7 +8578,7 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
         }
 
         CBlockHeaderAndShortTxIDs cmpctblock;
-        node::TxMessageReader{vRecv} >> cmpctblock;
+        node::TxMessageReader{vRecv, BlockReadLimits(vRecv, pfrom.GetId())} >> cmpctblock;
 
         bool received_new_header = false;
         const auto blockhash = cmpctblock.header.GetHash();
@@ -8810,6 +8834,7 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
         }
 
         // SYSCOIN BEGIN: Admit only the requested transactions before allocating the vector.
+        node::TxReadLimits limits;
         {
             SpanReader reader{vRecv.GetType(), vRecv.GetVersion(), MakeUCharSpan(vRecv)};
             uint256 hash;
@@ -8820,6 +8845,11 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
             if (it == last) return;
             const auto& queued = *it->second.second;
             if (!queued.partialBlock) return;
+            if (!fRegTest && queued.pindex->IsValid(BLOCK_VALID_TREE) &&
+                queued.pindex->nHeight < m_chainman.GetConsensus().nNEVMStartBlock) {
+                limits.committed = MAX_BLOCK_SERIALIZED_SIZE;
+                limits.weight = size_t{MAX_BLOCK_SERIALIZED_SIZE} * WITNESS_SCALE_FACTOR;
+            }
             // A failed InitData can retain a header without ever requesting
             // transactions. A consumed header instead means a repeated reply,
             // which FillBlock would reject as invalid.
@@ -8832,7 +8862,7 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
         }
         // SYSCOIN END: Admit only the requested transactions before allocating the vector.
         BlockTransactions resp;
-        node::TxMessageReader{vRecv} >> resp;
+        node::TxMessageReader{vRecv, limits} >> resp;
 
         return ProcessCompactBlockTxns(pfrom, *peer, resp);
     }
@@ -8921,7 +8951,7 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
                     [&](const QueuedBlock& item) { return item.without_poda && item.pindex->GetBlockHash() == hash; })) return;
         }
         std::shared_ptr<CBlock> pblock = std::make_shared<CBlock>();
-        node::TxMessageReader{vRecv} >> *pblock;
+        node::TxMessageReader{vRecv, BlockReadLimits(vRecv, pfrom.GetId())} >> *pblock;
         LogPrint(BCLog::NET, "received block %s peer=%d\n", pblock->GetHash().ToString(), pfrom.GetId());
 
         bool forceProcessing = false;

@@ -8,6 +8,7 @@
 #include <common/args.h>
 #include <compat/compat.h>
 #include <consensus/consensus.h> // SYSCOIN: Transaction decode allowance.
+#include <consensus/merkle.h> // SYSCOIN: Complete historical decode fixture.
 #include <consensus/validation.h>
 #include <cstdint>
 #include <crypto/common.h>
@@ -30,6 +31,7 @@
 #include <netaddress.h>
 #include <netbase.h>
 #include <netmessagemaker.h>
+#include <node/tx_decode.h> // SYSCOIN: Verify complete historical body decoding.
 #include <protocol.h>
 #include <scheduler.h>
 #include <serialize.h>
@@ -610,7 +612,8 @@ BOOST_AUTO_TEST_CASE(blocktxn_admission_precedes_variable_decode)
     WriteCompactSize(limited_reply, 1);
     check_tx_budget(NetMsgType::BLOCKTXN, limited_reply);
 
-    // A matching historical request still cannot widen the witness budget.
+    // An admitted historical response may carry more wire bytes while retaining
+    // the normal allocation allowance; a single witness byte array fits it.
     {
         auto& consensus{const_cast<Consensus::Params&>(Params().GetConsensus())};
         struct Restore {
@@ -629,7 +632,7 @@ BOOST_AUTO_TEST_CASE(blocktxn_admission_precedes_variable_decode)
         historical << tx;
         historical.resize(historical.size() - sizeof(tx.nLockTime));
         BOOST_CHECK_EXCEPTION(process(node, NetMsgType::BLOCKTXN, historical), std::ios_base::failure,
-                              HasReason("transaction decode budget exceeded"));
+                              HasReason("end of data"));
     }
 
     BlockTransactions response;
@@ -812,8 +815,8 @@ BOOST_AUTO_TEST_CASE(address_count_precedes_variable_decode)
     BOOST_CHECK(future.empty());
 }
 
-// SYSCOIN: A historical header must not widen the allocation allowance.
-BOOST_AUTO_TEST_CASE(historical_blocks_keep_normal_decode_budget)
+// SYSCOIN: Historical wire and weight allowances retain the normal allocation cap.
+BOOST_AUTO_TEST_CASE(historical_blocks_keep_normal_allocation_budget)
 {
     LOCK(NetEventsInterface::g_msgproc_mutex);
     auto& connman{static_cast<ConnmanTestMsg&>(*m_node.connman)};
@@ -822,8 +825,14 @@ BOOST_AUTO_TEST_CASE(historical_blocks_keep_normal_decode_budget)
     struct Restore {
         Consensus::Params& params;
         const int nevm_height{params.nNEVMStartBlock};
+        const int64_t nevm_time{params.nNEVMStartTime};
         const bool regtest{fRegTest};
-        ~Restore() { params.nNEVMStartBlock = nevm_height; fRegTest = regtest; }
+        ~Restore()
+        {
+            params.nNEVMStartBlock = nevm_height;
+            params.nNEVMStartTime = nevm_time;
+            fRegTest = regtest;
+        }
     } restore{consensus};
     const auto blocks{CreateBlockChain(1, Params())};
     SetMockTime(blocks.front()->nTime);
@@ -850,6 +859,7 @@ BOOST_AUTO_TEST_CASE(historical_blocks_keep_normal_decode_budget)
     }
     TestOnlyResetTimeData();
     consensus.nNEVMStartBlock = 100;
+    consensus.nNEVMStartTime = blocks.front()->GetBlockTime() + 1;
     fRegTest = false;
     const auto header{blocks.front()->GetBlockHeader()};
     CBlockIndex* index{nullptr};
@@ -867,46 +877,152 @@ BOOST_AUTO_TEST_CASE(historical_blocks_keep_normal_decode_budget)
     tx.vout.emplace_back(1, CScript{});
     // One byte array exercises the historical boundary without many witness objects.
     tx.vin.front().scriptWitness.stack.emplace_back(MAX_BLOCK_WEIGHT + 1, 0);
+    CMutableTransaction base;
+    base.vin.emplace_back(COutPoint{uint256::ONEV, 0});
+    base.vout.emplace_back(1, CScript{});
+    base.vout.front().scriptPubKey.resize(550'000);
+    std::fill(base.vout.front().scriptPubKey.begin(), base.vout.front().scriptPubKey.end(), OP_TRUE);
+    CMutableTransaction next{base};
+    next.vin.front().prevout.n = 1;
+    next.nLockTime = 1;
+    // Two bounded base transactions cross ordinary weight while fitting normal
+    // bytes and allocations. Their last locktime stays absent.
+    const auto base_bytes{GetSerializeSize(base, PROTOCOL_VERSION) + GetSerializeSize(next, PROTOCOL_VERSION)};
+    BOOST_REQUIRE_GT(base_bytes * WITNESS_SCALE_FACTOR, MAX_BLOCK_WEIGHT);
+    BOOST_REQUIRE_LT(base_bytes, MAX_BLOCK_WEIGHT);
     std::atomic<bool> interrupt{false};
-    const auto check = [&](CNode& from, const CBlockHeader& candidate)
+    const auto check = [&](CNode& from, const CBlockHeader& candidate, bool historical)
         EXCLUSIVE_LOCKS_REQUIRED(NetEventsInterface::g_msgproc_mutex) {
         for (const bool compact : {false, true}) {
-            CDataStream payload{SER_NETWORK, PROTOCOL_VERSION};
-            payload << candidate;
-            if (compact) {
-                payload << uint64_t{0};
-                WriteCompactSize(payload, 0); // No short transaction IDs.
-                WriteCompactSize(payload, 1);
-                WriteCompactSize(payload, 0); // Coinbase is prefilled.
-            } else {
-                WriteCompactSize(payload, 1);
+            for (const bool witness : {false, true}) {
+                CDataStream payload{SER_NETWORK, PROTOCOL_VERSION};
+                payload << candidate;
+                if (compact) {
+                    payload << uint64_t{0};
+                    WriteCompactSize(payload, 0); // No short transaction IDs.
+                }
+                WriteCompactSize(payload, witness ? 1 : 2);
+                if (compact) WriteCompactSize(payload, 0); // First prefilled transaction.
+                if (witness) {
+                    payload << tx;
+                } else {
+                    payload << base;
+                    if (compact) WriteCompactSize(payload, 0); // Next consecutive transaction.
+                    payload << next;
+                }
+                payload.resize(payload.size() - sizeof(tx.nLockTime));
+                // Only an admitted historical response reaches EOF for either
+                // excess: both bodies fit the unchanged allocation allowance.
+                BOOST_CHECK_EXCEPTION(m_node.peerman->ProcessMessage(
+                    from, compact ? NetMsgType::CMPCTBLOCK : NetMsgType::BLOCK, payload,
+                    GetTime<std::chrono::microseconds>(), interrupt), std::ios_base::failure,
+                    HasReason(historical ? "end of data" : "transaction decode budget exceeded"));
             }
-            payload << tx;
-            payload.resize(payload.size() - sizeof(tx.nLockTime));
-            // Reject the declaration before consuming the witness or reaching
-            // the missing locktime, even for an admitted historical header.
-            BOOST_CHECK_EXCEPTION(m_node.peerman->ProcessMessage(
-                from, compact ? NetMsgType::CMPCTBLOCK : NetMsgType::BLOCK, payload,
-                GetTime<std::chrono::microseconds>(), interrupt), std::ios_base::failure,
-                HasReason("transaction decode budget exceeded"));
         }
     };
     auto unknown{header};
     ++unknown.nNonce;
-    check(node, unknown);
-    check(node, header);
+    check(node, unknown, false);
+    check(node, header, false);
     BOOST_REQUIRE(!m_node.peerman->FetchBlock(node.GetId(), *index).has_value());
-    check(other, header);
-    check(node, header);
+    check(other, header, false);
+    check(node, header, true);
     {
         LOCK(cs_main);
         index->nStatus = (index->nStatus & ~BLOCK_VALID_MASK) | BLOCK_VALID_UNKNOWN;
     }
-    check(node, header);
+    check(node, header, false);
     {
         LOCK(cs_main);
         index->RaiseValidity(BLOCK_VALID_TREE);
     }
+
+    // An admitted compact response uses the same historical weight allowance,
+    // with its requested transaction count checked before the body is decoded.
+    CBlock advertised{*blocks.front()};
+    advertised.vtx = {MakeTransactionRef(base), MakeTransactionRef(next)};
+    struct MissingTransactions : CBlockHeaderAndShortTxIDs {
+        explicit MissingTransactions(const CBlock& block) : CBlockHeaderAndShortTxIDs(block)
+        {
+            prefilledtxn.clear();
+            shorttxids.clear();
+            for (const auto& transaction : block.vtx) {
+                shorttxids.push_back(GetShortID(transaction->GetWitnessHash()));
+            }
+        }
+    };
+    CDataStream compact{SER_NETWORK, PROTOCOL_VERSION};
+    compact << MissingTransactions{advertised};
+    BOOST_CHECK_NO_THROW(m_node.peerman->ProcessMessage(
+        node, NetMsgType::CMPCTBLOCK, compact, GetTime<std::chrono::microseconds>(), interrupt));
+    {
+        LOCK(node.cs_vSend);
+        const auto it{std::find_if(node.vSendMsg.rbegin(), node.vSendMsg.rend(),
+            [](const auto& message) { return message.m_type == NetMsgType::GETBLOCKTXN; })};
+        BOOST_REQUIRE(it != node.vSendMsg.rend());
+        CDataStream sent{it->data, SER_NETWORK, PROTOCOL_VERSION};
+        BlockTransactionsRequest request;
+        sent >> request;
+        BOOST_REQUIRE(request.blockhash == header.GetHash());
+        const std::vector<uint16_t> missing{0, 1};
+        BOOST_REQUIRE(request.indexes == missing);
+    }
+    const auto reply = [&] {
+        CDataStream payload{SER_NETWORK, PROTOCOL_VERSION};
+        payload << header.GetHash();
+        WriteCompactSize(payload, 2);
+        payload << base << next;
+        payload.resize(payload.size() - sizeof(next.nLockTime));
+        return payload;
+    };
+    CDataStream wrong_peer{reply()};
+    const auto unread{wrong_peer.size()};
+    BOOST_CHECK_NO_THROW(m_node.peerman->ProcessMessage(
+        other, NetMsgType::BLOCKTXN, wrong_peer, GetTime<std::chrono::microseconds>(), interrupt));
+    BOOST_CHECK_EQUAL(wrong_peer.size(), unread);
+    consensus.nNEVMStartBlock = index->nHeight;
+    CDataStream current{reply()};
+    BOOST_CHECK_EXCEPTION(m_node.peerman->ProcessMessage(
+        node, NetMsgType::BLOCKTXN, current, GetTime<std::chrono::microseconds>(), interrupt),
+        std::ios_base::failure, HasReason("transaction decode budget exceeded"));
+    consensus.nNEVMStartBlock = 100;
+    CDataStream historical{reply()};
+    BOOST_CHECK_EXCEPTION(m_node.peerman->ProcessMessage(
+        node, NetMsgType::BLOCKTXN, historical, GetTime<std::chrono::microseconds>(), interrupt),
+        std::ios_base::failure, HasReason("end of data"));
+
+    // This complete fixture exercises decoding plus context-free block checks;
+    // it does not assert UTXO connection or tip advancement for synthetic spends.
+    CBlock complete{*blocks.front()};
+    for (uint32_t i = 0; i < 10; ++i) {
+        CMutableTransaction transaction{base};
+        transaction.vin.front().prevout.n = i;
+        complete.vtx.push_back(MakeTransactionRef(std::move(transaction)));
+    }
+    complete.hashMerkleRoot = BlockMerkleRoot(complete);
+    const auto complete_bytes{GetSerializeSize(complete, PROTOCOL_VERSION)};
+    BOOST_REQUIRE_GT(complete_bytes, MAX_BLOCK_WEIGHT);
+    BOOST_REQUIRE_LT(complete_bytes, MAX_BLOCK_SERIALIZED_SIZE);
+    BOOST_REQUIRE_LT(complete.GetBlockTime(), consensus.nNEVMStartTime);
+    CDataStream normal{SER_NETWORK, PROTOCOL_VERSION};
+    normal << complete;
+    CBlock rejected;
+    BOOST_CHECK_EXCEPTION(node::TxMessageReader{normal} >> rejected, std::ios_base::failure,
+                          HasReason("transaction decode budget exceeded"));
+    CDataStream full{SER_NETWORK, PROTOCOL_VERSION};
+    full << complete;
+    CBlock decoded;
+    node::TxReadLimits limits;
+    limits.committed = MAX_BLOCK_SERIALIZED_SIZE;
+    limits.weight = size_t{MAX_BLOCK_SERIALIZED_SIZE} * WITNESS_SCALE_FACTOR;
+    BOOST_CHECK_EQUAL(limits.allocation, node::TxReadLimits{}.allocation);
+    node::TxMessageReader reader{full, limits};
+    BOOST_CHECK_NO_THROW(reader >> decoded);
+    BOOST_CHECK(full.empty());
+    BOOST_REQUIRE_EQUAL(decoded.vtx.size(), complete.vtx.size());
+    BOOST_CHECK(decoded.GetHash() == complete.GetHash());
+    BlockValidationState state;
+    BOOST_CHECK(CheckBlock(decoded, state, consensus, false, true));
 }
 
 BOOST_AUTO_TEST_CASE(shutdown_waits_for_scheduler_peer_snapshots)
