@@ -2,6 +2,7 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#include <blockencodings.h> // SYSCOIN: Exercise real compact block requests.
 #include <chainparams.h>
 #include <clientversion.h>
 #include <common/args.h>
@@ -504,6 +505,135 @@ BOOST_AUTO_TEST_CASE(blocknopoda_admission_precedes_variable_decode)
     BOOST_CHECK_EQUAL(after.vHeightInFlight.size(), before.vHeightInFlight.size() - 1);
     ignored(node, requested);
 }
+
+// SYSCOIN BEGIN: Compact responses must match an actual request before body decoding.
+BOOST_AUTO_TEST_CASE(blocktxn_admission_precedes_variable_decode)
+{
+    LOCK(NetEventsInterface::g_msgproc_mutex);
+    auto& connman{static_cast<ConnmanTestMsg&>(*m_node.connman)};
+    auto& chainman{*m_node.chainman};
+    const auto blocks{CreateBlockChain(4, Params())};
+    SetMockTime(blocks.back()->nTime);
+    CNode node{812, nullptr, CAddress{LookupNumeric("192.0.2.83", 8369), NODE_NETWORK},
+               83, 812, CAddress{}, "", ConnectionType::OUTBOUND_FULL_RELAY, false};
+    CNode other{813, nullptr, CAddress{LookupNumeric("192.0.2.84", 8369), NODE_NETWORK},
+                84, 813, CAddress{}, "", ConnectionType::OUTBOUND_FULL_RELAY, false};
+    for (auto* peer : {&node, &other}) {
+        connman.Handshake(*peer, true, ServiceFlags(NODE_NETWORK | NODE_WITNESS),
+                          ServiceFlags(NODE_NETWORK | NODE_WITNESS), PROTOCOL_VERSION, true);
+    }
+    TestOnlyResetTimeData();
+    struct Finalize {
+        PeerManager& peerman;
+        CNode& node;
+        CNode& other;
+        ~Finalize() { peerman.FinalizeNode(other); peerman.FinalizeNode(node); }
+    } finalize{*m_node.peerman, node, other};
+    std::atomic<bool> interrupt{false};
+    const auto process = [&](CNode& from, const std::string& type, CDataStream& payload)
+        EXCLUSIVE_LOCKS_REQUIRED(NetEventsInterface::g_msgproc_mutex) {
+        m_node.peerman->ProcessMessage(from, type, payload,
+                                       GetTime<std::chrono::microseconds>(), interrupt);
+    };
+    // A missing transaction body would throw if the vector decoder ran.
+    const auto rejected = [&](CNode& from, const CBlock& block, uint64_t count)
+        EXCLUSIVE_LOCKS_REQUIRED(NetEventsInterface::g_msgproc_mutex) {
+        CDataStream payload{SER_NETWORK, PROTOCOL_VERSION};
+        payload << block.GetHash();
+        WriteCompactSize(payload, count);
+        const auto size{payload.size()};
+        BOOST_CHECK_NO_THROW(process(from, NetMsgType::BLOCKTXN, payload));
+        BOOST_CHECK_EQUAL(payload.size(), size);
+    };
+    rejected(node, *blocks[0], 1);
+
+    struct MissingCoinbase : CBlockHeaderAndShortTxIDs {
+        explicit MissingCoinbase(const CBlock& block) : CBlockHeaderAndShortTxIDs(block)
+        {
+            prefilledtxn.clear();
+            shorttxids = {GetShortID(block.vtx.front()->GetWitnessHash())};
+        }
+        void DuplicateID() { shorttxids.push_back(shorttxids.front()); }
+    };
+    const auto request = [&](CNode& from, const CBlock& block)
+        EXCLUSIVE_LOCKS_REQUIRED(NetEventsInterface::g_msgproc_mutex) {
+        CDataStream payload{SER_NETWORK, PROTOCOL_VERSION};
+        payload << MissingCoinbase{block};
+        process(from, NetMsgType::CMPCTBLOCK, payload);
+        LOCK(from.cs_vSend);
+        const auto it{std::find_if(from.vSendMsg.rbegin(), from.vSendMsg.rend(),
+            [](const auto& msg) { return msg.m_type == NetMsgType::GETBLOCKTXN; })};
+        BOOST_REQUIRE(it != from.vSendMsg.rend());
+        CDataStream sent{it->data, SER_NETWORK, PROTOCOL_VERSION};
+        BlockTransactionsRequest req;
+        sent >> req;
+        BOOST_REQUIRE(req.blockhash == block.GetHash());
+        BOOST_REQUIRE(req.indexes == std::vector<uint16_t>{0});
+    };
+    request(node, *blocks[0]);
+    request(other, *blocks[1]);
+    rejected(other, *blocks[0], 1);
+    rejected(node, *blocks[2], 1);
+    // A complete but excessive reply must retire only its own request
+    // without constructing either transaction.
+    BlockTransactions excess;
+    excess.blockhash = blocks[1]->GetHash();
+    excess.txn = {blocks[1]->vtx.front(), blocks[1]->vtx.front()};
+    CDataStream oversized{SER_NETWORK, PROTOCOL_VERSION};
+    oversized << excess;
+    const auto size{oversized.size()};
+    BOOST_CHECK_NO_THROW(process(other, NetMsgType::BLOCKTXN, oversized));
+    BOOST_CHECK_EQUAL(oversized.size(), size);
+    CNodeStateStats stats;
+    BOOST_REQUIRE(m_node.peerman->GetNodeStateStats(other.GetId(), stats));
+    BOOST_CHECK(stats.vHeightInFlight.empty());
+
+    CDataStream truncated{SER_NETWORK, PROTOCOL_VERSION};
+    truncated << blocks[0]->GetHash();
+    WriteCompactSize(truncated, 1);
+    BOOST_CHECK_THROW(process(node, NetMsgType::BLOCKTXN, truncated), std::ios_base::failure);
+    BlockTransactions response;
+    response.blockhash = blocks[0]->GetHash();
+    response.txn = blocks[0]->vtx;
+    CDataStream valid{SER_NETWORK, PROTOCOL_VERSION};
+    valid << response;
+    BOOST_CHECK_NO_THROW(process(node, NetMsgType::BLOCKTXN, valid));
+    BOOST_CHECK(valid.empty());
+    BOOST_CHECK(WITH_LOCK(cs_main, return chainman.ActiveTip()->GetBlockHash()) == response.blockhash);
+    rejected(node, *blocks[0], 1);
+
+    // A short-ID collision leaves a partial block but requests a full block only.
+    MissingCoinbase collision{*blocks[1]};
+    collision.DuplicateID();
+    CDataStream compact{SER_NETWORK, PROTOCOL_VERSION};
+    compact << collision;
+    process(node, NetMsgType::CMPCTBLOCK, compact);
+    {
+        LOCK(node.cs_vSend);
+        BOOST_REQUIRE(!node.vSendMsg.empty());
+        BOOST_REQUIRE(node.vSendMsg.back().m_type == NetMsgType::GETDATA);
+    }
+    rejected(node, *blocks[1], 1);
+    CDataStream full{SER_NETWORK, PROTOCOL_VERSION};
+    full << *blocks[1];
+    process(node, NetMsgType::BLOCK, full);
+    BOOST_CHECK(WITH_LOCK(cs_main, return chainman.ActiveTip()->GetBlockHash()) == blocks[1]->GetHash());
+
+    // A local reconstruction with no missing transactions still needs no round trip.
+    CDataStream prefilled{SER_NETWORK, PROTOCOL_VERSION};
+    prefilled << CBlockHeaderAndShortTxIDs{*blocks[2]};
+    process(node, NetMsgType::CMPCTBLOCK, prefilled);
+    BOOST_CHECK(WITH_LOCK(cs_main, return chainman.ActiveTip()->GetBlockHash()) == blocks[2]->GetHash());
+
+    // A full block from another peer can retire the pending response.
+    request(node, *blocks[3]);
+    CDataStream competing{SER_NETWORK, PROTOCOL_VERSION};
+    competing << *blocks[3];
+    process(other, NetMsgType::BLOCK, competing);
+    BOOST_CHECK(WITH_LOCK(cs_main, return chainman.ActiveTip()->GetBlockHash()) == blocks[3]->GetHash());
+    rejected(node, *blocks[3], 1);
+}
+// SYSCOIN END: Compact responses must match an actual request before body decoding.
 
 BOOST_AUTO_TEST_CASE(shutdown_waits_for_scheduler_peer_snapshots)
 {
