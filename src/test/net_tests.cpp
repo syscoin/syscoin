@@ -407,7 +407,8 @@ BOOST_AUTO_TEST_CASE(blocknopoda_admission_precedes_variable_decode)
         ~Finalize() { peerman.FinalizeNode(other); peerman.FinalizeNode(node); }
     } finalize{*m_node.peerman, node, other};
     std::atomic<bool> interrupt{false};
-    const auto process = [&](CNode& from, const std::string& type, CDataStream& payload) {
+    const auto process = [&](CNode& from, const std::string& type, CDataStream& payload)
+        EXCLUSIVE_LOCKS_REQUIRED(NetEventsInterface::g_msgproc_mutex) {
         m_node.peerman->ProcessMessage(from, type, payload,
                                        GetTime<std::chrono::microseconds>(), interrupt);
     };
@@ -430,9 +431,10 @@ BOOST_AUTO_TEST_CASE(blocknopoda_admission_precedes_variable_decode)
         consensus.nPODAStartBlock = consensus.nPQActivationHeight = 1;
         BOOST_REQUIRE(chainman.IsHistoricalPoDA(*chainman.m_best_header->GetAncestor(1)));
     }
-    const auto schedule = [&](CNode& from) {
+    const auto best_header{WITH_LOCK(cs_main, return chainman.m_best_header->GetBlockHeader())};
+    const auto schedule = [&](CNode& from) EXCLUSIVE_LOCKS_REQUIRED(NetEventsInterface::g_msgproc_mutex) {
         CDataStream inv{SER_NETWORK, PROTOCOL_VERSION};
-        inv << std::vector<CInv>{CInv{MSG_BLOCK, chainman.m_best_header->GetBlockHash()}};
+        inv << std::vector<CInv>{CInv{MSG_BLOCK, best_header.GetHash()}};
         process(from, NetMsgType::INV, inv);
         BOOST_REQUIRE(m_node.peerman->SendMessages(&from));
         std::vector<CInv> requests;
@@ -453,13 +455,14 @@ BOOST_AUTO_TEST_CASE(blocknopoda_admission_precedes_variable_decode)
     BOOST_REQUIRE(std::any_of(other_requests.begin(), other_requests.end(),
         [](const CInv& request) { return request.type == MSG_WITNESS_BLOCK_NO_PODA; }));
     BOOST_REQUIRE(std::find(other_requests.begin(), other_requests.end(),
-        CInv{MSG_BLOCK | MSG_WITNESS_FLAG, chainman.m_best_header->GetBlockHash()}) != other_requests.end());
+        CInv{MSG_BLOCK | MSG_WITNESS_FLAG, best_header.GetHash()}) != other_requests.end());
     CNodeStateStats before;
     BOOST_REQUIRE(m_node.peerman->GetNodeStateStats(node.GetId(), before));
     BOOST_REQUIRE_EQUAL(before.vHeightInFlight.size(), requests.size());
     BOOST_REQUIRE_EQUAL(requests.size() + other_requests.size(), blocks.size());
 
-    const auto ignored = [&](CNode& from, const CPureBlockHeader& header) {
+    const auto ignored = [&](CNode& from, const CPureBlockHeader& header)
+        EXCLUSIVE_LOCKS_REQUIRED(NetEventsInterface::g_msgproc_mutex) {
         CDataStream payload{SER_NETWORK, PROTOCOL_VERSION};
         payload << header;
         const auto size{payload.size()};
@@ -476,7 +479,7 @@ BOOST_AUTO_TEST_CASE(blocknopoda_admission_precedes_variable_decode)
     ignored(node, wrong);
     // The second peer also has a recent full-block request, which is not a grant for
     // a differently tagged response with the same hash.
-    ignored(other, chainman.m_best_header->GetBlockHeader());
+    ignored(other, best_header);
     CNodeStateStats after;
     BOOST_REQUIRE(m_node.peerman->GetNodeStateStats(node.GetId(), after));
     BOOST_CHECK(before.vHeightInFlight == after.vHeightInFlight);
