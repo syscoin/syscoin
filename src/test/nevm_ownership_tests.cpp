@@ -280,7 +280,7 @@ BOOST_AUTO_TEST_CASE(owner_release_requires_the_matching_transaction)
     }
 }
 
-BOOST_AUTO_TEST_CASE(owner_release_preserves_cached_and_flushed_data)
+BOOST_AUTO_TEST_CASE(block_owner_release_preserves_cached_and_flushed_data)
 {
     const uint256 owner{uint256S("01")};
     uint8_t seed{0};
@@ -371,15 +371,13 @@ BOOST_AUTO_TEST_CASE(metadata_only_mempool_references_distinguish_shared_ownersh
                 CheckMetadata(key, first_txid, 1000);
                 BOOST_REQUIRE(pnevmdatadb->FlushMempoolErase(key, first_txid));
                 if (shared) {
-                    BOOST_REQUIRE(pnevmdatadb->FlushMempoolErase(key, observed_txid));
-                    CheckMetadata(key, first_txid, 1000);
+                    CheckMetadata(key, observed_txid, 1000);
                     BOOST_REQUIRE(pnevmdatadb->FlushCacheToDisk(1000));
-                    BOOST_REQUIRE(pnevmdatadb->FlushMempoolErase(key, first_txid));
-                    CheckMetadata(key, first_txid, 1000);
-                } else {
-                    BOOST_CHECK(!pnevmdatadb->BlobExists(key));
-                    BOOST_CHECK(!pnevmdatablobdb->Exists(key));
+                    CheckMetadata(key, observed_txid, 1000);
+                    BOOST_REQUIRE(pnevmdatadb->FlushMempoolErase(key, observed_txid));
                 }
+                BOOST_CHECK(!pnevmdatadb->BlobExists(key));
+                BOOST_CHECK(!pnevmdatablobdb->Exists(key));
             }
         }
     }
@@ -520,17 +518,16 @@ BOOST_AUTO_TEST_CASE(retained_block_expiry_uses_newest_cache_time_and_survives_f
     BOOST_CHECK(!pnevmdatablobdb->Exists(key));
 }
 
-BOOST_AUTO_TEST_CASE(shared_mempool_blobs_revoke_exclusive_cleanup_authority)
+// SYSCOIN BEGIN: Shared publication alone must not turn a blob into retained history.
+BOOST_AUTO_TEST_CASE(shared_mempool_blobs_follow_the_last_publisher)
 {
     const uint256 first_txid{uint256S("01")};
     const uint256 second_txid{uint256S("02")};
     uint8_t seed{0};
-    NEVMDataVec shared_keys;
     for (bool flush_first : {false, true}) {
         for (bool flush_shared : {false, true}) {
             for (bool erase_first_owner_first : {false, true}) {
                 const std::vector<uint8_t> key(32, ++seed);
-                shared_keys.push_back(key);
                 Store(key, first_txid, 1000, PoDAFlushSource::Mempool);
                 if (flush_first) BOOST_REQUIRE(pnevmdatadb->FlushCacheToDisk(1000));
                 Store(key, second_txid, 2000, PoDAFlushSource::Mempool);
@@ -540,20 +537,78 @@ BOOST_AUTO_TEST_CASE(shared_mempool_blobs_revoke_exclusive_cleanup_authority)
                 const uint256 first_removed{erase_first_owner_first ? first_txid : second_txid};
                 const uint256 second_removed{erase_first_owner_first ? second_txid : first_txid};
                 BOOST_REQUIRE(pnevmdatadb->FlushMempoolErase(key, first_removed));
-                CheckMetadata(key, first_txid, 1000);
+                CheckMetadata(key, second_removed, 1000);
+                BOOST_REQUIRE(pnevmdatadb->FlushMempoolErase(key, first_removed));
+                CheckMetadata(key, second_removed, 1000);
                 BOOST_REQUIRE(pnevmdatadb->FlushMempoolErase(key, second_removed));
-                CheckMetadata(key, first_txid, 1000);
+                BOOST_CHECK(!pnevmdatadb->BlobExists(key));
+                BOOST_CHECK(!pnevmdatablobdb->Exists(key));
 
                 Store(key, first_txid, 3000, PoDAFlushSource::Mempool);
+                CheckMetadata(key, first_txid, 3000);
                 BOOST_REQUIRE(pnevmdatadb->FlushMempoolErase(key, first_txid));
-                CheckMetadata(key, first_txid, 1000);
+                BOOST_CHECK(!pnevmdatadb->BlobExists(key));
+                BOOST_CHECK(!pnevmdatablobdb->Exists(key));
             }
         }
     }
-    BOOST_REQUIRE(pnevmdatadb->PruneStandalone(1001 + NEVM_DATA_EXPIRE_TIME));
-    for (const auto& key : shared_keys) {
-        BOOST_CHECK(!pnevmdatadb->BlobExists(key));
-        BOOST_CHECK(!pnevmdatablobdb->Exists(key));
+}
+
+BOOST_AUTO_TEST_CASE(shared_mempool_promotion_revokes_cleanup)
+{
+    const uint256 first{uint256S("01")};
+    const uint256 second{uint256S("02")};
+    uint8_t seed{0};
+    for (const auto source : {PoDAFlushSource::Block, PoDAFlushSource::ConnectedBlock, PoDAFlushSource::VerifiedRepair}) {
+        const std::vector<uint8_t> key(32, ++seed);
+        Store(key, first, 1000, PoDAFlushSource::Mempool);
+        Store(key, second, 1100, PoDAFlushSource::Mempool);
+        BOOST_REQUIRE(pnevmdatadb->FlushCacheToDisk(1100));
+        Store(key, second, 2000, source);
+        BOOST_REQUIRE(pnevmdatadb->FlushMempoolErase(key, first));
+        BOOST_REQUIRE(pnevmdatadb->FlushMempoolErase(key, second));
+        CheckMetadata(key, second, 2000);
+    }
+}
+// SYSCOIN END: Shared publication.
+
+// SYSCOIN: Simulate interrupted deletion before metadata is retired. A new
+// confirmed publication overrides pending work, even for the original txid.
+BOOST_AUTO_TEST_CASE(mempool_cleanup_retries_before_admission_and_respects_promotion)
+{
+    struct SyncProbe final : CNEVMDataDB {
+        using CNEVMDataDB::CNEVMDataDB;
+        bool fail{false};
+        bool SyncBlobStore() const override
+        {
+            if (fail) throw dbwrapper_error("injected PoDA sync failure");
+            return CNEVMDataDB::SyncBlobStore();
+        }
+    };
+    auto probe = std::make_unique<SyncProbe>(DBParams{
+        .path = m_path_root / "removal_metadata", .cache_bytes = 1 << 20, .memory_only = true});
+    auto& db = *probe;
+    pnevmdatadb = std::move(probe);
+    const uint256 txid{uint256S("01")};
+    const std::vector<uint8_t> next(32, 3);
+    for (bool promote : {false, true}) {
+        const std::vector<uint8_t> key(32, promote ? 1 : 2);
+        Store(key, txid, 1000, PoDAFlushSource::Mempool);
+        if (promote) BOOST_REQUIRE(db.FlushCacheToDisk(1000));
+        db.fail = true;
+        BOOST_CHECK(!db.FlushMempoolErase(key, txid));
+        BOOST_CHECK(db.BlobExists(key));
+        BOOST_CHECK_THROW(Store(next, txid, 1100, PoDAFlushSource::Mempool), dbwrapper_error);
+        BOOST_CHECK(!pnevmdatablobdb->Exists(next));
+        if (promote) Store(key, txid, 2000, PoDAFlushSource::ConnectedBlock);
+        db.fail = false;
+        BOOST_REQUIRE(db.FlushCacheToDisk(2000));
+        if (promote) {
+            CheckMetadata(key, txid, 2000);
+        } else {
+            BOOST_CHECK(!db.BlobExists(key));
+            BOOST_CHECK(!pnevmdatablobdb->Exists(key));
+        }
     }
 }
 
@@ -562,14 +617,19 @@ BOOST_AUTO_TEST_CASE(reopened_metadata_does_not_restore_deletion_authority)
     Open(/*memory_only=*/false, /*wipe_data=*/true);
     const std::vector<uint8_t> shared_key(32, 1);
     const std::vector<uint8_t> sole_key(32, 2);
+    const std::vector<uint8_t> removed_key(32, 4);
     const uint256 first_txid{uint256S("01")};
     const uint256 second_txid{uint256S("02")};
     Store(shared_key, first_txid, 1000, PoDAFlushSource::Mempool);
     Store(sole_key, first_txid, 1000, PoDAFlushSource::Mempool);
+    Store(removed_key, first_txid, 1000, PoDAFlushSource::Mempool);
     BOOST_REQUIRE(pnevmdatadb->FlushCacheToDisk(1000));
     Store(shared_key, second_txid, 2000, PoDAFlushSource::Mempool);
+    BOOST_REQUIRE(pnevmdatadb->FlushMempoolErase(removed_key, first_txid));
 
     Open(/*memory_only=*/false, /*wipe_data=*/false);
+    BOOST_CHECK(!pnevmdatadb->BlobExists(removed_key));
+    BOOST_CHECK(!pnevmdatablobdb->Exists(removed_key));
     BOOST_REQUIRE(pnevmdatadb->FlushMempoolErase(shared_key, first_txid));
     CheckMetadata(shared_key, first_txid, 1000);
     BOOST_REQUIRE(pnevmdatadb->FlushMempoolErase(shared_key, second_txid));

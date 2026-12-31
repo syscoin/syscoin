@@ -21,6 +21,8 @@
 #include <test/util/setup_common.h>
 #include <test/util/validation.h>
 #include <timedata.h>
+#include <txmempool.h>
+#include <util/rbf.h>
 #include <util/time.h>
 #include <validation.h>
 
@@ -959,6 +961,113 @@ BOOST_FIXTURE_TEST_CASE(disk_auxiliary_retry_preserves_reread_errors, AuxiliaryR
     BOOST_CHECK(connection.view->GetBestBlock() == marker);
     BOOST_CHECK(parent.GetBestBlock() == index->pprev->GetBlockHash());
 }
+
+// SYSCOIN BEGIN: PoDA storage follows accepted transactions through RBF.
+struct PoDAMempoolSetup : TestChain100Setup {
+    CTransactionRef Spend(uint8_t tag, CAmount fee)
+    {
+        const auto& funding = *m_coinbase_txns.front();
+        FillableSigningProvider provider;
+        provider.AddKey(coinbaseKey);
+        auto tx = MakeAuxiliaryTransaction(NEVM_DATA_LEGACY_VERSION_BYTE, {tag});
+        tx.vin.emplace_back(COutPoint{funding.GetHash(), 0}, CScript{}, MAX_BIP125_RBF_SEQUENCE);
+        tx.vout.emplace_back(funding.vout.front().nValue - fee, funding.vout.front().scriptPubKey);
+        SignatureData signature;
+        BOOST_REQUIRE(SignSignature(provider, funding, tx, 0, SIGHASH_ALL, signature));
+        return MakeTransactionRef(std::move(tx));
+    }
+};
+
+BOOST_FIXTURE_TEST_CASE(poda_mempool_replacement, PoDAMempoolSetup)
+{
+    LOCK(cs_main);
+    const auto submit = [&](const CTransactionRef& tx) EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
+        const auto result = m_node.chainman->ProcessTransaction(tx, /*test_accept=*/false);
+        BOOST_REQUIRE_MESSAGE(result.m_result_type == MempoolAcceptResult::ResultType::VALID,
+                              result.m_state.ToString());
+        BOOST_REQUIRE(m_node.mempool->exists(GenTxid::Txid(tx->GetHash())));
+        BOOST_CHECK_EQUAL(m_node.mempool->size(), 1U);
+        const auto key = CNEVMData{*tx}.vchVersionHash;
+        MapPoDAPayloadMeta metadata;
+        BOOST_REQUIRE(pnevmdatadb->GetBlobMetaData(key, metadata));
+        BOOST_CHECK(metadata.txid == tx->GetHash());
+        std::vector<uint8_t> payload;
+        BOOST_REQUIRE(pnevmdatablobdb->Read(key, payload));
+        BOOST_CHECK(payload == tx->vout.front().vchNEVMData);
+        return key;
+    };
+    const auto first = submit(Spend(1, 10000));
+    const auto rejected = m_node.chainman->ProcessTransaction(Spend(2, 9000), /*test_accept=*/false);
+    BOOST_REQUIRE(rejected.m_result_type == MempoolAcceptResult::ResultType::INVALID);
+    BOOST_CHECK(pnevmdatadb->BlobExists(first));
+    BOOST_CHECK(pnevmdatablobdb->Exists(first));
+    BOOST_REQUIRE(pnevmdatadb->FlushCacheToDisk(0));
+    const auto second = submit(Spend(2, 20000));
+    BOOST_CHECK(!pnevmdatadb->BlobExists(first));
+    BOOST_CHECK(!pnevmdatablobdb->Exists(first));
+    BOOST_CHECK(submit(Spend(2, 30000)) == second);
+    const auto third = submit(Spend(3, 40000));
+    BOOST_CHECK(!pnevmdatadb->BlobExists(second));
+    BOOST_CHECK(!pnevmdatablobdb->Exists(second));
+    BOOST_REQUIRE(pnevmdatadb->FlushCacheToDisk(0));
+    BOOST_CHECK(!pnevmdatadb->Exists(first));
+    BOOST_CHECK(!pnevmdatadb->Exists(second));
+    BOOST_CHECK(pnevmdatadb->Exists(third));
+
+    auto& pool = *m_node.mempool;
+    const auto conflicting = Spend(4, 50000);
+    {
+        LOCK(pool.cs);
+        pool.removeConflicts(*conflicting);
+    }
+    BOOST_CHECK(!pnevmdatadb->BlobExists(third));
+    BOOST_CHECK(!pnevmdatablobdb->Exists(third));
+    const auto expired = submit(Spend(5, 60000));
+    WITH_LOCK(pool.cs, pool.Expire(std::chrono::seconds::max()));
+    BOOST_CHECK(!pnevmdatadb->BlobExists(expired));
+    BOOST_CHECK(!pnevmdatablobdb->Exists(expired));
+    const auto trimmed = submit(Spend(6, 70000));
+    WITH_LOCK(pool.cs, pool.TrimToSize(0));
+    BOOST_CHECK(!pnevmdatadb->BlobExists(trimmed));
+    BOOST_CHECK(!pnevmdatablobdb->Exists(trimmed));
+}
+
+BOOST_FIXTURE_TEST_CASE(poda_mempool_package_storage_failure, PoDAMempoolSetup)
+{
+    struct Probe final : CNEVMDataDB {
+        using CNEVMDataDB::CNEVMDataDB;
+        bool fail{true};
+        bool BlobExistsOnDisk(const std::vector<uint8_t>& key) const override
+        {
+            if (fail) throw dbwrapper_error("injected PoDA read failure");
+            return CNEVMDataDB::BlobExistsOnDisk(key);
+        }
+    };
+    auto probe = std::make_unique<Probe>(DBParams{
+        .path = m_path_root / "package_metadata", .cache_bytes = 1 << 20, .memory_only = true});
+    auto& db = *probe;
+    pnevmdatadb = std::move(probe);
+    // The parent needs the child's fee to reach package finalization.
+    MockMempoolMinFee(CFeeRate{10000});
+    const auto parent = Spend(1, 500);
+    const auto& output = parent->vout[1];
+    const auto child = MakeTransactionRef(CreateValidMempoolTransaction(
+        parent, 1, 101, coinbaseKey, output.scriptPubKey, output.nValue - 10000, /*submit=*/false));
+    LOCK(cs_main);
+    auto& pool = *m_node.mempool;
+    auto& chain = m_node.chainman->ActiveChainstate();
+    const auto failed = ProcessNewPackage(chain, pool, {parent, child}, /*test_accept=*/false);
+    BOOST_REQUIRE_EQUAL(failed.m_state.GetResult(), PackageValidationResult::PCKG_MEMPOOL_ERROR);
+    BOOST_CHECK_EQUAL(failed.m_state.GetRejectReason(), "poda-storage-unavailable");
+    BOOST_CHECK(failed.m_tx_results.at(parent->GetWitnessHash()).m_state.IsError());
+    BOOST_CHECK(failed.m_tx_results.at(child->GetWitnessHash()).m_state.IsInvalid());
+    BOOST_CHECK_EQUAL(pool.size(), 0U);
+    db.fail = false;
+    const auto success = ProcessNewPackage(chain, pool, {parent, child}, /*test_accept=*/false);
+    BOOST_CHECK_MESSAGE(success.m_state.IsValid(), success.m_state.ToString());
+    BOOST_CHECK_EQUAL(pool.size(), 2U);
+}
+// SYSCOIN END: PoDA storage follows accepted transactions through RBF.
 
 BOOST_AUTO_TEST_CASE(admission_checks_auxiliary_data_before_orphan_eligibility)
 {

@@ -1469,6 +1469,17 @@ bool MemPoolAccept::Finalize(const ATMPArgs& args, Workspace& ws)
         );
         ws.m_replaced_transactions.push_back(it->GetSharedTx());
     }
+    // SYSCOIN BEGIN: Stage only fully validated sidecars, before removing the
+    // predecessor. Equal hashes then share a live reference throughout RBF.
+    if (pnevmdatadb && !ws.mapPoDA.empty()) {
+        try {
+            pnevmdatadb->FlushDataToCache(ws.mapPoDA, PoDAFlushSource::Mempool);
+        } catch (const dbwrapper_error& e) {
+            LogPrintf("%s: failed to store unconfirmed PoDA: %s\n", __func__, e.what());
+            return state.Error("poda-storage-unavailable");
+        }
+    }
+    // SYSCOIN END: Stage PoDA before replacement.
     m_pool.RemoveStaged(ws.m_all_conflicting, false, MemPoolRemovalReason::REPLACED);
 
     // This transaction should only count for fee estimation if:
@@ -1485,13 +1496,14 @@ bool MemPoolAccept::Finalize(const ATMPArgs& args, Workspace& ws)
     if (!m_pool.addUnchecked(*entry, ws.m_ancestors, validForFeeEstimation,
                              m_active_chainstate.m_chain.Tip(),
                              ws.m_pq_operator_collateral)) {
+        // SYSCOIN: A failed index insertion cannot keep a staged reference.
+        for (const auto& [key, meta] : ws.mapPoDA) {
+            if (!EraseMempoolNEVMData(key, meta.txid)) LogPrintf("%s: deferred PoDA cleanup\n", __func__);
+        }
         return state.Invalid(TxValidationResult::TX_MEMPOOL_POLICY,
                              "protx-index-unavailable");
     }
 
-    // SYSCOIN
-    if(pnevmdatadb)
-        pnevmdatadb->FlushDataToCache(ws.mapPoDA, PoDAFlushSource::Mempool);
     // trim mempool and check if tx was trimmed
     // If we are validating a package, don't trim here because we could evict a previous transaction
     // in the package. LimitMempoolSize() should be called at the very end to make sure the mempool
@@ -1564,6 +1576,13 @@ bool MemPoolAccept::SubmitPackage(const ATMPArgs& args, std::vector<Workspace>& 
         // submitting transactions individually and then trim at the very end.
         if (!Finalize(args, ws)) {
             results.emplace(ws.m_ptx->GetWitnessHash(), MempoolAcceptResult::Failure(ws.m_state));
+            // SYSCOIN: A local PoDA write error leaves this parent absent.
+            // Continuing with its child would violate the script cache invariant.
+            if (ws.m_state.IsError()) {
+                package_state.Invalid(PackageValidationResult::PCKG_MEMPOOL_ERROR, ws.m_state.GetRejectReason());
+                all_submitted = false;
+                break;
+            }
             // Since LimitMempoolSize() won't be called, this should never fail.
             Assume(false);
             all_submitted = false;
@@ -1579,6 +1598,8 @@ bool MemPoolAccept::SubmitPackage(const ATMPArgs& args, std::vector<Workspace>& 
 
     // Add successful results. The returned results may change later if LimitMempoolSize() evicts them.
     for (Workspace& ws : workspaces) {
+        // SYSCOIN: Only the prefix preceding the storage failure was submitted.
+        if (ws.m_state.IsError()) break;
         const auto effective_feerate = args.m_package_feerates ? ws.m_package_feerate :
             CFeeRate{ws.m_modified_fees, static_cast<uint32_t>(ws.m_vsize)};
         const auto effective_feerate_wtxids = args.m_package_feerates ? all_package_wtxids :
@@ -6339,7 +6360,7 @@ bool FillNEVMData(CBlock& block)
     return true;
 }
 bool EraseMempoolNEVMData(const std::vector<uint8_t>& vchVersionHash, const uint256& txid) {
-    if(!vchVersionHash.empty()) {
+    if (pnevmdatadb && !vchVersionHash.empty()) {
         return pnevmdatadb->FlushMempoolErase(vchVersionHash, txid);
     }
     return true;
