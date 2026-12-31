@@ -34,6 +34,7 @@ struct TxReadLimits {
     size_t weight{MAX_BLOCK_WEIGHT};
     size_t allocation{MAX_BLOCK_WEIGHT * MAX_EXPANSION};
     size_t poda{MAX_NEVM_DATA_BLOCK};
+    size_t poda_per_tx{MAX_NEVM_DATA_BLOB};
 };
 
 class TxMessageReader
@@ -83,7 +84,7 @@ public:
         m_left.allocation -= sizeof(CTransaction);
         m_in_tx = true;
         m_weight_scale = WITNESS_SCALE_FACTOR;
-        m_tx_poda = MAX_NEVM_DATA_BLOB;
+        m_tx_poda = m_left.poda_per_tx;
         UnserializeTransaction(tx, *this);
         m_in_tx = false;
     }

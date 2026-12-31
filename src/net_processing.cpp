@@ -7262,7 +7262,7 @@ void PeerManagerImpl::ProcessCompactBlockTxns(CNode& pfrom, Peer& peer, const Bl
     return;
 }
 
-// SYSCOIN BEGIN: Historical SPT blocks can predate the block weight rule.
+// SYSCOIN BEGIN: Pre-NEVM blocks use the historical block-size rules.
 // Only a locally known predecessor can select that larger allowance.
 static node::TxReadLimits BlockReadLimits(const CDataStream& payload, ChainstateManager& chainman)
 {
@@ -8879,8 +8879,18 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
             return;
         }
         headers.resize(nCount);
+        // SYSCOIN: All supported peers already enforce the aggregate header
+        // byte limit. A bundle spans multiple blocks, so its parent coinbases
+        // cannot share one child's weight or auxiliary-data allowances.
+        static_assert(MIN_PEER_PROTO_VERSION >= SIZE_HEADERS_LIMIT_VERSION);
+        node::TxMessageReader header_reader{vRecv, {
+            .committed = MAX_HEADERS_SIZE,
+            .weight = size_t{MAX_HEADERS_SIZE} * WITNESS_SCALE_FACTOR,
+            .allocation = size_t{MAX_HEADERS_SIZE} * node::TxReadLimits::MAX_EXPANSION,
+            .poda = MAX_PROTOCOL_MESSAGE_LENGTH,
+            .poda_per_tx = MAX_PROTOCOL_MESSAGE_LENGTH}};
         for (unsigned int n = 0; n < nCount; n++) {
-            vRecv >> headers[n];
+            header_reader >> headers[n];
             // SYSCOIN
             if(headers[n].IsNEVM())
                 ReadCompactSize(vRecv);

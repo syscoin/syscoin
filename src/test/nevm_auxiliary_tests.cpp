@@ -468,12 +468,13 @@ BOOST_AUTO_TEST_CASE(tx_reader_shares_poda_across_transactions_but_not_block_tai
     block.vchNEVMBlockData = {1, 2, 3, 4, 5, 6};
     const size_t committed = ::GetSerializeSize(first, PROTOCOL_VERSION, SER_SIZE | SER_NO_PODA) +
                              ::GetSerializeSize(second, PROTOCOL_VERSION, SER_SIZE | SER_NO_PODA);
-    const auto decode = [&](size_t bytes, size_t poda) {
+    const auto decode = [&](size_t bytes, size_t poda, size_t per_tx = MAX_NEVM_DATA_BLOB) {
         CDataStream wire{SER_NETWORK, PROTOCOL_VERSION};
         wire << block;
         CBlock decoded;
         const size_t weight = GetTransactionWeight(*block.vtx[0]) + GetTransactionWeight(*block.vtx[1]);
-        node::TxMessageReader{wire, {.committed = bytes, .weight = weight, .poda = poda}} >> decoded;
+        node::TxMessageReader{wire, {.committed = bytes, .weight = weight, .poda = poda,
+                                    .poda_per_tx = per_tx}} >> decoded;
         BOOST_CHECK(wire.empty());
         BOOST_REQUIRE_EQUAL(decoded.vtx.size(), block.vtx.size());
         for (size_t i = 0; i < block.vtx.size(); ++i) {
@@ -483,6 +484,8 @@ BOOST_AUTO_TEST_CASE(tx_reader_shares_poda_across_transactions_but_not_block_tai
         BOOST_CHECK(decoded.vchNEVMBlockData == block.vchNEVMBlockData);
     };
     decode(committed, 5);
+    decode(committed, 5, 3);
+    BOOST_CHECK_EXCEPTION(decode(committed, 5, 2), std::ios_base::failure, HasReason("transaction decode budget exceeded"));
     BOOST_CHECK_EXCEPTION(decode(committed, 4), std::ios_base::failure, HasReason("transaction decode budget exceeded"));
     BOOST_CHECK_EXCEPTION(decode(committed - 1, 5), std::ios_base::failure, HasReason("transaction decode budget exceeded"));
 
