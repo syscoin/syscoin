@@ -930,17 +930,20 @@ void CTxMemPool::removeUnchecked(txiter it, MemPoolRemovalReason reason)
             }
         }
     }
-    // Only expiry/trim may delete sole-owned payloads. Every removal releases
-    // session ownership so replacement/conflict churn cannot retain owner RAM.
-    else if(it->GetTx().IsNEVMData()) {
-        CNEVMData nevmData(it->GetTx());
-        if(!nevmData.IsNull()){
-            if (reason == MemPoolRemovalReason::EXPIRY || reason == MemPoolRemovalReason::SIZELIMIT) {
-                EraseMempoolNEVMData(nevmData.vchVersionHash, tx_hash);
+    // SYSCOIN BEGIN: Inclusion retains the payload. All other removals retire
+    // just this publisher, including descendants of a replaced transaction.
+    else if (it->GetTx().IsNEVMData()) {
+        const int output = GetSyscoinDataOutput(it->GetTx());
+        if (output != -1) {
+            const CNEVMData data{it->GetTx().vout[output].scriptPubKey};
+            if (reason == MemPoolRemovalReason::BLOCK) {
+                ReleaseMempoolNEVMDataOwner(data.vchVersionHash, tx_hash);
+            } else if (!EraseMempoolNEVMData(data.vchVersionHash, tx_hash)) {
+                LogPrintf("%s: deferred PoDA cleanup for %s\n", __func__, tx_hash.ToString());
             }
-            ReleaseMempoolNEVMDataOwner(nevmData.vchVersionHash, tx_hash);
         }
     }
+    // SYSCOIN END: PoDA publisher removal.
     cachedInnerUsage -= memusage::DynamicUsage(it->GetMemPoolParentsConst()) + memusage::DynamicUsage(it->GetMemPoolChildrenConst());
     mapTx.erase(it);
     nTransactionsUpdated++;

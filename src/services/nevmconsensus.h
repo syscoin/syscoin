@@ -11,8 +11,10 @@
 #include <util/hasher.h>
 #include <sync.h>
 
+#include <deque>
 #include <limits>
 #include <map>
+#include <set>
 
 class TxValidationState;
 class CCoinsViewCache;
@@ -51,9 +53,13 @@ private:
     PoDAMAPMemory mapCache GUARDED_BY(cs_cache);
     bool m_unsynced_blobs GUARDED_BY(cs_cache){false};
     bool m_unsynced_metadata GUARDED_BY(cs_cache){false};
-    // Deletion authority belongs only to this session's exclusively mempool-owned
-    // blobs. It survives metadata flushes, but reopened/legacy rows are retained.
-    std::map<std::vector<uint8_t>, uint256> m_mempool_owners GUARDED_BY(cs_cache);
+    // SYSCOIN BEGIN: Only this session's new, exclusively mempool-owned blobs
+    // may be reclaimed. A mined or repaired reference revokes that authority.
+    std::map<std::vector<uint8_t>, std::set<uint256>> m_mempool_owners GUARDED_BY(cs_cache);
+    std::deque<std::pair<std::vector<uint8_t>, uint256>> m_pending_removals GUARDED_BY(cs_cache);
+    bool RemoveMempoolOwner(const std::vector<uint8_t>& key, const uint256& txid) EXCLUSIVE_LOCKS_REQUIRED(cs_cache);
+    bool DrainMempoolRemovals() EXCLUSIVE_LOCKS_REQUIRED(cs_cache);
+    // SYSCOIN END: Session-local ownership.
     bool WriteBlobBatch(CDBBatch& batch) EXCLUSIVE_LOCKS_REQUIRED(cs_cache);
     bool SyncBlobs() EXCLUSIVE_LOCKS_REQUIRED(cs_cache);
     bool SyncMetadata() EXCLUSIVE_LOCKS_REQUIRED(cs_cache);

@@ -90,8 +90,13 @@ void CNEVMDataDB::FlushDataToCache(const PoDAMAPMemory& mapPoDA, PoDAFlushSource
     LOCK(cs_cache);
     if (mapPoDA.empty()) return;
 
+    // SYSCOIN: A failed deletion must not let repeated admissions outgrow
+    // the pool. Block promotion can still supersede the pending removal.
+    if (source == PoDAFlushSource::Mempool && !DrainMempoolRemovals()) {
+        throw dbwrapper_error("Failed to reclaim unconfirmed PoDA data");
+    }
     PoDAMAPMemory cache_updates;
-    std::map<std::vector<uint8_t>, uint256> owner_updates;
+    decltype(m_mempool_owners) owner_updates;
     NEVMDataVec retained_keys;
     CDBBatch batchblob(*pnevmdatablobdb);
     for (const auto& [key, val] : mapPoDA) {
@@ -124,7 +129,7 @@ void CNEVMDataDB::FlushDataToCache(const PoDAMAPMemory& mapPoDA, PoDAFlushSource
             batchblob.Write(key, val.vchNEVMData);
         }
         if (have_metadata && source == PoDAFlushSource::Mempool) {
-            if (meta.txid != val.txid) retained_keys.push_back(key);
+            if (m_mempool_owners.count(key)) owner_updates[key].insert(val.txid);
             continue;
         }
 
@@ -149,7 +154,7 @@ void CNEVMDataDB::FlushDataToCache(const PoDAMAPMemory& mapPoDA, PoDAFlushSource
         if (source != PoDAFlushSource::Mempool) {
             retained_keys.push_back(key);
         } else if (!have_blob) {
-            owner_updates.emplace(key, val.txid);
+            owner_updates[key].insert(val.txid);
         }
     }
     if (!WriteBlobBatch(batchblob)) throw dbwrapper_error("Failed to write NEVM blob data");
@@ -160,11 +165,13 @@ void CNEVMDataDB::FlushDataToCache(const PoDAMAPMemory& mapPoDA, PoDAFlushSource
     for (const auto& key : retained_keys) m_mempool_owners.erase(key);
     mapCache.merge(cache_updates);
     m_mempool_owners.merge(owner_updates);
+    for (auto& [key, owners] : owner_updates) m_mempool_owners.at(key).merge(owners);
 }
 bool CNEVMDataDB::FlushCacheToDisk(const int64_t nMedianTime, bool fSync,
                                   bool allow_legacy_testnet_expiry)
 {
     LOCK(cs_cache);
+    if (!DrainMempoolRemovals()) return false;
     const bool prune_on_flush{fTestNet && allow_legacy_testnet_expiry};
     if (mapCache.empty() && !prune_on_flush) return SyncBlobs() && (!fSync || SyncMetadata());
 
@@ -216,27 +223,67 @@ bool CNEVMDataDB::FlushErase(const NEVMDataVec& vecDataKeys)
     LogPrint(BCLog::SYS, "Flushing, erasing %d nevm blob keys\n", vecDataKeys.size());
     return true;
 }
-bool CNEVMDataDB::FlushMempoolErase(const std::vector<uint8_t>& vchVersionHash, const uint256& txid)
+// SYSCOIN BEGIN: Last-reference cleanup must survive interrupted database writes.
+bool CNEVMDataDB::FlushMempoolErase(const std::vector<uint8_t>& key, const uint256& txid)
 {
     LOCK(cs_cache);
-    const auto owner = m_mempool_owners.find(vchVersionHash);
-    if (owner == m_mempool_owners.end() || owner->second != txid) return true;
+    if (!m_mempool_owners.count(key)) return true;
+    m_pending_removals.emplace_back(key, txid);
+    try {
+        return DrainMempoolRemovals();
+    } catch (const dbwrapper_error& e) {
+        // Mempool indexes are mid-removal. Finish removing the transaction and
+        // retry storage cleanup before admitting more PoDA or flushing metadata.
+        LogPrintf("%s: %s\n", __func__, e.what());
+        return false;
+    }
+}
+
+bool CNEVMDataDB::DrainMempoolRemovals()
+{
+    AssertLockHeld(cs_cache);
+    while (!m_pending_removals.empty()) {
+        const auto& [key, txid] = m_pending_removals.front();
+        if (!RemoveMempoolOwner(key, txid)) return false;
+        m_pending_removals.pop_front();
+    }
+    return true;
+}
+
+bool CNEVMDataDB::RemoveMempoolOwner(const std::vector<uint8_t>& key, const uint256& txid)
+{
+    AssertLockHeld(cs_cache);
+    const auto owner = m_mempool_owners.find(key);
+    if (owner == m_mempool_owners.end() || !owner->second.count(txid)) return true;
 
     MapPoDAPayloadMeta meta;
-    const auto cached = mapCache.find(vchVersionHash);
+    const auto cached = mapCache.find(key);
     if (cached != mapCache.end()) {
         meta = cached->second;
-    } else if (!Read(vchVersionHash, meta)) {
+    } else if (!Read(key, meta)) {
+        return false;
+    }
+    auto& references = owner->second;
+    if (!references.count(meta.txid)) {
+        m_mempool_owners.erase(owner);
         return true;
     }
-    if (meta.txid != txid) return true;
+    if (references.size() > 1) {
+        references.erase(txid);
+        if (meta.txid == txid) {
+            meta.txid = *references.begin();
+            mapCache.insert_or_assign(key, meta);
+        }
+        return true;
+    }
 
-    CDBBatch batch(*this);
-    batch.Erase(vchVersionHash);
-    if (!pnevmdatablobdb->FlushErase({vchVersionHash})) return false;
-    if (!WriteBatch(batch, true)) return false;
-    mapCache.erase(vchVersionHash);
-    m_mempool_owners.erase(vchVersionHash);
+    CDBBatch blobs(*pnevmdatablobdb);
+    blobs.Erase(key);
+    if (!WriteBlobBatch(blobs) || !SyncBlobs()) return false;
+    // A cached receipt can shadow a flushed predecessor with the same hash.
+    if ((cached == mapCache.end() || Exists(key)) && !Erase(key, true)) return false;
+    mapCache.erase(key);
+    m_mempool_owners.erase(owner);
     return true;
 }
 
@@ -244,8 +291,9 @@ void CNEVMDataDB::ReleaseMempoolOwner(const std::vector<uint8_t>& version_hash, 
 {
     LOCK(cs_cache);
     const auto owner = m_mempool_owners.find(version_hash);
-    if (owner != m_mempool_owners.end() && owner->second == txid) m_mempool_owners.erase(owner);
+    if (owner != m_mempool_owners.end() && owner->second.count(txid)) m_mempool_owners.erase(owner);
 }
+// SYSCOIN END: Last-reference cleanup.
 
 bool CNEVMDataBlobDB::FlushErase(const NEVMDataVec &vecDataKeys) {
     CDBBatch batch(*this);    
