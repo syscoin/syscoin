@@ -7242,8 +7242,8 @@ class V2TransportTester
 
 public:
     /** Construct a tester object. test_initiator: whether the tested transport is initiator. */
-    V2TransportTester(bool test_initiator) :
-        m_transport(0, test_initiator, SER_NETWORK, INIT_PROTO_VERSION),
+    V2TransportTester(bool test_initiator, ReceiveBudget& budget = ReceiveBudget::ForPeers(true)) :
+        m_transport(0, test_initiator, SER_NETWORK, INIT_PROTO_VERSION, budget),
         m_cipher{GenerateRandomTestKey(), MakeByteSpan(InsecureRand256())},
         m_test_initiator(test_initiator) {}
 
@@ -7540,6 +7540,161 @@ public:
 };
 
 } // namespace
+
+// SYSCOIN: Model contention with a small window, without allocating the rest of the pool.
+BOOST_AUTO_TEST_CASE(receive_budget_queue_lifetime)
+{
+    LOCK(NetEventsInterface::g_msgproc_mutex);
+    auto& connman{static_cast<ConnmanTestMsg&>(*m_node.connman)};
+    auto& incoming{ReceiveBudget::ForPeers(true)};
+    auto& outgoing{ReceiveBudget::ForPeers(false)};
+    const size_t initial{incoming.Available()}, sync_initial{outgoing.Available()};
+    constexpr size_t payload_size{32 * 1024};
+    constexpr size_t window{8 * (payload_size + 1024)};
+    {
+        std::vector<std::unique_ptr<CNode>> peers;
+        struct Finalize {
+            PeerManager& manager;
+            std::vector<std::unique_ptr<CNode>>& nodes;
+            ~Finalize()
+            {
+                for (auto& node : nodes) manager.FinalizeNode(*node);
+                TestOnlyResetTimeData();
+            }
+        } finalize{*m_node.peerman, peers};
+        for (int i = 0; i < 9; ++i) {
+            auto& peer{*peers.emplace_back(std::make_unique<CNode>(910 + i, nullptr,
+                CAddress{LookupNumeric("192.0.2.91", 8369), NODE_NETWORK}, 91, 910 + i,
+                CAddress{}, "", ConnectionType::INBOUND, false))};
+            connman.Handshake(peer, true, ServiceFlags(NODE_NETWORK | NODE_WITNESS),
+                              ServiceFlags(NODE_NETWORK | NODE_WITNESS), PROTOCOL_VERSION, true);
+            BOOST_REQUIRE(peer.fSuccessfullyConnected);
+        }
+        BOOST_REQUIRE_EQUAL(incoming.Available(), initial);
+        auto held{incoming.Reserve(initial - window)};
+        BOOST_REQUIRE(held);
+        const std::vector<uint8_t> payload(payload_size, 1);
+        CMessageHeader header{Params().MessageStart(), NetMsgType::BLOCK, payload_size};
+        const auto hash{Hash(payload)};
+        std::copy_n(hash.begin(), CMessageHeader::CHECKSUM_SIZE, header.pchChecksum);
+        CDataStream wire{SER_NETWORK, PROTOCOL_VERSION};
+        wire << header;
+        wire.write(MakeByteSpan(payload));
+        const auto bytes{MakeUCharSpan(wire)};
+        bool complete{false};
+        for (size_t i = 0; i < peers.size(); ++i) {
+            BOOST_CHECK_EQUAL(peers[i]->ReceiveMsgBytes(bytes.first(bytes.size() - 1), complete), i < 8);
+            BOOST_CHECK(!complete);
+        }
+        const auto remaining{incoming.Available()};
+        BOOST_CHECK_LT(remaining, payload_size);
+        BOOST_CHECK_EQUAL(outgoing.Available(), sync_initial);
+        CNode sync{920, nullptr, CAddress{LookupNumeric("192.0.2.92", 8369), NODE_NETWORK},
+                   92, 920, CAddress{}, "", ConnectionType::OUTBOUND_FULL_RELAY, false};
+        BOOST_REQUIRE(sync.ReceiveMsgBytes(bytes, complete) && complete);
+        BOOST_CHECK_LT(outgoing.Available(), sync_initial);
+
+        auto& first{*peers.front()};
+        BOOST_REQUIRE(first.ReceiveMsgBytes(bytes.last(1), complete) && complete);
+        BOOST_CHECK_EQUAL(incoming.Available(), remaining);
+        first.MarkReceivedMsgsForProcessing();
+        BOOST_CHECK_EQUAL(incoming.Available(), remaining);
+        auto message{first.PollMessage()};
+        BOOST_REQUIRE(message);
+        BOOST_CHECK_EQUAL(incoming.Available(), remaining);
+        message.reset();
+        BOOST_CHECK_GE(incoming.Available(), remaining + payload_size);
+    }
+    BOOST_CHECK_EQUAL(incoming.Available(), initial);
+    BOOST_CHECK_EQUAL(outgoing.Available(), sync_initial);
+}
+
+BOOST_AUTO_TEST_CASE(receive_budget_v1_growth)
+{
+    constexpr size_t limit{700 * 1024};
+    ReceiveBudget budget{limit};
+    const auto begin = [&](Transport& transport, const char* type, uint32_t length) {
+        CDataStream wire{SER_NETWORK, PROTOCOL_VERSION};
+        wire << CMessageHeader{Params().MessageStart(), type, length};
+        Span<const uint8_t> header{MakeUCharSpan(wire)};
+        while (!header.empty()) {
+            if (!transport.ReceivedBytes(header)) return false;
+        }
+        return true;
+    };
+    for (const char* large : {NetMsgType::BLOCK, NetMsgType::TX, NetMsgType::HEADERS,
+                              NetMsgType::BLOCKTXN, NetMsgType::BLOCKNOPODA, NetMsgType::CMPCTBLOCK}) {
+        V1Transport transport{0, SER_NETWORK, PROTOCOL_VERSION, budget};
+        BOOST_REQUIRE(begin(transport, large, MAX_PROTOCOL_MESSAGE_LENGTH));
+        BOOST_CHECK_EQUAL(budget.Available(), limit);
+    }
+    V1Transport transport{0, SER_NETWORK, PROTOCOL_VERSION, budget};
+    BOOST_CHECK(!begin(transport, NetMsgType::PING, 64 * 1024 + 1));
+    BOOST_CHECK(!begin(transport, NetMsgType::INV, 4 * 1024 * 1024 + 1));
+    BOOST_REQUIRE(begin(transport, NetMsgType::BLOCK, MAX_PROTOCOL_MESSAGE_LENGTH));
+    const std::vector<uint8_t> chunk(256 * 1024 + 1);
+    auto bytes{Span{chunk}.first(1)};
+    BOOST_REQUIRE(transport.ReceivedBytes(bytes));
+    BOOST_CHECK_LT(budget.Available(), limit - 256 * 1024);
+    // The second allocation fits by itself but cannot overlap the first.
+    bytes = Span{chunk};
+    BOOST_CHECK(!transport.ReceivedBytes(bytes));
+    BOOST_CHECK_EQUAL(budget.Available(), limit);
+    {
+        V1Transport empty{1, SER_NETWORK, PROTOCOL_VERSION, budget};
+        BOOST_REQUIRE(begin(empty, NetMsgType::VERACK, 0));
+        BOOST_CHECK_LT(budget.Available(), limit);
+    }
+    BOOST_CHECK_EQUAL(budget.Available(), limit);
+    {
+        V2Transport fallback{2, false, SER_NETWORK, PROTOCOL_VERSION, budget};
+        BOOST_REQUIRE(begin(fallback, NetMsgType::VERSION, 256));
+        bytes = Span{chunk}.first(1);
+        BOOST_REQUIRE(fallback.ReceivedBytes(bytes));
+        BOOST_CHECK_LT(budget.Available(), limit);
+    }
+    BOOST_CHECK_EQUAL(budget.Available(), limit);
+}
+
+BOOST_AUTO_TEST_CASE(receive_budget_v2_decryption)
+{
+    constexpr size_t limit{192 * 1024};
+    ReceiveBudget budget{limit};
+    {
+        V2TransportTester tester{false, budget};
+        tester.SendKey();
+        tester.SendGarbage();
+        auto ret{tester.Interact()};
+        BOOST_REQUIRE(ret && ret->empty());
+        tester.ReceiveKey();
+        tester.SendGarbageTerm();
+        tester.SendVersion();
+        ret = tester.Interact();
+        BOOST_REQUIRE(ret && ret->empty());
+        tester.ReceiveGarbage();
+        tester.ReceiveVersion();
+        BOOST_CHECK_EQUAL(budget.Available(), limit);
+
+        const std::vector<uint8_t> payload(64 * 1024 + 1, 42);
+        tester.SendMessage("ping", payload);
+        tester.SendMessage("block", payload);
+        ret = tester.Interact();
+        BOOST_REQUIRE(ret && ret->size() == 2);
+        BOOST_CHECK(!(*ret)[0]);
+        BOOST_REQUIRE((*ret)[1]);
+        BOOST_CHECK(Span{(*ret)[1]->m_recv} == MakeByteSpan(payload));
+        BOOST_CHECK_LE(budget.Available(), limit - payload.size());
+        ret.reset();
+        BOOST_CHECK_EQUAL(budget.Available(), limit);
+
+        // The ciphertext fits but its simultaneous plaintext allocation does not.
+        auto held{budget.Reserve(limit / 2)};
+        BOOST_REQUIRE(held);
+        tester.SendMessage("block", payload);
+        BOOST_CHECK(!tester.Interact());
+    }
+    BOOST_CHECK_EQUAL(budget.Available(), limit);
+}
 
 BOOST_AUTO_TEST_CASE(v2transport_test)
 {
