@@ -738,8 +738,50 @@ void CNode::CopyStats(CNodeStats& stats)
 }
 #undef X
 
-bool CNode::ReceiveMsgBytes(Span<const uint8_t> msg_bytes, bool& complete)
+// SYSCOIN BEGIN: Account receive storage while incomplete, queued and in processing.
+ReceiveBudget& ReceiveBudget::ForPeers(bool inbound)
 {
+    // One queued flood window plus a maximum-size packet and its second buffer
+    // during reallocation/decryption. Incoming connections cannot take sync capacity.
+    static constexpr size_t LIMIT{384 * 1024 * 1024};
+    static_assert(LIMIT > DEFAULT_MAXRECEIVEBUFFER * 1000 + 2 * MAX_PROTOCOL_MESSAGE_LENGTH);
+    static ReceiveBudget incoming{LIMIT}, outgoing{LIMIT};
+    return inbound ? incoming : outgoing;
+}
+
+ReceiveBudget::Reservation ReceiveBudget::Reserve(size_t bytes)
+{
+    size_t left{Available()};
+    while (bytes <= left) {
+        if (m_available.compare_exchange_weak(left, left - bytes, std::memory_order_relaxed)) {
+            return Reservation{*this, bytes};
+        }
+    }
+    return {};
+}
+
+// Charge for queue nodes even when the wire payload is empty.
+static constexpr size_t RECEIVE_OVERHEAD{sizeof(CNetMessage) + 2 * sizeof(void*) + 64};
+
+static size_t ReceiveLimit(std::string_view command)
+{
+    // Allow extensions to small control messages. Keep AuxPoW headers and
+    // all block and transaction transports on the full Syscoin wire limit.
+    if (command == NetMsgType::PING || command == NetMsgType::PONG ||
+        command == NetMsgType::VERACK || command == NetMsgType::GETADDR ||
+        command == NetMsgType::SENDHEADERS || command == NetMsgType::FEEFILTER ||
+        command == NetMsgType::SENDCMPCT || command == NetMsgType::WTXIDRELAY ||
+        command == NetMsgType::SENDADDRV2) return 64 * 1024;
+    if (command == NetMsgType::ADDR || command == NetMsgType::ADDRV2 ||
+        command == NetMsgType::INV || command == NetMsgType::GETDATA ||
+        command == NetMsgType::NOTFOUND || command == NetMsgType::GETBLOCKS ||
+        command == NetMsgType::GETHEADERS) return 4 * 1024 * 1024;
+    return MAX_PROTOCOL_MESSAGE_LENGTH;
+}
+// SYSCOIN END
+
+bool CNode::ReceiveMsgBytes(Span<const uint8_t> msg_bytes, bool& complete)
+try {
     complete = false;
     const auto time = GetTime<std::chrono::microseconds>();
     LOCK(cs_vRecv);
@@ -780,10 +822,13 @@ bool CNode::ReceiveMsgBytes(Span<const uint8_t> msg_bytes, bool& complete)
     }
 
     return true;
+} catch (const std::bad_alloc&) {
+    // SYSCOIN: The socket handler can drop just this connection on allocation failure.
+    return false;
 }
 
-V1Transport::V1Transport(const NodeId node_id, int nTypeIn, int nVersionIn) noexcept :
-    m_node_id(node_id), hdrbuf(nTypeIn, nVersionIn), vRecv(nTypeIn, nVersionIn)
+V1Transport::V1Transport(const NodeId node_id, int nTypeIn, int nVersionIn, ReceiveBudget& budget) noexcept :
+    Transport{budget}, m_node_id(node_id), hdrbuf(nTypeIn, nVersionIn), vRecv(nTypeIn, nVersionIn)
 {
     assert(std::size(Params().MessageStart()) == std::size(m_magic_bytes));
     m_magic_bytes = Params().MessageStart();
@@ -824,12 +869,16 @@ int V1Transport::readHeader(Span<const uint8_t> msg_bytes)
         LogPrint(BCLog::NET, "Header error: Wrong MessageStart %s received, peer=%d\n", HexStr(hdr.pchMessageStart), m_node_id);
         return -1;
     }
-    // SYSCOIN reject messages larger than MAX_SIZE or MAX_PROTOCOL_MESSAGE_LENGTH
-    if (/*hdr.nMessageSize > MAX_SIZE || */hdr.nMessageSize > MAX_PROTOCOL_MESSAGE_LENGTH) {
+    // SYSCOIN: V1 discloses the command before the payload.
+    if (hdr.nMessageSize > ReceiveLimit(hdr.GetCommand())) {
         LogPrint(BCLog::NET, "Header error: Size too large (%s, %u bytes), peer=%d\n", SanitizeString(hdr.GetCommand()), hdr.nMessageSize, m_node_id);
         return -1;
     }
 
+    if (hdr.nMessageSize == 0) {
+        m_payload_memory = m_budget.Reserve(RECEIVE_OVERHEAD);
+        if (!m_payload_memory) return -1;
+    }
     // switch state to reading message data
     in_data = true;
 
@@ -843,8 +892,15 @@ int V1Transport::readData(Span<const uint8_t> msg_bytes)
     unsigned int nCopy = std::min<unsigned int>(nRemaining, msg_bytes.size());
 
     if (vRecv.size() < nDataPos + nCopy) {
-        // Allocate up to 256 KiB ahead, but never more than the total message size.
-        vRecv.resize(std::min(hdr.nMessageSize, nDataPos + nCopy + 256 * 1024));
+        // SYSCOIN: Reserve before growth, including the old allocation until
+        // reserve() returns. Explicit capacity avoids implicit vector doubling.
+        const size_t want{std::min<size_t>(hdr.nMessageSize,
+            std::max<size_t>(2 * vRecv.size(), nDataPos + nCopy + 256 * 1024))};
+        auto memory{m_budget.Reserve(want + RECEIVE_OVERHEAD)};
+        if (!memory) return -1;
+        vRecv.reserve(want);
+        vRecv.resize(want);
+        m_payload_memory = std::move(memory);
     }
 
     hasher.Write(msg_bytes.first(nCopy));
@@ -870,7 +926,7 @@ CNetMessage V1Transport::GetReceivedMessage(const std::chrono::microseconds time
     reject_message = false;
     // decompose a single CNetMessage from the TransportDeserializer
     LOCK(m_recv_mutex);
-    CNetMessage msg(std::move(vRecv));
+    CNetMessage msg{std::move(vRecv), std::move(m_payload_memory)};
 
     // store message type string, time, and sizes
     msg.m_type = hdr.GetCommand();
@@ -1056,7 +1112,7 @@ std::vector<uint8_t> GenerateRandomGarbage() noexcept
 
 } // namespace
 
-void V2Transport::StartSendingHandshake() noexcept
+void V2Transport::StartSendingHandshake()
 {
     AssertLockHeld(m_send_mutex);
     Assume(m_send_state == SendState::AWAITING_KEY);
@@ -1068,9 +1124,10 @@ void V2Transport::StartSendingHandshake() noexcept
     // We cannot wipe m_send_garbage as it will still be used as AAD later in the handshake.
 }
 
-V2Transport::V2Transport(NodeId nodeid, bool initiating, int type_in, int version_in, const CKey& key, Span<const std::byte> ent32, std::vector<uint8_t> garbage) noexcept :
-    m_cipher{key, ent32}, m_initiating{initiating}, m_nodeid{nodeid},
-    m_v1_fallback{nodeid, type_in, version_in}, m_recv_type{type_in}, m_recv_version{version_in},
+V2Transport::V2Transport(NodeId nodeid, bool initiating, int type_in, int version_in, const CKey& key, Span<const std::byte> ent32, std::vector<uint8_t> garbage, ReceiveBudget& budget) noexcept :
+    Transport{budget}, m_cipher{key, ent32}, m_initiating{initiating}, m_nodeid{nodeid},
+    m_v1_fallback{nodeid, type_in, version_in, budget}, m_recv_decode_buffer{type_in, version_in},
+    m_recv_type{type_in}, m_recv_version{version_in},
     m_recv_state{initiating ? RecvState::KEY : RecvState::KEY_MAYBE_V1},
     m_send_garbage{std::move(garbage)},
     m_send_state{initiating ? SendState::AWAITING_KEY : SendState::MAYBE_V1}
@@ -1083,9 +1140,9 @@ V2Transport::V2Transport(NodeId nodeid, bool initiating, int type_in, int versio
     }
 }
 
-V2Transport::V2Transport(NodeId nodeid, bool initiating, int type_in, int version_in) noexcept :
+V2Transport::V2Transport(NodeId nodeid, bool initiating, int type_in, int version_in, ReceiveBudget& budget) noexcept :
     V2Transport{nodeid, initiating, type_in, version_in, GenerateRandomKey(),
-                MakeByteSpan(GetRandHash()), GenerateRandomGarbage()} { }
+                MakeByteSpan(GetRandHash()), GenerateRandomGarbage(), budget} { }
 
 void V2Transport::SetReceiveState(RecvState recv_state) noexcept
 {
@@ -1147,7 +1204,7 @@ bool V2Transport::ReceivedMessageComplete() const noexcept
     return m_recv_state == RecvState::APP_READY;
 }
 
-void V2Transport::ProcessReceivedMaybeV1Bytes() noexcept
+void V2Transport::ProcessReceivedMaybeV1Bytes()
 {
     AssertLockHeld(m_recv_mutex);
     AssertLockNotHeld(m_send_mutex);
@@ -1179,13 +1236,14 @@ void V2Transport::ProcessReceivedMaybeV1Bytes() noexcept
         SetSendState(SendState::V1);
         // Reset v2 transport buffers to save memory.
         ClearShrink(m_recv_buffer);
+        m_wire_memory = {};
         ClearShrink(m_send_buffer);
     } else {
         // We have not received enough to distinguish v1 from v2 yet. Wait until more bytes come.
     }
 }
 
-bool V2Transport::ProcessReceivedKeyBytes() noexcept
+bool V2Transport::ProcessReceivedKeyBytes()
 {
     AssertLockHeld(m_recv_mutex);
     AssertLockNotHeld(m_send_mutex);
@@ -1254,6 +1312,7 @@ bool V2Transport::ProcessReceivedGarbageBytes() noexcept
         if (MakeByteSpan(m_recv_buffer).last(BIP324Cipher::GARBAGE_TERMINATOR_LEN) == m_cipher.GetReceiveGarbageTerminator()) {
             // Garbage terminator received. Store garbage to authenticate it as AAD later.
             m_recv_aad = std::move(m_recv_buffer);
+            m_aad_memory = std::move(m_wire_memory);
             m_recv_aad.resize(m_recv_aad.size() - BIP324Cipher::GARBAGE_TERMINATOR_LEN);
             m_recv_buffer.clear();
             SetReceiveState(RecvState::VERSION);
@@ -1272,7 +1331,7 @@ bool V2Transport::ProcessReceivedGarbageBytes() noexcept
     return true;
 }
 
-bool V2Transport::ProcessReceivedPacketBytes() noexcept
+bool V2Transport::ProcessReceivedPacketBytes()
 {
     AssertLockHeld(m_recv_mutex);
     Assume(m_recv_state == RecvState::VERSION || m_recv_state == RecvState::APP);
@@ -1297,6 +1356,9 @@ bool V2Transport::ProcessReceivedPacketBytes() noexcept
         // Ciphertext received, decrypt it into m_recv_decode_buffer.
         // Note that it is impossible to reach this branch without hitting the branch above first,
         // as GetMaxBytesToProcess only allows up to LENGTH_LEN into the buffer before that point.
+        // SYSCOIN: Charge plaintext while the ciphertext is still live.
+        m_payload_memory = m_budget.Reserve(m_recv_len + RECEIVE_OVERHEAD);
+        if (!m_payload_memory) return false;
         m_recv_decode_buffer.resize(m_recv_len);
         bool ignore{false};
         bool ret = m_cipher.Decrypt(
@@ -1310,6 +1372,7 @@ bool V2Transport::ProcessReceivedPacketBytes() noexcept
         }
         // We have decrypted a valid packet with the AAD we expected, so clear the expected AAD.
         ClearShrink(m_recv_aad);
+        m_aad_memory = {};
         // Feed the last 4 bytes of the Poly1305 authentication tag (and its timing) into our RNG.
         RandAddEvent(ReadLE32(m_recv_buffer.data() + m_recv_buffer.size() - 4));
 
@@ -1333,8 +1396,11 @@ bool V2Transport::ProcessReceivedPacketBytes() noexcept
         }
         // Wipe the receive buffer where the next packet will be received into.
         ClearShrink(m_recv_buffer);
-        // In all but APP_READY state, we can wipe the decoded contents.
-        if (m_recv_state != RecvState::APP_READY) ClearShrink(m_recv_decode_buffer);
+        m_wire_memory = {};
+        if (m_recv_state != RecvState::APP_READY) {
+            m_recv_decode_buffer = CDataStream{m_recv_type, m_recv_version};
+            m_payload_memory = {};
+        }
     } else {
         // We either have less than 3 bytes, so we don't know the packet's length yet, or more
         // than 3 bytes but less than the packet's full ciphertext. Wait until those arrive.
@@ -1391,7 +1457,7 @@ size_t V2Transport::GetMaxBytesToProcess() noexcept
     return 0;
 }
 
-bool V2Transport::ReceivedBytes(Span<const uint8_t>& msg_bytes) noexcept
+bool V2Transport::ReceivedBytes(Span<const uint8_t>& msg_bytes)
 {
     AssertLockNotHeld(m_recv_mutex);
     /** How many bytes to allocate in the receive buffer at most above what is received so far. */
@@ -1416,6 +1482,8 @@ bool V2Transport::ReceivedBytes(Span<const uint8_t>& msg_bytes) noexcept
             case RecvState::GARB_GARBTERM:
                 // During the initial states (key/garbage), allocate once to fit the maximum (4111
                 // bytes).
+                m_wire_memory = m_budget.Reserve(MAX_GARBAGE_LEN + BIP324Cipher::GARBAGE_TERMINATOR_LEN);
+                if (!m_wire_memory) return false;
                 m_recv_buffer.reserve(MAX_GARBAGE_LEN + BIP324Cipher::GARBAGE_TERMINATOR_LEN);
                 break;
             case RecvState::VERSION:
@@ -1426,7 +1494,11 @@ bool V2Transport::ReceivedBytes(Span<const uint8_t>& msg_bytes) noexcept
                 // to MAX_RESERVE_AHEAD above the largest allowed message contents size, and to
                 // MAX_RESERVE_AHEAD more than they've actually sent us.
                 size_t alloc_add = std::min(max_read, msg_bytes.size() + MAX_RESERVE_AHEAD);
-                m_recv_buffer.reserve(m_recv_buffer.size() + alloc_add);
+                const auto want{m_recv_buffer.size() + alloc_add};
+                auto memory{m_budget.Reserve(want)};
+                if (!memory) return false;
+                m_recv_buffer.reserve(want);
+                m_wire_memory = std::move(memory);
                 break;
             }
             case RecvState::APP_READY:
@@ -1481,7 +1553,7 @@ bool V2Transport::ReceivedBytes(Span<const uint8_t>& msg_bytes) noexcept
     return true;
 }
 
-std::optional<std::string> V2Transport::GetMessageType(Span<const uint8_t>& contents) noexcept
+std::optional<std::string> V2Transport::GetMessageType(Span<const uint8_t>& contents)
 {
     if (contents.size() == 0) return std::nullopt; // Empty contents
     uint8_t first_byte = contents[0];
@@ -1521,31 +1593,32 @@ std::optional<std::string> V2Transport::GetMessageType(Span<const uint8_t>& cont
     return {std::move(ret)};
 }
 
-CNetMessage V2Transport::GetReceivedMessage(std::chrono::microseconds time, bool& reject_message) noexcept
+CNetMessage V2Transport::GetReceivedMessage(std::chrono::microseconds time, bool& reject_message)
 {
     AssertLockNotHeld(m_recv_mutex);
     LOCK(m_recv_mutex);
     if (m_recv_state == RecvState::V1) return m_v1_fallback.GetReceivedMessage(time, reject_message);
 
     Assume(m_recv_state == RecvState::APP_READY);
-    Span<const uint8_t> contents{m_recv_decode_buffer};
+    // SYSCOIN: Move the decrypted allocation and its reservation together.
+    CNetMessage msg{std::move(m_recv_decode_buffer), std::move(m_payload_memory)};
+    Span<const uint8_t> contents{MakeUCharSpan(msg.m_recv)};
     auto msg_type = GetMessageType(contents);
-    CDataStream ret(m_recv_type, m_recv_version);
-    CNetMessage msg{std::move(ret)};
     // Note that BIP324Cipher::EXPANSION also includes the length descriptor size.
-    msg.m_raw_message_size = m_recv_decode_buffer.size() + BIP324Cipher::EXPANSION;
-    if (msg_type) {
+    msg.m_raw_message_size = msg.m_recv.size() + BIP324Cipher::EXPANSION;
+    // The encrypted command is available only after authenticated decryption.
+    if (msg_type && contents.size() <= ReceiveLimit(*msg_type)) {
         reject_message = false;
         msg.m_type = std::move(*msg_type);
         msg.m_time = time;
         msg.m_message_size = contents.size();
-        msg.m_recv.resize(contents.size());
-        std::copy(contents.begin(), contents.end(), UCharCast(msg.m_recv.data()));
+        msg.m_recv.ignore(msg.m_recv.size() - contents.size());
+        msg.m_recv.Compact();
     } else {
-        LogPrint(BCLog::NET, "V2 transport error: invalid message type (%u bytes contents), peer=%d\n", m_recv_decode_buffer.size(), m_nodeid);
+        LogPrint(BCLog::NET, "V2 transport error: invalid message type or size (%u bytes contents), peer=%d\n", msg.m_recv.size(), m_nodeid);
         reject_message = true;
     }
-    ClearShrink(m_recv_decode_buffer);
+    m_recv_decode_buffer = CDataStream{m_recv_type, m_recv_version};
     SetReceiveState(RecvState::APP);
 
     return msg;
@@ -4388,10 +4461,11 @@ ServiceFlags CConnman::GetLocalServices() const
 
 static std::unique_ptr<Transport> MakeTransport(NodeId id, bool use_v2transport, bool inbound) noexcept
 {
+    auto& budget{ReceiveBudget::ForPeers(inbound)};
     if (use_v2transport) {
-        return std::make_unique<V2Transport>(id, /*initiating=*/!inbound, SER_NETWORK, INIT_PROTO_VERSION);
+        return std::make_unique<V2Transport>(id, /*initiating=*/!inbound, SER_NETWORK, INIT_PROTO_VERSION, budget);
     } else {
-        return std::make_unique<V1Transport>(id, SER_NETWORK, INIT_PROTO_VERSION);
+        return std::make_unique<V1Transport>(id, SER_NETWORK, INIT_PROTO_VERSION, budget);
     }
 }
 

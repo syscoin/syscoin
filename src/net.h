@@ -44,6 +44,7 @@
 #include <queue>
 #include <thread>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 // SYSCOIN: Peer ChainLock share relay uses these PQ message types.
@@ -72,15 +73,7 @@ static constexpr auto MNAUTH_SETUP_GRACE{5s};
 static constexpr auto FEELER_INTERVAL = 2min;
 /** Run the extra block-relay-only connection loop once every 5 minutes. **/
 static constexpr auto EXTRA_BLOCK_RELAY_ONLY_PEER_INTERVAL = 5min;
-// SYSCOIN
-/**
- * Maximum length of incoming protocol messages (no message over 32 MiB is
- * currently acceptable).  Bitcoin has 4 MiB here, but we need more space
- * to allow for 2,000 block headers with auxpow.
- */
-/* FIXME: Once the headers size limit is deployed sufficiently in the network,
-   we may want to lower this again if it seems useful.  */
-// 32MB max NEVM, 4MB UTXO, 64MB BLOBS
+// SYSCOIN: Preserve space for NEVM, PoDA, and historical blocks with AuxPoW.
 static const unsigned int MAX_PROTOCOL_MESSAGE_LENGTH = 100 * 1024 * 1024;
 /** Maximum length of the user agent string in `version` message */
 static const unsigned int MAX_SUBVERSION_LENGTH = 256;
@@ -270,11 +263,52 @@ public:
 };
 
 
+// SYSCOIN BEGIN: Payload ownership can move from the socket thread to the message handler.
+class ReceiveBudget
+{
+    std::atomic<size_t> m_available;
+
+public:
+    explicit ReceiveBudget(size_t bytes) : m_available{bytes} {}
+    static ReceiveBudget& ForPeers(bool inbound);
+    size_t Available() const { return m_available.load(std::memory_order_relaxed); }
+
+    class Reservation
+    {
+        friend class ReceiveBudget;
+        ReceiveBudget* m_budget{nullptr};
+        size_t m_bytes{0};
+        Reservation(ReceiveBudget& budget, size_t bytes) : m_budget{&budget}, m_bytes{bytes} {}
+
+    public:
+        Reservation() = default;
+        Reservation(Reservation&& other) noexcept
+            : m_budget{std::exchange(other.m_budget, nullptr)}, m_bytes{other.m_bytes} {}
+        Reservation& operator=(Reservation&& other) noexcept
+        {
+            std::swap(m_budget, other.m_budget);
+            std::swap(m_bytes, other.m_bytes);
+            return *this;
+        }
+        ~Reservation()
+        {
+            if (m_budget) m_budget->m_available.fetch_add(m_bytes, std::memory_order_relaxed);
+        }
+        explicit operator bool() const { return m_budget != nullptr; }
+    };
+
+    [[nodiscard]] Reservation Reserve(size_t bytes);
+};
+// SYSCOIN END
+
 /** Transport protocol agnostic message container.
  * Ideally it should only contain receive time, payload,
  * type and size.
  */
 class CNetMessage {
+    // SYSCOIN: Destroy the payload before returning its reservation.
+    ReceiveBudget::Reservation m_memory;
+
 public:
     CDataStream m_recv;                  //!< received message data
     std::chrono::microseconds m_time{0}; //!< time of message receipt
@@ -282,7 +316,8 @@ public:
     uint32_t m_raw_message_size{0};      //!< used wire size of the message (including header/checksum)
     std::string m_type;
 
-    CNetMessage(CDataStream&& recv_in) : m_recv(std::move(recv_in)) {}
+    CNetMessage(CDataStream&& recv_in, ReceiveBudget::Reservation memory = {})
+        : m_memory{std::move(memory)}, m_recv{std::move(recv_in)} {}
     // Only one CNetMessage object will exist for the same message on either
     // the receive or processing queue. For performance reasons we therefore
     // delete the copy constructor and assignment operator to avoid the
@@ -300,6 +335,10 @@ public:
 
 /** The Transport converts one connection's sent messages to wire bytes, and received bytes back. */
 class Transport {
+protected:
+    ReceiveBudget& m_budget; // SYSCOIN: Also shared with the V1 fallback.
+    explicit Transport(ReceiveBudget& budget) : m_budget{budget} {}
+
 public:
     virtual ~Transport() {}
 
@@ -423,6 +462,7 @@ private:
     bool in_data GUARDED_BY(m_recv_mutex); // parsing header (false) or data (true)
     CDataStream hdrbuf GUARDED_BY(m_recv_mutex); // partially received header
     CMessageHeader hdr GUARDED_BY(m_recv_mutex); // complete header
+    ReceiveBudget::Reservation m_payload_memory GUARDED_BY(m_recv_mutex); // SYSCOIN
     CDataStream vRecv GUARDED_BY(m_recv_mutex); // received message data
     unsigned int nHdrPos GUARDED_BY(m_recv_mutex);
     unsigned int nDataPos GUARDED_BY(m_recv_mutex);
@@ -433,7 +473,8 @@ private:
 
     void Reset() EXCLUSIVE_LOCKS_REQUIRED(m_recv_mutex) {
         AssertLockHeld(m_recv_mutex);
-        vRecv.clear();
+        vRecv = CDataStream{vRecv.GetType(), vRecv.GetVersion()};
+        m_payload_memory = {};
         hdrbuf.clear();
         hdrbuf.resize(24);
         in_data = false;
@@ -462,7 +503,7 @@ private:
     size_t m_bytes_sent GUARDED_BY(m_send_mutex) {0};
 
 public:
-    V1Transport(const NodeId node_id, int nTypeIn, int nVersionIn) noexcept;
+    V1Transport(const NodeId node_id, int nTypeIn, int nVersionIn, ReceiveBudget& budget = ReceiveBudget::ForPeers(true)) noexcept;
 
     bool ReceivedMessageComplete() const override EXCLUSIVE_LOCKS_REQUIRED(!m_recv_mutex)
     {
@@ -634,12 +675,16 @@ private:
     /** In {VERSION, APP}, the decrypted packet length, if m_recv_buffer.size() >=
      *  BIP324Cipher::LENGTH_LEN. Unspecified otherwise. */
     uint32_t m_recv_len GUARDED_BY(m_recv_mutex) {0};
+    // SYSCOIN: Both ciphertext and plaintext are live during decryption.
+    ReceiveBudget::Reservation m_wire_memory GUARDED_BY(m_recv_mutex);
+    ReceiveBudget::Reservation m_aad_memory GUARDED_BY(m_recv_mutex);
+    ReceiveBudget::Reservation m_payload_memory GUARDED_BY(m_recv_mutex);
     /** Receive buffer; meaning is determined by m_recv_state. */
     std::vector<uint8_t> m_recv_buffer GUARDED_BY(m_recv_mutex);
     /** AAD expected in next received packet (currently used only for garbage). */
     std::vector<uint8_t> m_recv_aad GUARDED_BY(m_recv_mutex);
     /** Buffer to put decrypted contents in, for converting to CNetMessage. */
-    std::vector<uint8_t> m_recv_decode_buffer GUARDED_BY(m_recv_mutex);
+    CDataStream m_recv_decode_buffer GUARDED_BY(m_recv_mutex);
     /** Deserialization type. */
     const int m_recv_type;
     /** Deserialization version number. */
@@ -668,19 +713,19 @@ private:
     /** Change the send state. */
     void SetSendState(SendState send_state) noexcept EXCLUSIVE_LOCKS_REQUIRED(m_send_mutex);
     /** Given a packet's contents, find the message type (if valid), and strip it from contents. */
-    static std::optional<std::string> GetMessageType(Span<const uint8_t>& contents) noexcept;
+    static std::optional<std::string> GetMessageType(Span<const uint8_t>& contents);
     /** Determine how many received bytes can be processed in one go (not allowed in V1 state). */
     size_t GetMaxBytesToProcess() noexcept EXCLUSIVE_LOCKS_REQUIRED(m_recv_mutex);
     /** Put our public key + garbage in the send buffer. */
-    void StartSendingHandshake() noexcept EXCLUSIVE_LOCKS_REQUIRED(m_send_mutex);
+    void StartSendingHandshake() EXCLUSIVE_LOCKS_REQUIRED(m_send_mutex);
     /** Process bytes in m_recv_buffer, while in KEY_MAYBE_V1 state. */
-    void ProcessReceivedMaybeV1Bytes() noexcept EXCLUSIVE_LOCKS_REQUIRED(m_recv_mutex, !m_send_mutex);
+    void ProcessReceivedMaybeV1Bytes() EXCLUSIVE_LOCKS_REQUIRED(m_recv_mutex, !m_send_mutex);
     /** Process bytes in m_recv_buffer, while in KEY state. */
-    bool ProcessReceivedKeyBytes() noexcept EXCLUSIVE_LOCKS_REQUIRED(m_recv_mutex, !m_send_mutex);
+    bool ProcessReceivedKeyBytes() EXCLUSIVE_LOCKS_REQUIRED(m_recv_mutex, !m_send_mutex);
     /** Process bytes in m_recv_buffer, while in GARB_GARBTERM state. */
     bool ProcessReceivedGarbageBytes() noexcept EXCLUSIVE_LOCKS_REQUIRED(m_recv_mutex);
     /** Process bytes in m_recv_buffer, while in VERSION/APP state. */
-    bool ProcessReceivedPacketBytes() noexcept EXCLUSIVE_LOCKS_REQUIRED(m_recv_mutex);
+    bool ProcessReceivedPacketBytes() EXCLUSIVE_LOCKS_REQUIRED(m_recv_mutex);
 
 public:
     static constexpr uint32_t MAX_GARBAGE_LEN = 4095;
@@ -692,15 +737,15 @@ public:
      * @param[in] type_in     the serialization type of returned CNetMessages.
      * @param[in] version_in  the serialization version of returned CNetMessages.
      */
-    V2Transport(NodeId nodeid, bool initiating, int type_in, int version_in) noexcept;
+    V2Transport(NodeId nodeid, bool initiating, int type_in, int version_in, ReceiveBudget& budget = ReceiveBudget::ForPeers(true)) noexcept;
 
     /** Construct a V2 transport with specified keys and garbage (test use only). */
-    V2Transport(NodeId nodeid, bool initiating, int type_in, int version_in, const CKey& key, Span<const std::byte> ent32, std::vector<uint8_t> garbage) noexcept;
+    V2Transport(NodeId nodeid, bool initiating, int type_in, int version_in, const CKey& key, Span<const std::byte> ent32, std::vector<uint8_t> garbage, ReceiveBudget& budget = ReceiveBudget::ForPeers(true)) noexcept;
 
     // Receive side functions.
     bool ReceivedMessageComplete() const noexcept override EXCLUSIVE_LOCKS_REQUIRED(!m_recv_mutex);
-    bool ReceivedBytes(Span<const uint8_t>& msg_bytes) noexcept override EXCLUSIVE_LOCKS_REQUIRED(!m_recv_mutex, !m_send_mutex);
-    CNetMessage GetReceivedMessage(std::chrono::microseconds time, bool& reject_message) noexcept override EXCLUSIVE_LOCKS_REQUIRED(!m_recv_mutex);
+    bool ReceivedBytes(Span<const uint8_t>& msg_bytes) override EXCLUSIVE_LOCKS_REQUIRED(!m_recv_mutex, !m_send_mutex);
+    CNetMessage GetReceivedMessage(std::chrono::microseconds time, bool& reject_message) override EXCLUSIVE_LOCKS_REQUIRED(!m_recv_mutex);
 
     // Send side functions.
     bool SetMessageToSend(CSerializedNetMsg& msg) noexcept override EXCLUSIVE_LOCKS_REQUIRED(!m_send_mutex);
